@@ -1,0 +1,355 @@
+"""SQLite storage: one connection per thread, schema migrations by user_version.
+
+Amounts are integer cents, dates are ISO strings (YYYY-MM-DD), timestamps are UTC ISO strings.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable, Iterator, Optional
+
+MIGRATIONS: list[str] = [
+    # 1: initial schema
+    """
+    CREATE TABLE settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+
+    CREATE TABLE connections (
+        id INTEGER PRIMARY KEY,
+        type TEXT NOT NULL,
+        name TEXT NOT NULL,
+        config TEXT NOT NULL DEFAULT '{}',
+        secrets BLOB,
+        state BLOB,
+        status TEXT NOT NULL DEFAULT 'new',
+        last_sync_at TEXT,
+        last_error TEXT,
+        auto_sync INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE categories (
+        id INTEGER PRIMARY KEY,
+        key TEXT NOT NULL UNIQUE,
+        parent_id INTEGER REFERENCES categories(id),
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        icon TEXT NOT NULL DEFAULT '',
+        color TEXT NOT NULL DEFAULT '',
+        sort INTEGER NOT NULL DEFAULT 0,
+        builtin INTEGER NOT NULL DEFAULT 1
+    );
+
+    CREATE TABLE accounts (
+        id INTEGER PRIMARY KEY,
+        connection_id INTEGER REFERENCES connections(id) ON DELETE SET NULL,
+        external_id TEXT,
+        name TEXT NOT NULL,
+        institution TEXT NOT NULL DEFAULT '',
+        type TEXT NOT NULL DEFAULT 'giro',
+        iban TEXT,
+        currency TEXT NOT NULL DEFAULT 'EUR',
+        balance_cents INTEGER,
+        balance_date TEXT,
+        include_liquid INTEGER NOT NULL DEFAULT 1,
+        include_networth INTEGER NOT NULL DEFAULT 1,
+        hidden INTEGER NOT NULL DEFAULT 0,
+        shared INTEGER NOT NULL DEFAULT 0,
+        holders TEXT NOT NULL DEFAULT '',
+        demo INTEGER NOT NULL DEFAULT 0,
+        sort INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX idx_accounts_external ON accounts(connection_id, external_id);
+
+    CREATE TABLE transactions (
+        id INTEGER PRIMARY KEY,
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        uid TEXT NOT NULL,
+        booking_date TEXT NOT NULL,
+        value_date TEXT,
+        amount_cents INTEGER NOT NULL,
+        currency TEXT NOT NULL DEFAULT 'EUR',
+        counterparty TEXT NOT NULL DEFAULT '',
+        counterparty_iban TEXT,
+        purpose TEXT NOT NULL DEFAULT '',
+        booking_text TEXT NOT NULL DEFAULT '',
+        creditor_id TEXT,
+        mandate_ref TEXT,
+        e2e_ref TEXT,
+        status TEXT NOT NULL DEFAULT 'booked',
+        source TEXT NOT NULL DEFAULT '',
+        merchant TEXT,
+        merchant_key TEXT,
+        merchant_override TEXT,
+        category_id INTEGER REFERENCES categories(id),
+        category_src TEXT,
+        category_hint TEXT,
+        is_transfer INTEGER NOT NULL DEFAULT 0,
+        transfer_peer_id INTEGER,
+        transfer_account_id INTEGER,
+        excluded INTEGER NOT NULL DEFAULT 0,
+        note TEXT NOT NULL DEFAULT '',
+        tags TEXT NOT NULL DEFAULT '',
+        contract_id INTEGER,
+        raw TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(account_id, uid)
+    );
+    CREATE INDEX idx_tx_date ON transactions(booking_date);
+    CREATE INDEX idx_tx_account_date ON transactions(account_id, booking_date);
+    CREATE INDEX idx_tx_merchant ON transactions(merchant_key);
+    CREATE INDEX idx_tx_category ON transactions(category_id);
+    CREATE INDEX idx_tx_contract ON transactions(contract_id);
+
+    CREATE TABLE rules (
+        id INTEGER PRIMARY KEY,
+        field TEXT NOT NULL,
+        op TEXT NOT NULL,
+        pattern TEXT NOT NULL,
+        category_id INTEGER NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+        amount_sign INTEGER NOT NULL DEFAULT 0,
+        source TEXT NOT NULL DEFAULT 'user',
+        created_at TEXT NOT NULL,
+        UNIQUE(field, op, pattern, amount_sign)
+    );
+
+    CREATE TABLE contracts (
+        id INTEGER PRIMARY KEY,
+        key TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        merchant_key TEXT,
+        category_id INTEGER REFERENCES categories(id),
+        account_id INTEGER,
+        direction TEXT NOT NULL,
+        interval TEXT NOT NULL,
+        amount_cents INTEGER NOT NULL,
+        variable INTEGER NOT NULL DEFAULT 0,
+        first_date TEXT,
+        last_date TEXT,
+        next_date TEXT,
+        occurrences INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'active',
+        is_salary INTEGER NOT NULL DEFAULT 0,
+        price_history TEXT NOT NULL DEFAULT '[]',
+        user_state TEXT NOT NULL DEFAULT '',
+        user_name TEXT,
+        user_category_id INTEGER,
+        cancel_notice_days INTEGER,
+        term_end TEXT,
+        note TEXT NOT NULL DEFAULT '',
+        manual INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE budgets (
+        category_id INTEGER PRIMARY KEY REFERENCES categories(id) ON DELETE CASCADE,
+        amount_cents INTEGER NOT NULL,
+        rollover INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE balance_snapshots (
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        date TEXT NOT NULL,
+        balance_cents INTEGER NOT NULL,
+        PRIMARY KEY (account_id, date)
+    );
+
+    CREATE TABLE positions (
+        id INTEGER PRIMARY KEY,
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        isin TEXT NOT NULL,
+        name TEXT NOT NULL,
+        quantity REAL NOT NULL,
+        price REAL,
+        value_cents INTEGER NOT NULL,
+        cost_cents INTEGER,
+        currency TEXT NOT NULL DEFAULT 'EUR',
+        updated_at TEXT NOT NULL,
+        UNIQUE(account_id, isin)
+    );
+
+    CREATE TABLE emails (
+        id INTEGER PRIMARY KEY,
+        connection_id INTEGER REFERENCES connections(id) ON DELETE CASCADE,
+        message_id TEXT NOT NULL UNIQUE,
+        date TEXT NOT NULL,
+        sender_name TEXT NOT NULL DEFAULT '',
+        sender_addr TEXT NOT NULL DEFAULT '',
+        subject TEXT NOT NULL DEFAULT '',
+        snippet TEXT NOT NULL DEFAULT '',
+        amounts TEXT NOT NULL DEFAULT '[]',
+        merchant_hint TEXT,
+        kind TEXT NOT NULL DEFAULT 'receipt',
+        tx_id INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
+        score REAL,
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX idx_emails_tx ON emails(tx_id);
+    CREATE INDEX idx_emails_date ON emails(date);
+
+    CREATE TABLE wallet_events (
+        id INTEGER PRIMARY KEY,
+        ts TEXT NOT NULL,
+        merchant TEXT NOT NULL DEFAULT '',
+        amount_cents INTEGER,
+        card TEXT NOT NULL DEFAULT '',
+        raw TEXT,
+        tx_id INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
+        pending_tx_id INTEGER,
+        created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE insights (
+        id INTEGER PRIMARY KEY,
+        key TEXT NOT NULL UNIQUE,
+        type TEXT NOT NULL,
+        severity TEXT NOT NULL DEFAULT 'info',
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        data TEXT NOT NULL DEFAULT '{}',
+        date TEXT NOT NULL,
+        dismissed INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE goals (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        target_cents INTEGER NOT NULL,
+        saved_cents INTEGER NOT NULL DEFAULT 0,
+        account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+        deadline TEXT,
+        created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE sync_log (
+        id INTEGER PRIMARY KEY,
+        connection_id INTEGER,
+        started_at TEXT NOT NULL,
+        finished_at TEXT,
+        status TEXT NOT NULL,
+        message TEXT NOT NULL DEFAULT '',
+        stats TEXT NOT NULL DEFAULT '{}'
+    );
+    """,
+]
+
+
+def utcnow() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class Database:
+    """Thin wrapper around sqlite3 with one connection per thread."""
+
+    def __init__(self, path: Path | str):
+        self.path = str(path)
+        self._local = threading.local()
+        self._memory_uri: Optional[str] = None
+        self._keepalive: Optional[sqlite3.Connection] = None
+        if self.path == ":memory:":
+            # A shared in-memory database so that every thread sees the same data (used in tests).
+            self._memory_uri = f"file:kassensturz_{id(self)}?mode=memory&cache=shared"
+            self._keepalive = sqlite3.connect(self._memory_uri, uri=True, check_same_thread=False)
+        else:
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self.migrate()
+
+    # -- connections -------------------------------------------------------------------------
+
+    def conn(self) -> sqlite3.Connection:
+        con = getattr(self._local, "con", None)
+        if con is None:
+            if self._memory_uri:
+                con = sqlite3.connect(self._memory_uri, uri=True, timeout=30)
+            else:
+                con = sqlite3.connect(self.path, timeout=30)
+                con.execute("PRAGMA journal_mode=WAL")
+                con.execute("PRAGMA synchronous=NORMAL")
+            con.row_factory = sqlite3.Row
+            con.execute("PRAGMA foreign_keys=ON")
+            con.execute("PRAGMA busy_timeout=30000")
+            self._local.con = con
+        return con
+
+    def close(self) -> None:
+        con = getattr(self._local, "con", None)
+        if con is not None:
+            con.close()
+            self._local.con = None
+        if self._keepalive is not None:
+            self._keepalive.close()
+            self._keepalive = None
+
+    def migrate(self) -> None:
+        con = self.conn()
+        version = con.execute("PRAGMA user_version").fetchone()[0]
+        for index in range(version, len(MIGRATIONS)):
+            con.executescript("BEGIN;\n" + MIGRATIONS[index] + f"\nPRAGMA user_version={index + 1};\nCOMMIT;")
+
+    # -- queries -----------------------------------------------------------------------------
+
+    def all(self, sql: str, params: Iterable[Any] = ()) -> list[dict]:
+        return [dict(row) for row in self.conn().execute(sql, tuple(params)).fetchall()]
+
+    def one(self, sql: str, params: Iterable[Any] = ()) -> Optional[dict]:
+        row = self.conn().execute(sql, tuple(params)).fetchone()
+        return dict(row) if row is not None else None
+
+    def scalar(self, sql: str, params: Iterable[Any] = ()) -> Any:
+        row = self.conn().execute(sql, tuple(params)).fetchone()
+        return row[0] if row is not None else None
+
+    def execute(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
+        """Run a single statement and commit, unless inside a `transaction()` block."""
+        con = self.conn()
+        cur = con.execute(sql, tuple(params))
+        if not getattr(self._local, "in_tx", False):
+            con.commit()
+        return cur
+
+    def executemany(self, sql: str, rows: Iterable[Iterable[Any]]) -> None:
+        con = self.conn()
+        con.executemany(sql, rows)
+        if not getattr(self._local, "in_tx", False):
+            con.commit()
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Group statements into one commit. Nested blocks join the outer one."""
+        con = self.conn()
+        if getattr(self._local, "in_tx", False):
+            yield con
+            return
+        self._local.in_tx = True
+        try:
+            yield con
+            con.commit()
+        except BaseException:
+            con.rollback()
+            raise
+        finally:
+            self._local.in_tx = False
+
+    # -- settings ----------------------------------------------------------------------------
+
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        value = self.scalar("SELECT value FROM settings WHERE key=?", (key,))
+        return default if value is None else json.loads(value)
+
+    def set_setting(self, key: str, value: Any) -> None:
+        self.execute(
+            "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, json.dumps(value)),
+        )

@@ -1,0 +1,11 @@
+data/
+daten/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.vaultkey
+.venv/
+.tools/
+__pycache__/
+*.pyc
+.pytest_cache/

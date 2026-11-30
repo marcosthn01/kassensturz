@@ -1,0 +1,11 @@
+# Kassensturz im Container (z. B. auf einem NAS oder Raspberry Pi).
+# Der DKB-Web-Login (Chrome) ist im Container nicht dabei; PSD2, FinTS, Trade Republic, E-Mail und CSV schon.
+FROM python:3.12-slim
+WORKDIR /app
+COPY pyproject.toml README.md ./
+COPY kassensturz ./kassensturz
+RUN pip install --no-cache-dir .
+ENV KASSENSTURZ_DATA=/data KASSENSTURZ_HOST=0.0.0.0 KASSENSTURZ_PORT=8484 TZ=Europe/Berlin
+VOLUME /data
+EXPOSE 8484
+CMD ["kassensturz", "serve"]

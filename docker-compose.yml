@@ -1,0 +1,8 @@
+services:
+  kassensturz:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8484:8484"
+    volumes:
+      - ./daten:/data
