@@ -65,7 +65,7 @@ export async function pickCategory({ title = "Kategorie wählen", current = null
     <div data-groups>${visible.map((group) => html`
       <div class="section-title" data-group-title="${group.id}">${group.name}</div>
       <div class="card tight flat"><div class="list">
-        ${group.children.map((c) => html`<button class="item" data-pick="${c.id}" data-name="${c.name.toLowerCase()} ${group.name.toLowerCase()}">
+        ${group.children.map((c) => html`<button class="item ${c.id === current ? "current" : ""}" data-pick="${c.id}" data-name="${c.name.toLowerCase()} ${group.name.toLowerCase()}" ${c.id === current ? raw('aria-current="true"') : ""}>
           ${avatar(group.key, group.icon, true)}<span class="body"><span class="title">${c.name}</span></span>
           ${c.id === current ? icon("check") : ""}</button>`)}
       </div></div>`)}</div>`);
@@ -75,6 +75,7 @@ export async function pickCategory({ title = "Kategorie wählen", current = null
     s.element.querySelectorAll("[data-pick]").forEach((b) => b.classList.toggle("hidden", term && !b.dataset.name.includes(term)));
   });
   on(s.element, "click", "[data-pick]", (_e, target) => s.close(Number(target.dataset.pick)));
+  setTimeout(() => s.element.querySelector("[aria-current]")?.scrollIntoView({ block: "center" }), 80);
   return s.done;
 }
 
@@ -114,7 +115,7 @@ export async function openTransaction(id, { onChange } = {}) {
     </div></div>
 
     <div class="mt-2 small">
-      ${tx.counterparty && tx.counterparty !== name ? html`<div class="row between"><span class="muted">Gegenpartei</span><span class="ellipsis" style="max-width:65%;text-align:right">${tx.counterparty}</span></div>` : ""}
+      ${tx.counterparty && tx.counterparty !== name ? html`<div class="row between"><span class="muted">${tx.amount_cents < 0 ? "Empfänger" : "Auftraggeber"}</span><span class="ellipsis" style="max-width:65%;text-align:right">${tx.counterparty}</span></div>` : ""}
       ${tx.purpose ? html`<div class="mt-1"><span class="muted">Verwendungszweck</span><div style="overflow-wrap:anywhere">${tx.purpose}</div></div>` : ""}
       ${tx.booking_text ? html`<div class="row between mt-1"><span class="muted">Buchungsart</span><span>${tx.booking_text}</span></div>` : ""}
       ${tx.counterparty_iban ? html`<div class="row between mt-1"><span class="muted">IBAN</span><span class="mono">${tx.counterparty_iban}</span></div>` : ""}
@@ -127,18 +128,18 @@ export async function openTransaction(id, { onChange } = {}) {
 
     <form data-form class="mt-3">
       <label class="field"><span>Notiz</span><input class="input" name="note" value="${tx.note || ""}" placeholder="z. B. Geschenk für Lena"></label>
-      <label class="field"><span>Tags</span><input class="input" name="tags" value="${tx.tags || ""}" placeholder="z. B. Urlaub Kreta, Hochzeit"></label>
+      <label class="field"><span>Stichwörter</span><input class="input" name="tags" value="${tx.tags || ""}" placeholder="z. B. Urlaub Kreta, Hochzeit"></label>
       <label class="check"><input type="checkbox" name="excluded" ${tx.excluded ? "checked" : ""}><span><b>Nicht in Auswertungen</b><br><span class="small muted">Zählt nicht zu Ausgaben, Budgets und Prognose (z. B. Auslage, die erstattet wird).</span></span></label>
       <label class="check"><input type="checkbox" name="transfer" ${tx.is_transfer ? "checked" : ""}><span><b>Umbuchung zwischen eigenen Konten</b><br><span class="small muted">Weder Einnahme noch Ausgabe.</span></span></label>
       <div class="sheet-actions">
         ${["manual", "wallet", "csv"].includes(tx.source) ? html`<button type="button" class="btn danger" data-action="delete">${icon("trash")} Löschen</button>` : ""}
         <span class="spacer"></span>
-        ${tx.merchant_key ? html`<a class="btn" href="#/buchungen?merchant=${encodeURIComponent(tx.merchant_key)}">Alle von ${name}</a>` : ""}
+        ${tx.merchant_key ? html`<a class="btn" href="#/buchungen?merchant=${encodeURIComponent(tx.merchant_key)}" title="Alle Buchungen von ${name}">Alle Buchungen</a>` : ""}
         <button class="btn primary">Speichern</button>
       </div>
     </form>
     ${tx.similar?.length ? html`<div class="section-title">Weitere Buchungen bei ${name}</div>
-      <div class="small">${tx.similar.map((o) => html`<div class="row between" style="padding:4px 0"><span class="muted">${dateDE(o.booking_date)}</span><span class="num">${eur(o.amount_cents, { sign: true })}</span></div>`)}</div>` : ""}`);
+      <div class="small">${tx.similar.map((o) => html`<div class="row between" style="padding:4px 0"><span class="muted">${dateDE(o.booking_date)}</span><span class="num ${o.amount_cents > 0 ? "pos" : ""}">${eur(o.amount_cents, { sign: true })}</span></div>`)}</div>` : ""}`);
 
   const changed = () => {
     invalidateCaches();
@@ -147,7 +148,7 @@ export async function openTransaction(id, { onChange } = {}) {
   on(s.element, "click", "a[href]", () => s.close());
 
   on(s.element, "click", "[data-action=category]", async () => {
-    const category = await pickCategory({ current: tx.category_id });
+    const category = await pickCategory({ current: tx.category_id, kind: tx.amount_cents > 0 ? "income" : "expense" });
     if (!category) return;
     let learn = false;
     if (tx.merchant_key && tx.similar_count > 0) {

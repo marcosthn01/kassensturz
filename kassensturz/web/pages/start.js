@@ -3,7 +3,7 @@
 import { api } from "../lib/api.js";
 import { meter, lineChart } from "../lib/charts.js";
 import { $, avatar, busy, confirmDialog, html, icon, mount, on, sheet, showError, skeleton, toast } from "../lib/dom.js";
-import { dateDE, dateShort, eur, eurParts, relativeDays, timeAgo } from "../lib/format.js";
+import { dateDE, dateShort, eur, eurParts, parseISO, relativeDays, timeAgo } from "../lib/format.js";
 import { followJob } from "../lib/jobs.js";
 import { disablePush, enablePush, PUSH_HELP, pushStatus } from "../lib/push.js";
 import { openTransaction } from "../lib/shared.js";
@@ -52,7 +52,9 @@ function runwayLine(f) {
 
 function heroCard(f) {
   const [whole, cents] = eurParts(f.free);
-  const periodLabel = f.period.mode === "salary" ? `bis zum nächsten Gehalt (${dateShort(f.period.end)})` : `bis ${dateShort(f.period.end)}`;
+  const periodLabel = f.period.mode === "salary"
+    ? html`bis zum nächsten Gehalt <span class="nowrap">(${dateShort(f.period.end)})</span>`
+    : html`bis <span class="nowrap">${dateShort(f.period.end)}</span>`;
   return html`<section class="card hero">
     <div class="row between wrap"><span class="hero-label">Frei verfügbar ${periodLabel}</span>
       <button class="btn ghost small" data-action="explain">${icon("info")} So rechne ich</button></div>
@@ -61,7 +63,7 @@ function heroCard(f) {
       · Bisher in dieser Periode ausgegeben: <span class="num">${eur(f.spent_variable)}</span></div>
     ${statusLine(f)}
     <div class="chart-wrap mt-3">
-      <div class="row between"><h3>Kontostand-Prognose</h3><span class="small faint">Alltagskonten, nächste ${Math.min(60, f.curve.length - 1)} Tage</span></div>
+      <div class="st-chart-head"><h3>Kontostand-Prognose</h3><span class="small faint">Alltagskonten · nächste ${Math.min(60, f.curve.length - 1)} Tage</span></div>
       <div id="forecast-chart" class="mt-1"></div>
       <p class="small muted mt-1">${runwayLine(f)}</p>
     </div>
@@ -77,7 +79,7 @@ function explain(f) {
       <tr><td>Erwartete Einnahmen</td><td class="r">${eur(f.income_in, { sign: true })}</td></tr>
       <tr><td>Noch fällige Verträge und Sparraten</td><td class="r">${eur(-f.fixed_out)}</td></tr>
       ${f.buffer ? html`<tr><td>Puffer (Einstellungen)</td><td class="r">${eur(-f.buffer)}</td></tr>` : ""}
-      <tr><th>Frei verfügbar</th><th class="r">${eur(f.free)}</th></tr>
+      <tr class="total-row"><td>Frei verfügbar</td><td class="r num">${eur(f.free)}</td></tr>
     </table>
     <p class="small muted mt-2">Dein übliches Tempo außerhalb von Verträgen liegt bei <b>${eur(f.pace)}</b> pro Tag (Durchschnitt der letzten 90 Tage). Damit ergibt sich der voraussichtliche Rest von ${eur(f.projected_end)}.</p>
     <p class="small muted">Konten, die mitzählen: ${f.accounts.map((a) => a.name).join(", ") || "–"}. Welche Konten zählen, stellst du unter Mehr → Konten ein.</p>`);
@@ -114,7 +116,7 @@ function periodCard(summary, f) {
   if (!summary) return "";
   return html`<section class="card">
     <div class="card-head"><h2>Diese Periode</h2><a class="link" href="#/analyse">Analyse</a></div>
-    <div class="kpis">
+    <div class="kpis st-kpis3">
       <div class="kpi"><div class="label">Eingenommen</div><div class="value num pos">${eur(summary.income)}</div></div>
       <div class="kpi"><div class="label">Ausgegeben</div><div class="value num">${eur(summary.expenses)}</div></div>
       <div class="kpi"><div class="label">Gespart</div><div class="value num">${eur(summary.saved)}</div></div>
@@ -125,7 +127,17 @@ function periodCard(summary, f) {
   </section>`;
 }
 
-function budgetsCard(budgets) {
+/** Share of the budget period that is over, for the "today" tick in the meters. */
+function elapsed(period) {
+  if (!period) return null;
+  const start = parseISO(period.start), end = parseISO(period.end);
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const total = Math.max(1, Math.round((end - start) / 86400000) + 1);
+  return Math.min(1, Math.max(0, (Math.round((today - start) / 86400000) + 1) / total));
+}
+
+function budgetsCard(budgets, period) {
   if (!budgets.length) {
     return html`<section class="card"><div class="card-head"><h2>Budgets</h2></div>
       <p class="muted small">Setze dir Grenzen für Lebensmittel, Essen gehen oder Shopping und sieh sofort, wie viel noch übrig ist.</p>
@@ -135,7 +147,8 @@ function budgetsCard(budgets) {
     <div class="card-head"><h2>Budgets</h2><a class="link" href="#/budgets">Alle</a></div>
     <div class="stack" style="gap:12px">${budgets.slice(0, 4).map((b) => html`<div>
       <div class="row between small"><b>${b.name}</b><span class="num ${b.state === "over" ? "neg" : ""}">${b.left >= 0 ? `${eur(b.left)} übrig` : `${eur(-b.left)} drüber`}</span></div>
-      ${meter(b.available > 0 ? b.spent / b.available : 1, b.state)}
+      ${meter(b.available > 0 ? b.spent / b.available : 1, b.state, elapsed(period))}
+      ${b.state === "warn" ? html`<div class="tiny st-warn mt-1">${icon("alert")} wird knapp: bei deinem Tempo ${eur(b.projected, { round: true })} von ${eur(b.available, { round: true })}</div>` : ""}
     </div>`)}</div></section>`;
 }
 
@@ -216,7 +229,7 @@ export async function render(view, _route, app) {
         <div class="stack">
           ${accountsCard(data.accounts)}
           ${periodCard(data.summary, f)}
-          ${budgetsCard(data.budgets)}
+          ${budgetsCard(data.budgets, f.period)}
           ${data.emergency?.months !== null && data.emergency ? html`<a class="card link-card" href="#/vermoegen">
             <div class="row between"><h3>Notgroschen</h3>${icon("right")}</div>
             <div class="muted small mt-1">Deine Rücklagen decken <b>${String(data.emergency.months).replace(".", ",")} Monate</b> deiner üblichen Ausgaben (Ziel: ${data.emergency.target_months}).</div>

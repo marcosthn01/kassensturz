@@ -1021,8 +1021,8 @@ function applePayPage(state) {
 
         <section class="card">
           <div class="card-head"><h2>${icon("file")} Ohne Netzwerk: Textdatei</h2></div>
-          <p class="small muted">Erreicht dein iPhone den Server nicht, hängt die Automation jede Zahlung an eine Textdatei in iCloud Drive an. Kassensturz liest neue Zeilen, sobald die Datei auf deinem Rechner angekommen ist.</p>
-          <ol class="steps small">
+          <p>Erreicht dein iPhone den Server nicht, hängt die Automation jede Zahlung an eine Textdatei in iCloud Drive an. Kassensturz liest neue Zeilen, sobald die Datei auf deinem Rechner angekommen ist.</p>
+          <ol class="steps">
             <li>Statt „Inhalte von URL abrufen“ die Aktion <b>An Textdatei anhängen</b> wählen.</li>
             <li>Datei${cloud ? html`: <b>${cloud}</b>` : ""}. Auf deinem Rechner liegt sie hier:${copyBox(w.file)}</li>
             <li>Pro Zahlung eine Zeile: <code>Datum|Händler|Betrag|Karte</code></li>

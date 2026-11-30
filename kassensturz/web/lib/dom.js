@@ -221,7 +221,12 @@ export function sheet(title, content, { wide = false, onClose } = {}) {
     if (event.target === overlay || event.target.closest("[data-close]")) close(undefined);
   });
   const element = overlay.querySelector(".sheet");
-  setTimeout(() => element.querySelector("input:not([type=hidden]), select, textarea")?.focus({ preventScroll: true }), 60);
+  // On phones a focused field opens the keyboard over a sheet that was only opened to read.
+  const touch = window.matchMedia?.("(pointer: coarse), (hover: none)").matches;
+  setTimeout(() => {
+    const target = element.querySelector("[autofocus]") || (touch ? null : element.querySelector("input:not([type=hidden]), select, textarea"));
+    target?.focus({ preventScroll: true });
+  }, 60);
   return { element, body: element.querySelector(".sheet-body"), close, done };
 }
 

@@ -134,8 +134,14 @@ def generate(db: Database, today: Optional[date] = None) -> list[dict]:
             add(f"budget:{b['category_id']}:over", "budget", "warn", f"Budget {b['name']} überschritten", body, today,
                 category_id=b["category_id"])
         elif b["state"] == "warn":
-            add(f"budget:{b['category_id']}:warn", "budget", "info", f"Budget {b['name']} fast aufgebraucht",
-                f"Noch {format_eur(b['left'])} übrig. Bei deinem Tempo werden es {format_eur(b['projected'])}.", today, category_id=b["category_id"])
+            if b["projected"] > b["available"] and b["ratio"] < 0.8:
+                title = f"Budget {b['name']} wird knapp"
+                body = (f"Bei deinem Tempo gibst du bis zum Ende des Zeitraums {format_eur(b['projected'])} aus, "
+                        f"{format_eur(b['projected'] - b['available'])} mehr als geplant. Noch {format_eur(b['left'])} übrig.")
+            else:
+                title = f"Budget {b['name']} fast aufgebraucht"
+                body = f"{format_eur(b['spent'])} von {format_eur(b['available'])} ausgegeben, noch {format_eur(b['left'])} übrig."
+            add(f"budget:{b['category_id']}:warn", "budget", "info", title, body, today, category_id=b["category_id"])
 
     # Forecast.
     if db.scalar("SELECT 1 FROM accounts WHERE include_liquid=1 AND hidden=0 AND balance_cents IS NOT NULL"):

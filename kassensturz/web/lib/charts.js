@@ -136,8 +136,8 @@ export function columnChart(element, { data, series, height = 200, selected = nu
         if (path) svg += `<path d="${path}" fill="${safeColor(s.color)}"/>`;
       });
       const step = Math.ceil(data.length / Math.max(1, Math.floor(innerW / 44)));
-      // Label every step-th column and the last one, but never two labels side by side.
-      if ((i % step === 0 && data.length - 1 - i >= step) || i === data.length - 1) {
+      // Counted from the last column, so the newest one always has its label and the gaps stay even.
+      if ((data.length - 1 - i) % step === 0) {
         svg += `<text class="tick-label" x="${pad.left + band * i + band / 2}" y="${height - 6}" text-anchor="middle" ${selected === i ? 'style="font-weight:700;fill:var(--ink)"' : ""}>${esc(d.label)}</text>`;
       }
       svg += `<rect class="hit" data-i="${i}" x="${pad.left + band * i}" y="${pad.top}" width="${band}" height="${innerH + pad.bottom}"/>`;
@@ -210,8 +210,10 @@ export function lineChart(element, { points, color: rawColor = "var(--line-serie
     const labelCount = Math.max(2, Math.floor(innerW / 80));
     const step = Math.max(1, Math.ceil(points.length / labelCount));
     points.forEach((p, i) => {
-      if (i % step === 0 && i < points.length - step / 2) {
-        svg += `<text class="tick-label" x="${x(i)}" y="${height - 6}" text-anchor="${i === 0 ? "start" : "middle"}">${esc(xLabel(p, i))}</text>`;
+      const fromEnd = points.length - 1 - i;
+      if (fromEnd % step === 0) {
+        const anchor = i === 0 ? "start" : fromEnd === 0 ? "end" : "middle";
+        svg += `<text class="tick-label" x="${x(i)}" y="${height - 6}" text-anchor="${anchor}">${esc(xLabel(p, i))}</text>`;
       }
     });
     for (const marker of markers) {
@@ -219,8 +221,13 @@ export function lineChart(element, { points, color: rawColor = "var(--line-serie
       if (!p) continue;
       svg += `<circle cx="${x(marker.index)}" cy="${y(p.y)}" r="4" fill="${color}" stroke="var(--chart-surface)" stroke-width="2"/>`;
       if (marker.label) {
-        const anchor = x(marker.index) > width - 90 ? "end" : x(marker.index) < pad.left + 60 ? "start" : "middle";
-        svg += `<text class="label" x="${x(marker.index)}" y="${y(p.y) - 10}" text-anchor="${anchor}">${esc(marker.label)}</text>`;
+        // Beside the point, on the side the line is not heading to, so the line never crosses the text.
+        const next = points[marker.index + 1];
+        const rising = next && next.y > p.y;
+        const nearRight = x(marker.index) > width - 70;
+        const left = rising || nearRight;
+        const tx = x(marker.index) + (left ? -7 : 7);
+        svg += `<text class="label" x="${tx}" y="${y(p.y) + 4}" text-anchor="${left ? "end" : "start"}">${esc(marker.label)}</text>`;
       }
     }
     const last = points.length - 1;

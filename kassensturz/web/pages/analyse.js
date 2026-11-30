@@ -174,12 +174,12 @@ function summaryCard(state, r) {
 }
 
 function trendCard(trend) {
-  const rows = trend.map((t) => [monthLabel(t.month), eur(t.income), eur(t.expenses), eur(t.net, { sign: true })]);
+  const rows = trend.map((t) => [monthLabel(t.month, true), eur(t.income, { round: true }), eur(t.expenses, { round: true }), eur(t.net, { sign: true, round: true })]);
   return html`<section class="card an-o1">
     <div class="card-head"><h2>Verlauf</h2><span class="small faint">${monthLabel(trend[0].month, true)} – ${monthLabel(trend[trend.length - 1].month, true)}</span></div>
     ${legend([{ name: "Einnahmen", color: INCOME_COLOR }, { name: "Ausgaben", color: EXPENSE_COLOR }])}
     <div class="an-chart" data-an-trend></div>
-    <p class="tiny faint an-hint">Tippe auf einen Monat, um ihn anzusehen.</p>
+    <p class="tiny faint an-hint">Wähle einen Monat, um ihn anzusehen.</p>
     <div class="an-table">${tableView(["Monat", "Einnahmen", "Ausgaben", "Übrig"], rows, [1, 2, 3])}</div>
   </section>`;
 }
@@ -193,7 +193,7 @@ function splitCard(r) {
   return html`<section class="card an-o2">
     <div class="card-head"><h2>Fix und variabel</h2><a class="link" href="#/vertraege">Verträge</a></div>
     <div class="an-split">
-      <div><span class="small muted">Fixkosten</span><b class="num">${eur(r.fixed)}</b><span class="tiny faint">Verträge, Abos, Miete</span></div>
+      <div><span class="small muted">Fixkosten</span><b class="num">${eur(r.fixed)}</b><span class="tiny faint">in diesem Monat gebucht</span></div>
       <div><span class="small muted">Variable Ausgaben</span><b class="num">${eur(r.variable)}</b><span class="tiny faint">Einkäufe, Essen, Freizeit</span></div>
     </div>
     ${segmentedBar(parts)}
@@ -207,7 +207,7 @@ function groupPanel(state, g) {
   return html`<div class="an-panel-cols">
       <div>
         <div class="an-mini-title">Kategorien</div>
-        ${g.categories.map((c) => html`<a class="an-subrow" href="${categoryLink(c.id)}"><span class="ellipsis">${c.name}</span><span class="num">${eur(c.total)}</span></a>`)}
+        ${g.categories.map((c) => html`<a class="an-subrow" href="${categoryLink(c.id)}"><span class="ellipsis">${c.name}${c.total < 0 ? html` <span class="tiny faint">mehr erstattet als ausgegeben</span>` : ""}</span><span class="num ${c.total < 0 ? "pos" : ""}">${c.total < 0 ? eur(-c.total, { sign: true }) : eur(c.total)}</span></a>`)}
       </div>
       <div>
         <div class="an-mini-title">Top-Händler</div>
@@ -524,7 +524,7 @@ function categoryChartCard(d) {
   return html`<section class="card an-o1">
     <div class="card-head"><h2>${income ? "Eingänge" : "Ausgaben"} pro Monat</h2><span class="small faint">Ø ${eur(average, { round: true })}</span></div>
     <div class="an-chart" data-an-catchart></div>
-    <p class="tiny faint an-hint">Tippe auf einen Monat, um ihn auszuwählen.</p>
+    <p class="tiny faint an-hint">Wähle einen Monat, um ihn anzusehen.</p>
     <div class="an-table">${tableView(["Monat", income ? "Eingänge" : "Ausgaben"], series.map((s) => [monthLabel(s.month), eur(s.total)]), [1])}</div>
   </section>`;
 }

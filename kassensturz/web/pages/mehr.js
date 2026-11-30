@@ -186,7 +186,7 @@ const sourceText = (a) => (fromCsv(a) ? "per CSV-Import" : a.manual ? "manuell g
 
 function accountRow(a) {
   const badges = [];
-  if (a.shared) badges.push(html`<span class="badge accent">${icon("shared")} Gemeinschaftskonto</span>`);
+  if (a.shared) badges.push(html`<span class="badge">${icon("shared")} Gemeinschaftskonto</span>`);
   if (a.manual) badges.push(html`<span class="badge">${fromCsv(a) ? "CSV-Import" : "manuell"}</span>`);
   if (a.hidden) badges.push(html`<span class="badge">${icon("eyeoff")} ausgeblendet</span>`);
   if (!a.hidden && !a.include_networth) badges.push(html`<span class="badge">nicht im Vermögen</span>`);
@@ -360,7 +360,7 @@ async function renderKonten(view, _route, app) {
   const addButton = html`<button class="btn primary" data-action="add-account">${icon("plus")} Konto</button>`;
 
   const root = page(view, html`
-    ${pageHead("Konten", list.length ? `${plural(visible, "Konto", "Konten")}${list.length > visible ? ` · ${list.length - visible} ausgeblendet` : ""} · Tippe auf ein Konto, um es anzupassen` : "", addButton)}
+    ${pageHead("Konten", list.length ? `${plural(visible, "Konto", "Konten")}${list.length > visible ? ` · ${list.length - visible} ausgeblendet` : ""} · Wähle ein Konto, um es anzupassen` : "", addButton)}
     ${list.length ? html`<div class="mehr-split">
       <div>${groups.map((g) => html`<section>
         <div class="sec-head"><span class="section-title">${g.title}</span>${g.sum ? html`<span class="sum num">${eur(g.items.reduce((s, a) => s + (a.balance_cents || 0), 0))}</span>` : html`<span class="sum">${plural(g.items.length, "Konto", "Konten")}</span>`}</div>
@@ -744,7 +744,7 @@ async function renderImport(view, _route, app) {
         <div class="list export-list">
           <a class="item" href="/api/export/transactions.csv" download>
             <span class="mehr-ico">${icon("file")}</span>
-            <span class="body"><span class="title">Alle Buchungen als CSV (Excel)</span><span class="meta wrap">Mit Kategorien, Notizen und Tags. Öffnet sich direkt in Excel oder Numbers.</span></span>
+            <span class="body"><span class="title">Alle Buchungen als CSV (Excel)</span><span class="meta wrap">Mit Kategorien, Notizen und Stichwörtern. Öffnet sich direkt in Excel oder Numbers.</span></span>
             ${icon("download")}
           </a>
           <a class="item" href="/api/export/backup" download>
@@ -867,7 +867,7 @@ async function renderEinstellungen(view, _route, app) {
             <div class="segmented full" role="group" aria-label="Zeitraum">
               <button type="button" data-period="salary">Gehaltsmonat</button>
               <button type="button" data-period="calendar">Kalendermonat</button>
-              <button type="button" data-period="day">Ab Tag …</button>
+              <button type="button" data-period="day">Fester Tag</button>
             </div>
             <div class="day-row ${mode === "day" ? "" : "hidden"}" data-day-row>
               <label for="set-day">Ab dem</label>

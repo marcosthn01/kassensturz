@@ -87,7 +87,7 @@ function accountItem(a) {
     <span class="avatar sm">${icon(accountIcon(a))}</span>
     <span class="body">
       <span class="title">${a.name}</span>
-      <span class="wl-meta">${a.shared ? html`<span class="badge info">${icon("shared")} Gemeinschaftskonto</span>` : ""}<span>${meta}</span></span>
+      <span class="wl-meta">${a.shared ? html`<span class="badge">${icon("shared")} Gemeinschaftskonto</span>` : ""}<span>${meta}</span></span>
     </span>
     <span class="end"><span class="amount ${(a.balance_cents || 0) < 0 ? "neg" : ""}">${eur(a.balance_cents)}</span></span>`;
   if (a.type === "depot") return html`<div class="item">${inner}</div>`;
