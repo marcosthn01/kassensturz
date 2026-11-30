@@ -4,7 +4,7 @@
 import { api } from "../lib/api.js";
 import { columnChart, GROUP_COLORS, OTHER_COLOR, segmentedBar, seriesColor, tableView } from "../lib/charts.js";
 import { $, $$, avatar, busy, confirmDialog, copyText, emptyState, formData, html, icon, mount, on, sheet, showError, skeleton, toast } from "../lib/dom.js";
-import { centsToInput, dateDE, dateShort, dayLabel, eur, eurParts, INTERVALS, isoDate, monthLabel, parseEuro, parseISO, relativeDays } from "../lib/format.js";
+import { centsToInput, dateDE, dateShort, dayLabel, eur, eurParts, INTERVALS, isoDate, monthLabel, parseEuro, parseISO, relativeDays, WEEKDAYS } from "../lib/format.js";
 import { accounts, categories, invalidateCaches, openTransaction, pickCategory } from "../lib/shared.js";
 
 export const css = true;
@@ -86,7 +86,7 @@ function amountText(c, cents = c.amount_cents) {
 
 function badges(c, { detail = false } = {}) {
   const out = [];
-  if (c.direction === "out" && recentIncrease(c)) out.push(html`<span class="badge warn">${icon("up")} teurer</span>`);
+  if (c.direction === "out" && !isInactive(c) && recentIncrease(c)) out.push(html`<span class="badge warn">${icon("up")} teurer</span>`);
   if (c.status === "overdue" && !["cancelled", "ignored"].includes(c.user_state)) out.push(html`<span class="badge info">überfällig</span>`);
   if (c.user_state === "cancelled") out.push(html`<span class="badge">${c.direction === "in" ? "beendet" : "gekündigt"}</span>`);
   else if (c.status === "ended") out.push(html`<span class="badge">beendet</span>`);
@@ -180,7 +180,7 @@ function summaryCard(data) {
   return html`<section class="card vt-summary">
     <div class="vt-kpis">
       <div class="kpi main"><div class="label">Fixkosten pro Monat</div><div class="value num">${eur(data.monthly_out)}</div>
-        <div class="hint">${outCount === 1 ? "aus 1 Vertrag" : `aus ${outCount} Verträgen und Abos`}</div></div>
+        <div class="hint">${outCount === 0 ? "noch keine erkannt" : outCount === 1 ? "aus 1 Vertrag" : `aus ${outCount} Verträgen und Abos`}</div></div>
       <div class="kpi"><div class="label">Fixkosten pro Jahr</div><div class="value num">${eur(data.yearly_out)}</div>
         <div class="hint">${share !== null ? `${share} % deiner Einnahmen` : " "}</div></div>
       <div class="kpi"><div class="label">Regelmäßige Einnahmen pro Monat</div><div class="value num ${data.monthly_in > 0 ? "pos" : ""}">${eur(data.monthly_in)}</div>
@@ -188,7 +188,7 @@ function summaryCard(data) {
     </div>
     ${data.subscriptions_yearly > 0 ? html`<div class="callout info mt-2">${icon("ticket")}<div>
       <div class="title">Deine Abos kosten ${eur(data.subscriptions_yearly, { round: true })} im Jahr</div>
-      <div class="text">Das sind ${eur(Math.round(data.subscriptions_yearly / 12))} im Monat für Streaming, Sport und Co. Was du nicht mehr nutzt, kannst du direkt hier kündigen.</div></div></div>` : ""}
+      <div class="text">Das sind ${eur(Math.round(data.subscriptions_yearly / 12))} im Monat für Streaming, Sport und Co. Nutzt du etwas nicht mehr? Öffne es und lass dir das Kündigungsschreiben erstellen.</div></div></div>` : ""}
   </section>`;
 }
 
@@ -358,6 +358,7 @@ async function createContract(onCreated) {
     error.textContent = message;
     error.classList.remove("hidden");
   };
+  form.addEventListener("input", () => error.classList.add("hidden"));
   const showCategory = async () => {
     const label = $("[data-category-label]", form);
     const info = await categoryInfo(categoryId);
@@ -456,8 +457,8 @@ function heroCard(c) {
     && (c.user_state !== "cancelled" || (c.term_end && c.next_date <= c.term_end));
   const nextDiff = expectsMore ? daysFrom(c.next_date) : null;
   return html`<section class="card vt-hero" style="order:1">
-    <div class="hero-label">${c.variable ? "Zuletzt etwa" : "Betrag"} ${c.interval_label}</div>
-    <div class="hero-value num ${isIn ? "pos" : ""}">${isIn ? "+" : ""}${whole}<span class="cents">${cents}</span></div>
+    <div class="hero-label">Betrag ${c.interval_label}${c.variable ? " · schwankt, zuletzt etwa" : ""}</div>
+    <div class="hero-value num ${isIn ? "pos" : ""}">${c.variable ? "≈ " : ""}${isIn ? "+" : ""}${whole}<span class="cents">${cents}</span></div>
     <div class="muted">${eur(c.yearly)} im Jahr${c.interval !== "monthly" ? html` · ${eur(c.monthly)} im Monat` : ""}</div>
     <div class="kpis mt-2">
       <div class="kpi"><div class="label">${isIn ? "Nächster Eingang" : "Nächste Zahlung"}</div>
@@ -500,7 +501,7 @@ function upcomingCard(c) {
       const d = parseISO(iso);
       return html`<div class="item">
         <span class="vt-date"><b>${d.getDate()}.</b><span>${dateShort(iso).split(" ")[1] || ""}</span></span>
-        <span class="body"><span class="title">${dayLabel(iso)}</span>
+        <span class="body"><span class="title">${daysFrom(iso) <= 1 ? dayLabel(iso) : `${WEEKDAYS[d.getDay()]}, ${dateDE(iso)}`}</span>
           <span class="meta">${daysFrom(iso) <= 1 ? dateDE(iso) : relativeDays(iso)}</span></span>
         <span class="end"><span class="amount ${c.direction === "in" ? "pos" : ""}">${amount}</span></span></div>`;
     })}</div>` : html`<p class="small muted vt-pad">${empty}</p>`}

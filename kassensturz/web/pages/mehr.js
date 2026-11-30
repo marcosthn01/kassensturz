@@ -246,7 +246,6 @@ function editAccount(a, app) {
       <div class="sheet-actions">
         <button type="button" class="btn danger" data-action="delete">${icon("trash")} Löschen</button>
         <span class="spacer"></span>
-        <button type="button" class="btn" data-close>Abbrechen</button>
         <button class="btn primary">Speichern</button>
       </div>
     </form>`);
@@ -357,7 +356,7 @@ async function renderKonten(view, _route, app) {
     ${pageHead("Konten", list.length ? `${plural(visible, "Konto", "Konten")}${list.length > visible ? ` · ${list.length - visible} ausgeblendet` : ""} · Tippe auf ein Konto, um es anzupassen` : "", addButton)}
     ${list.length ? html`<div class="mehr-split">
       <div>${groups.map((g) => html`<section>
-        <div class="sec-head"><span class="section-title">${g.title}</span>${g.sum ? html`<span class="sum num">${eur(g.items.reduce((s, a) => s + (a.balance_cents || 0), 0))}</span>` : html`<span class="sum">${g.items.length}</span>`}</div>
+        <div class="sec-head"><span class="section-title">${g.title}</span>${g.sum ? html`<span class="sum num">${eur(g.items.reduce((s, a) => s + (a.balance_cents || 0), 0))}</span>` : html`<span class="sum">${plural(g.items.length, "Konto", "Konten")}</span>`}</div>
         <div class="card tight"><div class="list">${g.items.map(accountRow)}</div></div>
       </section>`)}</div>
       <aside class="card mehr-aside">
@@ -484,7 +483,6 @@ function editCategory(category, group, app) {
       <div class="sheet-actions">
         <button type="button" class="btn danger" data-action="delete">${icon("trash")} Löschen</button>
         <span class="spacer"></span>
-        <button type="button" class="btn" data-close>Abbrechen</button>
         <button class="btn primary">Speichern</button>
       </div>
     </form>`);

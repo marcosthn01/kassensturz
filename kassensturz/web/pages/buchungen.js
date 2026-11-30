@@ -434,8 +434,7 @@ export async function render(view, route, app) {
     if (keyboard) $(selector, root)?.focus({ preventScroll: true });
   };
 
-  // ------------------------------------------------------------------ events (on our own root, which dies with
-  // the next render, so nothing piles up on the shared #view element)
+  // ------------------------------------------------------------------ events (delegated on the page root)
 
   on(root, "input", "[data-bk-search]", (_event, input) => {
     state.q = input.value;
@@ -524,9 +523,7 @@ export async function render(view, route, app) {
   on(root, "click", "[data-bk-action=retry]", () => load({ keep: true }));
   on(root, "click", "[data-bk-action=more]", (_event, button) => loadMore(button));
 
-  on(root, "click", "[data-tx]", (event, row) => {
-    // Other pages may have left delegated [data-tx] handlers on #view; keep this click to ourselves.
-    event.stopPropagation();
+  on(root, "click", "[data-tx]", (_event, row) => {
     openTransaction(Number(row.dataset.tx), { onChange: reloadAfterChange });
   });
 

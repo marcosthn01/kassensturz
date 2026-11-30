@@ -85,6 +85,24 @@ function chartLabels(element, months, selected) {
   return labels;
 }
 
+/** Workaround: ticks() in lib/charts.js may stop below the largest value, so the tallest columns reach above
+ *  the plot (the SVG has overflow: visible). Reserve that much room above the chart so they never hit the
+ *  legend or the card head. Mirrors ticks(min, max, 4) and the column chart's paddings (top 12, bottom 24). */
+function reserveHeadroom(element, values, height) {
+  const max = Math.max(0, ...values);
+  const min = Math.min(0, ...values);
+  const hi = max === min ? min + 100 : max;
+  const rough = (hi - min) / 4;
+  const power = Math.pow(10, Math.floor(Math.log10(Math.max(rough, 1e-9))));
+  const unit = rough / power;
+  const step = (unit <= 1 ? 1 : unit <= 2 ? 2 : unit <= 2.5 ? 2.5 : unit <= 5 ? 5 : 10) * power;
+  const bottom = Math.round(Math.floor(min / step) * step);
+  let top = bottom;
+  for (let v = Math.floor(min / step) * step; v <= hi + step * 0.5; v += step) top = Math.round(v);
+  const above = ((max - top) / (top - bottom || 1)) * (height - 36) - 12;
+  element.style.marginTop = above > 0 ? `${Math.ceil(above) + 14}px` : "";
+}
+
 function kpi(label, value, hint = "", tone = "") {
   return html`<div class="kpi"><div class="label">${label}</div><div class="value num ${tone}">${value}</div>${hint ? html`<div class="hint">${hint}</div>` : ""}</div>`;
 }
@@ -350,6 +368,7 @@ async function renderMonth(view, route, app) {
     if (chart) {
       const selected = shown.findIndex((t) => t.month === state.month);
       const labels = chartLabels(chart, shown.map((t) => t.month), selected);
+      reserveHeadroom(chart, shown.flatMap((t) => [t.income, t.expenses]), 210);
       columnChart(chart, {
         data: shown.map((t, i) => ({
           label: labels[i],
@@ -414,9 +433,8 @@ function openBudgetSheet({ category, budget, average, periodMode, onSaved }) {
       <label class="check"><input type="checkbox" name="rollover" ${budget?.rollover ? "checked" : ""}>
         <span><b>Rest übertragen</b><br><span class="small muted">Was übrig bleibt, kommt im nächsten ${per} dazu. Bist du drüber, wird es dort abgezogen.</span></span></label>
       <p class="small neg hidden" data-an-error></p>
+      <p class="small muted mt-2">Alle Budgets siehst du unter <a href="#/budgets">Budgets</a>.</p>
       <div class="sheet-actions">
-        <a class="btn ghost" href="#/budgets">Alle Budgets</a>
-        <span class="spacer"></span>
         <button type="button" class="btn" data-close>Abbrechen</button>
         <button class="btn primary">Speichern</button>
       </div>
@@ -642,6 +660,7 @@ async function renderCategory(view, route, app) {
     if (chart) {
       const selected = shownSeries.findIndex((s) => s.month === state.month);
       const labels = chartLabels(chart, shownSeries.map((s) => s.month), selected);
+      reserveHeadroom(chart, shownSeries.map((s) => s.total), 200);
       columnChart(chart, {
         data: shownSeries.map((s, i) => ({ label: labels[i], title: monthLabel(s.month), values: { total: s.total } })),
         series: [{ key: "total", name: income ? "Eingänge" : "Ausgaben", color: income ? INCOME_COLOR : GROUP_COLORS[groupRow?.key] || EXPENSE_COLOR }],
@@ -671,9 +690,7 @@ async function renderCategory(view, route, app) {
     root.querySelectorAll(".an-tx.hidden").forEach((row) => row.classList.remove("hidden"));
     target.closest(".an-more")?.remove();
   });
-  on(root, "click", "[data-tx]", (event, target) => {
-    // Stop here so no other page's handler on the shared view element reacts as well.
-    event.stopPropagation();
+  on(root, "click", "[data-tx]", (_e, target) => {
     openTransaction(Number(target.dataset.tx), { onChange: reload });
   });
 
