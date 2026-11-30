@@ -34,12 +34,13 @@ Bedienen kannst du es im Browser am Rechner oder als App auf dem Handy-Home-Bild
 
 ## Schnellstart
 
-1. **Herunterladen:** <https://github.com/marcosthn01/Wohnungssuche/archive/refs/heads/claude/pensive-bell-18v4v4.zip>
-   (eingeloggt bei GitHub), entpacken. Das Programm liegt im Ordner `kassensturz`.
+1. **Herunterladen:** <https://github.com/marcosthn01/kassensturz/archive/refs/heads/main.zip>
+   (eingeloggt bei GitHub), entpacken.
 2. **Starten:**
-   - **Mac:** Programm „Terminal“ öffnen, `bash ` tippen (mit Leerzeichen), die Datei `kassensturz/start.command`
+   - **Mac:** Programm „Terminal“ öffnen, `bash ` tippen (mit Leerzeichen), die Datei `start.command`
      ins Terminal-Fenster ziehen, Enter. (Ein Doppelklick wird von macOS bei Dateien aus dem Internet blockiert.)
-   - **Windows:** Doppelklick auf `kassensturz\start.bat`.
+     Wer Git nutzt: `git clone https://github.com/marcosthn01/kassensturz.git`, später `git pull` für Updates.
+   - **Windows:** Doppelklick auf `start.bat`.
 
    Beim ersten Mal richtet sich alles selbst ein (Python und Pakete über [uv](https://docs.astral.sh/uv/)), das dauert
    etwa eine Minute. Danach öffnet sich der Browser.

@@ -34,7 +34,8 @@ function signedPct(value) {
 function heroCard(data) {
   const [whole, cents] = eurParts(data.total);
   const first = data.history[0];
-  const sinceStart = data.history.length > 1 ? data.total - first.value : null;
+  // The server compares only accounts that existed back then: a newly added account is no gain.
+  const sinceStart = data.history.length > 1 ? (data.change_since_start ?? data.total - first.value) : null;
   return html`<section class="card wl-hero">
     <span class="hero-label">Gesamtvermögen</span>
     <div class="hero-value num ${data.total < 0 ? "neg" : ""}">${whole}<span class="cents">${cents}</span></div>

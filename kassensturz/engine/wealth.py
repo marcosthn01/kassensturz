@@ -76,20 +76,23 @@ def networth(db: Database, today: Optional[date] = None, months: int = 12) -> di
         """SELECT p.*, a.name AS account_name FROM positions p JOIN accounts a ON a.id = p.account_id
            WHERE a.hidden=0 ORDER BY p.value_cents DESC"""
     )
-    change_30 = None
-    month_ago = _sum_at(db, accounts, today - timedelta(days=30))
-    if month_ago is not None:
-        change_30 = total - month_ago
     return {
         "total": total,
         "groups": sorted(groups.values(), key=lambda g: list(TYPE_LABELS).index(g["type"]) if g["type"] in TYPE_LABELS else 99),
         "history": history,
         "positions": positions,
-        "change_30": change_30,
+        "change_30": _change_since(db, accounts, today - timedelta(days=30)),
+        "change_since_start": _change_since(db, accounts, date.fromisoformat(history[0]["date"])) if len(history) > 1 else None,
     }
 
 
-def _sum_at(db: Database, accounts: list[dict], day: date) -> Optional[int]:
-    values = [_balance_at(db, a, day) for a in accounts]
-    known = [v for v in values if v is not None]
-    return sum(known) if known else None
+def _change_since(db: Database, accounts: list[dict], day: date) -> Optional[int]:
+    """Change from `day` until today over the accounts whose balance was known then.
+
+    An account added later (a cash box created today with 80 €) is not a gain.
+    """
+    then = {a["id"]: _balance_at(db, a, day) for a in accounts}
+    known = [a for a in accounts if then[a["id"]] is not None]
+    if not known:
+        return None
+    return sum((a["balance_cents"] or 0) - then[a["id"]] for a in known)
