@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from functools import lru_cache
 from datetime import date, datetime, timedelta
 from typing import Optional
 
@@ -140,7 +141,7 @@ def format_eur(cents: Optional[int], *, sign: bool = False) -> str:
 
 def format_date_de(value: str) -> str:
     d = to_date(value)
-    return f"{d.day}.{d.month}.{d.year}"
+    return d.strftime("%d.%m.%Y")
 
 
 def month_key(value: str) -> str:
@@ -167,8 +168,42 @@ def month_bounds(month: str) -> tuple[date, date]:
     return date(year, mon, 1), date(year, mon, days_in_month(year, mon))
 
 
+def _easter(year: int) -> date:
+    """Easter Sunday (Gregorian calendar, anonymous algorithm)."""
+    a, b, c = year % 19, year // 100, year % 100
+    d, e = divmod(b, 4)
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month, day = divmod(h + l - 7 * m + 114, 31)
+    return date(year, month, day + 1)
+
+
+@lru_cache(maxsize=64)
+def bank_holidays(year: int) -> frozenset:
+    """Nationwide German public holidays: banks book nothing on these days."""
+    easter = _easter(year)
+    return frozenset({
+        date(year, 1, 1), easter - timedelta(days=2), easter + timedelta(days=1), date(year, 5, 1),
+        easter + timedelta(days=39), easter + timedelta(days=50), date(year, 10, 3), date(year, 12, 25), date(year, 12, 26),
+    })
+
+
+def is_business_day(d: date) -> bool:
+    return d.weekday() < 5 and d not in bank_holidays(d.year)
+
+
 def next_business_day(d: date) -> date:
-    """Banks execute weekend bookings on the following Monday."""
-    while d.weekday() >= 5:
+    """Banks execute bookings due on a weekend or holiday on the following business day."""
+    while not is_business_day(d):
         d += timedelta(days=1)
+    return d
+
+
+def previous_business_day(d: date) -> date:
+    while not is_business_day(d):
+        d -= timedelta(days=1)
     return d

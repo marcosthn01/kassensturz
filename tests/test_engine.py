@@ -156,8 +156,8 @@ def test_demo_household_forecast_and_feed(demo_db):
     forecast = build_forecast(demo_db, TODAY)
     assert forecast["period"]["mode"] == "salary"
     assert forecast["period"]["start"] == "2026-11-27"
-    # The salary is due on the 27th; 27 Dec 2026 is a Sunday, so it comes on Friday 25 Dec.
-    assert forecast["period"]["end"] == "2026-12-24"
+    # The salary is due on the 27th; 27 Dec 2026 is a Sunday and 25/26 Dec are holidays, so it comes on Thursday 24 Dec.
+    assert forecast["period"]["end"] == "2026-12-23"
     assert forecast["pending"] == -780
     assert forecast["free"] == forecast["balance"] + forecast["pending"] + forecast["income_in"] - forecast["fixed_out"]
     titles = [i["title"] for i in list_insights(demo_db)]
@@ -216,3 +216,16 @@ def test_identical_purchases_are_not_swallowed_by_another_source(db):
     upsert_transactions(db, account, [{"booking_date": "2026-11-10", "amount_cents": -320, "counterparty": "Bäckerei Ziegler"}], "csv")
     later = [{"booking_date": f"2026-11-1{d}", "amount_cents": -320, "counterparty": "BAECKEREI ZIEGLER"} for d in (0, 1, 2)]
     assert upsert_transactions(db, account, later, "enablebanking") == {"inserted": 2, "skipped": 1}
+
+
+def test_bank_holidays_move_due_dates():
+    from kassensturz.engine.recurring import roll
+    from kassensturz.engine.text import is_business_day, next_business_day
+
+    assert not is_business_day(date(2026, 4, 3))  # Karfreitag
+    assert not is_business_day(date(2026, 10, 3))
+    # Rent due on Good Friday 2026 is booked on Tuesday after Easter Monday.
+    assert next_business_day(date(2026, 4, 3)) == date(2026, 4, 7)
+    # Income due on Sunday 27 Dec 2026 comes before the Christmas holidays.
+    assert roll(date(2026, 12, 27), "in") == date(2026, 12, 24)
+    assert roll(date(2026, 12, 27), "out") == date(2026, 12, 28)

@@ -15,7 +15,7 @@ from typing import Optional
 from .db import Database, utcnow
 from .engine.importer import ensure_account, set_balance, upsert_transactions
 from .engine.pipeline import refresh
-from .engine.text import add_months, days_in_month, next_business_day
+from .engine.text import add_months, days_in_month, next_business_day, previous_business_day
 
 OWNER = "Max Mustermann"
 PARTNER = "Lena Schneider"
@@ -27,9 +27,7 @@ IBAN_TR = "DE48100123450000112233"
 
 
 def _prev_business_day(d: date) -> date:
-    while d.weekday() >= 5:
-        d -= timedelta(days=1)
-    return d
+    return previous_business_day(d)
 
 
 class Builder:

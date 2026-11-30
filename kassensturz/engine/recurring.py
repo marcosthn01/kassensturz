@@ -16,7 +16,7 @@ from typing import Optional
 
 from ..db import Database, utcnow
 from .taxonomy import HABIT_CATEGORIES, Categories
-from .text import days_in_month, next_business_day, to_date
+from .text import days_in_month, next_business_day, previous_business_day, to_date
 
 
 @dataclass(frozen=True)
@@ -87,11 +87,9 @@ def month_date(year: int, month: int, due_day: int) -> date:
 
 
 def roll(day: date, direction: str) -> date:
-    """Weekend bookings: money comes in on the business day before, goes out on the one after."""
+    """Weekend and holiday bookings: money comes in on the business day before, goes out on the one after."""
     if direction == "in":
-        while day.weekday() >= 5:
-            day -= timedelta(days=1)
-        return day
+        return previous_business_day(day)
     return next_business_day(day)
 
 
