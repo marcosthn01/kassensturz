@@ -19,7 +19,24 @@ export async function pushStatus() {
   return subscription ? "on" : "off";
 }
 
+/** Browser errors come in English; say in German what went wrong. */
+function germanError(error) {
+  const text = String(error?.message || error || "");
+  if (/permission|denied|not allowed|NotAllowed/i.test(text)) return new Error("Der Browser hat Mitteilungen nicht zugelassen. Prüfe die Mitteilungs-Einstellungen für diese Seite.");
+  if (/push service|registration failed|AbortError|network/i.test(text)) return new Error("Der Push-Dienst des Browsers ist gerade nicht erreichbar. Bitte später noch einmal versuchen.");
+  if (/applicationServerKey|InvalidAccessError/i.test(text)) return new Error("Der Schlüssel für Mitteilungen passt nicht. Bitte Mitteilungen aus- und wieder einschalten.");
+  return error instanceof Error && /[äöüß]|Bitte|nicht/.test(text) ? error : new Error("Mitteilungen ließen sich nicht einschalten.");
+}
+
 export async function enablePush() {
+  try {
+    await subscribeThisDevice();
+  } catch (error) {
+    throw germanError(error);
+  }
+}
+
+async function subscribeThisDevice() {
   const state = await api.get("/api/push");
   if (!state.available) throw new Error("Auf dem Server fehlt das Paket für Mitteilungen (pywebpush).");
   const permission = await Notification.requestPermission();

@@ -13,7 +13,7 @@ const NAV = [
   { route: "vertraege", label: "Verträge", icon: "contract", tab: true },
   { route: "budgets", label: "Budgets", icon: "budget" },
   { route: "vermoegen", label: "Vermögen", icon: "wealth" },
-  { route: "mehr", label: "Mehr", icon: "more", tab: true, sideLabel: "Einstellungen", sideIcon: "settings" },
+  { route: "mehr", label: "Mehr", icon: "more", tab: true, sideLabel: "Mehr", sideIcon: "settings" },
 ];
 
 // route -> page module (sub-routes of "mehr" live in two modules)

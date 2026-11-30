@@ -25,7 +25,7 @@ export async function render(view, route, app) {
 // ---------------------------------------------------------------------------- shared bits
 
 function backLink() {
-  return html`<a class="mehr-back" href="#/mehr">${icon("left")}<span class="m-only">Mehr</span><span class="d-only">Einstellungen</span></a>`;
+  return html`<a class="mehr-back" href="#/mehr">${icon("left")}<span>Mehr</span></a>`;
 }
 
 function pageHead(title, sub = "", actions = "") {
@@ -138,7 +138,7 @@ function menuItem(m) {
 async function renderMenu(view, _route, app) {
   const root = page(view, html`
     <div class="page-head"><div>
-      <h1><span class="m-only">Mehr</span><span class="d-only">Einstellungen</span></h1>
+      <h1>Mehr</h1>
       <div class="sub">Konten, Regeln, Import und alles rund um die App</div>
     </div></div>
     ${MENU.map((section) => html`<section class="mehr-section ${section.mobileOnly ? "m-only" : ""}">
