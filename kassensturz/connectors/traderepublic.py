@@ -45,7 +45,7 @@ LOGIN_ERRORS = {
 }
 
 
-class TRError(Exception):
+class TRError(ValueError):
     pass
 
 

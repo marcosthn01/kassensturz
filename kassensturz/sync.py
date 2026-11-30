@@ -24,6 +24,23 @@ from .security import Security
 
 log = logging.getLogger("kassensturz.sync")
 
+
+def friendly_error(exc: Exception) -> str:
+    """German message for technical failures; the connectors' own messages are German already."""
+    import requests
+
+    text = str(exc) or exc.__class__.__name__
+    if isinstance(exc, requests.exceptions.SSLError):
+        return "Die sichere Verbindung zum Server ist fehlgeschlagen (Zertifikat). " + text[:200]
+    if isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout, TimeoutError, OSError)):
+        return "Der Server ist gerade nicht erreichbar. Besteht eine Internetverbindung? " + text[:200]
+    if isinstance(exc, requests.exceptions.HTTPError):
+        status = getattr(exc.response, "status_code", "?")
+        if status in (401, 403):
+            return f"Die Anmeldung wurde abgelehnt (HTTP {status}). Bitte Zugangsdaten prüfen oder neu anmelden."
+        return f"Der Server hat mit einem Fehler geantwortet (HTTP {status})."
+    return text
+
 CONNECTORS: dict[str, type[Connector]] = {
     c.type: c for c in (EnableBankingConnector, TradeRepublicConnector, FinTSConnector, DKBWebConnector, IMAPConnector)
 }
@@ -104,9 +121,12 @@ class SyncService:
         if retargeted:
             secrets = {}
         secrets.update({k: v for k, v in new_secrets.items() if v})  # empty secret field = keep the old one
+        settings_changed = bool(new_config) or any(new_secrets.values())
         self.db.execute(
-            "UPDATE connections SET name=COALESCE(?, name), config=?, secrets=?, auto_sync=COALESCE(?, auto_sync), status=CASE WHEN status='error' THEN 'new' ELSE status END WHERE id=?",
-            (name, json.dumps(config), self.security.encrypt(secrets), None if auto_sync is None else int(auto_sync), connection_id),
+            """UPDATE connections SET name=COALESCE(?, name), config=?, secrets=?, auto_sync=COALESCE(?, auto_sync),
+               status=CASE WHEN ? AND status IN ('error', 'needs_login') THEN 'new' ELSE status END WHERE id=?""",
+            (name, json.dumps(config), self.security.encrypt(secrets), None if auto_sync is None else int(auto_sync),
+             int(settings_changed), connection_id),
         )
 
     def delete(self, connection_id: int, delete_data: bool) -> None:
@@ -142,7 +162,12 @@ class SyncService:
     def start_authorization(self, connection_id: int) -> str:
         ctx = self._context(connection_id, Job("auth", interactive=True))
         connector = self.connector_class(ctx.connection["type"])(ctx)
-        url = connector.start_authorization()
+        try:
+            url = connector.start_authorization()
+        except (ValueError, NeedsUser):
+            raise
+        except Exception as exc:
+            raise ValueError(friendly_error(exc)) from exc
         self._save_state(connection_id, ctx.state)
         return url
 
@@ -156,7 +181,12 @@ class SyncService:
             raise ValueError("Zu dieser Freigabe gibt es keine offene Verbindung.")
         ctx = self._context(connection_id, Job("auth", interactive=True))
         connector = self.connector_class(ctx.connection["type"])(ctx)
-        result = connector.complete_authorization(code_or_url)
+        try:
+            result = connector.complete_authorization(code_or_url)
+        except (ValueError, NeedsUser):
+            raise
+        except Exception as exc:
+            raise ValueError(friendly_error(exc)) from exc
         self._save_state(connection_id, ctx.state)
         self.db.execute("UPDATE connections SET status='authorized', last_error=NULL WHERE id=?", (connection_id,))
         result["connection_id"] = connection_id
@@ -190,8 +220,11 @@ class SyncService:
             raise
         except Exception as exc:
             self._save_state(connection_id, ctx.state)
-            self.db.execute("UPDATE connections SET status='error', last_error=? WHERE id=?", (str(exc)[:500], connection_id))
+            message = friendly_error(exc)
+            self.db.execute("UPDATE connections SET status='error', last_error=? WHERE id=?", (message[:500], connection_id))
             self.db.execute("UPDATE sync_log SET finished_at=?, status='error', message=? WHERE id=?", (utcnow(), str(exc)[:500], log_id))
+            if message != str(exc):
+                raise RuntimeError(message) from exc
             raise
         self.db.execute("UPDATE connections SET status='ok', last_error=NULL, last_sync_at=? WHERE id=?", (utcnow(), connection_id))
         self.db.execute("UPDATE sync_log SET finished_at=?, status='ok', stats=? WHERE id=?", (utcnow(), json.dumps(stats, default=str), log_id))

@@ -66,7 +66,8 @@ function friendly(error, context = "") {
       ? "Enable Banking hat die Anfrage abgelehnt oder ist gerade nicht erreichbar. Prüfe Application-ID, Schlüssel und Redirect-URL und versuch es noch einmal."
       : "Der Kassensturz-Server hat einen Fehler gemeldet. Versuch es gleich noch einmal.";
   }
-  if (/deserialize|could not|unsupported|malformed|private key|\bPEM\b/i.test(message)) {
+  // English messages of the crypto library when the key cannot be read.
+  if (/deserialize|could not|unsupported|malformed|private key/i.test(message)) {
     return "Der private Schlüssel lässt sich nicht lesen. Füge den kompletten Inhalt der .pem-Datei ein, mit den Zeilen „-----BEGIN …“ und „-----END …“.";
   }
   return message || "Etwas ist schiefgelaufen.";
@@ -101,19 +102,69 @@ async function loadConnectors() {
   return connectorCache;
 }
 
-async function renderConnections(view, app) {
+async function renderConnections(view, _app) {
   mount(view, html`${backLink()}${skeleton(4)}`);
-  const [connections, connectors, accounts, settings] = await Promise.all([
-    api.get("/api/connections"),
-    loadConnectors(),
-    loadAccounts(),
-    api.get("/api/settings").catch(() => ({})),
-  ]);
+  let connections = [];
+
+  // Re-render in place. app.refresh() would also close every open sheet, including the
+  // result dialog of followJob(), which stays open after the job has finished.
+  const page = {
+    refresh: async () => {
+      if (!view.isConnected) return;
+      invalidateCaches();
+      try {
+        await draw();
+      } catch (error) {
+        showError(error);
+      }
+    },
+  };
+
+  const draw = async () => {
+    const [list, connectors, accounts, settings] = await Promise.all([
+      api.get("/api/connections"),
+      loadConnectors(),
+      loadAccounts(),
+      api.get("/api/settings").catch(() => ({})),
+    ]);
+    connections = list;
+    mount(view, connectionsPage(list, connectors, accounts, settings));
+  };
+  await draw();
+
+  const byId = (id) => connections.find((c) => c.id === Number(id));
+  const offs = [
+    on(view, "click", "[data-vb=add]", () => openAdd(page)),
+    on(view, "click", "[data-vb=sync]", (_e, button) => busy(button, () => runSync(Number(button.dataset.id), page))),
+    on(view, "click", "[data-vb=authorize]", (_e, button) => {
+      const win = preopen(); // must happen inside the click, or the browser blocks the window
+      authorize(byId(button.dataset.id), page, win);
+    }),
+    on(view, "click", "[data-vb=edit]", (_e, button) => openEdit(byId(button.dataset.id), page)),
+    on(view, "click", "[data-vb=remove]", (_e, button) => openRemove(byId(button.dataset.id), page)),
+    on(view, "change", "[data-vb-auto]", async (_e, input) => {
+      const wanted = input.checked;
+      input.disabled = true;
+      try {
+        await api.patch(`/api/connections/${input.dataset.vbAuto}`, { auto_sync: wanted });
+        toast(wanted ? "Automatischer Abruf ist an." : "Automatischer Abruf ist aus.");
+      } catch (error) {
+        input.checked = !wanted;
+        if (error.status !== 423) showError(error);
+      } finally {
+        input.disabled = false;
+      }
+    }),
+  ];
+  return () => offs.forEach((off) => off());
+}
+
+function connectionsPage(connections, connectors, accounts, settings) {
   const accountById = new Map(accounts.map((a) => [a.id, a]));
   const ctx = { connectors, accountById, syncHours: settings.sync_hours, partner: settings.partner_name || "" };
   const demo = accounts.some((a) => a.demo);
 
-  mount(view, html`
+  return html`
     ${backLink()}
     <div class="page-head">
       <div><h1>Verbindungen</h1><div class="sub">Banken, Trade Republic und E-Mail-Belege</div></div>
@@ -142,33 +193,7 @@ async function renderConnections(view, app) {
           </div>
         </section>
       </div>
-    </div>`);
-
-  const byId = (id) => connections.find((c) => c.id === Number(id));
-  const offs = [
-    on(view, "click", "[data-vb=add]", () => openAdd(app)),
-    on(view, "click", "[data-vb=sync]", (_e, button) => busy(button, () => runSync(Number(button.dataset.id), app))),
-    on(view, "click", "[data-vb=authorize]", (_e, button) => {
-      const win = preopen(); // must happen inside the click, or the browser blocks the window
-      authorize(byId(button.dataset.id), app, win);
-    }),
-    on(view, "click", "[data-vb=edit]", (_e, button) => openEdit(byId(button.dataset.id), app)),
-    on(view, "click", "[data-vb=remove]", (_e, button) => openRemove(byId(button.dataset.id), app)),
-    on(view, "change", "[data-vb-auto]", async (_e, input) => {
-      const wanted = input.checked;
-      input.disabled = true;
-      try {
-        await api.patch(`/api/connections/${input.dataset.vbAuto}`, { auto_sync: wanted });
-        toast(wanted ? "Automatischer Abruf ist an." : "Automatischer Abruf ist aus.");
-      } catch (error) {
-        input.checked = !wanted;
-        if (error.status !== 423) showError(error);
-      } finally {
-        input.disabled = false;
-      }
-    }),
-  ];
-  return () => offs.forEach((off) => off());
+    </div>`;
 }
 
 function connectionCard(c, ctx) {
@@ -268,7 +293,7 @@ function jointCard(ctx) {
 
 // ---------------------------------------------------------------------------- sync
 
-async function runSync(id, app) {
+async function runSync(id, page) {
   let job;
   try {
     job = await api.post(`/api/connections/${id}/sync`);
@@ -277,7 +302,7 @@ async function runSync(id, app) {
     return;
   }
   await followJob(job);
-  app.refresh();
+  page.refresh();
 }
 
 // ---------------------------------------------------------------------------- PSD2 authorisation
@@ -297,7 +322,7 @@ function preopen() {
   return win;
 }
 
-async function authorize(c, app, win = null) {
+async function authorize(c, page, win = null) {
   if (!c) return;
   let url;
   try {
@@ -305,7 +330,7 @@ async function authorize(c, app, win = null) {
   } catch (error) {
     win?.close();
     if (error.status === 423) return;
-    authFailed(c, error, app);
+    authFailed(c, error, page);
     return;
   }
   let opened = false;
@@ -319,21 +344,21 @@ async function authorize(c, app, win = null) {
     }
   }
   if (!opened) opened = Boolean(window.open(url, "_blank", "noopener"));
-  authSheet(c, url, opened, app);
+  authSheet(c, url, opened, page);
 }
 
-function authFailed(c, error, app) {
+function authFailed(c, error, page) {
   const s = sheet("Freigabe nicht gestartet", html`
     <div class="callout alert">${icon("alert")}<div><div class="title">Das hat nicht geklappt</div><div class="text">${friendly(error, "eb")}</div></div></div>
     <p class="small muted mt-2">Häufige Ursachen: Application-ID und Schlüssel gehören nicht zusammen, oder die Redirect-URL bei Enable Banking weicht von der in Kassensturz ab.</p>
     <div class="sheet-actions"><button class="btn" data-close>Schließen</button><button class="btn primary" data-vb-fix>${icon("edit")} Zugangsdaten prüfen</button></div>`);
   s.element.querySelector("[data-vb-fix]").addEventListener("click", () => {
     s.close();
-    openEdit(c, app);
+    openEdit(c, page);
   });
 }
 
-function authSheet(c, url, opened, app) {
+function authSheet(c, url, opened, page) {
   const bank = c.config?.bank || "DKB";
   let timer = null;
   const s = sheet("Bei der Bank freigeben", html`
@@ -358,7 +383,7 @@ function authSheet(c, url, opened, app) {
     s.close();
     toast(text);
     if (job) await followJob(job);
-    app.refresh();
+    page.refresh();
   };
 
   // The bank sends the browser back to /api/eb/callback in the other window; notice that here.
@@ -567,7 +592,7 @@ function bindFormHelpers(s) {
 
 // ---------------------------------------------------------------------------- add
 
-async function openAdd(app) {
+async function openAdd(page) {
   let connectors;
   try {
     connectors = await loadConnectors();
@@ -627,12 +652,12 @@ async function openAdd(app) {
   on(s.element, "submit", "[data-vb-create]", (event, form) => {
     event.preventDefault();
     const connector = connectors.find((c) => c.type === form.dataset.type);
-    if (connector) createSubmit(event, form, connector, s, app);
+    if (connector) createSubmit(event, form, connector, s, page);
   });
   showChoices();
 }
 
-async function createSubmit(event, form, connector, s, app) {
+async function createSubmit(event, form, connector, s, page) {
   const type = connector.type;
   const box = $("[data-vb-error]", form);
   const name = form.elements.vb_name.value.trim() || connector.label;
@@ -656,8 +681,8 @@ async function createSubmit(event, form, connector, s, app) {
   invalidateCaches();
   if (eb) {
     toast("Gespeichert. Jetzt bei der Bank freigeben.");
-    app.refresh();
-    await authorize({ id: created.id, name, type, status: "new", config: { bank: values.bank } }, app, win);
+    page.refresh();
+    await authorize({ id: created.id, name, type, status: "new", config: { bank: values.bank } }, page, win);
     return;
   }
   toast("Gespeichert.");
@@ -667,16 +692,16 @@ async function createSubmit(event, form, connector, s, app) {
   } catch (error) {
     if (error.status !== 423) showError(error);
   }
-  app.refresh();
+  page.refresh();
   if (job) {
     await followJob(job);
-    app.refresh();
+    page.refresh();
   }
 }
 
 // ---------------------------------------------------------------------------- edit
 
-async function openEdit(c, app) {
+async function openEdit(c, page) {
   if (!c) return;
   let connectors;
   let current = c;
@@ -755,7 +780,7 @@ async function openEdit(c, app) {
         toast("Gespeichert.");
         s.close();
         invalidateCaches();
-        app.refresh();
+        page.refresh();
       } catch (error) {
         if (error.status === 423) return;
         showError(error.status >= 500 ? new Error(friendly(error)) : error);
@@ -766,7 +791,7 @@ async function openEdit(c, app) {
 
 // ---------------------------------------------------------------------------- remove
 
-function openRemove(c, app) {
+function openRemove(c, page) {
   if (!c) return;
   const n = c.accounts.length;
   const s = sheet("Verbindung entfernen?", html`
@@ -788,7 +813,7 @@ function openRemove(c, app) {
         toast(box.checked ? "Verbindung und Daten entfernt." : "Verbindung entfernt.");
         s.close();
         invalidateCaches();
-        app.refresh();
+        page.refresh();
       } catch (error) {
         showError(error);
       }
@@ -836,7 +861,7 @@ function iCloudLocation(file) {
   return index >= 0 ? `iCloud Drive › ${file.slice(index + marker.length).split("/").join(" › ")}` : "";
 }
 
-async function renderApplePay(view, app) {
+async function renderApplePay(view, _app) {
   mount(view, html`${backLink()}${skeleton(4)}`);
   const state = { wallet: null, accounts: [], notice: null };
 
@@ -939,7 +964,7 @@ function noticeHtml(notice) {
   }
   if (notice.kind === "deleted") {
     return html`<div class="callout good vb-notice" data-vb-notice>${icon("check")}<div><div class="title">Testbuchung gelöscht</div>
-      <div class="text">Der Eintrag bleibt in dieser Liste als „nicht gefunden“ stehen, zählt aber nirgends mit.</div></div>${close}</div>`;
+      <div class="text">Die Verbindung zu Kassensturz funktioniert. Jetzt fehlt nur noch die Automation auf deinem iPhone.</div></div>${close}</div>`;
   }
   return html`<div class="callout alert vb-notice" data-vb-notice>${icon("alert")}<div><div class="title">Testzahlung kam nicht an</div>
     <div class="text">${notice.text}</div></div>${close}</div>`;
@@ -951,7 +976,9 @@ function applePayPage(state) {
   const local = LOCAL_HOSTS.includes(location.hostname);
   const cards = (w.cards || []).filter((card) => card !== TEST_PAYMENT.card);
   const cloud = iCloudLocation(w.file);
-  const events = w.events || [];
+  // A test payment whose booking was deleted has done its job: no need to list it forever.
+  const isOldTest = (e) => e.card === TEST_PAYMENT.card && e.merchant === TEST_PAYMENT.merchant && !e.tx_id && !e.pending_tx_id;
+  const events = (w.events || []).filter((e) => !isOldTest(e));
 
   return html`
     ${backLink()}

@@ -31,6 +31,7 @@ const PAGES = {
 
 const loadedCss = new Set();
 let cleanup = null;
+let lastPath = null;
 let renderToken = 0;
 
 function parseRoute() {
@@ -121,8 +122,12 @@ async function renderRoute({ keepScroll = false } = {}) {
   view.id = "view";
   const token = ++renderToken;
   const page = pageFor(route);
-  document.querySelectorAll(".overlay").forEach((overlay) => overlay.remove());
-  document.body.style.overflow = "";
+  if (route.path !== lastPath) {
+    // Leaving a page closes its sheets; a refresh of the same page keeps e.g. an open error dialog.
+    document.querySelectorAll(".overlay").forEach((overlay) => overlay.remove());
+    document.body.style.overflow = "";
+  }
+  lastPath = route.path;
   markNav(route);
   if (typeof cleanup === "function") {
     try {

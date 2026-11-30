@@ -59,6 +59,9 @@ def record_wallet_event(db: Database, *, merchant: str, amount_cents: int, card:
             (account_id, f"wallet:{event_id}", when.date().isoformat(), amount, merchant, f"Apple Pay {card}".strip(), now, now),
         ).lastrowid
         db.execute("UPDATE wallet_events SET pending_tx_id=? WHERE id=?", (tx_id, event_id))
+    from .categorize import normalize_and_categorize
+
+    normalize_and_categorize(db, only_new=True)
     return {"event_id": event_id, "transaction_id": tx_id, "account_id": account_id}
 
 

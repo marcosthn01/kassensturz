@@ -30,7 +30,7 @@ ACCOUNT_TYPES = {"CACC": "giro", "SVGS": "savings", "CARD": "credit", "LOAN": "o
 BALANCE_PREFERENCE = ["ITBD", "CLBD", "XPCD", "ITAV", "CLAV", "OPBD", "PRCD"]
 
 
-class EBError(Exception):
+class EBError(ValueError):
     pass
 
 

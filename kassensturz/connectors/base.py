@@ -102,6 +102,7 @@ class Connector:
             "fields": [f.as_dict() for f in cls.fields],
             "auto_hours": cls.auto_hours,
             "needs_authorization": cls.needs_authorization,
+            "secret_bound_fields": list(cls.secret_bound_fields),
             "available": cls.available(),
         }
 
