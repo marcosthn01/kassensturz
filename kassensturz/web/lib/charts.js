@@ -75,6 +75,10 @@ function observe(element, draw) {
   if (!("ResizeObserver" in window)) return;
   let width = element.clientWidth;
   const observer = new ResizeObserver(() => {
+    if (!element.isConnected) {
+      observer.disconnect();
+      return;
+    }
     if (Math.abs(element.clientWidth - width) > 4) {
       width = element.clientWidth;
       draw();

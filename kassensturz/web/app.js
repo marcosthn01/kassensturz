@@ -113,8 +113,12 @@ function markNav(route) {
 
 async function renderRoute({ keepScroll = false } = {}) {
   const route = parseRoute();
-  const view = document.getElementById("view");
-  if (!view) return;
+  const old = document.getElementById("view");
+  if (!old) return;
+  // A fresh element per render, so event listeners of the previous page cannot pile up.
+  const view = document.createElement("div");
+  view.className = old.className;
+  view.id = "view";
   const token = ++renderToken;
   const page = pageFor(route);
   markNav(route);
@@ -128,6 +132,7 @@ async function renderRoute({ keepScroll = false } = {}) {
   cleanup = null;
   const scroll = window.scrollY;
   if (!page) {
+    old.replaceWith(view);
     mount(view, html`<div class="empty"><h3>Seite nicht gefunden</h3><p><a href="#/start">Zur Übersicht</a></p></div>`);
     return;
   }
@@ -141,7 +146,7 @@ async function renderRoute({ keepScroll = false } = {}) {
       loadedCss.add(page);
     }
     if (token !== renderToken) return;
-    view.innerHTML = "";
+    document.getElementById("view").replaceWith(view);
     const result = await module.render(view, route, app);
     if (token !== renderToken) return;
     cleanup = result || null;
@@ -151,6 +156,7 @@ async function renderRoute({ keepScroll = false } = {}) {
     if (token !== renderToken) return;
     console.error(error);
     if (error?.status === 401) return;
+    if (!view.isConnected) document.getElementById("view").replaceWith(view);
     mount(view, html`<div class="card mt-3"><div class="callout alert">${icon("alert")}<div><div class="title">Diese Seite konnte nicht geladen werden</div>
       <div class="text">${error?.message || String(error)}</div></div></div><div class="mt-2"><button class="btn" onclick="location.reload()">${icon("refresh")} Neu laden</button></div></div>`);
   }

@@ -121,7 +121,7 @@ function listCard(items, index, p, period) {
 }
 
 function emptyCard() {
-  return html`<section class="card">
+  return html`<section class="card bg-empty">
     ${emptyState(
       "budget",
       "Noch keine Budgets",
@@ -135,7 +135,7 @@ function suggestionsCard(suggestions, index) {
   if (!suggestions.length) return "";
   return html`<section class="card tight">
     <div class="card-head"><h2>${icon("sparkle")} Vorschläge</h2></div>
-    <p class="small muted bg-pad">Deine größten Ausgaben ohne Budget, aufgerundet aus den letzten 3 Monaten.</p>
+    <p class="small muted bg-pad">Deine größten Ausgaben ohne Budget. Der Vorschlag pro Monat ist der aufgerundete Durchschnitt.</p>
     <div class="list">${suggestions.map((s) => {
       const meta = index.get(s.category_id);
       return html`<div class="item bg-suggestion">
@@ -143,9 +143,11 @@ function suggestionsCard(suggestions, index) {
         <span class="body">
           <span class="title">${s.name}</span>
           <span class="meta">Ø ${money(Math.round(s.average / 100) * 100)} in den letzten 3 Monaten</span>
-          <span class="meta">Vorschlag: <b class="num">${money(s.suggested)}</b> pro Monat</span>
         </span>
-        <button class="btn small" data-adopt="${s.category_id}" data-amount="${s.suggested}" data-name="${s.name}">Übernehmen</button>
+        <span class="bg-sg-action">
+          <span class="small">Vorschlag: <b class="num">${money(s.suggested)}</b></span>
+          <button class="btn small" data-adopt="${s.category_id}" data-amount="${s.suggested}" data-name="${s.name}">${icon("plus")} Übernehmen</button>
+        </span>
       </div>`;
     })}</div>
   </section>`;
@@ -182,7 +184,7 @@ function budgetSheet({ data, groups, index, app, categoryId = null }) {
     mount(s.body, html`
       <p class="muted mb-2">Wofür möchtest du ein Budget festlegen?</p>
       <div class="bg-choices">${expenseGroups.map((g) => html`<button type="button" class="bg-choice" data-choose="${g.id}">
-        ${avatar(g.key, g.icon, true)}<span class="bg-choice-name">${g.name}</span>${existing(g.id) ? html`<span class="badge">hat Budget</span>` : ""}</button>`)}</div>
+        ${avatar(g.key, g.icon, true)}<span class="bg-choice-text"><span class="bg-choice-name">${g.name}</span>${existing(g.id) ? html`<span class="badge">hat Budget</span>` : ""}</span></button>`)}</div>
       <button type="button" class="btn block mt-2" data-action="pick-sub">${icon("list")} Unterkategorie wählen</button>
       <p class="small faint mt-1 bg-flush">Zum Beispiel nur „Lieferdienst“ statt ganz „Essen &amp; Trinken“.</p>`);
   };
@@ -212,8 +214,9 @@ function budgetSheet({ data, groups, index, app, categoryId = null }) {
           <span><b>Mit Übertrag</b><br><span class="small muted">Was übrig bleibt, kommt im nächsten Monat dazu. Gibst du mehr aus, wird es abgezogen.</span></span></label>
         <p class="small neg hidden bg-flush" data-error></p>
         <div class="sheet-actions">
-          ${budget ? html`<button type="button" class="btn danger" data-action="delete">${icon("trash")} Löschen</button><span class="spacer"></span>` : ""}
-          <button type="button" class="btn" data-close>Abbrechen</button>
+          ${budget
+            ? html`<button type="button" class="btn danger" data-action="delete">${icon("trash")} Löschen</button><span class="spacer"></span>`
+            : html`<button type="button" class="btn" data-close>Abbrechen</button>`}
           <button class="btn primary">${budget ? "Speichern" : "Budget anlegen"}</button>
         </div>
       </form>

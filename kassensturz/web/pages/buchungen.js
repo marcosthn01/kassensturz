@@ -107,7 +107,10 @@ function periodRange(state) {
     case "year":
       return { start: `${y}-01-01`, end: `${y}-12-31` };
     case "custom":
-      return { start: state.start, end: state.end };
+      // dates typed the wrong way round still mean "between these two days"
+      return state.start && state.end && state.start > state.end
+        ? { start: state.end, end: state.start }
+        : { start: state.start, end: state.end };
     default:
       return { start: "", end: "" };
   }
@@ -132,6 +135,11 @@ function apiPath(state, offset, limit) {
 /** Filters besides the kind chips. */
 function hasFilters(state) {
   return Boolean(state.q.trim() || state.account || state.category || state.merchant || state.contract || state.period);
+}
+
+/** Number of active filters incl. search and kind (a single one has its own ×, so "Alle zurücksetzen" waits for two). */
+function activeCount(state) {
+  return [state.q.trim(), state.kind, state.account, state.category, state.merchant, state.contract, state.period].filter(Boolean).length;
 }
 
 function amountSearch(term) {
@@ -179,9 +187,10 @@ export async function render(view, route, app) {
 
   const periodLabel = () => {
     if (state.period !== "custom") return state.period ? PERIODS.find(([key]) => key === state.period)[1] : "Zeitraum";
-    if (state.start && state.end) return `${dateShort(state.start)} – ${dateShort(state.end)}`;
-    if (state.start) return `ab ${dateShort(state.start)}`;
-    if (state.end) return `bis ${dateShort(state.end)}`;
+    const { start, end } = periodRange(state);
+    if (start && end) return start === end ? dateShort(start) : `${dateShort(start)} – ${dateShort(end)}`;
+    if (start) return `ab ${dateShort(start)}`;
+    if (end) return `bis ${dateShort(end)}`;
     return "Eigener Zeitraum";
   };
 
@@ -208,7 +217,8 @@ export async function render(view, route, app) {
       </div>
       <p class="bk-hint hidden" data-bk-hint></p>
       <div class="chips bk-kinds" data-bk-kinds></div>
-      <div data-bk-fchips></div>
+      <div data-bk-chiprow></div>
+      <div data-bk-range></div>
     </div>
     <div class="bk-results" data-bk-results aria-live="polite">${skeleton(6)}</div>
   </div>`);
@@ -222,18 +232,19 @@ export async function render(view, route, app) {
   function renderHint() {
     const cents = amountSearch(state.q);
     const hint = $("[data-bk-hint]", root);
-    hint.textContent = cents ? `Suche nach dem Betrag ${eur(cents)} – Ausgaben und Einnahmen` : "";
+    hint.textContent = cents ? `Suche nach dem Betrag ${eur(cents)}` : "";
     hint.classList.toggle("hidden", !cents);
     $("[data-bk-action=clear-search]", root).classList.toggle("hidden", !state.q);
   }
 
-  function renderFilters() {
+  /** keepRange: leave the date inputs alone (re-rendering them would interrupt someone typing a date). */
+  function renderFilters({ keepRange = false } = {}) {
     mount($("[data-bk-kinds]", root), html`${KINDS.map(([key, label]) => html`<button type="button" class="chip ${state.kind === key ? "active" : ""}"
       data-bk-kind="${key}" aria-pressed="${state.kind === key ? "true" : "false"}">${label}</button>`)}`);
 
     const category = state.category ? findCategory(state.category) : null;
     const clear = (what, label) => html`<button type="button" class="fchip-x" data-bk-clear="${what}" aria-label="${label}">${icon("close")}</button>`;
-    mount($("[data-bk-fchips]", root), html`
+    mount($("[data-bk-chiprow]", root), html`
       <div class="bk-fchips">
         <span class="fchip ${state.account ? "on" : ""}">
           <label class="fchip-main">
@@ -257,16 +268,24 @@ export async function render(view, route, app) {
         </span>
         ${state.merchant ? html`<span class="fchip on special"><span class="fchip-main static">${icon("bag")}<span class="fchip-label">Händler: ${merchantName || state.merchant}</span></span>${clear("merchant", "Händlerfilter entfernen")}</span>` : ""}
         ${state.contract ? html`<span class="fchip on special"><span class="fchip-main static">${icon("contract")}<span class="fchip-label">Vertrag: ${contractName || `#${state.contract}`}</span></span>${clear("contract", "Vertragsfilter entfernen")}</span>` : ""}
-        ${hasFilters(state) || state.kind ? html`<button type="button" class="linklike small bk-reset" data-bk-action="reset">Alle zurücksetzen</button>` : ""}
-      </div>
-      ${state.period === "custom" ? html`<div class="bk-range">
+        ${activeCount(state) >= 2 ? html`<button type="button" class="linklike small bk-reset" data-bk-action="reset">Alle zurücksetzen</button>` : ""}
+      </div>`);
+
+    const rangeBox = $("[data-bk-range]", root);
+    const custom = state.period === "custom";
+    if (keepRange && custom && rangeBox.firstElementChild) return;
+    mount(rangeBox, custom ? html`<div class="bk-range">
         <label class="field"><span>Von</span><input class="input" type="date" data-bk-filter="start" value="${state.start}"></label>
         <label class="field"><span>Bis</span><input class="input" type="date" data-bk-filter="end" value="${state.end}"></label>
-      </div>` : ""}`);
+      </div>` : "");
   }
 
   function renderSummary() {
     const element = $("[data-bk-summary]", root);
+    if (!total) {
+      mount(element, html`Keine Buchungen`);
+      return;
+    }
     const noSum = state.kind === "transfer" || state.kind === "excluded";
     mount(element, html`${countLabel(total)}${noSum
       ? html` · <span title="Umbuchungen und ausgeschlossene Buchungen zählen nicht zu Einnahmen und Ausgaben">zählen nicht zur Summe</span>`
@@ -289,7 +308,9 @@ export async function render(view, route, app) {
       const term = state.q.trim();
       const text = term
         ? `Nichts passt zu „${term}“. Prüf die Schreibweise oder setz die Filter zurück.`
-        : "Mit diesen Filtern gibt es keine Buchungen. Setz die Filter zurück oder wähl einen längeren Zeitraum.";
+        : state.period
+          ? "In diesem Zeitraum passt keine Buchung zu deinen Filtern. Wähl einen längeren Zeitraum oder setz die Filter zurück."
+          : "Keine Buchung passt zu deinen Filtern. Setz sie zurück, um wieder alle zu sehen.";
       content = emptyState("search", "Keine Buchungen gefunden", text, html`<button type="button" class="btn" data-bk-action="reset">Filter zurücksetzen</button>`);
     }
     return html`<section class="card">${content}</section>`;
@@ -302,12 +323,23 @@ export async function render(view, route, app) {
     }
     const left = total - items.length;
     mount(results, html`
-      <section class="card tight bk-list">${txListByDay(items)}</section>
+      <section class="card tight bk-list" data-bk-list>${txListByDay(items)}</section>
       ${left > 0
         ? html`<div class="bk-loadmore">
             <button type="button" class="btn" data-bk-action="more">${icon("down")} Weitere laden</button>
             <span class="small faint">${items.length.toLocaleString("de-DE")} von ${total.toLocaleString("de-DE")} angezeigt</span></div>`
         : items.length > 12 ? html`<p class="small faint bk-end">Das waren alle ${countLabel(total)}.</p>` : ""}`);
+    // txListByDay renders day headers and lists as flat siblings; wrap each day so its sticky header
+    // scrolls away together with the day's bookings instead of piling up.
+    const list = $("[data-bk-list]", results);
+    for (const header of [...list.querySelectorAll(":scope > .list-day")]) {
+      const day = document.createElement("div");
+      day.className = "bk-day";
+      header.before(day);
+      const rows = header.nextElementSibling;
+      day.append(header);
+      if (rows?.classList.contains("list")) day.append(rows);
+    }
   }
 
   function renderError(error) {
@@ -384,15 +416,23 @@ export async function render(view, route, app) {
     $("[data-bk-action=more]", results)?.focus({ preventScroll: true });
   }
 
-  function apply() {
+  function apply({ keepRange = false } = {}) {
     clearTimeout(timer);
     app.setQuery(urlQuery(state));
-    renderFilters();
+    renderFilters({ keepRange });
     renderHint();
     return load();
   }
 
   const reloadAfterChange = () => load({ keep: true });
+
+  // Re-rendering the filter row replaces its controls; give keyboard users their focus back.
+  let keyboard = false;
+  root.addEventListener("keydown", () => (keyboard = true), true);
+  root.addEventListener("pointerdown", () => (keyboard = false), true);
+  const refocus = (selector) => {
+    if (keyboard) $(selector, root)?.focus({ preventScroll: true });
+  };
 
   // ------------------------------------------------------------------ events (on our own root, which dies with
   // the next render, so nothing piles up on the shared #view element)
@@ -427,6 +467,7 @@ export async function render(view, route, app) {
     if (state.kind === chip.dataset.bkKind) return;
     state.kind = chip.dataset.bkKind;
     apply();
+    refocus(`[data-bk-kind="${state.kind}"]`);
     $(`[data-bk-kind="${state.kind}"]`, root)?.scrollIntoView({ block: "nearest", inline: "nearest" });
   });
 
@@ -447,11 +488,11 @@ export async function render(view, route, app) {
     }
     if (what === "start" || what === "end") {
       state[what] = ISO_RE.test(input.value) ? input.value : "";
-      if (state.start && state.end && state.start > state.end) [state.start, state.end] = [state.end, state.start];
+      apply({ keepRange: true });
+      return;
     }
-    const refocus = what === "start" || what === "end" ? what : null;
     apply();
-    if (refocus) $(`[data-bk-filter=${refocus}]`, root)?.focus({ preventScroll: true });
+    refocus(`[data-bk-filter=${what}]`);
   });
 
   on(root, "click", "[data-bk-action=category]", async () => {
@@ -459,6 +500,7 @@ export async function render(view, route, app) {
     if (!id) return;
     state.category = String(id);
     apply();
+    refocus("[data-bk-action=category]");
   });
 
   on(root, "click", "[data-bk-clear]", (_event, button) => {
@@ -469,6 +511,8 @@ export async function render(view, route, app) {
       state.end = "";
     }
     apply();
+    const target = { account: "[data-bk-filter=account]", category: "[data-bk-action=category]", period: "[data-bk-filter=period]" }[what];
+    refocus(target || "[data-bk-search]");
   });
 
   on(root, "click", "[data-bk-action=reset]", () => {

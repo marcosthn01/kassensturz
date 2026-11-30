@@ -52,8 +52,13 @@
 .fchip-x:hover { background: color-mix(in srgb, var(--accent) 14%, transparent); }
 .fchip-x svg { width: 14px; height: 14px; }
 .bk-reset { margin-left: 4px; padding: 6px 2px; }
+/* three filter chips side by side on a phone: drop the leading icons of the unset ones */
+@media (max-width: 520px) {
+  .fchip:not(.on) .fchip-main > svg:first-child { display: none; }
+}
 
-.bk-range { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 10px; }
+[data-bk-range]:empty { display: none; }
+.bk-range { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .bk-range .field { margin: 0; }
 .bk-range .input { min-width: 0; }
 @media (min-width: 760px) { .bk-range { max-width: 440px; } }
@@ -62,8 +67,9 @@
 .bk-results { transition: opacity 0.15s; }
 .bk-results.is-loading { opacity: 0.55; pointer-events: none; }
 /* overflow: clip (not hidden) keeps the rounded corners but lets the day headers stick while scrolling */
-.bk-list { overflow: clip; }
+.card.tight.bk-list { overflow: clip; }
 .bk-list .list-day { position: sticky; top: 0; z-index: 1; }
+.bk-day + .bk-day > .list-day { border-top: 1px solid var(--line); }
 .bk-list .item .title .badge { padding: 1px 5px; margin-left: 2px; }
 .bk-list .item .end .meta:empty { display: none; }
 .bk-flash { animation: bk-flash 2.6s ease-out; }

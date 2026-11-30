@@ -39,9 +39,11 @@
 .budget-note svg { width: 16px; height: 16px; flex: none; margin-top: 2px; }
 
 /* suggestions */
-.bg-suggestion { align-items: center; }
+.bg-suggestion { flex-wrap: wrap; row-gap: 6px; padding-top: 12px; padding-bottom: 12px; }
 .bg-suggestion .meta { white-space: normal; }
-.bg-suggestion .btn { flex: none; }
+.bg-sg-action { flex-basis: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-left: 50px; color: var(--ink-2); }
+.bg-sg-action b { color: var(--ink); }
+.bg-sg-action .btn { flex: none; }
 
 /* info */
 .bg-info ul { margin: 8px 0 10px; padding-left: 1.1em; }
@@ -51,13 +53,14 @@
 .bg-choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 @media (min-width: 560px) { .bg-choices { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 .bg-choice {
-  display: flex; align-items: center; gap: 10px; min-width: 0; padding: 9px 10px; border-radius: 12px; text-align: left;
-  border: 1px solid var(--line-strong); background: var(--surface-2); color: var(--ink); cursor: pointer; flex-wrap: wrap;
+  display: flex; align-items: center; gap: 10px; min-width: 0; min-height: 52px;
+  padding: 8px 10px; border-radius: 12px; text-align: left;
+  border: 1px solid var(--line-strong); background: var(--surface-2); color: var(--ink); cursor: pointer;
 }
 .bg-choice:hover { border-color: var(--accent); }
 .bg-choice:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.bg-choice-name { flex: 1; min-width: 0; font-weight: 600; font-size: 0.9rem; overflow-wrap: anywhere; line-height: 1.25; }
-.bg-choice .badge { margin-left: 40px; margin-top: -4px; }
+.bg-choice-text { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
+.bg-choice-name { max-width: 100%; font-weight: 600; font-size: 0.9rem; overflow-wrap: break-word; hyphens: auto; line-height: 1.25; }
 .bg-picked { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 12px; background: var(--surface-2); }
 .bg-picked .body { flex: 1; min-width: 0; }
 .bg-picked .title { font-weight: 650; }
@@ -67,3 +70,7 @@
 .bg-links { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
 .bg-links a { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
 .bg-links svg { width: 16px; height: 16px; }
+
+/* empty state: keep the button icon at button size (the shared .empty svg rule enlarges it) */
+.bg-empty .empty .btn svg { width: 18px; height: 18px; margin: 0; color: currentColor; }
+.bg-empty .empty p { max-width: 460px; margin-left: auto; margin-right: auto; margin-bottom: 14px; }

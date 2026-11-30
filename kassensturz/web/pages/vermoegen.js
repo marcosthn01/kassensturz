@@ -80,7 +80,8 @@ function compositionCard(groups) {
 }
 
 function accountItem(a) {
-  const meta = [a.institution, a.balance_date ? `Stand ${dateShort(a.balance_date)}` : "ohne Kontostand"].filter(Boolean).join(" · ");
+  const institution = a.institution && !a.name.toLowerCase().includes(a.institution.toLowerCase()) ? a.institution : "";
+  const meta = [institution, a.balance_date ? `Stand ${dateShort(a.balance_date)}` : "ohne Kontostand"].filter(Boolean).join(" · ");
   const inner = html`
     <span class="avatar sm">${icon(accountIcon(a))}</span>
     <span class="body">
@@ -197,7 +198,7 @@ export async function render(view) {
   if (!accountCount) {
     mount(view, html`
       <div class="page-head"><div><h1>Vermögen</h1><div class="sub">Noch keine Konten</div></div></div>
-      <section class="card">${emptyState(
+      <section class="card wl-empty">${emptyState(
         "wealth",
         "Noch keine Konten",
         "Sobald du Konten verbindest oder Umsätze importierst, siehst du hier dein Vermögen, wie es sich entwickelt und wie lange deine Rücklagen reichen.",
@@ -209,7 +210,7 @@ export async function render(view) {
   mount(view, html`
     <div class="page-head">
       <div><h1>Vermögen</h1><div class="sub">${accountCount} ${accountCount === 1 ? "Konto" : "Konten"}${latest ? ` · Stand ${dateDE(latest)}` : ""}</div></div>
-      <div class="actions"><a class="btn" href="#/mehr/konten">${icon("settings")} Konten verwalten</a></div>
+      <div class="actions wl-head-actions"><a class="btn" href="#/mehr/konten">${icon("settings")} Konten verwalten</a></div>
     </div>
     <div class="wl-grid">
       <div class="wl-col">

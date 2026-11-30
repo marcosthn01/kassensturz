@@ -1,0 +1,117 @@
+/* Verbindungen + Apple Pay. Everything is prefixed vb- because page styles stay loaded app-wide. */
+
+.vb-back { display: inline-flex; align-items: center; gap: 2px; margin: 2px 0 -2px -4px; padding: 4px 6px 4px 2px; border-radius: 8px; font-weight: 600; font-size: 0.9rem; }
+.vb-back svg { width: 18px; height: 18px; }
+.vb-back:hover { text-decoration: none; background: var(--surface-2); }
+
+.vb-grid { display: grid; gap: var(--gap); grid-template-columns: minmax(0, 1fr); align-items: start; }
+@media (min-width: 1000px) {
+  .vb-grid { grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); }
+}
+
+.vb-lock { display: flex; gap: 8px; align-items: flex-start; margin: -6px 0 14px; font-size: 0.87rem; color: var(--ink-2); }
+.vb-lock svg { width: 16px; height: 16px; margin-top: 2px; color: var(--accent-text); flex: none; }
+
+/* ---------- connection cards ---------- */
+.vb-conn-head { display: flex; align-items: center; gap: 12px; }
+.vb-conn-head .avatar { background: var(--accent-soft); color: var(--accent-text); }
+.vb-conn-title { flex: 1; min-width: 0; }
+.vb-conn-title h2 { overflow-wrap: anywhere; }
+.vb-conn-title .small { overflow-wrap: anywhere; }
+.vb-conn-head .badge { align-self: flex-start; margin-top: 2px; }
+.vb-spin { width: 11px; height: 11px; border-width: 2px; }
+.vb-details { margin-top: 6px; font-size: 0.82rem; color: var(--ink-2); }
+.vb-details > summary { cursor: pointer; font-weight: 600; }
+.vb-details code { display: block; margin-top: 4px; overflow-wrap: anywhere; color: var(--ink-2); }
+/* Workaround: the shared job dialog (lib/jobs.js) shows raw error texts with long unbreakable words. */
+.overlay .callout .text { overflow-wrap: anywhere; }
+
+.vb-facts { display: flex; flex-wrap: wrap; gap: 4px 18px; margin-top: 12px; font-size: 0.85rem; color: var(--ink-2); }
+.vb-facts > span { display: inline-flex; align-items: center; gap: 6px; }
+.vb-facts svg { width: 15px; height: 15px; color: var(--ink-3); }
+
+.vb-accounts { margin: 12px -16px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.vb-accounts .item { padding: 9px 16px; }
+.vb-accounts .item .title { font-weight: 550; }
+.vb-noacc { margin: 12px 0 0; padding: 10px 12px; border-radius: var(--radius-sm); background: var(--surface-2); }
+
+.vb-auto { margin-top: 10px; }
+.vb-manual { margin: 12px 0 0; }
+
+.vb-actions { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin: 14px -16px 0; padding: 12px 16px 0; border-top: 1px solid var(--line); }
+.vb-actions > div { display: flex; flex-wrap: wrap; gap: 8px; }
+.vb-actions > div:last-child { margin-left: auto; }
+
+.vb-points { margin: 4px 0 12px; padding-left: 1.2em; color: var(--ink-2); }
+.vb-points li { margin-bottom: 4px; }
+.vb-links { gap: 8px; margin-top: 4px; }
+
+/* ---------- add / edit sheets ---------- */
+.vb-intro { margin-top: -6px; }
+.vb-choices { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 760px) {
+  .vb-choices { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.vb-choice {
+  display: flex; gap: 12px; align-items: flex-start; width: 100%; padding: 14px; text-align: left; cursor: pointer;
+  border: 1px solid var(--line-strong); border-radius: 14px; background: var(--surface-2); color: var(--ink);
+}
+.vb-choice:hover:not(:disabled) { border-color: var(--accent); }
+.vb-choice:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.vb-choice .avatar { background: var(--accent-soft); color: var(--accent-text); }
+.vb-choice-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.vb-choice-title { font-weight: 650; }
+.vb-choice:disabled { cursor: not-allowed; background: var(--surface); border-style: dashed; }
+.vb-choice:disabled .avatar { background: var(--surface-3); color: var(--ink-3); }
+.vb-choice:disabled .vb-choice-title { color: var(--ink-2); }
+.vb-unavailable { display: flex; gap: 6px; align-items: flex-start; color: var(--ink-2); }
+.vb-unavailable svg { width: 15px; height: 15px; margin-top: 2px; color: var(--ink-3); }
+
+.vb-backlink { display: inline-flex; align-items: center; gap: 2px; margin: -4px 0 12px; }
+.vb-backlink svg { width: 16px; height: 16px; }
+
+.vb-form-grid { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 760px) {
+  .vb-form-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
+}
+.vb-guide { padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2); font-size: 0.9rem; min-width: 0; }
+.vb-guide h3 { margin-bottom: 10px; }
+.vb-guide ol.steps li { margin-bottom: 10px; }
+.vb-guide .copybox { margin-top: 8px; background: var(--surface); }
+.vb-guide p:last-child { margin-bottom: 0; }
+
+.vb-form .field .help, .vb-grid .field .help { font-weight: 400; }
+.vb-empty .empty .btn svg { width: 18px; height: 18px; margin: 0; color: inherit; }
+.vb-form textarea.input { min-height: 0; }
+.vb-file { align-self: flex-start; cursor: pointer; }
+.vb-hint { display: flex; gap: 6px; align-items: flex-start; color: var(--ink-2); }
+.vb-hint svg { width: 15px; height: 15px; margin-top: 2px; flex: none; }
+
+.vb-adv { border: 1px solid var(--line); border-radius: 12px; padding: 0 14px; margin-bottom: 14px; }
+.vb-adv > summary { display: flex; align-items: center; gap: 6px; padding: 11px 0; cursor: pointer; list-style: none; font-size: 0.88rem; font-weight: 600; color: var(--ink-2); }
+.vb-adv > summary::-webkit-details-marker { display: none; }
+.vb-adv > summary svg { width: 16px; height: 16px; transition: transform 0.15s; }
+.vb-adv[open] > summary svg { transform: rotate(180deg); }
+.vb-adv-body { padding-top: 2px; }
+
+.vb-wait { margin: 4px 0 16px; padding: 10px 12px; border-radius: var(--radius-sm); background: var(--surface-2); }
+.vb-wait .spinner { width: 16px; height: 16px; border-width: 2px; flex: none; }
+.vb-complete { border-top: 1px solid var(--line); padding-top: 14px; }
+.vb-complete h3 { margin-bottom: 4px; }
+.vb-complete textarea.input { min-height: 72px; }
+
+/* ---------- Apple Pay ---------- */
+.vb-lead { margin: 0; color: var(--ink-2); }
+.vb-lead .badge { vertical-align: 1px; }
+.vb-fields { max-width: 420px; }
+.vb-fields code { font-size: 0.82rem; }
+.vb-map { margin-bottom: 12px; }
+.vb-map label { overflow-wrap: anywhere; }
+.vb-events-head { flex-wrap: wrap; row-gap: 8px; }
+.vb-events { border-top: 1px solid var(--line); margin-top: 6px; }
+.vb-events .item .end { gap: 3px; }
+.vb-notice { margin: 4px 16px 10px; }
+.vb-notice > div { flex: 1; min-width: 0; }
+.vb-notice .btn.icon { min-width: 32px; min-height: 32px; padding: 4px; margin: -4px -6px 0 0; }
+.vb-legend { margin: 0; padding: 10px 16px 14px; border-top: 1px solid var(--line); line-height: 1.5; }
+.vb-legend b { font-weight: 650; color: var(--ink-2); }

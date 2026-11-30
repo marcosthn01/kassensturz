@@ -1,0 +1,116 @@
+/* Verträge & Abos */
+
+/* ---------- list page ---------- */
+.vt-page-head { flex-wrap: nowrap; align-items: center; }
+.vt-page-head > div:first-child { min-width: 0; }
+.vt-page-head .actions { flex: none; }
+
+.vt-kpis { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.vt-kpis .kpi.main { grid-column: 1 / -1; }
+.vt-kpis .kpi.main .value { font-size: 1.75rem; letter-spacing: -0.02em; line-height: 1.15; }
+@media (min-width: 760px) {
+  .vt-kpis { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr) minmax(0, 1fr); }
+  .vt-kpis .kpi.main { grid-column: auto; }
+  .vt-kpis .kpi .value { font-size: 1.4rem; }
+}
+
+.vt-layout { display: grid; gap: var(--gap); grid-template-columns: minmax(0, 1fr); margin-top: var(--gap); }
+@media (min-width: 1000px) {
+  .vt-layout { grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); align-items: start; }
+}
+
+.vt-tabs { display: flex; width: 100%; }
+.vt-tabs button { flex: 1 1 auto; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 7px 8px; }
+.vt-count {
+  min-width: 20px; padding: 0 6px; border-radius: 999px; background: var(--surface-2); color: var(--ink-3);
+  font-size: 0.72rem; font-weight: 700; line-height: 18px; font-variant-numeric: tabular-nums;
+}
+.vt-tabs button.active .vt-count { background: var(--surface-3); color: var(--ink-2); }
+@media (max-width: 420px) {
+  .vt-tabs { gap: 1px; }
+  .vt-tabs button { font-size: 0.78rem; padding: 7px 4px; gap: 4px; }
+  .vt-count { padding: 0 4px; min-width: 16px; font-size: 0.68rem; line-height: 16px; }
+}
+
+.vt-group-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin: 20px 4px 8px; }
+.vt-group-head h2 { font-size: 0.78rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-3); }
+.vt-group-head .num { font-size: 0.84rem; font-weight: 650; color: var(--ink-2); white-space: nowrap; }
+.vt-group-head .num.pos { color: var(--positive); }
+.vt-hint { margin: 16px 4px 8px; }
+
+.vt-row { align-items: center; }
+.vt-row .body .meta, .vt-detail .item .body .meta { white-space: normal; }
+.vt-row .end .meta { font-size: 0.76rem; color: var(--ink-3); }
+.vt-badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+.vt-inactive .title, .vt-inactive .amount { color: var(--ink-2); }
+
+.vt-aside { gap: var(--gap); }
+.vt-pad { padding: 0 16px 16px; margin: 0; }
+.card.tight .vt-pad { padding-top: 0; }
+.vt-how h3 { display: flex; align-items: center; gap: 8px; }
+.vt-how h3 svg { width: 18px; height: 18px; color: var(--ink-3); }
+.vt-how p { margin: 0; }
+@media (max-width: 999px) {
+  .vt-aside { margin-top: 8px; }
+}
+
+/* ---------- detail page ---------- */
+.vt-back { display: inline-flex; align-items: center; gap: 4px; font-weight: 600; font-size: 0.9rem; margin: 6px 0 12px; }
+.vt-back svg { width: 18px; height: 18px; }
+.vt-head { display: flex; align-items: center; gap: 14px; }
+.vt-head > .avatar { width: 52px; height: 52px; border-radius: 15px; }
+.vt-head > .avatar svg { width: 26px; height: 26px; }
+.vt-head-text { min-width: 0; flex: 1; }
+.vt-title-row { display: flex; align-items: center; gap: 2px; min-width: 0; }
+.vt-title-row h1 { overflow-wrap: anywhere; min-width: 0; }
+.vt-title-row .btn { color: var(--ink-3); flex: none; }
+.vt-head .sub { color: var(--ink-2); font-size: 0.9rem; margin-top: 1px; }
+.vt-head-badges { margin: 10px 0 0; }
+
+.vt-detail { display: flex; flex-direction: column; gap: var(--gap); margin-top: 18px; }
+.vt-col { display: contents; }
+@media (min-width: 1000px) {
+  .vt-detail { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); align-items: start; }
+  .vt-col { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
+}
+
+.vt-hero { padding: 20px; }
+.vt-hero .hero-value { font-size: clamp(2.4rem, 9vw, 3.1rem); }
+.vt-hero .kpi .value { font-size: 1.05rem; }
+
+.vt-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.vt-change { font-size: 0.85rem; font-weight: 600; color: var(--accent-text); flex: none; }
+.vt-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; align-items: start; }
+.vt-facts > div { display: flex; flex-direction: column; min-width: 0; }
+.vt-facts b { font-weight: 600; font-size: 0.92rem; }
+
+.vt-date {
+  width: 40px; flex: none; display: flex; flex-direction: column; align-items: center; line-height: 1.1;
+  background: var(--surface-2); border-radius: 10px; padding: 5px 0;
+}
+.vt-date b { font-size: 0.98rem; }
+.vt-date span { font-size: 0.68rem; color: var(--ink-3); text-transform: uppercase; font-weight: 700; }
+
+.vt-trend.warn { background: var(--warning-soft); color: var(--ink-2); }
+.vt-trend.good { background: var(--good-soft); color: var(--positive); }
+
+.vt-bookings { border-top: 1px solid var(--line); margin: 12px -16px -16px; }
+.vt-bookings .item .title { font-weight: 600; font-variant-numeric: tabular-nums; }
+
+.vt-two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
+.vt-suffix { position: relative; display: block; }
+.vt-suffix .input { padding-right: 52px; -moz-appearance: textfield; appearance: textfield; }
+.vt-suffix .input::-webkit-outer-spin-button, .vt-suffix .input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.vt-suffix > span { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); color: var(--ink-3); font-size: 0.88rem; pointer-events: none; }
+.vt-deadline { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-radius: var(--radius-sm); background: var(--surface-2); font-size: 0.92rem; }
+.vt-deadline svg { width: 18px; height: 18px; color: var(--ink-3); }
+.vt-term-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.vt-letter-row { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 14px; display: flex; flex-direction: column; gap: 8px; }
+
+.vt-notearea, textarea.input.vt-notearea { font-family: var(--font); font-size: 0.95rem; min-height: 84px; }
+textarea.input.vt-letter { font-family: var(--font); font-size: 0.92rem; line-height: 1.5; min-height: 340px; }
+
+.vt-picker { display: flex; align-items: center; justify-content: space-between; gap: 8px; text-align: left; cursor: pointer; }
+.vt-picker svg { width: 18px; height: 18px; color: var(--ink-3); }
+.vt-dir { display: flex; width: 100%; }
+.vt-dir button { flex: 1; }
