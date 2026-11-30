@@ -537,7 +537,11 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             if key in data:
                 value = data[key]
                 sets.append(f"{key}=?")
-                values.append(None if value in (None, "") and key != "user_state" else (cast(value) if value not in (None, "") else ""))
+                if value in (None, ""):
+                    # Text columns that must not be NULL keep an empty string; the others become NULL.
+                    values.append("" if key in ("user_state", "note") else None)
+                else:
+                    values.append(cast(value))
         if "user_state" in data and data["user_state"] not in ("", "confirmed", "ignored", "cancelled"):
             raise ValueError("Unbekannter Status.")
         if sets:

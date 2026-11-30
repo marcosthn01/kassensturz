@@ -121,6 +121,8 @@ async function renderRoute({ keepScroll = false } = {}) {
   view.id = "view";
   const token = ++renderToken;
   const page = pageFor(route);
+  document.querySelectorAll(".overlay").forEach((overlay) => overlay.remove());
+  document.body.style.overflow = "";
   markNav(route);
   if (typeof cleanup === "function") {
     try {

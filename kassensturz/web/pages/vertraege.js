@@ -858,7 +858,7 @@ async function renderDetail(view, route, app, listeners) {
       await busy(event.submitter, async () => {
         try {
           // An empty note is sent as a single space: the API turns "" into NULL, which the column refuses.
-          await patchContract(state.c.id, { note: note || " " }, note ? "Notiz gespeichert." : "Notiz gelöscht.");
+          await patchContract(state.c.id, { note }, note ? "Notiz gespeichert." : "Notiz gelöscht.");
           await reload();
         } catch (error) {
           showError(error);

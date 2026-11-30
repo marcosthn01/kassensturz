@@ -47,7 +47,7 @@ def budget_status(db: Database, today: Optional[date] = None, period: Optional[P
             for back in range(1, 13):
                 start = add_months(period.start, -back)
                 end = add_months(period.start, -back + 1) - timedelta(days=1)
-                if end < created:
+                if start < created:
                     break
                 carry += budget["amount_cents"] - _spent(classifier, load_transactions(db, start, end), ids)
         available = budget["amount_cents"] + carry

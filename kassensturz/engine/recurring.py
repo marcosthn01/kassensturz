@@ -77,16 +77,37 @@ def grace_days(interval: Interval) -> float:
     return max(5.0, interval.days * 0.25)
 
 
-def next_due(last: date, interval: Interval, typical_day: Optional[int] = None) -> date:
+def month_date(year: int, month: int, due_day: int) -> date:
+    """The due day in a month, clamped to the month's length (31 -> 30 in November)."""
+    while month > 12:
+        year, month = year + 1, month - 12
+    while month < 1:
+        year, month = year - 1, month + 12
+    return date(year, month, max(1, min(due_day, days_in_month(year, month))))
+
+
+def roll(day: date, direction: str) -> date:
+    """Weekend bookings: money comes in on the business day before, goes out on the one after."""
+    if direction == "in":
+        while day.weekday() >= 5:
+            day -= timedelta(days=1)
+        return day
+    return next_business_day(day)
+
+
+def nominal_date(actual: date, due_day: int) -> date:
+    """The due date an actual booking belongs to (a salary due on the 1st paid on 30 October belongs to 1 November)."""
+    candidates = [month_date(actual.year, actual.month + offset, due_day) for offset in (-1, 0, 1)]
+    return min(candidates, key=lambda c: abs((c - actual).days))
+
+
+def next_due(last: date, interval: Interval, due_day: Optional[int] = None, direction: str = "out") -> date:
     """Expected date of the next booking after `last`."""
     if interval.months:
-        target = add_months(last, interval.months)
-        if typical_day:
-            target = date(target.year, target.month, min(typical_day, days_in_month(target.year, target.month)))
-            if target <= last:
-                target = add_months(target, interval.months)
-        return next_business_day(target)
-    return next_business_day(last + timedelta(days=round(interval.days)))
+        day = due_day or last.day
+        anchor = nominal_date(last, day)
+        return roll(month_date(anchor.year, anchor.month + interval.months, day), direction)
+    return roll(last + timedelta(days=round(interval.days)), direction)
 
 
 def status_for(last: date, interval: Interval, today: date) -> str:
@@ -253,7 +274,16 @@ def detect(db: Database, today: Optional[date] = None) -> list[Detected]:
 
 
 def _typical_day(dates: list[date]) -> int:
-    return int(statistics.median(d.day for d in dates[-3:]))
+    """Nominal day of month, robust against payments that move across the month end."""
+    recent = dates[-3:]
+    plain = [d.day for d in recent]
+    # Late-month days as offsets from the next month's start: 30 Oct -> -1, 1 Nov -> 1.
+    shifted = [d.day - days_in_month(d.year, d.month) if d.day >= 25 else d.day for d in recent]
+    spread_shifted, spread_plain = max(shifted) - min(shifted), max(plain) - min(plain)
+    if spread_shifted < spread_plain or (min(plain) >= 28 and spread_shifted <= spread_plain):
+        middle = int(statistics.median(shifted))
+        return middle if middle >= 1 else 31 + middle
+    return int(statistics.median(plain))
 
 
 def detect_contracts(db: Database, today: Optional[date] = None) -> dict:
@@ -285,7 +315,8 @@ def detect_contracts(db: Database, today: Optional[date] = None) -> dict:
                 "variable": int(d.variable),
                 "first_date": d.dates[0].isoformat(),
                 "last_date": d.dates[-1].isoformat(),
-                "next_date": next_due(d.dates[-1], d.interval, typical).isoformat(),
+                "next_date": next_due(d.dates[-1], d.interval, typical, d.direction).isoformat(),
+                "due_day": typical,
                 "occurrences": len(d.dates),
                 "status": status_for(d.dates[-1], d.interval, today),
                 "is_salary": int(d.is_salary),
@@ -305,7 +336,9 @@ def detect_contracts(db: Database, today: Optional[date] = None) -> dict:
                 ).lastrowid
                 new_count += 1
             seen_ids.add(contract_id)
-            links.extend((contract_id, tx_id) for tx_id in d.tx_ids)
+            if not (match and match["user_state"] == "ignored"):
+                # Bookings of an ignored contract count as ordinary spending again.
+                links.extend((contract_id, tx_id) for tx_id in d.tx_ids)
 
         for row in existing:
             if row["id"] in seen_ids:
@@ -350,18 +383,20 @@ def occurrences(contract: dict, start: date, end: date, today: date) -> list[dat
         return []
     term_end = to_date(contract["term_end"]) if contract.get("term_end") and contract["user_state"] == "cancelled" else None
     first = to_date(contract["next_date"])
-    typical = to_date(contract["last_date"]).day if contract.get("last_date") else first.day
+    direction = contract.get("direction") or "out"
+    due_day = contract.get("due_day") or first.day
+    anchor = nominal_date(first, due_day) if interval.months else first
     out: list[date] = []
     overdue_counted = False
     step = 0
     while step < 600:
-        if interval.months:
-            base = add_months(first, interval.months * step)
-            scheduled = next_business_day(date(base.year, base.month, min(typical, days_in_month(base.year, base.month))))
-            if step == 0:
-                scheduled = first
+        if step == 0:
+            scheduled = first
+        elif interval.months:
+            # Step from the nominal due date, then shift for weekends, so no month is skipped.
+            scheduled = roll(month_date(anchor.year, anchor.month + interval.months * step, due_day), direction)
         else:
-            scheduled = first + timedelta(days=round(interval.days * step))
+            scheduled = roll(first + timedelta(days=round(interval.days * step)), direction)
         step += 1
         if scheduled > end:
             break

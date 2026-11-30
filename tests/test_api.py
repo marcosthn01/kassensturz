@@ -93,3 +93,13 @@ def test_csv_export_neutralises_formulas(client):
                                            "counterparty": '=HYPERLINK("https://evil.example")'}, headers=H)
     text = client.get("/api/export/transactions.csv").content.decode("utf-8-sig")
     assert "'=HYPERLINK" in text
+
+
+def test_contract_note_can_be_cleared(client):
+    client.post("/api/auth/setup", json={"password": "lang-genug-1"}, headers=H)
+    created = client.post("/api/contracts", json={"name": "Fitnessstudio", "amount": "29,90", "interval": "monthly",
+                                                  "next_date": "2026-12-01"}, headers=H).json()
+    assert client.patch(f"/api/contracts/{created['id']}", json={"note": "Kündigen?"}, headers=H).status_code == 200
+    assert client.patch(f"/api/contracts/{created['id']}", json={"note": "", "term_end": ""}, headers=H).status_code == 200
+    contract = client.get(f"/api/contracts/{created['id']}").json()
+    assert contract["note"] == "" and contract["term_end"] is None

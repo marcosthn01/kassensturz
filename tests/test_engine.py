@@ -156,7 +156,8 @@ def test_demo_household_forecast_and_feed(demo_db):
     forecast = build_forecast(demo_db, TODAY)
     assert forecast["period"]["mode"] == "salary"
     assert forecast["period"]["start"] == "2026-11-27"
-    assert forecast["period"]["end"] == "2026-12-27"
+    # The salary is due on the 27th; 27 Dec 2026 is a Sunday, so it comes on Friday 25 Dec.
+    assert forecast["period"]["end"] == "2026-12-24"
     assert forecast["pending"] == -780
     assert forecast["free"] == forecast["balance"] + forecast["pending"] + forecast["income_in"] - forecast["fixed_out"]
     titles = [i["title"] for i in list_insights(demo_db)]
@@ -168,3 +169,50 @@ def test_demo_household_forecast_and_feed(demo_db):
 def test_receipt_mail_names_the_shop_behind_paypal(demo_db):
     row = demo_db.one("SELECT merchant FROM transactions WHERE amount_cents=-8900")
     assert row["merchant"] == "Fahrradladen Huber"
+
+
+def test_due_dates_across_month_ends_and_weekends():
+    from kassensturz.engine import recurring
+
+    monthly = recurring.BY_KEY["monthly"]
+    # Salary due on the 1st, paid early on Friday 30 Oct 2026: next one is 1 Dec (a Tuesday), not 2 Nov.
+    day = recurring._typical_day([date(2026, 9, 1), date(2026, 10, 1), date(2026, 10, 30)])
+    assert day == 1
+    assert recurring.next_due(date(2026, 10, 30), monthly, day, "in") == date(2026, 12, 1)
+    # A contract on the 30th whose next date moved to Monday 1 Feb still has its February payment.
+    contract = {"user_state": "", "status": "active", "interval": "monthly", "next_date": "2027-02-01",
+                "due_day": 30, "direction": "out", "term_end": None, "last_date": "2026-12-30"}
+    dates = recurring.occurrences(contract, date(2027, 1, 15), date(2027, 4, 30), date(2027, 1, 15))
+    assert dates == [date(2027, 2, 1), date(2027, 3, 1), date(2027, 3, 30), date(2027, 4, 30)]
+
+
+def test_salary_on_the_last_business_day():
+    from kassensturz.engine import recurring
+
+    day = recurring._typical_day([date(2026, 8, 31), date(2026, 9, 30), date(2026, 10, 30)])
+    assert day == 31
+    assert recurring.next_due(date(2026, 10, 30), recurring.BY_KEY["monthly"], day, "in") == date(2026, 11, 30)
+
+
+def test_partner_deposit_is_not_mistaken_for_a_transfer(db):
+    giro = _account(db, "giro", iban="DE02120300000012345678")
+    joint = _account(db, "joint", iban="DE02120300000055667788")
+    db.set_setting("partner_name", "Lena Schneider")
+    upsert_transactions(db, joint, [{"booking_date": "2026-11-25", "amount_cents": 115000, "counterparty": "Lena Schneider",
+                                     "counterparty_iban": "DE91500105175407324931", "purpose": "Einzahlung Haushalt"}], "csv")
+    upsert_transactions(db, giro, [{"booking_date": "2026-11-27", "amount_cents": -115000, "counterparty": "Max",
+                                    "counterparty_iban": "DE02120300000055667788", "purpose": "Haushalt"}], "csv")
+    upsert_transactions(db, joint, [{"booking_date": "2026-11-27", "amount_cents": 115000, "counterparty": "Max",
+                                     "counterparty_iban": "DE02120300000012345678", "purpose": "Haushalt"}], "csv")
+    refresh(db, TODAY)
+    lena = db.one("SELECT is_transfer FROM transactions WHERE counterparty='Lena Schneider'")
+    assert lena["is_transfer"] == 0
+    report = month_report(db, "2026-11")
+    assert any(i["name"] == "Beitrag Partner/in" and i["total"] == 115000 for i in report["incomes"])
+
+
+def test_identical_purchases_are_not_swallowed_by_another_source(db):
+    account = _account(db)
+    upsert_transactions(db, account, [{"booking_date": "2026-11-10", "amount_cents": -320, "counterparty": "Bäckerei Ziegler"}], "csv")
+    later = [{"booking_date": f"2026-11-1{d}", "amount_cents": -320, "counterparty": "BAECKEREI ZIEGLER"} for d in (0, 1, 2)]
+    assert upsert_transactions(db, account, later, "enablebanking") == {"inserted": 2, "skipped": 1}

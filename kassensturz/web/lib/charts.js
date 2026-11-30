@@ -32,8 +32,9 @@ function ticks(min, max, count = 4) {
   if (min === max) max = min + 100;
   const step = niceStep(max - min, count);
   const start = Math.floor(min / step) * step;
+  const end = Math.ceil(max / step) * step;  // the top line is never below the largest value
   const out = [];
-  for (let v = start; v <= max + step * 0.5; v += step) out.push(Math.round(v));
+  for (let v = start; v <= end + step * 0.01; v += step) out.push(Math.round(v));
   return out;
 }
 
@@ -135,7 +136,8 @@ export function columnChart(element, { data, series, height = 200, selected = nu
         if (path) svg += `<path d="${path}" fill="${safeColor(s.color)}"/>`;
       });
       const step = Math.ceil(data.length / Math.max(1, Math.floor(innerW / 44)));
-      if (i % step === 0 || i === data.length - 1) {
+      // Label every step-th column and the last one, but never two labels side by side.
+      if ((i % step === 0 && data.length - 1 - i >= step) || i === data.length - 1) {
         svg += `<text class="tick-label" x="${pad.left + band * i + band / 2}" y="${height - 6}" text-anchor="middle" ${selected === i ? 'style="font-weight:700;fill:var(--ink)"' : ""}>${esc(d.label)}</text>`;
       }
       svg += `<rect class="hit" data-i="${i}" x="${pad.left + band * i}" y="${pad.top}" width="${band}" height="${innerH + pad.bottom}"/>`;

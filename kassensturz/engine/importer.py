@@ -81,10 +81,13 @@ def upsert_transactions(
         previous_pending: set[str] = set()
         if replace_pending:
             previous_pending = {r["uid"] for r in db.all(
-                "SELECT uid FROM transactions WHERE account_id=? AND source=? AND status='pending'", (account_id, source))}
+                "SELECT uid FROM transactions WHERE account_id=? AND source=? AND status IN ('pending', 'reserved')",
+                (account_id, source))}
             db.execute(
-                "DELETE FROM transactions WHERE account_id=? AND source=? AND status='pending'", (account_id, source)
+                "DELETE FROM transactions WHERE account_id=? AND source=? AND status IN ('pending', 'reserved')",
+                (account_id, source),
             )
+        consumed: set[int] = set()
         seen: Counter[str] = Counter()
         for raw in sorted(rows, key=lambda r: (r["booking_date"], r["amount_cents"])):
             tx = _clean(raw)
@@ -110,8 +113,10 @@ def upsert_transactions(
                     (day + timedelta(days=2)).isoformat(),
                 ),
             )
-            if tx["status"] == "booked" and any(_looks_like(c, tx) for c in candidates):
-                # Delivered before by another source (CSV import, then FinTS): keep the first.
+            twin = next((c for c in candidates if c["id"] not in consumed and _looks_like(c, tx)), None) if tx["status"] == "booked" else None
+            if twin is not None:
+                # Delivered before by another source (CSV import, then FinTS): keep the first, each one only once.
+                consumed.add(twin["id"])
                 skipped += 1
                 continue
             db.execute(

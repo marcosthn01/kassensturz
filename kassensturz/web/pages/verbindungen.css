@@ -115,3 +115,9 @@
 .vb-notice .btn.icon { min-width: 32px; min-height: 32px; padding: 4px; margin: -4px -6px 0 0; }
 .vb-legend { margin: 0; padding: 10px 16px 14px; border-top: 1px solid var(--line); line-height: 1.5; }
 .vb-legend b { font-weight: 650; color: var(--ink-2); }
+
+/* edit sheet: password must be entered again after changing server, user or number */
+.vb-form .input.vb-needed { border-color: var(--warning); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warning) 25%, transparent); }
+.vb-form [data-vb-rebind] { margin: 4px 0 12px; }
+.vb-form .vb-keep { display: flex; gap: 6px; align-items: flex-start; }
+.vb-form .vb-keep svg { width: 15px; height: 15px; margin-top: 2px; flex: none; }

@@ -15,6 +15,7 @@ from typing import Optional
 from ..db import Database
 from . import recurring
 from .analysis import Classifier, load_transactions, variable_daily_spending
+from .analysis import first_booking as analysis_first_booking
 from .taxonomy import Categories
 from .text import add_months, days_in_month, month_bounds, to_date
 
@@ -196,6 +197,13 @@ def emergency_fund(db: Database, today: Optional[date] = None) -> dict:
     classifier = Classifier(db)
     start = add_months(today.replace(day=1), -6)
     end = today.replace(day=1) - timedelta(days=1)
+    first = analysis_first_booking(db)
+    if first is not None:
+        first_full = first if first.day == 1 else add_months(first.replace(day=1), 1)
+        start = max(start, first_full)
+    if start > end:
+        return {"reserves": reserves, "monthly_expenses": 0, "months": None,
+                "target_months": int(db.get_setting("emergency_months", 3))}
     spent = 0
     for tx in load_transactions(db, start, end):
         if classifier.kind(tx) == "expense":

@@ -220,7 +220,15 @@ def category_report(db: Database, category_id: int, end_month: str, months: int 
         series[tx["booking_date"][:7]] += value
         merchants[tx["merchant"] or "Unbekannt"] += value
         bookings.append(tx)
-    filled = [v for m, v in series.items()]
+    current = date.today().strftime("%Y-%m")
+    begin = first_booking(db)
+    complete = [v for m, v in series.items() if m < current and (begin is None or m > begin.strftime("%Y-%m") or begin.day == 1)]
+    filled = complete or [v for v in series.values()]
+    accounts = classifier.accounts
+    for booking in bookings:
+        account = accounts.get(booking["account_id"]) or {}
+        booking["account_name"] = account.get("name")
+        booking["account_shared"] = account.get("shared", 0)
     return {
         "category": cats.by_id.get(category_id),
         "series": [{"month": m, "total": v} for m, v in series.items()],

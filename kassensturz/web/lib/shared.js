@@ -144,6 +144,7 @@ export async function openTransaction(id, { onChange } = {}) {
     invalidateCaches();
     onChange?.();
   };
+  on(s.element, "click", "a[href]", () => s.close());
 
   on(s.element, "click", "[data-action=category]", async () => {
     const category = await pickCategory({ current: tx.category_id });

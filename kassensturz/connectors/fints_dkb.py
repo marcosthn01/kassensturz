@@ -25,7 +25,7 @@ def map_mt940(data: dict) -> Optional[dict]:
         return None
     value = getattr(amount, "amount", amount)
     cents = int(round(float(value) * 100))
-    booking = data.get("date") or data.get("entry_date")
+    booking = data.get("entry_date") or data.get("date")
     if booking is None:
         return None
     iban = data.get("applicant_iban")
@@ -35,7 +35,7 @@ def map_mt940(data: dict) -> Optional[dict]:
     purpose = data.get("purpose") or data.get("transaction_details") or ""
     return {
         "booking_date": str(booking)[:10],
-        "value_date": str(data.get("entry_date") or booking)[:10],
+        "value_date": str(data.get("date") or booking)[:10],
         "amount_cents": cents,
         "currency": data.get("currency") or "EUR",
         "counterparty": name,

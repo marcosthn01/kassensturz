@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import secrets
 import time
 import urllib.parse
@@ -141,7 +142,10 @@ def map_transaction(tx: dict) -> Optional[dict]:
         # Card payments often carry the shop only in the text.
         counterparty = (remittance[0] if isinstance(remittance, list) and remittance else "")[:80]
     uid = tx.get("entry_reference") or tx.get("transaction_id")
-    status = "pending" if (tx.get("status") or "BOOK").upper() in ("PDNG", "PENDING") else "booked"
+    raw_status = (tx.get("status") or "BOOK").upper()
+    if raw_status in ("CNCL", "RJCT"):
+        return None  # cancelled or rejected: never happened
+    status = "booked" if raw_status == "BOOK" else "pending"
     return {
         "uid": f"{uid}" if uid and status == "booked" else None,
         "booking_date": booking_date[:10],
@@ -250,7 +254,7 @@ class EnableBankingConnector(Connector):
             bank = self.config.get("bank") or "DKB"
             holders = account.get("name") or ""
             status = (account.get("psu_status") or "").lower()
-            if "co" in status and holders and "und" not in holders.lower():
+            if re.search(r"\bco[- ]?(account[- ]?)?holder|mitinhaber", status) and holders and "und" not in holders.lower():
                 holders += " (Gemeinschaftskonto)"
             product = account.get("product") or account.get("details") or {"giro": "Girokonto", "savings": "Tagesgeld", "credit": "Kreditkarte"}.get(kind, "Konto")
             label = f"{bank} {product}".strip() if bank.lower() not in product.lower() else product

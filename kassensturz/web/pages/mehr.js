@@ -7,6 +7,7 @@
 import { api, qs } from "../lib/api.js";
 import { $, avatar, busy, confirmDialog, copyText, emptyState, formData, html, icon, mount, on, sheet, showError, skeleton, toast } from "../lib/dom.js";
 import { ACCOUNT_TYPES, centsToInput, dateDE, dateShort, eur, parseEuro } from "../lib/format.js";
+import { disablePush, enablePush, PUSH_HELP, pushStatus } from "../lib/push.js";
 import { accounts as loadAccounts, categories as loadCategories, invalidateCaches, pickCategory } from "../lib/shared.js";
 
 export const css = true;
@@ -646,7 +647,8 @@ async function renderKategorien(view, route, app) {
   on(root, "click", "[data-del-rule]", async (_e, button) => {
     const rule = rules.find((r) => r.id === Number(button.dataset.delRule));
     if (!rule) return;
-    const ok = await confirmDialog("Regel löschen?", `Die Regel „${ruleLabel(rule)} → ${rule.category}“ wird entfernt. Betroffene Buchungen ordnet Kassensturz danach neu ein.`, { confirm: "Löschen", danger: true });
+    const what = rule.field === "merchant" ? `Buchungen von ${rule.merchant || rule.pattern}` : rule.field === "iban" ? `Buchungen mit der IBAN ${rule.pattern}` : `Buchungen mit „${rule.pattern}“`;
+    const ok = await confirmDialog("Regel löschen?", `${what} landen dann nicht mehr automatisch in „${rule.category}“. Kassensturz ordnet sie neu ein.`, { confirm: "Löschen", danger: true });
     if (!ok) return;
     try {
       await api.del(`/api/rules/${rule.id}`);
@@ -887,15 +889,20 @@ async function renderEinstellungen(view, _route, app) {
           ${field("Automatisch abrufen alle", html`<div class="input-suffix short"><input class="input" id="set-sync" type="number" inputmode="decimal" min="1" max="168" step="1" placeholder="Standard" value="${settings.sync_hours ?? ""}" data-setting="sync_hours" data-kind="hours"><span>Stunden</span></div>`,
             { id: "set-sync", help: "Leer lassen für den Standard der jeweiligen Verbindung. Gilt nur für Verbindungen, die ohne Freigabe in der Bank-App abrufen können." })}
         </section>
+
+        <section class="card push-card">
+          <div class="card-head"><h2>${icon("bell")} Mitteilungen</h2><span data-push-badge></span></div>
+          <div data-push-body>${skeleton(1)}</div>
+        </section>
       </div>
 
       <div class="stack">
         <section class="card">
           <div class="card-head"><h2>${icon("lock")} Sicherheit</h2></div>
-          <label class="check"><input type="checkbox" ${settings.auto_unlock ? "checked" : ""} data-setting="auto_unlock" data-kind="check"><span><b>Automatisch entsperren</b><br>
+          <label class="check"><input type="checkbox" ${settings.auto_unlock ? "checked" : ""} data-auto-unlock><span><b>Automatisch entsperren</b><br>
             <span class="small muted">Nach einem Neustart ruft Kassensturz sofort wieder automatisch ab, ohne dass du dich erst anmelden musst.</span></span></label>
           <div class="callout tradeoff">${icon("info")}<div class="text"><b>Die Abwägung:</b> Dafür liegt der Schlüssel zu deinen Bank-Zugangsdaten als Datei im Datenordner. Wer an diesen Ordner kommt, kann die Zugangsdaten auch ohne dein Passwort entschlüsseln.
-            Ausgeschaltet bleibt alles gesperrt, bis du dich nach einem Neustart einmal anmeldest.</div></div>
+            Ausgeschaltet bleibt alles gesperrt, bis du dich nach einem Neustart einmal anmeldest. Zum Einschalten fragt Kassensturz einmal nach deinem Passwort.</div></div>
 
           <form data-password class="pw-form" novalidate>
             <div class="sheet-sub">Passwort ändern</div>
@@ -903,7 +910,7 @@ async function renderEinstellungen(view, _route, app) {
             ${field("Neues Passwort", html`<input class="input" id="pw-new" type="password" name="new" autocomplete="new-password" minlength="8" required>`, { id: "pw-new", help: "Mindestens 8 Zeichen." })}
             ${field("Neues Passwort wiederholen", html`<input class="input" id="pw-repeat" type="password" name="repeat" autocomplete="new-password" required>`, { id: "pw-repeat" })}
             <p class="small neg hidden" data-pw-error role="alert"></p>
-            <div class="row wrap pw-actions"><button class="btn">${icon("lock")} Passwort ändern</button><span class="tiny faint">Andere Geräte werden dabei abgemeldet.</span></div>
+            <div class="row wrap pw-actions"><button class="btn">${icon("lock")} Passwort ändern</button><span class="tiny faint">Danach sind alle anderen Geräte abgemeldet, dieses bleibt angemeldet.</span></div>
           </form>
         </section>
 
@@ -930,6 +937,10 @@ async function renderEinstellungen(view, _route, app) {
           <div class="setting-action">
             <div><b>Abmelden</b><div class="small muted">Meldet dich auf diesem Gerät ab.</div></div>
             <button class="btn" data-action="logout">${icon("logout")} Abmelden</button>
+          </div>
+          <div class="setting-action">
+            <div><b>Auf allen Geräten abmelden</b><div class="small muted">Etwa wenn ein Handy weg ist: Alle Geräte, auch dieses, müssen sich danach neu anmelden.</div></div>
+            <button class="btn danger" data-action="logout-everywhere">${icon("logout")} Überall abmelden</button>
           </div>
         </section>
       </div>
@@ -1015,29 +1026,59 @@ async function renderEinstellungen(view, _route, app) {
       }
     } else if (kind === "check") {
       value = input.checked;
-      if (key === "auto_unlock" && value) {
-        const ok = await confirmDialog("Automatisch entsperren?",
-          "Der Schlüssel zu deinen Bank-Zugangsdaten wird als Datei im Datenordner gespeichert. Wer Zugriff auf diesen Ordner hat, kann die Zugangsdaten ohne dein Passwort entschlüsseln.",
-          { confirm: "Einschalten" });
-        if (!ok) {
-          input.checked = false;
-          return;
-        }
-      }
     } else {
       value = input.value.trim();
       input.value = value;
     }
     if (value === saved[key]) return;
     const names = key === "owner_name" || key === "partner_name";
-    const message = names ? "Gespeichert und Buchungen neu ausgewertet."
-      : key === "auto_unlock" ? (value ? "Automatisches Entsperren ist an." : "Automatisches Entsperren ist aus.")
-        : "Gespeichert.";
+    const message = names ? "Gespeichert und Buchungen neu ausgewertet." : "Gespeichert.";
     input.disabled = true;
     const ok = await save({ [key]: value }, message);
     input.disabled = false;
     if (!ok && kind === "check") input.checked = !value;
   });
+
+  on(root, "change", "[data-auto-unlock]", async (_e, input) => {
+    if (input.checked) {
+      input.checked = false; // only on once the password is confirmed
+      input.checked = await enableAutoUnlock();
+      return;
+    }
+    input.disabled = true;
+    const ok = await save({ auto_unlock: false }, "Automatisches Entsperren ist aus.");
+    input.disabled = false;
+    if (!ok) input.checked = true;
+  });
+
+  paintPush(root);
+  on(root, "change", "[data-push-toggle]", async (_e, input) => {
+    const wanted = input.checked;
+    input.disabled = true;
+    try {
+      if (wanted) {
+        await enablePush();
+        toast("Mitteilungen sind auf diesem Gerät an.");
+      } else {
+        await disablePush();
+        toast("Mitteilungen sind auf diesem Gerät aus.");
+      }
+    } catch (error) {
+      // Browser errors (permission, push service) come in English: say it in German.
+      const fromBrowser = error instanceof DOMException || !error?.status && /registration|permission denied|push service|not supported|failed|abort/i.test(error?.message || "");
+      showError(fromBrowser ? new Error("Der Browser hat Mitteilungen nicht zugelassen. Prüfe die Mitteilungs-Einstellungen für diese Seite.") : error);
+    }
+    paintPush(root);
+  });
+  on(root, "click", "[data-push-test]", (_e, button) =>
+    busy(button, async () => {
+      try {
+        const result = await api.post("/api/push/test");
+        toast(result?.sent > 1 ? `Testmitteilung an ${result.sent} Geräte gesendet.` : "Testmitteilung gesendet.");
+      } catch (error) {
+        showError(error);
+      }
+    }));
 
   // Enter in a text field saves it (fields are not inside a form).
   on(root, "keydown", "[data-setting], [data-day]", (event, input) => {
@@ -1106,7 +1147,111 @@ async function renderEinstellungen(view, _route, app) {
     });
   });
   on(root, "click", "[data-action=logout]", (_e, button) => logout(button));
+  on(root, "click", "[data-action=logout-everywhere]", async (_e, button) => {
+    const ok = await confirmDialog("Auf allen Geräten abmelden?",
+      "Alle Geräte, auch dieses, werden abgemeldet und müssen sich mit dem Passwort neu anmelden. Deine Daten und Bank-Zugänge bleiben erhalten.",
+      { confirm: "Überall abmelden", danger: true });
+    if (!ok) return;
+    await busy(button, async () => {
+      try {
+        await api.post("/api/logout-everywhere");
+        location.reload();
+      } catch (error) {
+        showError(error);
+      }
+    });
+  });
   return null;
+}
+
+/** Ask for the app password, then switch automatic unlocking on. Resolves true when it is on. */
+function enableAutoUnlock() {
+  const s = sheet("Automatisch entsperren", html`
+    <form data-unlock-form novalidate>
+      <p class="muted small">Der Schlüssel zu deinen Bank-Zugangsdaten wird dann als Datei im Datenordner gespeichert.
+        Wer Zugriff auf diesen Ordner hat, kann die Zugangsdaten ohne dein Passwort entschlüsseln. Bestätige das mit deinem Passwort.</p>
+      ${field("Dein Kassensturz-Passwort", html`<input class="input" id="unlock-pw" type="password" name="password" autocomplete="current-password" required>`, { id: "unlock-pw" })}
+      <p class="small neg hidden" data-unlock-error role="alert"></p>
+      <div class="sheet-actions"><button type="button" class="btn" data-close>Abbrechen</button><button class="btn primary">${icon("lock")} Einschalten</button></div>
+    </form>`);
+  const form = $("[data-unlock-form]", s.element);
+  const error = $("[data-unlock-error]", s.element);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    error.classList.add("hidden");
+    const password = form.password.value;
+    if (!password) {
+      error.textContent = "Bitte dein Passwort eingeben.";
+      error.classList.remove("hidden");
+      return;
+    }
+    await busy(event.submitter, async () => {
+      try {
+        await api.patch("/api/settings", { auto_unlock: true, password });
+        toast("Automatisches Entsperren ist an.");
+        s.close(true);
+      } catch (e) {
+        error.textContent = e.message || "Das hat nicht geklappt.";
+        error.classList.remove("hidden");
+        form.password.value = "";
+        form.password.focus();
+      }
+    });
+  });
+  return s.done.then((value) => value === true);
+}
+
+async function currentPushEndpoint() {
+  try {
+    const registration = await navigator.serviceWorker?.getRegistration();
+    const subscription = registration && (await registration.pushManager?.getSubscription());
+    return subscription?.endpoint || null;
+  } catch {
+    return null;
+  }
+}
+
+const PUSH_TEXT = {
+  on: "Dieses Gerät bekommt Mitteilungen bei wichtigen Hinweisen.",
+  off: "Bekomme wichtige Hinweise als Mitteilung: Gehalt ist da, es wird knapp, ein Vertrag wird teurer, doppelte Abbuchung. Freitags dazu, was fürs Wochenende noch frei ist.",
+};
+
+const PUSH_BADGE = {
+  on: html`<span class="badge good">${icon("check")} an</span>`,
+  off: html`<span class="badge">aus</span>`,
+  denied: html`<span class="badge warn">blockiert</span>`,
+  "needs-install": html`<span class="badge">nicht verfügbar</span>`,
+  unsupported: html`<span class="badge">nicht verfügbar</span>`,
+};
+
+/** Fill the "Mitteilungen" card: status of this device, switch, test and the registered devices. */
+async function paintPush(root) {
+  const [status, server, endpoint] = await Promise.all([
+    pushStatus().catch(() => "unsupported"),
+    api.get("/api/push").catch(() => null),
+    currentPushEndpoint(),
+  ]);
+  const body = $("[data-push-body]", root);
+  if (!body || !root.isConnected) return;
+  const devices = server?.devices || [];
+  const missing = server && !server.available;
+  const canSwitch = (status === "on" || status === "off") && !missing;
+  mount($("[data-push-badge]", root), PUSH_BADGE[status] || "");
+  mount(body, html`
+    <p class="small muted">${PUSH_TEXT[status] || PUSH_HELP[status] || ""}</p>
+    ${status === "needs-install" ? html`<ol class="steps small"><li>Kassensturz über https öffnen, z. B. über Tailscale.</li>
+      <li>In Safari: Teilen → „Zum Home-Bildschirm“.</li><li>Kassensturz vom Home-Bildschirm öffnen und hier einschalten.</li></ol>` : ""}
+    ${missing ? html`<div class="callout warn small">${icon("alert")}<div class="text">Auf dem Server fehlt das Paket für Mitteilungen (pywebpush). Ohne es kann Kassensturz nichts senden.</div></div>` : ""}
+    <label class="check push-switch ${canSwitch ? "" : "disabled"}"><input type="checkbox" data-push-toggle ${status === "on" ? "checked" : ""} ${canSwitch ? "" : "disabled"}>
+      <span><b>Mitteilungen auf diesem Gerät</b><br><span class="small muted">Du kannst sie jederzeit wieder ausschalten.</span></span></label>
+    <div class="sheet-sub">Angemeldete Geräte</div>
+    ${devices.length ? html`<div class="list push-devices">${devices.map((d) => html`<div class="item">
+        <span class="avatar sm">${icon(/iphone|android/i.test(d.label || "") ? "phone" : "bell")}</span>
+        <span class="body"><span class="title">${d.label || "Gerät"}${endpoint && d.endpoint === endpoint ? html` <span class="badge accent">dieses Gerät</span>` : ""}</span>
+          <span class="meta">angemeldet am ${d.created ? dateDE(d.created) : "–"}</span></span>
+      </div>`)}</div>
+      <button type="button" class="btn small mt-2" data-push-test>${icon("bell")} Testmitteilung senden</button>`
+    : html`<p class="small faint">Noch kein Gerät angemeldet.</p>`}`);
 }
 
 const PAGES = {

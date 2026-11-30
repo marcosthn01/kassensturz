@@ -27,6 +27,10 @@ const STATUS = {
 };
 const DEFAULT_NAMES = { enablebanking: "DKB", traderepublic: "Trade Republic", fints: "DKB (FinTS)", dkb_web: "DKB Web-Login", imap: "E-Mail-Belege" };
 const LOCAL_HOSTS = ["localhost", "127.0.0.1", "::1", "[::1]"];
+// Settings the stored password or PIN is bound to. Changing one needs the secret again (the server refuses otherwise).
+const SECRET_BOUND = { fints: ["server", "blz", "user"], imap: ["provider", "host", "user"], traderepublic: ["phone"], dkb_web: ["user"], enablebanking: ["app_id"] };
+const boundFields = (connector) => connector.secret_bound_fields || SECRET_BOUND[connector.type] || [];
+const quoteList = (labels) => labels.map((l) => `„${l}“`).join(" und ");
 
 const backLink = () => html`<a class="vb-back" href="#/mehr">${icon("left")} Mehr</a>`;
 
@@ -509,19 +513,40 @@ function collect(form, connector) {
   return values;
 }
 
+/** Check values before sending. Returns null or {text, field}. */
 function validate(connector, values, { edit = false } = {}) {
   if (!edit) {
     const missing = connector.fields.find((f) => f.required && f.default === null && !f.advanced && !values[f.name] && values[f.name] !== 0);
-    if (missing) return `Bitte „${missing.label}“ ausfüllen.`;
+    if (missing) return { text: `Bitte „${missing.label}“ ausfüllen.`, field: missing.name };
   }
   const pem = values.private_key;
   if (connector.type === "enablebanking" && pem !== undefined && !/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]+-----END [A-Z ]*PRIVATE KEY-----/.test(pem)) {
-    return "Der Schlüssel sieht nicht vollständig aus. Füge den ganzen Inhalt der .pem-Datei ein, mit den Zeilen „-----BEGIN …“ und „-----END …“.";
+    return { text: "Der Schlüssel sieht nicht vollständig aus. Füge den ganzen Inhalt der .pem-Datei ein, mit den Zeilen „-----BEGIN …“ und „-----END …“.", field: "private_key" };
   }
-  if (connector.type === "traderepublic" && values.phone !== undefined && !/^\+\d{7,15}$/.test(values.phone.replace(/[\s/-]/g, ""))) {
-    return "Bitte die Handynummer im Format +49… eintragen, z. B. +4917612345678.";
+  if (connector.type === "traderepublic" && values.phone !== undefined && !/^\+\d{7,15}$/.test(values.phone)) {
+    return { text: "Bitte die Handynummer im Format +49… eintragen, z. B. +4917612345678.", field: "phone" };
   }
-  return "";
+  if (connector.type === "fints" && values.server && !/^https:\/\//i.test(values.server)) {
+    return { text: "Der FinTS-Server muss mit https:// beginnen.", field: "server" };
+  }
+  if (connector.type === "imap") {
+    if (values.host && !/^[A-Za-z0-9.-]+$/.test(values.host)) {
+      return { text: "Beim IMAP-Server bitte nur den Servernamen angeben, z. B. imap.example.de, ohne https:// und Port.", field: "host" };
+    }
+    if (values.provider === "custom" && !values.host) return { text: "Bei „Anderer“ Anbieter bitte den IMAP-Server angeben.", field: "host" };
+  }
+  return null;
+}
+
+/** Show a validation problem next to the submit button and jump to the field (opening "Erweitert" if needed). */
+function showProblem(form, problem) {
+  inlineError($("[data-vb-error]", form), problem?.text || "");
+  const element = problem?.field && form.elements[problem.field];
+  if (!element) return;
+  const details = element.closest("details");
+  if (details) details.open = true;
+  element.focus({ preventScroll: true });
+  element.scrollIntoView({ block: "center", behavior: "smooth" });
 }
 
 function bindFormHelpers(s) {
@@ -613,7 +638,7 @@ async function createSubmit(event, form, connector, s, app) {
   const name = form.elements.vb_name.value.trim() || connector.label;
   const values = collect(form, connector);
   const problem = validate(connector, values);
-  inlineError(box, problem);
+  showProblem(form, problem);
   if (problem) return;
   const eb = connector.needs_authorization;
   const win = eb ? preopen() : null;
@@ -665,35 +690,75 @@ async function openEdit(c, app) {
   const connector = connectors.find((x) => x.type === current.type) || { type: current.type, fields: [] };
   const values = {};
   for (const f of connector.fields) values[f.name] = f.secret ? "" : current.config?.[f.name] ?? f.default;
-  const hasSecrets = connector.fields.some((f) => f.secret);
+  const secretFields = connector.fields.filter((f) => f.secret);
+  const bound = boundFields(connector).filter((name) => connector.fields.some((f) => f.name === name));
   const s = sheet(`${current.name} bearbeiten`, html`
     <form class="vb-form" data-vb-edit novalidate>
       <div class="field"><label for="vb-f-name">Name</label><input class="input" id="vb-f-name" name="vb_name" value="${current.name}" autocomplete="off" required></div>
       ${formFields(connector, values, { edit: true })}
-      ${hasSecrets ? html`<p class="small muted">${icon("lock")} Gespeicherte Zugangsdaten bleiben, wenn du die Felder leer lässt.</p>` : ""}
+      ${secretFields.length ? html`<p class="small muted vb-keep">${icon("lock")} Gespeicherte Zugangsdaten bleiben, wenn du die Felder leer lässt.</p>` : ""}
+      <div class="callout warn hidden" data-vb-rebind role="status">${icon("lock")}<div><div class="title">Zugangsdaten bitte neu eingeben</div><div class="text" data-vb-rebind-text></div></div></div>
       <p class="small neg hidden" data-vb-error role="alert"></p>
       <div class="sheet-actions"><button type="button" class="btn" data-close>Abbrechen</button><button class="btn primary">Speichern</button></div>
     </form>`);
   bindFormHelpers(s);
-  $("[data-vb-edit]", s.element).addEventListener("submit", async (event) => {
+  const form = $("[data-vb-edit]", s.element);
+  const label = (name) => connector.fields.find((f) => f.name === name)?.label || name;
+
+  // Which settings differ from what is stored (only those are sent).
+  const changedValues = () => {
+    const all = collect(form, connector);
+    const out = {};
+    for (const [key, value] of Object.entries(all)) {
+      const field = connector.fields.find((f) => f.name === key);
+      if (field.secret || String(value ?? "") !== String(values[key] ?? "")) out[key] = value;
+    }
+    return { all, out };
+  };
+
+  // Changing a server, provider, user or number means the stored password must not travel along: ask for it again.
+  const checkRebind = () => {
+    if (!bound.length || !secretFields.length) return;
+    const { out } = changedValues();
+    const moved = bound.filter((name) => name in out);
+    const missing = secretFields.filter((f) => !form.elements[f.name]?.value);
+    const show = moved.length > 0 && missing.length > 0;
+    $("[data-vb-rebind]", form).classList.toggle("hidden", !show);
+    $(".vb-keep", form)?.classList.toggle("hidden", moved.length > 0);
+    for (const f of secretFields) {
+      const element = form.elements[f.name];
+      if (!element) continue;
+      element.placeholder = moved.length ? "Bitte neu eingeben" : "unverändert";
+      element.classList.toggle("vb-needed", show && !element.value);
+    }
+    if (show) {
+      $("[data-vb-rebind-text]", form).textContent = `Du hast ${quoteList(moved.map(label))} geändert. Gib dann bitte auch ${quoteList(missing.map((f) => f.label))} neu ein. `
+        + "Aus Sicherheitsgründen schickt Kassensturz gespeicherte Zugangsdaten nie an einen geänderten Empfänger.";
+    }
+  };
+  form.addEventListener("input", checkRebind);
+  form.addEventListener("change", checkRebind);
+
+  form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    const form = event.target;
     const box = $("[data-vb-error]", form);
     const name = form.elements.vb_name.value.trim();
-    if (!name) return inlineError(box, "Bitte einen Namen eingeben.");
-    const changed = collect(form, connector);
-    const problem = validate(connector, changed, { edit: true });
-    inlineError(box, problem);
+    if (!name) return showProblem(form, { text: "Bitte einen Namen eingeben.", field: "vb_name" });
+    const { all, out } = changedValues();
+    const problem = validate(connector, all, { edit: true });
+    showProblem(form, problem);
     if (problem) return;
+    inlineError(box, "");
     await busy(event.submitter, async () => {
       try {
-        await api.patch(`/api/connections/${current.id}`, { name, values: changed });
+        await api.patch(`/api/connections/${current.id}`, { name, values: out });
         toast("Gespeichert.");
         s.close();
         invalidateCaches();
         app.refresh();
       } catch (error) {
-        if (error.status !== 423) inlineError(box, friendly(error));
+        if (error.status === 423) return;
+        showError(error.status >= 500 ? new Error(friendly(error)) : error);
       }
     });
   });

@@ -249,6 +249,10 @@ MIGRATIONS: list[str] = [
     ALTER TABLE insights ADD COLUMN notified INTEGER NOT NULL DEFAULT 0;
     UPDATE insights SET notified=1;
     """,
+    # 3: nominal day of month a contract is due on (before weekend shifts)
+    """
+    ALTER TABLE contracts ADD COLUMN due_day INTEGER;
+    """,
 ]
 
 

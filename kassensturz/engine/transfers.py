@@ -87,6 +87,10 @@ def detect_transfers(db: Database) -> int:
                 continue
             mine = normalize_iban(accounts[tx["account_id"]]["iban"])
             theirs = normalize_iban(accounts[other["account_id"]]["iban"])
+            tx_cp, other_cp = normalize_iban(tx["counterparty_iban"]), normalize_iban(other["counterparty_iban"])
+            if (tx_cp and theirs and tx_cp != theirs) or (other_cp and mine and other_cp != mine):
+                # A named counter account that is not the other side: e.g. the partner paying into the joint account.
+                continue
             cross = bool(
                 (mine and normalize_iban(other["counterparty_iban"]) == mine)
                 or (theirs and normalize_iban(tx["counterparty_iban"]) == theirs)
