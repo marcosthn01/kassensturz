@@ -16,7 +16,7 @@ from typing import Optional
 
 from ..db import Database, utcnow
 from .taxonomy import HABIT_CATEGORIES, Categories
-from .text import add_months, days_in_month, next_business_day, to_date
+from .text import days_in_month, next_business_day, to_date
 
 
 @dataclass(frozen=True)

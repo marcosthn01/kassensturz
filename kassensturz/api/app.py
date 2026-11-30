@@ -510,8 +510,10 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         active = [c for c in items if c["user_state"] not in ("ignored", "cancelled") and c["status"] != "ended"]
         return {
             "items": items,
-            "monthly_out": sum(c["monthly"] for c in active if c["direction"] == "out"),
-            "yearly_out": sum(c["yearly"] for c in active if c["direction"] == "out"),
+            # Savings plans and standing transfers to savings are not costs: they are listed separately.
+            "monthly_out": sum(c["monthly"] for c in active if c["direction"] == "out" and c["category_kind"] != "neutral"),
+            "yearly_out": sum(c["yearly"] for c in active if c["direction"] == "out" and c["category_kind"] != "neutral"),
+            "monthly_savings": sum(c["monthly"] for c in active if c["direction"] == "out" and c["category_kind"] == "neutral"),
             "monthly_in": sum(c["monthly"] for c in active if c["direction"] == "in"),
             "subscriptions_yearly": sum(c["yearly"] for c in active if c["direction"] == "out" and c["group_key"] == "freizeit"),
         }

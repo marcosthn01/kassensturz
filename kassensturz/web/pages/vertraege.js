@@ -173,14 +173,14 @@ function tabsMarkup(data, active) {
 
 function summaryCard(data) {
   const active = data.items.filter((c) => !isInactive(c));
-  const outCount = active.filter((c) => c.direction === "out").length;
+  const outCount = active.filter((c) => c.direction === "out" && c.category_kind !== "neutral").length;
   const inCount = active.filter((c) => c.direction === "in").length;
   const share = data.monthly_in > 0 ? Math.round((data.monthly_out / data.monthly_in) * 100) : null;
   const left = data.monthly_in - data.monthly_out;
   return html`<section class="card vt-summary">
     <div class="vt-kpis">
       <div class="kpi main"><div class="label">Fixkosten pro Monat</div><div class="value num">${eur(data.monthly_out)}</div>
-        <div class="hint">${outCount === 0 ? "noch keine erkannt" : outCount === 1 ? "aus 1 Vertrag" : `aus ${outCount} Verträgen und Abos`}</div></div>
+        <div class="hint">${outCount === 0 ? "noch keine erkannt" : outCount === 1 ? "aus 1 Vertrag" : `aus ${outCount} Verträgen und Abos`}${data.monthly_savings ? ` · dazu ${eur(data.monthly_savings)} Sparraten` : ""}</div></div>
       <div class="kpi"><div class="label">Fixkosten pro Jahr</div><div class="value num">${eur(data.yearly_out)}</div>
         <div class="hint">${share !== null ? `${share} % deiner Einnahmen` : " "}</div></div>
       <div class="kpi"><div class="label">Regelmäßige Einnahmen pro Monat</div><div class="value num ${data.monthly_in > 0 ? "pos" : ""}">${eur(data.monthly_in)}</div>
