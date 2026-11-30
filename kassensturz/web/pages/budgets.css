@@ -1,0 +1,69 @@
+/* Budgets page */
+.budgets-grid { display: grid; gap: var(--gap); grid-template-columns: minmax(0, 1fr); align-items: start; }
+@media (min-width: 1000px) {
+  .budgets-grid { grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); }
+}
+.bg-flush { margin-bottom: 0; }
+.bg-pad { padding: 0 16px 10px; margin: 0; }
+
+/* summary */
+.bg-summary { padding: 18px; }
+.bg-left { font-size: clamp(2rem, 7vw, 2.5rem); font-weight: 750; letter-spacing: -0.02em; line-height: 1.1; margin: 4px 0 4px; font-variant-numeric: tabular-nums; }
+.bg-summary .meter { height: 10px; }
+
+/* budget rows */
+.budget-list { display: flex; flex-direction: column; }
+.budget {
+  display: flex; flex-direction: column; gap: 8px; width: 100%; padding: 14px 16px; margin: 0;
+  border: 0; border-top: 1px solid var(--line); background: none; color: inherit; text-align: left; cursor: pointer;
+}
+.budget:first-child { border-top: 0; }
+.budget:hover { background: var(--surface-2); }
+.budget:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.budget-top { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.budget-top .body { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.budget-top .title { font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.budget-top .meta { font-size: 0.82rem; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.budget-top .end { flex: none; display: flex; flex-direction: column; align-items: flex-end; text-align: right; }
+.budget-top .amount { font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.budget-foot { display: flex; justify-content: space-between; align-items: baseline; gap: 4px 10px; flex-wrap: wrap; font-size: 0.88rem; color: var(--ink-2); }
+.budget-foot b { color: var(--ink); font-weight: 650; }
+.budget-foot .neg b { color: inherit; }
+.warn-text {
+  display: flex; align-items: flex-start; gap: 6px; font-size: 0.86rem; font-weight: 550;
+  color: color-mix(in srgb, var(--warning) 42%, var(--ink));
+}
+.warn-text svg { width: 16px; height: 16px; flex: none; margin-top: 2px; }
+.budget-carry { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.budget-note { display: flex; gap: 8px; align-items: flex-start; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--surface-2); color: var(--ink-2); }
+.budget-note svg { width: 16px; height: 16px; flex: none; margin-top: 2px; }
+
+/* suggestions */
+.bg-suggestion { align-items: center; }
+.bg-suggestion .meta { white-space: normal; }
+.bg-suggestion .btn { flex: none; }
+
+/* info */
+.bg-info ul { margin: 8px 0 10px; padding-left: 1.1em; }
+.bg-info li { margin-bottom: 6px; }
+
+/* add / edit sheet */
+.bg-choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+@media (min-width: 560px) { .bg-choices { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.bg-choice {
+  display: flex; align-items: center; gap: 10px; min-width: 0; padding: 9px 10px; border-radius: 12px; text-align: left;
+  border: 1px solid var(--line-strong); background: var(--surface-2); color: var(--ink); cursor: pointer; flex-wrap: wrap;
+}
+.bg-choice:hover { border-color: var(--accent); }
+.bg-choice:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.bg-choice-name { flex: 1; min-width: 0; font-weight: 600; font-size: 0.9rem; overflow-wrap: anywhere; line-height: 1.25; }
+.bg-choice .badge { margin-left: 40px; margin-top: -4px; }
+.bg-picked { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 12px; background: var(--surface-2); }
+.bg-picked .body { flex: 1; min-width: 0; }
+.bg-picked .title { font-weight: 650; }
+.bg-amount { position: relative; display: block; }
+.bg-amount .input { padding-right: 34px; font-size: 1.1rem; font-weight: 650; }
+.bg-unit { position: absolute; right: 13px; top: 50%; transform: translateY(-50%); color: var(--ink-3); font-weight: 600; pointer-events: none; }
+.bg-links { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.bg-links a { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.bg-links svg { width: 16px; height: 16px; }

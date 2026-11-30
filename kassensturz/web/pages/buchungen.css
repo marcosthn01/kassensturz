@@ -1,0 +1,94 @@
+/* Buchungen – page-specific rules only; colors via the shared tokens. */
+
+.bk { max-width: 860px; margin: 0 auto; }
+.bk .page-head { margin-bottom: 12px; }
+.bk-sub-skel { display: inline-block; width: 190px; height: 14px; min-height: 0; vertical-align: middle; border-radius: 6px; }
+
+/* ---------- filters ---------- */
+.bk-filters { display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; }
+.bk-search { flex: none; }
+.bk-search .input { -webkit-appearance: none; appearance: none; padding-right: 44px; min-height: 44px; }
+.bk-search .input::-webkit-search-cancel-button,
+.bk-search .input::-webkit-search-decoration { -webkit-appearance: none; display: none; }
+.bk-clear {
+  position: absolute; right: 4px; top: 50%; transform: translateY(-50%); width: 36px; height: 36px; display: grid; place-items: center;
+  border: 0; border-radius: 9px; background: transparent; color: var(--ink-3); cursor: pointer; padding: 0;
+}
+.bk-clear:hover { background: var(--surface-2); color: var(--ink); }
+.search .bk-clear svg { position: static; transform: none; width: 18px; height: 18px; }
+.bk-hint { margin: -4px 4px 0; font-size: 0.82rem; color: var(--ink-2); }
+
+.bk-kinds { margin: 0 -16px; padding: 0 16px 2px; scroll-padding: 0 16px; }
+@media (min-width: 1000px) { .bk-kinds { margin: 0; padding: 0 0 2px; flex-wrap: wrap; } }
+
+.bk-fchips { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.fchip {
+  position: relative; display: inline-flex; align-items: stretch; min-height: 34px; max-width: 100%; min-width: 0;
+  border: 1px solid var(--line-strong); border-radius: 10px; background: var(--surface); color: var(--ink-2);
+  font-size: 0.85rem; font-weight: 600; transition: border-color 0.15s, background 0.15s;
+}
+.fchip:hover { border-color: var(--ink-3); }
+.fchip:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
+.fchip-main {
+  position: relative; display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; min-width: 0; margin: 0;
+  background: none; border: 0; border-radius: 9px; color: inherit; font: inherit; cursor: pointer; text-align: left;
+}
+.fchip-main.static { cursor: default; }
+.fchip-main svg { width: 16px; height: 16px; flex: none; }
+.fchip-main .chev { width: 14px; height: 14px; color: var(--ink-3); margin-left: -1px; }
+.fchip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+/* the native select covers the whole chip (native picker on phones), the label shows the chosen value */
+.fchip-main select {
+  position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; font-size: 16px;
+  border: 0; margin: 0; -webkit-appearance: none; appearance: none;
+}
+.fchip.on { background: var(--accent-soft); color: var(--accent-text); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+.fchip.on .fchip-main { padding-right: 4px; }
+.fchip.on .chev { display: none; }
+.fchip-x {
+  display: grid; place-items: center; width: 30px; flex: none; padding: 0; border: 0; background: none; color: inherit; cursor: pointer;
+  border-radius: 0 9px 9px 0;
+}
+.fchip-x:hover { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.fchip-x svg { width: 14px; height: 14px; }
+.bk-reset { margin-left: 4px; padding: 6px 2px; }
+
+.bk-range { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 10px; }
+.bk-range .field { margin: 0; }
+.bk-range .input { min-width: 0; }
+@media (min-width: 760px) { .bk-range { max-width: 440px; } }
+
+/* ---------- results ---------- */
+.bk-results { transition: opacity 0.15s; }
+.bk-results.is-loading { opacity: 0.55; pointer-events: none; }
+/* overflow: clip (not hidden) keeps the rounded corners but lets the day headers stick while scrolling */
+.bk-list { overflow: clip; }
+.bk-list .list-day { position: sticky; top: 0; z-index: 1; }
+.bk-list .item .title .badge { padding: 1px 5px; margin-left: 2px; }
+.bk-list .item .end .meta:empty { display: none; }
+.bk-flash { animation: bk-flash 2.6s ease-out; }
+@keyframes bk-flash { 0%, 35% { background: var(--accent-soft); } }
+.bk-loadmore { display: flex; flex-direction: column; align-items: center; gap: 6px; margin: 16px 0 4px; }
+.bk-end { text-align: center; margin: 14px 0 4px; }
+.bk-empty-actions { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin-top: 6px; }
+
+/* ---------- manual booking sheet ---------- */
+.bk-dir { display: flex; width: 100%; margin-bottom: 14px; }
+.bk-dir button { flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 8px 12px; }
+.bk-dir button svg { width: 16px; height: 16px; }
+.bk-amount-wrap { position: relative; display: block; }
+.bk-amount .input { font-size: 1.6rem; font-weight: 700; min-height: 56px; padding-right: 40px; letter-spacing: -0.01em; }
+.bk-cur { position: absolute; right: 14px; top: 50%; transform: translateY(-50%); font-size: 1.2rem; font-weight: 650; color: var(--ink-3); pointer-events: none; }
+.bk-pair { gap: 0 12px; }
+.bk-acc-hint { margin: -6px 0 14px; }
+.bk-acc-hint:empty { display: none; }
+.bk-catpick { display: flex; gap: 6px; align-items: center; }
+.bk-catbtn {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; min-height: 46px; padding: 6px 10px; text-align: left;
+  border: 1px solid var(--line-strong); border-radius: 11px; background: var(--surface); color: var(--ink); font-weight: 600; cursor: pointer;
+}
+.bk-catbtn:hover { border-color: var(--ink-3); }
+.bk-catbtn .body { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.25; }
+.bk-catbtn > svg.icon { color: var(--ink-3); width: 18px; height: 18px; }
+.bk-catbtn .ellipsis { flex: 1; }
+.input[aria-invalid="true"] { border-color: var(--critical); }

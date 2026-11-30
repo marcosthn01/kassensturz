@@ -24,6 +24,7 @@ Bedienen kannst du es im Browser am Rechner oder als App auf dem Handy-Home-Bild
 - **Budgets** pro Kategorie, auf Wunsch mit Übertrag in den nächsten Monat, und eine Hochrechnung, wo du am Ende landest.
 - **Hinweise:** Gehalt ist da, Preiserhöhung, doppelte Abbuchung, ungewöhnlich hohe Ausgabe, Erstattung erhalten,
   Budget fast aufgebraucht, Konto im Minus, Kündigungsfrist läuft ab, Preisänderung per Mail angekündigt.
+- **Mitteilungen aufs Handy:** wichtige Hinweise als Push-Mitteilung, freitags dazu, was fürs Wochenende noch frei ist.
 - **Vermögen:** Nettovermögen und Verlauf, Depotpositionen mit Gewinn/Verlust, Notgroschen-Check.
 - **Apple Pay sofort sichtbar:** Ein iOS-Kurzbefehl meldet jede Apple-Pay-Zahlung, sie zählt sofort als „vorgemerkt“
   und wird später automatisch mit der Bankbuchung zusammengeführt.
@@ -134,6 +135,10 @@ tailscale serve --bg 8484
 Kassensturz ist danach verschlüsselt unter `https://<rechnername>.<dein-tailnet>.ts.net` erreichbar, aber nur für
 deine eigenen Geräte. Diese Adresse nimmst du auch für den Apple-Pay-Kurzbefehl.
 Der Rechner muss dafür laufen. Wer das dauerhaft will, startet Kassensturz auf einem NAS oder Raspberry Pi (siehe Docker).
+
+**Mitteilungen:** Auf der Startseite unter Hinweise → „Mitteilungen“ einschalten. Auf dem iPhone geht das nur, wenn
+Kassensturz über https läuft (Tailscale, siehe oben) und vom Home-Bildschirm geöffnet wird. Am Rechner klappt es in Chrome,
+Edge und Firefox direkt.
 
 ## Wie rechnet Kassensturz?
 

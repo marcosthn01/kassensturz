@@ -1,0 +1,60 @@
+/* Vermögen page. Mobile: one column in reading order; desktop: two columns. */
+.wl-grid { display: flex; flex-direction: column; gap: var(--gap); }
+.wl-col { display: contents; }
+.wl-hero { order: 1; }
+.wl-comp { order: 2; }
+.wl-accounts { order: 3; }
+.wl-positions { order: 4; }
+.wl-emergency { order: 5; }
+@media (min-width: 1000px) {
+  .wl-grid { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); align-items: start; }
+  .wl-col { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
+  .wl-col > * { order: 0; }
+}
+
+/* hero */
+.wl-hero { padding: 20px; }
+.wl-changes { display: flex; flex-wrap: wrap; gap: 4px 18px; color: var(--ink-2); font-size: 0.92rem; }
+.wl-changes b { font-weight: 700; }
+
+/* composition */
+.wl-balance td, .wl-balance th { padding-left: 0; padding-right: 0; }
+.wl-balance tr.wl-sum th, .wl-em-table tr.wl-sum th { border-bottom: 0; color: var(--ink); font-size: 0.92rem; }
+
+/* accounts */
+.wl-group {
+  display: flex; justify-content: space-between; gap: 10px; padding: 12px 16px 6px; font-size: 0.8rem; font-weight: 700;
+  color: var(--ink-2); background: var(--surface-2); border-top: 1px solid var(--line);
+}
+.wl-accounts .card-head { padding-bottom: 8px; }
+.wl-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; font-size: 0.82rem; color: var(--ink-2); min-width: 0; }
+.wl-meta > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.wl-foot { padding: 10px 16px 12px; margin: 0; border-top: 1px solid var(--line); }
+
+/* depot positions: list in narrow cards, table when there is room */
+.wl-positions { container-type: inline-size; }
+.wl-pos-list .item { align-items: flex-start; }
+.wl-pos-list .title { white-space: normal; }
+.wl-pos-list .end { gap: 1px; }
+.wl-pos-table { display: none; padding: 0 8px; }
+.wl-pos-table table { font-size: 0.86rem; }
+.wl-pos-table td { vertical-align: top; }
+.wl-pos-name { font-weight: 600; }
+@container (min-width: 600px) {
+  .wl-pos-list { display: none; }
+  .wl-pos-table { display: block; }
+}
+.wl-pos-total {
+  display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; padding: 12px 16px; border-top: 1px solid var(--line);
+  background: var(--surface-2); font-size: 0.9rem; align-items: baseline;
+}
+.wl-pos-total b { text-align: right; }
+
+/* emergency fund */
+.wl-em-lead { font-size: 1rem; margin-bottom: 10px; }
+.wl-em-lead b { font-size: 1.15rem; }
+.wl-emergency .meter { height: 10px; }
+.wl-em-table td, .wl-em-table th { padding-left: 0; padding-right: 0; }
+.wl-em-table td.r { vertical-align: top; white-space: nowrap; padding-left: 12px; }
+.wl-em-link { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.wl-em-link svg { width: 16px; height: 16px; }
