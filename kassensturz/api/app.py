@@ -924,6 +924,39 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             refresh_insights(db)
         return {"ok": True}
 
+    # -- push notifications ------------------------------------------------------------------
+
+    @app.get("/api/push")
+    def push_state():
+        from .. import push
+
+        return {"available": push.available(), "public_key": push.keys(db)["public"] if push.available() else None,
+                "devices": [{"label": s.get("label", ""), "created": s.get("created"), "endpoint": s["subscription"]["endpoint"]}
+                            for s in push.subscriptions(db)]}
+
+    @app.post("/api/push/subscribe")
+    async def push_subscribe(request: Request):
+        from .. import push
+
+        data = body_of(await request.json())
+        return {"devices": push.subscribe(db, body_of(data.get("subscription")), str(data.get("label") or ""))}
+
+    @app.post("/api/push/unsubscribe")
+    async def push_unsubscribe(request: Request):
+        from .. import push
+
+        push.unsubscribe(db, str(body_of(await request.json()).get("endpoint") or ""))
+        return {"ok": True}
+
+    @app.post("/api/push/test")
+    def push_test():
+        from .. import push
+
+        sent = push.send(db, "Kassensturz", "So sehen Mitteilungen aus. Du bekommst sie bei wichtigen Hinweisen.", "/#/start", tag="test")
+        if not sent:
+            raise ValueError("Die Mitteilung kam nicht an. Ist das Gerät noch angemeldet?")
+        return {"sent": sent}
+
     # -- Apple Pay ---------------------------------------------------------------------------
 
     def wallet_token() -> str:

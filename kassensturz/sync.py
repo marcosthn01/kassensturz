@@ -15,6 +15,7 @@ from .connectors.email_imap import IMAPConnector
 from .connectors.enablebanking import EnableBankingConnector
 from .connectors.fints_dkb import FinTSConnector
 from .connectors.traderepublic import TradeRepublicConnector
+from . import push
 from .connectors import wallet
 from .db import Database, utcnow
 from .engine.pipeline import refresh
@@ -228,6 +229,11 @@ class SyncService:
         if self.db.get_setting("last_daily_refresh") != today:
             refresh(self.db)
             self.db.set_setting("last_daily_refresh", today)
+        try:
+            push.notify_insights(self.db)
+            push.weekend_note(self.db)
+        except Exception:
+            log.exception("Push-Mitteilung fehlgeschlagen")
 
     def start_scheduler(self, interval: float = 120) -> None:
         def loop() -> None:

@@ -5,6 +5,7 @@ import { meter, lineChart } from "../lib/charts.js";
 import { $, avatar, busy, confirmDialog, html, icon, mount, on, sheet, showError, skeleton, toast } from "../lib/dom.js";
 import { dateDE, dateShort, eur, eurParts, relativeDays, timeAgo } from "../lib/format.js";
 import { followJob } from "../lib/jobs.js";
+import { disablePush, enablePush, PUSH_HELP, pushStatus } from "../lib/push.js";
 import { openTransaction } from "../lib/shared.js";
 
 export const css = true;
@@ -150,6 +151,43 @@ function onboarding() {
   </section>`;
 }
 
+async function pushSheet() {
+  const status = await pushStatus().catch(() => "unsupported");
+  const texts = {
+    on: "Mitteilungen sind auf diesem Gerät eingeschaltet.",
+    off: "Bekomme wichtige Hinweise als Mitteilung: Gehalt ist da, es wird knapp, ein Vertrag wird teurer, doppelte Abbuchung. Freitags dazu, was fürs Wochenende noch frei ist.",
+  };
+  const s = sheet("Mitteilungen", html`
+    <p class="muted">${texts[status] || PUSH_HELP[status]}</p>
+    ${status === "needs-install" ? html`<ol class="steps small"><li>Kassensturz über https öffnen, z. B. über Tailscale (siehe Anleitung).</li>
+      <li>In Safari: Teilen → „Zum Home-Bildschirm“.</li><li>Kassensturz vom Home-Bildschirm öffnen und hier „Einschalten“ tippen.</li></ol>` : ""}
+    <div class="sheet-actions">
+      ${status === "off" ? html`<button class="btn primary" data-push="on">${icon("bell")} Einschalten</button>` : ""}
+      ${status === "on" ? html`<button class="btn" data-push="test">Testmitteilung</button><button class="btn danger" data-push="off">Ausschalten</button>` : ""}
+      <button class="btn ghost" data-close>Schließen</button>
+    </div>`);
+  on(s.element, "click", "[data-push]", (_e, button) =>
+    busy(button, async () => {
+      try {
+        if (button.dataset.push === "on") {
+          await enablePush();
+          toast("Mitteilungen sind an.");
+        } else if (button.dataset.push === "off") {
+          await disablePush();
+          toast("Mitteilungen sind aus.");
+        } else {
+          await api.post("/api/push/test");
+          toast("Testmitteilung gesendet.");
+          return;
+        }
+        s.close();
+      } catch (error) {
+        showError(error);
+      }
+    }),
+  );
+}
+
 export async function render(view, _route, app) {
   mount(view, skeleton(4));
   const data = await api.get("/api/overview");
@@ -169,7 +207,9 @@ export async function render(view, _route, app) {
         <div class="stack">
           ${heroCard(f)}
           ${data.insights.length ? html`<section class="card">
-            <div class="card-head"><h2>${icon("bell")} Hinweise</h2>${data.insights.length > 3 ? html`<button class="linklike link" data-action="all-insights">Alle ${data.insights.length}</button>` : ""}</div>
+            <div class="card-head"><h2>${icon("bell")} Hinweise</h2>
+              <div class="row" style="gap:12px"><button class="linklike link" data-action="push">Mitteilungen</button>
+              ${data.insights.length > 3 ? html`<button class="linklike link" data-action="all-insights">Alle ${data.insights.length}</button>` : ""}</div></div>
             <div class="stack" style="gap:10px" data-insights>${data.insights.slice(0, 3).map(insightItem)}</div></section>` : ""}
           ${upcomingCard(f)}
         </div>
@@ -220,6 +260,7 @@ export async function render(view, _route, app) {
     });
     on(s.element, "click", "a", () => s.close());
   });
+  on(view, "click", "[data-action=push]", () => pushSheet());
   on(view, "click", "[data-action=demo]", (_e, target) =>
     busy(target, async () => {
       try {

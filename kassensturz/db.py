@@ -244,6 +244,11 @@ MIGRATIONS: list[str] = [
         stats TEXT NOT NULL DEFAULT '{}'
     );
     """,
+    # 2: push notifications
+    """
+    ALTER TABLE insights ADD COLUMN notified INTEGER NOT NULL DEFAULT 0;
+    UPDATE insights SET notified=1;
+    """,
 ]
 
 
