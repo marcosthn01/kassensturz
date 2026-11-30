@@ -157,6 +157,13 @@ class IMAPConnector(Connector):
         Field("days", "Zeitraum beim ersten Abruf (Tage)", type="number", default=180, advanced=True),
     ]
     auto_hours = 3
+    secret_bound_fields = ("provider", "host", "user")
+
+    @classmethod
+    def validate(cls, config: dict) -> None:
+        host = (config.get("host") or "").strip()
+        if host and not re.fullmatch(r"[A-Za-z0-9.-]+", host):
+            raise ValueError("Bitte nur den Servernamen angeben, z. B. imap.example.de.")
 
     def _host(self) -> str:
         provider = self.config.get("provider") or "yahoo"

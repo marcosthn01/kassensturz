@@ -241,9 +241,13 @@ export function confirmDialog(title, text, { confirm = "OK", danger = false } = 
 export async function busy(button, action) {
   if (!button) return action();
   const label = button.innerHTML;
+  const text = button.textContent.trim();
   button.classList.add("loading");
   button.disabled = true;
-  button.innerHTML = `<span class="spinner" style="width:16px;height:16px"></span> ${button.textContent.trim()}`;
+  const spinner = document.createElement("span");
+  spinner.className = "spinner";
+  spinner.style.cssText = "width:16px;height:16px";
+  button.replaceChildren(spinner, document.createTextNode(` ${text}`));
   try {
     return await action();
   } finally {

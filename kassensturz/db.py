@@ -6,6 +6,7 @@ Amounts are integer cents, dates are ISO strings (YYYY-MM-DD), timestamps are UT
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -246,6 +247,15 @@ MIGRATIONS: list[str] = [
 ]
 
 
+def _private(path: Path, mode: int) -> None:
+    """Only the owner may read the finance data (no effect on Windows)."""
+    try:
+        if path.exists():
+            os.chmod(path, mode)
+    except OSError:
+        pass
+
+
 def utcnow() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -263,8 +273,13 @@ class Database:
             self._memory_uri = f"file:kassensturz_{id(self)}?mode=memory&cache=shared"
             self._keepalive = sqlite3.connect(self._memory_uri, uri=True, check_same_thread=False)
         else:
-            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+            folder = Path(self.path).parent
+            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+            _private(folder, 0o700)
         self.migrate()
+        if not self._memory_uri:
+            for suffix in ("", "-wal", "-shm"):
+                _private(Path(self.path + suffix), 0o600)
 
     # -- connections -------------------------------------------------------------------------
 

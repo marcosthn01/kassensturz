@@ -16,6 +16,8 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument("--host", help="Adresse, z. B. 0.0.0.0 für Zugriff vom Handy im WLAN")
     serve.add_argument("--port", type=int)
     serve.add_argument("--open", action="store_true", help="Browser öffnen")
+    serve.add_argument("--cert", help="TLS-Zertifikat (PEM) für https")
+    serve.add_argument("--key", help="Privater Schlüssel (PEM) zum Zertifikat")
     sub.add_parser("demo", help="Beispieldaten laden")
     sub.add_parser("reset-password", help="Passwort zurücksetzen (gespeicherte Bank-Zugangsdaten werden gelöscht)")
     sub.add_parser("refresh", help="Alles neu auswerten")
@@ -24,18 +26,27 @@ def main(argv: list[str] | None = None) -> int:
     command = args.command or "serve"
 
     if command == "serve":
+        import os
+
         import uvicorn
+
+        os.umask(0o077)  # new files (database, backups) are readable only by you
 
         from .api.app import create_app
 
         host = getattr(args, "host", None) or config.host
         port = getattr(args, "port", None) or config.port
         config.host, config.port = host, port
-        url = f"http://{'localhost' if host in ('127.0.0.1', '0.0.0.0') else host}:{port}"
+        tls = bool(getattr(args, "cert", None) and getattr(args, "key", None))
+        url = f"{'https' if tls else 'http'}://{'localhost' if host in ('127.0.0.1', '0.0.0.0') else host}:{port}"
         print(f"Kassensturz läuft: {url}   (Beenden mit Strg+C)")
         if getattr(args, "open", False):
             webbrowser.open(url)
-        uvicorn.run(create_app(config), host=host, port=port, log_level="warning")
+        if host not in ("127.0.0.1", "localhost") and not tls:
+            print("Hinweis: Im WLAN läuft die Verbindung unverschlüsselt. Nur im eigenen Heimnetz nutzen, unterwegs Tailscale.")
+        options = {"ssl_certfile": args.cert, "ssl_keyfile": args.key} if tls else {}
+        uvicorn.run(create_app(config), host=host, port=port, log_level="warning", proxy_headers=True,
+                    forwarded_allow_ips="127.0.0.1", **options)
         return 0
 
     from .db import Database

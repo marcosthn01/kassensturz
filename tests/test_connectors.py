@@ -208,12 +208,20 @@ def test_apple_pay_text_file_is_read_incrementally(db, tmp_path):
     path = tmp_path / "applepay.txt"
     db.set_setting("wallet_file", str(path))
     path.write_text("2026-11-30T09:41|REWE|12,34 €|Visa\n")
-    assert wallet.import_file(db) == 1
-    assert wallet.import_file(db) == 0
+    assert wallet.import_file(db, tmp_path) == 1
+    assert wallet.import_file(db, tmp_path) == 0
     with path.open("a") as handle:
         handle.write("2026-11-30T12:00|Bäcker|2,10 €|Visa\n2026-11-30T12:05|Unvollständ")
-    assert wallet.import_file(db) == 1  # the unfinished last line waits for its newline
+    assert wallet.import_file(db, tmp_path) == 1  # the unfinished last line waits for its newline
     assert db.scalar("SELECT COUNT(*) FROM wallet_events") == 2
+
+
+def test_apple_pay_file_must_stay_in_allowed_folders(tmp_path):
+    with pytest.raises(ValueError):
+        wallet.check_wallet_path("~/.ssh/id_ed25519", tmp_path)
+    with pytest.raises(ValueError):
+        wallet.check_wallet_path(str(tmp_path / "x.sqlite"), tmp_path)
+    assert wallet.check_wallet_path(str(tmp_path / "applepay.txt"), tmp_path).name == "applepay.txt"
 
 
 # ---------------------------------------------------------------- e-mail receipts

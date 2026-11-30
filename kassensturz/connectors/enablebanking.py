@@ -189,6 +189,7 @@ class EnableBankingConnector(Connector):
     ]
     auto_hours = 6
     needs_authorization = True
+    secret_bound_fields = ("app_id",)
 
     def client(self) -> EBClient:
         return EBClient(self.config.get("app_id", ""), self.secrets.get("private_key", ""))

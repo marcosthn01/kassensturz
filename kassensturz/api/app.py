@@ -5,6 +5,9 @@ from __future__ import annotations
 import csv
 import hmac
 import io
+import ipaddress
+import os
+import shutil
 import json
 import re
 import secrets
@@ -17,6 +20,8 @@ from typing import Any, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
 
 from ..config import WEB_DIR, Config
@@ -37,6 +42,30 @@ from ..sync import CONNECTORS, SyncService
 
 COOKIE = "ks_session"
 PUBLIC_PREFIXES = ("/api/auth/", "/api/hooks/", "/api/eb/callback", "/api/health")
+HOSTNAME_SUFFIXES = (".local", ".lan", ".home", ".fritz.box", ".ts.net", ".internal", ".home.arpa")
+MAX_AUTH_BODY = 4096
+
+
+def host_allowed(host_header: str, extra: set[str]) -> bool:
+    """Only answer requests addressed to this computer (protects against DNS rebinding)."""
+    host = (host_header or "").strip().lower()
+    if host.startswith("["):
+        host = host[1:].split("]", 1)[0]
+    elif host.count(":") == 1:
+        host = host.rsplit(":", 1)[0]
+    if not host or host in ("localhost", "testserver") or host in extra:
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+        return address.is_loopback or address.is_private or address in ipaddress.ip_network("100.64.0.0/10")
+    except ValueError:
+        return host.endswith(HOSTNAME_SUFFIXES) or "." not in host
+
+
+def safe_cell(value: Any) -> str:
+    """CSV cell that Excel will not run as a formula."""
+    text = "" if value is None else str(value)
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
 
 
 class AppState:
@@ -45,7 +74,7 @@ class AppState:
         self.db = db
         self.security = Security(db, keyfile=config.data_dir / ".vaultkey")
         self.jobs = JobManager()
-        self.sync = SyncService(db, self.security, self.jobs)
+        self.sync = SyncService(db, self.security, self.jobs, config.data_dir)
 
 
 def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool = True) -> FastAPI:
@@ -78,11 +107,14 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     @app.middleware("http")
     async def guard(request: Request, call_next):
         path = request.url.path
-        if path.startswith("/api/") and not path.startswith(PUBLIC_PREFIXES):
-            if not state.security.check_session(request.cookies.get(COOKIE)):
-                return JSONResponse({"detail": "Bitte anmelden.", "login": True}, status_code=401)
-            if request.method not in ("GET", "HEAD") and request.headers.get("x-kassensturz") != "1":
+        if not host_allowed(request.headers.get("host", ""), allowed_hosts):
+            return JSONResponse({"detail": "Unbekannte Adresse."}, status_code=400)
+        if path.startswith("/api/"):
+            # Every changing request needs the custom header, which other websites cannot send.
+            if request.method not in ("GET", "HEAD") and not path.startswith("/api/hooks/") and request.headers.get("x-kassensturz") != "1":
                 return JSONResponse({"detail": "Ungültige Anfrage."}, status_code=403)
+            if not path.startswith(PUBLIC_PREFIXES) and not state.security.check_session(request.cookies.get(COOKIE)):
+                return JSONResponse({"detail": "Bitte anmelden.", "login": True}, status_code=401)
         response = await call_next(request)
         if path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
@@ -91,13 +123,33 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         return response
 
     db = database
+    allowed_hosts = {h.strip().lower() for h in os.environ.get("KASSENSTURZ_ALLOWED_HOSTS", "").split(",") if h.strip()}
+    if config.host not in ("0.0.0.0", "127.0.0.1", "::"):
+        allowed_hosts.add(config.host.lower())
 
     def body_of(data: Any) -> dict:
         return data if isinstance(data, dict) else {}
 
+    def client_of(request: Request) -> str:
+        return request.client.host if request.client else "unknown"
+
+    async def small_json(request: Request) -> dict:
+        if "application/json" not in request.headers.get("content-type", ""):
+            raise HTTPException(415, "Bitte als JSON senden.")
+        raw_body = await request.body()
+        if len(raw_body) > MAX_AUTH_BODY:
+            raise HTTPException(413, "Zu groß.")
+        try:
+            return body_of(json.loads(raw_body or b"{}"))
+        except ValueError:
+            raise HTTPException(400, "Ungültige Daten.") from None
+
+    def is_https(request: Request) -> bool:
+        return request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "") == "https"
+
     def set_cookie(response: Response, token: str, request: Request) -> None:
-        response.set_cookie(COOKIE, token, max_age=30 * 24 * 3600, httponly=True, samesite="lax",
-                            secure=request.url.scheme == "https", path="/")
+        response.set_cookie(COOKIE, token, max_age=90 * 24 * 3600, httponly=True, samesite="lax",
+                            secure=is_https(request), path="/")
 
     # -- auth --------------------------------------------------------------------------------
 
@@ -115,15 +167,15 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.post("/api/auth/setup")
     async def auth_setup(request: Request, response: Response):
-        data = body_of(await request.json())
-        token = state.security.set_up(str(data.get("password") or ""))
+        data = await small_json(request)
+        token = await run_in_threadpool(state.security.set_up, str(data.get("password") or ""))
         set_cookie(response, token, request)
         return {"ok": True}
 
     @app.post("/api/auth/login")
     async def auth_login(request: Request, response: Response):
-        data = body_of(await request.json())
-        token = state.security.login(str(data.get("password") or ""))
+        data = await small_json(request)
+        token = await run_in_threadpool(state.security.login, str(data.get("password") or ""), client_of(request))
         set_cookie(response, token, request)
         return {"ok": True}
 
@@ -135,8 +187,15 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.post("/api/password")
     async def change_password(request: Request):
-        data = body_of(await request.json())
-        state.security.change_password(str(data.get("old") or ""), str(data.get("new") or ""))
+        data = await small_json(request)
+        await run_in_threadpool(state.security.change_password, str(data.get("old") or ""), str(data.get("new") or ""),
+                                client_of(request), request.cookies.get(COOKIE))
+        return {"ok": True}
+
+    @app.post("/api/logout-everywhere")
+    def logout_everywhere(response: Response):
+        state.security.logout_everywhere()
+        response.delete_cookie(COOKIE, path="/")
         return {"ok": True}
 
     # -- helpers -----------------------------------------------------------------------------
@@ -807,10 +866,11 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         contracts = {c["id"]: c["user_name"] or c["name"] for c in db.all("SELECT id, name, user_name FROM contracts")}
         for r in rows:
             group = cats.group(r["category_id"])
-            writer.writerow([format_date_de(r["booking_date"]), r["account_name"], r["merchant"] or "", r["counterparty"], r["purpose"],
-                             group["name"] if group else "", cats.name(r["category_id"]),
-                             f"{r['amount_cents'] / 100:.2f}".replace(".", ","), r["status"], "ja" if r["is_transfer"] else "",
-                             "ja" if r["excluded"] else "", contracts.get(r["contract_id"], ""), r["note"], r["tags"]])
+            writer.writerow([format_date_de(r["booking_date"]), safe_cell(r["account_name"]), safe_cell(r["merchant"]),
+                             safe_cell(r["counterparty"]), safe_cell(r["purpose"]), group["name"] if group else "",
+                             safe_cell(cats.name(r["category_id"])), f"{r['amount_cents'] / 100:.2f}".replace(".", ","), r["status"],
+                             "ja" if r["is_transfer"] else "", "ja" if r["excluded"] else "",
+                             safe_cell(contracts.get(r["contract_id"], "")), safe_cell(r["note"]), safe_cell(r["tags"])])
         data = ("﻿" + buffer.getvalue()).encode("utf-8")
         return Response(data, media_type="text/csv; charset=utf-8",
                         headers={"Content-Disposition": f'attachment; filename="kassensturz-{date.today().isoformat()}.csv"'})
@@ -821,7 +881,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         destination = sqlite3.connect(target)
         db.conn().backup(destination)
         destination.close()
-        return FileResponse(target, filename=target.name, media_type="application/octet-stream")
+        return FileResponse(target, filename=target.name, media_type="application/octet-stream",
+                            background=BackgroundTask(shutil.rmtree, target.parent, ignore_errors=True))
 
     # -- settings ----------------------------------------------------------------------------
 
@@ -850,8 +911,12 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
                     value = float(value) if value not in (None, "") else None
                 db.set_setting(key, value)
         if "wallet_file" in data:
-            db.set_setting("wallet_file", str(data["wallet_file"]).strip() or None)
+            value = str(data["wallet_file"] or "").strip()
+            db.set_setting("wallet_file", str(wallet.check_wallet_path(value, state.config.data_dir)) if value else None)
         if "auto_unlock" in data:
+            if data["auto_unlock"]:
+                # Storing the key on disk is a security decision: confirm it with the password.
+                await run_in_threadpool(state.security.verify_password, str(data.get("password") or ""), client_of(request))
             state.security.set_auto_unlock(bool(data["auto_unlock"]))
         if any(k in data for k in ("owner_name", "partner_name")):
             refresh(db, full=True)
@@ -870,7 +935,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.get("/api/wallet")
     def get_wallet():
-        events = db.all("SELECT * FROM wallet_events ORDER BY ts DESC LIMIT 30")
+        events = db.all("SELECT id, ts, merchant, amount_cents, card, tx_id, pending_tx_id FROM wallet_events ORDER BY ts DESC LIMIT 30")
         cards = sorted({e["card"] for e in db.all("SELECT DISTINCT card FROM wallet_events WHERE card<>''")})
         return {
             "path": f"/api/hooks/wallet/{wallet_token()}",
@@ -894,7 +959,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         if "default_account" in data:
             db.set_setting("wallet_default_account", int(data["default_account"]) if data["default_account"] else None)
         if "file" in data:
-            db.set_setting("wallet_file", str(data["file"]).strip() or None)
+            value = str(data["file"] or "").strip()
+            db.set_setting("wallet_file", str(wallet.check_wallet_path(value, state.config.data_dir)) if value else None)
         return {"ok": True}
 
     @app.post("/api/hooks/wallet/{token}")

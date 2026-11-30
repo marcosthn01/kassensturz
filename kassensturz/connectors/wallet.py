@@ -86,15 +86,32 @@ def ingest(db: Database, payload: Any) -> Optional[dict]:
                                when=parsed["when"], raw=raw)
 
 
+MAX_FILE_SIZE = 2 * 1024 * 1024
+
+
 def default_icloud_path() -> Path:
     return Path.home() / "Library" / "Mobile Documents" / "com~apple~CloudDocs" / "Kassensturz" / "applepay.txt"
 
 
-def import_file(db: Database) -> int:
+def check_wallet_path(text: str, data_dir: Optional[Path]) -> Path:
+    """The Apple Pay text file may only be a .txt file in the iCloud folder 'Kassensturz' or the data folder."""
+    path = Path(os.path.expanduser(text.strip())).resolve()
+    allowed = [default_icloud_path().parent.resolve()]
+    if data_dir is not None:
+        allowed.append(Path(data_dir).resolve())
+    if path.suffix.lower() != ".txt" or not any(path.is_relative_to(folder) for folder in allowed):
+        raise ValueError(f"Die Datei muss eine .txt-Datei im iCloud-Ordner „Kassensturz“ oder im Datenordner sein ({allowed[-1]}).")
+    return path
+
+
+def import_file(db: Database, data_dir: Optional[Path] = None) -> int:
     """Read new lines of the Apple Pay text file. Returns the number of payments recorded."""
     configured = db.get_setting("wallet_file")
-    path = Path(os.path.expanduser(configured)) if configured else default_icloud_path()
-    if not path.exists():
+    try:
+        path = check_wallet_path(configured, data_dir) if configured else default_icloud_path()
+    except ValueError:
+        return 0
+    if not path.exists() or not path.is_file() or path.stat().st_size > MAX_FILE_SIZE:
         return 0
     state = db.get_setting("wallet_file_state", {}) or {}
     size = path.stat().st_size

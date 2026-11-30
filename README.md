@@ -121,7 +121,18 @@ ist deshalb der Weg.
 
 Starte Kassensturz mit „im WLAN erreichbar“. Der Starter zeigt die Adresse an, etwa `http://192.168.178.20:8484`.
 Öffne sie in Safari → Teilen → „Zum Home-Bildschirm“. Dann sieht Kassensturz aus wie eine App.
-Unterwegs: Tailscale auf Rechner und Handy installieren und die Tailscale-Adresse des Rechners verwenden.
+Im WLAN ist die Verbindung unverschlüsselt. Nutze das nur im eigenen Heimnetz.
+
+**Besser und auch unterwegs: [Tailscale](https://tailscale.com)** (kostenlos). Installiere es auf Rechner und Handy und
+melde dich auf beiden mit demselben Konto an. Starte Kassensturz normal (ohne WLAN-Freigabe) und gib dann einmal im
+Terminal ein:
+
+```bash
+tailscale serve --bg 8484
+```
+
+Kassensturz ist danach verschlüsselt unter `https://<rechnername>.<dein-tailnet>.ts.net` erreichbar, aber nur für
+deine eigenen Geräte. Diese Adresse nimmst du auch für den Apple-Pay-Kurzbefehl.
 Der Rechner muss dafür laufen. Wer das dauerhaft will, startet Kassensturz auf einem NAS oder Raspberry Pi (siehe Docker).
 
 ## Wie rechnet Kassensturz?
@@ -143,10 +154,17 @@ Der Rechner muss dafür laufen. Wer das dauerhaft will, startet Kassensturz auf 
 
 - Alles liegt lokal in einer SQLite-Datei. Es gibt keinen Kassensturz-Server und keine Cloud.
 - Bank-Zugangsdaten sind mit einem Schlüssel verschlüsselt, den nur dein Passwort entsperrt (scrypt + Fernet).
-- Standardmäßig ist Kassensturz nur auf deinem Rechner erreichbar. Fürs Handy gibst du es bewusst im WLAN frei. Ein Login
-  mit Passwort ist immer nötig.
-- „Automatisch entsperren“ (Einstellungen) erlaubt Abrufe nach einem Neustart ohne Passwort. Der Schlüssel liegt dann in
-  einer geschützten Datei im Datenordner. Das ist bequem, aber weniger sicher. Standard ist aus.
+- Standardmäßig ist Kassensturz nur auf deinem Rechner erreichbar. Fürs Handy gibst du es bewusst frei (WLAN oder Tailscale).
+  Ein Login mit Passwort ist immer nötig. Nach fünf Fehlversuchen wird das Login verzögert. Eine Anmeldung gilt höchstens
+  90 Tage. Wer das Passwort ändert, meldet alle anderen Geräte ab.
+- Ändert jemand Server, Benutzer oder Nummer einer Verbindung, muss er das Bank-Passwort neu eingeben. So lassen sich
+  gespeicherte Zugangsdaten nicht an einen fremden Server umleiten.
+- Andere Webseiten im selben Browser können Kassensturz nichts befehlen: Jede Änderung braucht eine Kennung, die nur die
+  App selbst mitschickt, und Kassensturz antwortet nur unter seinen eigenen Adressen.
+- Die Datenbank im Datenordner kann nur dein Benutzerkonto lesen. Beim CSV-Export werden Zellen, die Excel als Formel
+  ausführen würde, entschärft.
+- „Automatisch entsperren“ (Einstellungen, mit Passwort zu bestätigen) erlaubt Abrufe nach einem Neustart ohne Passwort.
+  Der Schlüssel liegt dann in einer geschützten Datei im Datenordner. Das ist bequem, aber weniger sicher. Standard ist aus.
 - Beim PSD2-Weg sieht Enable Banking als lizenzierter Kontoinformationsdienst die abgerufenen Daten.
 
 ## Docker (NAS, Raspberry Pi)

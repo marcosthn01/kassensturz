@@ -29,8 +29,9 @@ CONNECTORS: dict[str, type[Connector]] = {
 
 
 class SyncService:
-    def __init__(self, db: Database, security: Security, jobs: JobManager):
+    def __init__(self, db: Database, security: Security, jobs: JobManager, data_dir=None):
         self.db = db
+        self.data_dir = data_dir
         self.security = security
         self.jobs = jobs
         self._run_lock = threading.Lock()
@@ -81,6 +82,7 @@ class SyncService:
                 raise ValueError(f"Bitte „{f.label}“ ausfüllen.")
             if f.default is not None and not f.secret and not config.get(f.name):
                 config[f.name] = f.default
+        cls.validate(config)
         return self.db.execute(
             "INSERT INTO connections(type, name, config, secrets, state, status, created_at) VALUES(?, ?, ?, ?, ?, 'new', ?)",
             (type_, name or cls.label, json.dumps(config), self.security.encrypt(secrets), self.security.encrypt({}), utcnow()),
@@ -92,7 +94,14 @@ class SyncService:
         config = json.loads(row["config"] or "{}")
         secrets = self.security.decrypt(row["secrets"], {})
         new_config, new_secrets = self._split(cls, values)
+        retargeted = [f for f in cls.secret_bound_fields if f in new_config and new_config[f] != config.get(f)]
+        if retargeted and not any(new_secrets.values()):
+            # Otherwise a changed server or user would receive the stored password.
+            raise ValueError("Wenn du Server, Anbieter, Benutzer oder Nummer änderst, gib bitte auch Passwort bzw. PIN neu ein.")
         config.update(new_config)
+        cls.validate(config)
+        if retargeted:
+            secrets = {}
         secrets.update({k: v for k, v in new_secrets.items() if v})  # empty secret field = keep the old one
         self.db.execute(
             "UPDATE connections SET name=COALESCE(?, name), config=?, secrets=?, auto_sync=COALESCE(?, auto_sync), status=CASE WHEN status='error' THEN 'new' ELSE status END WHERE id=?",
@@ -207,7 +216,7 @@ class SyncService:
 
     def tick(self) -> None:
         try:
-            wallet.import_file(self.db)
+            wallet.import_file(self.db, self.data_dir)
         except Exception:
             log.exception("Apple-Pay-Datei konnte nicht gelesen werden")
         if self.security.unlocked:

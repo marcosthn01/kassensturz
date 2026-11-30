@@ -19,19 +19,23 @@ def client(tmp_path):
 
 def test_login_is_required_and_csrf_is_checked(client):
     assert client.get("/api/overview").status_code == 401
-    assert client.post("/api/auth/setup", json={"password": "kurz"}).status_code == 401
-    assert client.post("/api/auth/setup", json={"password": "lang-genug-1"}).status_code == 200
+    # Other websites cannot log in: the custom header is required, plain form posts are refused.
+    assert client.post("/api/auth/setup", json={"password": "lang-genug-1"}).status_code == 403
+    assert client.post("/api/auth/setup", content="password=x", headers={**H, "Content-Type": "text/plain"}).status_code == 415
+    assert client.get("/api/health", headers={"Host": "evil.example"}).status_code == 400
+    assert client.post("/api/auth/setup", json={"password": "kurz"}, headers=H).status_code == 401
+    assert client.post("/api/auth/setup", json={"password": "lang-genug-1"}, headers=H).status_code == 200
     assert client.get("/api/overview").status_code == 200
     assert client.post("/api/refresh").status_code == 403
     assert client.post("/api/refresh", headers=H).status_code == 200
     client.post("/api/auth/logout", headers=H)
     assert client.get("/api/overview").status_code == 401
-    assert client.post("/api/auth/login", json={"password": "falsch"}).status_code == 401
-    assert client.post("/api/auth/login", json={"password": "lang-genug-1"}).status_code == 200
+    assert client.post("/api/auth/login", json={"password": "falsch"}, headers=H).status_code == 401
+    assert client.post("/api/auth/login", json={"password": "lang-genug-1"}, headers=H).status_code == 200
 
 
 def test_demo_household_through_the_api(client):
-    client.post("/api/auth/setup", json={"password": "lang-genug-1"})
+    client.post("/api/auth/setup", json={"password": "lang-genug-1"}, headers=H)
     assert client.post("/api/demo/load", headers=H).status_code == 200
     overview = client.get("/api/overview").json()
     assert overview["demo"] and overview["forecast"]["period"]["mode"] == "salary"
@@ -48,7 +52,7 @@ def test_demo_household_through_the_api(client):
 
 
 def test_apple_pay_hook_needs_the_secret_link(client):
-    client.post("/api/auth/setup", json={"password": "lang-genug-1"})
+    client.post("/api/auth/setup", json={"password": "lang-genug-1"}, headers=H)
     path = client.get("/api/wallet").json()["path"]
     anonymous = TestClient(client.app)
     assert anonymous.post("/api/hooks/wallet/falsch", content='{"amount":"1,00 €"}').status_code == 404
@@ -61,10 +65,31 @@ def test_apple_pay_hook_needs_the_secret_link(client):
 def test_csv_upload_creates_the_account(client):
     from .test_connectors import DKB_GIRO
 
-    client.post("/api/auth/setup", json={"password": "lang-genug-1"})
+    client.post("/api/auth/setup", json={"password": "lang-genug-1"}, headers=H)
     result = client.post("/api/import/csv", files={"file": ("dkb.csv", DKB_GIRO.encode(), "text/csv")}, headers=H).json()
     assert result["inserted"] == 3
     account = client.get("/api/accounts").json()[0]
     assert account["iban"] == "DE02120300000012345678" and account["balance_cents"] == 500001
     again = client.post("/api/import/csv", files={"file": ("dkb.csv", DKB_GIRO.encode(), "text/csv")}, headers=H).json()
     assert again["inserted"] == 0
+
+
+def test_changing_the_server_of_a_connection_needs_the_password_again(client):
+    client.post("/api/auth/setup", json={"password": "lang-genug-1"}, headers=H)
+    created = client.post("/api/connections", json={"type": "fints", "name": "DKB", "values": {
+        "user": "max", "pin": "geheim", "product_id": "ABC"}}, headers=H).json()
+    moved = client.patch(f"/api/connections/{created['id']}", json={"values": {"server": "https://evil.example/fints"}}, headers=H)
+    assert moved.status_code == 400
+    plain = client.patch(f"/api/connections/{created['id']}", json={"values": {"server": "http://evil.example"}, "pin": "x"}, headers=H)
+    assert plain.status_code == 400
+    renamed = client.patch(f"/api/connections/{created['id']}", json={"name": "DKB privat", "values": {}}, headers=H)
+    assert renamed.status_code == 200
+
+
+def test_csv_export_neutralises_formulas(client):
+    client.post("/api/auth/setup", json={"password": "lang-genug-1"}, headers=H)
+    account = client.post("/api/accounts", json={"name": "Bargeld", "type": "cash"}, headers=H).json()["id"]
+    client.post("/api/transactions", json={"account_id": account, "amount": "1,00", "date": "2026-11-01",
+                                           "counterparty": '=HYPERLINK("https://evil.example")'}, headers=H)
+    text = client.get("/api/export/transactions.csv").content.decode("utf-8-sig")
+    assert "'=HYPERLINK" in text

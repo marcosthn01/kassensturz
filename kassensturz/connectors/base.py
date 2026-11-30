@@ -77,6 +77,12 @@ class Connector:
     auto_hours: ClassVar[Optional[float]] = None
     # The connection needs a browser-based authorisation step (PSD2 consent).
     needs_authorization: ClassVar[bool] = False
+    # Settings that decide where the stored password is sent. Changing one requires entering the password again.
+    secret_bound_fields: ClassVar[tuple[str, ...]] = ()
+
+    @classmethod
+    def validate(cls, config: dict) -> None:
+        """Raise ValueError for settings that must not be accepted."""
 
     def __init__(self, ctx: SyncContext):
         self.ctx = ctx

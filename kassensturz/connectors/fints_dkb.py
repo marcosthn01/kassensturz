@@ -65,6 +65,13 @@ class FinTSConnector(Connector):
         Field("tan_mechanism", "TAN-Verfahren", default="940", advanced=True, help="DKB: 940 = Freigabe in der DKB-App."),
     ]
     auto_hours = None
+    secret_bound_fields = ("server", "blz", "user")
+
+    @classmethod
+    def validate(cls, config: dict) -> None:
+        server = (config.get("server") or DKB_SERVER).strip()
+        if not server.lower().startswith("https://"):
+            raise ValueError("Der FinTS-Server muss mit https:// beginnen.")
 
     @classmethod
     def available(cls) -> Optional[str]:

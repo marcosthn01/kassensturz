@@ -64,6 +64,7 @@ class DKBWebConnector(Connector):
               help="Nummer des Geräts, wenn mehrere für die DKB-App registriert sind (1 = erstes)."),
     ]
     auto_hours = None
+    secret_bound_fields = ("user",)
 
     @classmethod
     def available(cls) -> Optional[str]:

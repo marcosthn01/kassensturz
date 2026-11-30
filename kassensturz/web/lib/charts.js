@@ -14,6 +14,12 @@ export const GROUP_COLORS = {
 export const OTHER_COLOR = "var(--series-other)";
 export const seriesColor = (index) => SERIES[index % SERIES.length];
 
+/** Only CSS variables and hex colors go into style and fill attributes. */
+function safeColor(color) {
+  const text = String(color ?? "");
+  return /^var\(--[a-z0-9-]+\)$/.test(text) || /^#[0-9a-f]{3,8}$/i.test(text) ? text : OTHER_COLOR;
+}
+
 function niceStep(range, targetTicks) {
   const rough = range / Math.max(1, targetTicks);
   const power = Math.pow(10, Math.floor(Math.log10(Math.max(rough, 1e-9))));
@@ -80,7 +86,7 @@ function observe(element, draw) {
 /** Legend for two or more series: [{name, color, line}] */
 export function legend(items) {
   return html`<div class="legend">${items.map(
-    (item) => html`<span><i class="key ${item.line ? "line" : ""}" style="background:${raw(item.color)}"></i>${item.name}</span>`,
+    (item) => html`<span><i class="key ${item.line ? "line" : ""}" style="background:${raw(safeColor(item.color))}"></i>${item.name}</span>`,
   )}</div>`;
 }
 
@@ -122,7 +128,7 @@ export function columnChart(element, { data, series, height = 200, selected = nu
         const base = y(0);
         const h = Math.abs(y(value) - base);
         const path = value >= 0 ? roundedTop(x, base - h, barW, h, 4) : roundedTop(x, base, barW, h, 4, true);
-        if (path) svg += `<path d="${path}" fill="${s.color}"/>`;
+        if (path) svg += `<path d="${path}" fill="${safeColor(s.color)}"/>`;
       });
       const step = Math.ceil(data.length / Math.max(1, Math.floor(innerW / 44)));
       if (i % step === 0 || i === data.length - 1) {
@@ -136,7 +142,7 @@ export function columnChart(element, { data, series, height = 200, selected = nu
       const i = Number(hit.dataset.i);
       const showTip = () => {
         const d = data[i];
-        const rows = series.map((s) => `<div class="tip-row"><span><i class="key" style="background:${s.color}"></i> ${esc(s.name)}</span><span>${esc(format(d.values[s.key] || 0))}</span></div>`).join("");
+        const rows = series.map((s) => `<div class="tip-row"><span><i class="key" style="background:${safeColor(s.color)}"></i> ${esc(s.name)}</span><span>${esc(format(d.values[s.key] || 0))}</span></div>`).join("");
         const extra = d.extra ? `<div class="tip-row faint"><span>${esc(d.extra)}</span></div>` : "";
         tip.show(`<div class="tip-title">${esc(d.title || d.label)}</div>${rows}${extra}`, pad.left + band * i + band / 2, y(Math.max(0, ...series.map((s) => d.values[s.key] || 0))));
       };
@@ -155,8 +161,9 @@ export function columnChart(element, { data, series, height = 200, selected = nu
  * Line chart with an area wash. points: [{x: label/iso, y: cents, title}], options:
  * color, height, zero (draw the zero line strongly), markers: [{index, label}], format, xLabel(point).
  */
-export function lineChart(element, { points, color = "var(--line-series)", height = 180, zero = true, markers = [], format = eur, xLabel = (p) => p.x, threshold = null }) {
+export function lineChart(element, { points, color: rawColor = "var(--line-series)", height = 180, zero = true, markers = [], format = eur, xLabel = (p) => p.x, threshold = null }) {
   element.classList.add("chart");
+  const color = safeColor(rawColor);
   const draw = () => {
     if (!points.length) {
       element.innerHTML = "";
@@ -252,7 +259,7 @@ export function segmentedBar(parts, { legendItems = true } = {}) {
   const visible = parts.filter((p) => p.value > 0);
   return html`
     <div class="segbar" role="img" aria-label="${visible.map((p) => `${p.name} ${Math.round((p.value / total) * 100)} %`).join(", ")}">
-      ${visible.map((p) => html`<span style="width:${((p.value / total) * 100).toFixed(2)}%;background:${raw(p.color)}" title="${p.name}: ${eur(p.value)}"></span>`)}
+      ${visible.map((p) => html`<span style="width:${((p.value / total) * 100).toFixed(2)}%;background:${raw(safeColor(p.color))}" title="${p.name}: ${eur(p.value)}"></span>`)}
     </div>
     ${legendItems ? legend(visible.map((p) => ({ name: `${p.name} ${Math.round((p.value / total) * 100)} %`, color: p.color }))) : ""}`;
 }

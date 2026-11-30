@@ -364,6 +364,7 @@ class TradeRepublicConnector(Connector):
               help="Nur ändern, wenn die Anmeldung mit „App-Version wird nicht unterstützt“ scheitert."),
     ]
     auto_hours = 6
+    secret_bound_fields = ("phone",)
 
     def _client(self) -> TRClient:
         seed = self.state.setdefault("device_seed", uuid.uuid4().hex)
