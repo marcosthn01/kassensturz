@@ -180,15 +180,19 @@ async function renderMenu(view, _route, app) {
 
 // ---------------------------------------------------------------------------- Konten
 
+// Accounts without a connection come from a CSV import or were created by hand.
+const fromCsv = (a) => a.manual && String(a.external_id || "").startsWith("csv:");
+const sourceText = (a) => (fromCsv(a) ? "per CSV-Import" : a.manual ? "manuell gepflegt" : a.connection_name ? `über ${a.connection_name}` : "");
+
 function accountRow(a) {
   const badges = [];
   if (a.shared) badges.push(html`<span class="badge accent">${icon("shared")} Gemeinschaftskonto</span>`);
-  if (a.manual) badges.push(html`<span class="badge">manuell</span>`);
+  if (a.manual) badges.push(html`<span class="badge">${fromCsv(a) ? "CSV-Import" : "manuell"}</span>`);
   if (a.hidden) badges.push(html`<span class="badge">${icon("eyeoff")} ausgeblendet</span>`);
   if (!a.hidden && !a.include_networth) badges.push(html`<span class="badge">nicht im Vermögen</span>`);
   if (a.connection_status === "needs_login") badges.push(html`<span class="badge warn">Anmeldung nötig</span>`);
   if (a.connection_status === "error") badges.push(html`<span class="badge alert">Abruf-Fehler</span>`);
-  const source = a.manual ? "manuell gepflegt" : a.connection_name ? `über ${a.connection_name}` : "";
+  const source = sourceText(a);
   const meta = [a.institution && a.institution !== "Manuell" ? a.institution : "", source].filter(Boolean).join(" · ") || ACCOUNT_TYPES[a.type] || "";
   const balance = a.balance_cents ?? null;
   return html`<button class="item acc-row" data-account="${a.id}">
@@ -230,12 +234,14 @@ function editAccount(a, app) {
     <form data-account-form novalidate>
       <div class="acc-facts small">
         <span class="avatar sm">${icon(accountIcon(a))}</span>
-        <span class="muted">${[a.institution, a.iban ? a.iban.replace(/(.{4})/g, "$1 ").trim() : "", a.manual ? "manuell gepflegt" : a.connection_name ? `über ${a.connection_name}` : ""].filter(Boolean).join(" · ")}</span>
+        <span class="muted">${[a.institution, a.iban ? a.iban.replace(/(.{4})/g, "$1 ").trim() : "", sourceText(a)].filter(Boolean).join(" · ")}</span>
       </div>
       ${field("Name", html`<input class="input" id="acc-name" name="name" value="${a.name}" maxlength="60" required>`, { id: "acc-name" })}
       ${field("Art", html`<select class="input" id="acc-type" name="type">${typeOptions(a.type)}</select>`, { id: "acc-type" })}
       ${a.manual ? field("Kontostand heute", html`<div class="input-suffix"><input class="input" id="acc-balance" name="balance" inputmode="decimal" value="${centsToInput(a.balance_cents ?? 0)}"><span>€</span></div>`,
-        { id: "acc-balance", help: `Manuelle Konten aktualisierst du selbst. Zuletzt eingetragen: ${a.balance_date ? dateDE(a.balance_date) : "noch nie"}.` }) : ""}
+        { id: "acc-balance", help: fromCsv(a)
+          ? `Kommt beim nächsten CSV-Import wieder aus der Datei. Stand: ${a.balance_date ? dateDE(a.balance_date) : "unbekannt"}.`
+          : `Manuelle Konten aktualisierst du selbst. Zuletzt eingetragen: ${a.balance_date ? dateDE(a.balance_date) : "noch nie"}.` }) : ""}
       <div class="sheet-sub">Was zählt mit</div>
       <label class="check"><input type="checkbox" name="include_liquid" ${a.include_liquid ? "checked" : ""}><span><b>Zählt zum frei verfügbaren Geld</b><br>
         <span class="small muted">Für Konten, von denen du im Alltag bezahlst. Fließt in „frei verfügbar“ und die Prognose ein.</span></span></label>

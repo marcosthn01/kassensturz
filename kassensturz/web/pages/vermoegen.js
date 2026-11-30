@@ -156,7 +156,7 @@ function emergencyCard(e) {
   const link = html`<a class="small wl-em-link" href="#/mehr/einstellungen">${icon("settings")} Ziel ändern (aktuell ${monthsText(e.target_months)})</a>`;
   if (e.months === null || e.months === undefined) {
     return html`<section class="card wl-emergency">${header("")}
-      <p class="muted">Sobald Ausgaben aus den letzten sechs Monaten da sind, rechne ich aus, wie lange deine Rücklagen reichen.</p>
+      <p class="muted">Sobald Ausgaben aus mindestens einem ganzen Monat da sind, rechne ich aus, wie lange deine Rücklagen reichen.</p>
       ${link}</section>`;
   }
   const target = e.target_months || 0;
@@ -179,7 +179,7 @@ function emergencyCard(e) {
       : html`Bis zum Ziel von ${eur(goal, { round: true })} fehlen noch <b class="num">${eur(-diff)}</b>.`}</p>
     <table class="data mt-2 wl-em-table"><tbody>
       <tr><td>Rücklagen<div class="tiny faint">Giro-, Spar- und Bargeldkonten, abzüglich offener Kreditkartenbeträge</div></td><td class="r">${eur(e.reserves)}</td></tr>
-      <tr><td>Ausgaben pro Monat<div class="tiny faint">Durchschnitt der letzten 6 abgeschlossenen Monate</div></td><td class="r">${eur(e.monthly_expenses)}</td></tr>
+      <tr><td>Ausgaben pro Monat<div class="tiny faint">${(e.basis_months ?? 6) === 1 ? "Der letzte abgeschlossene Monat" : `Durchschnitt der letzten ${e.basis_months ?? 6} abgeschlossenen Monate`}</div></td><td class="r">${eur(e.monthly_expenses)}</td></tr>
       <tr class="wl-sum"><th>Reicht für</th><th class="r">${monthsText(e.months)}</th></tr>
     </tbody></table>
     <p class="tiny faint mt-1">Depots zählen nicht mit, weil sich Kurse schnell ändern und Verkäufe dauern.</p>

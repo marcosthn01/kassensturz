@@ -215,6 +215,7 @@ def emergency_fund(db: Database, today: Optional[date] = None) -> dict:
         "monthly_expenses": monthly,
         "months": round(reserves / monthly, 1) if monthly > 0 else None,
         "target_months": int(db.get_setting("emergency_months", 3)),
+        "basis_months": months,
     }
 
 

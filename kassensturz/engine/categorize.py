@@ -35,12 +35,14 @@ _EXPENSE = [
     (r"darlehen|kreditrate|\btilgung\b|ratenkredit|leasingrate", "kredit"),
     (r"einkommensteuer|kfz-?steuer|umsatzsteuer|steuernummer|steuer-?nr|vorauszahlung est", "steuern"),
     (r"\bspende", "spende"),
-    (r"sparplan|wertpapier|sparrate|vermoegenswirksam|bausparen|\betf\b|\bdepot\b", "sparen"),
+    (r"sparplan|wertpapier|sparrate|vermoegenswirksam|bausparen|\betf\b|\bdepot\b|tagesgeld|festgeld", "sparen"),
     (r"\babschlag\b|\bstrom\b|erdgas|\bgas\b|fernwaerme", "strom_gas"),
 ]
 _ANY = [
     (r"umbuchung|uebertrag|eigenuebertrag|kontouebertrag", "umbuchung"),
 ]
+# Money the user sends to or receives from an own account that is not connected (Tagesgeld elsewhere).
+_SAVINGS_TEXT = re.compile(r"tagesgeld|festgeld|sparkonto|sparbuch|sparen|sparrate|sparplan|ruecklage|notgroschen|\bdepot\b|\betf\b")
 
 
 def _compile(table: list[tuple[str, str]]) -> list[tuple[re.Pattern[str], str]]:
@@ -94,6 +96,16 @@ def is_partner(partners: list[str], counterparty: str) -> bool:
     return False
 
 
+def is_owner(owner: str, partners: list[str], counterparty: str) -> bool:
+    """The user is the other side: a transfer to or from an own account elsewhere.
+
+    Not a joint account ("Max und Lena"): money paid into it is the household's, not a transfer to oneself.
+    """
+    if len(owner) <= 4 or not is_partner([owner], counterparty) or is_partner(partners, counterparty):
+        return False
+    return not re.search(r"\bund\b|&|\+", fold(counterparty))
+
+
 def rule_matches(rule: dict, tx: dict, text: str) -> bool:
     sign = rule["amount_sign"]
     if sign and (tx["amount_cents"] > 0) != (sign > 0):
@@ -127,6 +139,7 @@ def normalize_and_categorize(db: Database, *, only_new: bool = False) -> int:
     categories = Categories.load(db)
     rules = db.all("SELECT * FROM rules ORDER BY (source = 'user') DESC, id DESC")
     partners = partner_names(db)
+    owner = fold(db.get_setting("owner_name", "") or "")
     where = "merchant_key IS NULL" if only_new else "1=1"
     rows = db.all(
         f"""SELECT id, amount_cents, counterparty, counterparty_iban, purpose, booking_text,
@@ -150,6 +163,8 @@ def normalize_and_categorize(db: Database, *, only_new: bool = False) -> int:
                 category_id, src = rule["category_id"], "rule"
             elif tx["amount_cents"] > 0 and is_partner(partners, tx["counterparty"]):
                 category_id, src = categories.id("partner"), "auto"
+            elif is_owner(owner, partners, tx["counterparty"] or ""):
+                category_id, src = categories.id("sparen" if _SAVINGS_TEXT.search(text) else "umbuchung"), "auto"
             elif tx["category_hint"] in categories.by_key:
                 # The connector knows better than any guess (Trade Republic trades, dividends).
                 category_id, src = categories.id(tx["category_hint"]), "auto"

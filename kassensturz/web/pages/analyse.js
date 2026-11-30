@@ -49,7 +49,8 @@ const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
 function diffPct(value, base) {
   if (!base || base <= 0) return null;
-  return Math.round(((value - base) / base) * 100);
+  // A month with only a refund has a negative total: that is at most "100 % unter Ø".
+  return Math.round(((Math.max(0, value) - base) / base) * 100);
 }
 
 /** "29 % über Ø" – colored only when the gap is clear; the words always carry the meaning. */

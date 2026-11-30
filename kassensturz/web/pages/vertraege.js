@@ -208,7 +208,8 @@ function deadlineCallouts(data) {
 }
 
 function breakdownCard(data) {
-  const active = data.items.filter((c) => c.direction === "out" && !isInactive(c));
+  // Savings plans are no costs (see the summary): they stay out of this breakdown too.
+  const active = data.items.filter((c) => c.direction === "out" && c.category_kind !== "neutral" && !isInactive(c));
   if (!active.length) return "";
   const sums = new Map();
   for (const c of active) {

@@ -841,6 +841,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
                 name = parsed.name or parsed.label
                 if parsed.iban and parsed.iban[-4:] not in name:
                     name = f"{name} ··{parsed.iban[-4:]}"
+                elif parsed.card and parsed.card[-4:].isdigit() and parsed.card[-4:] not in name:
+                    name = f"{name} ··{parsed.card[-4:]}"
                 institution = "DKB" if parsed.format.startswith("dkb") else ("Trade Republic" if parsed.format == "traderepublic" else "Import")
                 if institution == "DKB" and not name.lower().startswith("dkb"):
                     name = f"DKB {name}"
@@ -874,7 +876,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             group = cats.group(r["category_id"])
             writer.writerow([format_date_de(r["booking_date"]), safe_cell(r["account_name"]), safe_cell(r["merchant"]),
                              safe_cell(r["counterparty"]), safe_cell(r["purpose"]), group["name"] if group else "",
-                             safe_cell(cats.name(r["category_id"])), f"{r['amount_cents'] / 100:.2f}".replace(".", ","), r["status"],
+                             safe_cell(cats.name(r["category_id"])), f"{r['amount_cents'] / 100:.2f}".replace(".", ","),
+                             "gebucht" if r["status"] == "booked" else "vorgemerkt",
                              "ja" if r["is_transfer"] else "", "ja" if r["excluded"] else "",
                              safe_cell(contracts.get(r["contract_id"], "")), safe_cell(r["note"]), safe_cell(r["tags"])])
         data = ("﻿" + buffer.getvalue()).encode("utf-8")

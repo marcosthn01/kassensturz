@@ -89,7 +89,7 @@ function accountsCard(accounts) {
   return html`<section class="card tight">
     <div class="card-head"><h2>Konten</h2><a class="link" href="#/mehr/konten">Verwalten</a></div>
     <div class="list">${visible.map((a) => html`<a class="item" href="#/buchungen?account=${a.id}">
-      <span class="avatar sm">${icon(a.type === "depot" ? "wealth" : a.type === "credit" ? "card" : a.type === "savings" ? "landmark" : a.shared ? "shared" : "bank")}</span>
+      <span class="avatar sm">${icon(a.type === "depot" ? "wealth" : a.type === "credit" ? "card" : a.type === "savings" ? "landmark" : a.type === "cash" ? "banknote" : a.shared ? "shared" : "bank")}</span>
       <span class="body"><span class="title">${a.name}</span>
         <span class="meta">${a.shared ? "Gemeinschaftskonto · " : ""}${a.connection_status === "needs_login" ? "Anmeldung nötig" : a.balance_date ? `Stand ${dateShort(a.balance_date)}` : "manuell"}</span></span>
       <span class="end"><span class="amount ${(a.balance_cents || 0) < 0 ? "neg" : ""}">${eur(a.balance_cents)}</span>
