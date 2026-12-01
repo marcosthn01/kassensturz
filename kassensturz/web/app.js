@@ -171,7 +171,10 @@ async function renderRoute({ keepScroll = false } = {}) {
 
 // ---------------------------------------------------------------------------- auth
 
-function authScreen(setup) {
+const testNote = () => html`<div class="callout warn mt-2">${icon("alert")}<div><div class="title">Testversion im Internet</div>
+  <div class="text">Mit Beispieldaten zum Ausprobieren. Nach etwa 15 Minuten ohne Nutzung schläft der Server ein und alles wird zurückgesetzt. Bank-Verbindungen sind hier aus: Deine echten Konten verbindest du in Kassensturz auf deinem Rechner.</div></div></div>`;
+
+function authScreen(setup, testInstance = false) {
   mount(document.getElementById("app"), html`
     <div class="auth"><div class="card">
       <div class="brand">${LOGO}<span>Kassensturz</span></div>
@@ -179,6 +182,7 @@ function authScreen(setup) {
         ? html`<h2 style="text-align:center">Willkommen!</h2>
           <p class="muted" style="text-align:center">Lege ein Passwort fest. Damit werden auch deine Bank-Zugangsdaten verschlüsselt. Ohne das Passwort kommt niemand an deine Daten.</p>`
         : html`<p class="muted" style="text-align:center">Bitte melde dich an.</p>`}
+      ${testInstance ? testNote() : ""}
       <form data-auth class="mt-2">
         <label class="field"><span>Passwort</span><input class="input" type="password" name="password" autocomplete="${setup ? "new-password" : "current-password"}" required minlength="${setup ? 8 : 1}"></label>
         ${setup ? html`<label class="field"><span>Passwort wiederholen</span><input class="input" type="password" name="repeat" autocomplete="new-password" required></label>
@@ -243,8 +247,9 @@ async function start() {
       <button class="btn block mt-2" onclick="location.reload()">Erneut versuchen</button></div></div>`);
     return;
   }
-  if (!state.setup) return authScreen(true);
-  if (!state.logged_in) return authScreen(false);
+  if (state.test_instance) document.documentElement.dataset.testInstance = "1";
+  if (!state.setup) return authScreen(true, state.test_instance);
+  if (!state.logged_in) return authScreen(false, state.test_instance);
   shell();
   renderRoute();
 }

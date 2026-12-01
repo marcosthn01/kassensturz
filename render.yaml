@@ -1,0 +1,23 @@
+# Testversion im Internet: render.com → New → Blueprint → dieses Repo.
+# Läuft mit Beispieldaten, Bank-Verbindungen sind aus, nach ~15 Minuten ohne Nutzung wird alles zurückgesetzt.
+# Für deine echten Konten startest du Kassensturz auf deinem Rechner (start.command).
+services:
+  - type: web
+    name: kassensturz-test
+    runtime: docker
+    plan: free
+    region: frankfurt
+    healthCheckPath: /api/health
+    envVars:
+      - key: KASSENSTURZ_TEST_INSTANCE
+        value: "1"
+      - key: KASSENSTURZ_DEMO
+        value: "1"
+      - key: KASSENSTURZ_INITIAL_PASSWORD
+        generateValue: true
+      - key: KASSENSTURZ_TRUSTED_PROXIES
+        value: "*"
+      - key: KASSENSTURZ_PORT
+        value: "10000"
+      - key: PORT
+        value: "10000"

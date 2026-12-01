@@ -211,6 +211,8 @@ export async function render(view, _route, app) {
       <div><h1>Übersicht</h1><div class="sub">${f ? (f.period.mode === "salary" ? `Gehaltsmonat ${dateShort(f.period.start)} – ${dateShort(f.period.end)}` : `${dateShort(f.period.start)} – ${dateShort(f.period.end)}`) : "Noch keine Daten"}</div></div>
       <div class="actions">${data.has_data && !data.demo ? html`<button class="btn" data-action="sync" ${syncing ? "disabled" : ""}>${icon("refresh")} Aktualisieren</button>` : ""}</div>
     </div>
+    ${data.test_instance ? html`<div class="callout warn mb-2">${icon("alert")}<div><div class="title">Testversion im Internet</div>
+      <div class="text">Zum Ausprobieren: Nach etwa 15 Minuten ohne Nutzung wird alles zurückgesetzt, und Bank-Verbindungen sind aus. Für deine echten Konten startest du Kassensturz auf deinem Rechner.</div></div></div>` : ""}
     ${data.demo ? html`<div class="callout info mb-2">${icon("sparkle")}<div><div class="title">Du siehst Beispieldaten</div>
       <div class="text">Ein ausgedachter Haushalt mit DKB-Konto, Gemeinschaftskonto, Kreditkarte, Tagesgeld und Trade Republic. <a href="#/mehr/verbindungen">Eigene Konten verbinden</a> · <button class="linklike" data-action="remove-demo">Beispieldaten entfernen</button></div></div></div>` : ""}
     ${data.attention.map((c) => html`<div class="callout ${c.status === "error" ? "alert" : "warn"} mb-2">${icon("alert")}<div><div class="title">${c.name}: ${c.status === "needs_login" ? "Anmeldung nötig" : "Fehler beim Abruf"}</div>

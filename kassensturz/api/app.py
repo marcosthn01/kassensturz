@@ -124,6 +124,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     db = database
     allowed_hosts = {h.strip().lower() for h in os.environ.get("KASSENSTURZ_ALLOWED_HOSTS", "").split(",") if h.strip()}
+    if os.environ.get("RENDER_EXTERNAL_HOSTNAME"):  # set by Render for the service's own address
+        allowed_hosts.add(os.environ["RENDER_EXTERNAL_HOSTNAME"].strip().lower())
     if config.host not in ("0.0.0.0", "127.0.0.1", "::"):
         allowed_hosts.add(config.host.lower())
 
@@ -163,6 +165,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             "setup": state.security.is_set_up(),
             "logged_in": state.security.check_session(request.cookies.get(COOKIE)),
             "unlocked": state.security.unlocked,
+            "test_instance": state.config.test_instance,
         }
 
     @app.post("/api/auth/setup")
@@ -249,6 +252,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             "today": today.isoformat(),
             "has_data": has_data,
             "demo": bool(db.scalar("SELECT 1 FROM accounts WHERE demo=1 LIMIT 1")),
+            "test_instance": state.config.test_instance,
             "forecast": forecast,
             "summary": summary,
             "accounts": accounts_payload(),
@@ -733,8 +737,14 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     def get_connections():
         return state.sync.list()
 
+    def refuse_on_test_instance() -> None:
+        if state.config.test_instance:
+            raise HTTPException(403, "In der Testversion im Internet sind Bank- und E-Mail-Verbindungen aus Sicherheitsgründen aus. "
+                                     "Starte Kassensturz auf deinem Rechner (start.command), um DKB, Trade Republic und E-Mail zu verbinden.")
+
     @app.post("/api/connections")
     async def create_connection(request: Request):
+        refuse_on_test_instance()
         data = body_of(await request.json())
         connection_id = state.sync.create(str(data.get("type") or ""), str(data.get("name") or ""), body_of(data.get("values")))
         return {"id": connection_id}

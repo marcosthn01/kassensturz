@@ -34,6 +34,10 @@ def main(argv: list[str] | None = None) -> int:
 
         from .api.app import create_app
 
+        from .config import prepare_hosted
+
+        for line in prepare_hosted(config):
+            print(line)
         host = getattr(args, "host", None) or config.host
         port = getattr(args, "port", None) or config.port
         config.host, config.port = host, port
@@ -42,11 +46,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Kassensturz läuft: {url}   (Beenden mit Strg+C)")
         if getattr(args, "open", False):
             webbrowser.open(url)
-        if host not in ("127.0.0.1", "localhost") and not tls:
+        behind_proxy = config.trusted_proxies != "127.0.0.1"  # HTTPS ends at the hosting service's proxy
+        if host not in ("127.0.0.1", "localhost") and not tls and not behind_proxy:
             print("Hinweis: Im WLAN läuft die Verbindung unverschlüsselt. Nur im eigenen Heimnetz nutzen, unterwegs Tailscale.")
         options = {"ssl_certfile": args.cert, "ssl_keyfile": args.key} if tls else {}
         uvicorn.run(create_app(config), host=host, port=port, log_level="warning", proxy_headers=True,
-                    forwarded_allow_ips="127.0.0.1", **options)
+                    forwarded_allow_ips=config.trusted_proxies, **options)
         return 0
 
     from .db import Database

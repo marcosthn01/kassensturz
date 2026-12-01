@@ -173,6 +173,19 @@ Edge und Firefox direkt.
   Der Schlüssel liegt dann in einer geschützten Datei im Datenordner. Das ist bequem, aber weniger sicher. Standard ist aus.
 - Beim PSD2-Weg sieht Enable Banking als lizenzierter Kontoinformationsdienst die abgerufenen Daten.
 
+## Testversion im Internet (Render)
+
+Zum Ausprobieren ohne Installation, zum Beispiel vom Handy aus. `render.yaml` beschreibt eine kostenlose Kopie
+auf [Render](https://render.com) (render.com → *New* → *Blueprint* → dieses Repo):
+
+- startet mit dem Beispiel-Haushalt; das Passwort steht bei Render unter *Environment* →
+  `KASSENSTURZ_INITIAL_PASSWORD`,
+- Bank-, Trade-Republic- und E-Mail-Verbindungen sind dort aus (`KASSENSTURZ_TEST_INSTANCE=1`),
+- nach etwa 15 Minuten ohne Nutzung schläft der Dienst ein, beim nächsten Aufruf startet er neu
+  (dauert rund eine Minute) und alles ist wieder auf dem Stand der Beispieldaten.
+
+Deine echten Konten gehören nur auf deinen eigenen Rechner.
+
 ## Docker (NAS, Raspberry Pi)
 
 ```bash
