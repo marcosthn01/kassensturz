@@ -1,35 +1,72 @@
 // German formatting helpers. All money values from the API are integer cents.
+// Rules (design-spec §1.5): minus is U+2212, only income carries "+", a no-break space goes
+// before "€" and "%", dates come from Intl ("23. Dez.", "4. März"), the year only when it is
+// not the current one.
+
+const NBSP = " ";
+const MINUS = "−";
 
 const eurFormat = new Intl.NumberFormat("de-DE", { style: "currency", currency: "EUR" });
 const eurRound = new Intl.NumberFormat("de-DE", { style: "currency", currency: "EUR", maximumFractionDigits: 0 });
 const numFormat = new Intl.NumberFormat("de-DE");
+const numFormat1 = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 1 });
+const dayMonth = new Intl.DateTimeFormat("de-DE", { day: "numeric", month: "short" });
+const dayMonthYear = new Intl.DateTimeFormat("de-DE", { day: "numeric", month: "short", year: "numeric" });
+const timeFormat = new Intl.DateTimeFormat("de-DE", { hour: "numeric", minute: "2-digit" });
 
 export const MONTHS = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"];
 export const MONTHS_SHORT = ["Jan", "Feb", "Mär", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dez"];
 export const WEEKDAYS = ["Sonntag", "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag"];
+// Fixed table: some ICU builds drop the dot ("Sa" instead of "Sa.").
+const WEEKDAYS_SHORT = ["So.", "Mo.", "Di.", "Mi.", "Do.", "Fr.", "Sa."];
+
+const isNumber = (value) => typeof value === "number" && Number.isFinite(value);
+// Intl writes a hyphen-minus; the UI uses the real minus sign everywhere.
+const minus = (text) => text.replace("-", MINUS);
 
 /** 123456 -> "1.234,56 €" ; sign: true adds "+" for positive values. */
 export function eur(cents, { sign = false, round = false } = {}) {
-  if (cents === null || cents === undefined || Number.isNaN(cents)) return "–";
-  const text = (round ? eurRound : eurFormat).format(cents / 100);
-  return sign && cents > 0 ? `+${text}` : text.replace("-", "−");
+  if (!isNumber(cents)) return "–";
+  const text = minus((round ? eurRound : eurFormat).format(cents / 100));
+  return sign && cents > 0 ? `+${text}` : text;
 }
 
-/** Compact for axes and tight spots: 1.234 € / 12,3 Tsd. € */
+/** Whole euros for sentences, tiles, section headers: "1.991 €" (sign: "+1.991 €" for income). */
+export function eurWhole(cents, { sign = false } = {}) {
+  if (!isNumber(cents)) return "–";
+  const text = minus(eurRound.format(Math.round(cents / 100)));
+  return sign && cents > 0 ? `+${text}` : text;
+}
+
+/** Axis ticks: "4.000 €", from 10.000 € on "28 Tsd. €". */
+export function eurAxis(cents) {
+  if (!isNumber(cents)) return "–";
+  const value = cents / 100;
+  if (Math.abs(value) >= 10000) {
+    const thousands = Math.abs(value) >= 100000 ? numFormat.format(Math.round(value / 1000)) : numFormat1.format(value / 1000);
+    return minus(`${thousands}${NBSP}Tsd.${NBSP}€`);
+  }
+  return minus(eurRound.format(value));
+}
+
+/** Compact for axes and tight spots: 1.234 € / 12,3 Tsd. € (compat; new code uses eurAxis). */
 export function eurShort(cents) {
   if (cents === null || cents === undefined) return "–";
-  const value = cents / 100;
-  const abs = Math.abs(value);
-  if (abs >= 100000) return `${numFormat.format(Math.round(value / 1000))} Tsd. €`.replace("-", "−");
-  if (abs >= 10000) return `${(value / 1000).toLocaleString("de-DE", { maximumFractionDigits: 1 })} Tsd. €`.replace("-", "−");
-  return eurRound.format(value).replace("-", "−");
+  return eurAxis(cents);
 }
 
 /** Split for the hero number: ["1.234", ",56 €"]. */
 export function eurParts(cents) {
   const text = eur(cents);
   const match = text.match(/^(.*?)(,\d\d)\s?€$/);
-  return match ? [match[1], `${match[2]} €`] : [text, ""];
+  return match ? [match[1], `${match[2]}${NBSP}€`] : [text, ""];
+}
+
+/** Spoken form for aria-labels: "6.374,14 Euro", "minus 12,00 Euro". */
+export function eurSpoken(cents, { whole = false } = {}) {
+  if (!isNumber(cents)) return "";
+  const text = whole ? eurWhole(cents) : eur(cents);
+  return text.replace(MINUS, "minus ").replace(/\s?€$/, " Euro");
 }
 
 export function amountClass(cents) {
@@ -37,7 +74,7 @@ export function amountClass(cents) {
 }
 
 export function parseISO(iso) {
-  const [y, m, d] = iso.slice(0, 10).split("-").map(Number);
+  const [y, m, d] = String(iso).slice(0, 10).split("-").map(Number);
   return new Date(y, m - 1, d);
 }
 
@@ -46,40 +83,95 @@ export function isoDate(date) {
   return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())}`;
 }
 
+/** Today as "YYYY-MM-DD" (local time). */
+export function todayISO() {
+  return isoDate(new Date());
+}
+
+function daysFromToday(iso) {
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  return Math.round((parseISO(iso) - today) / 86400000);
+}
+
+function validDate(iso) {
+  return typeof iso === "string" && /^\d{4}-\d{2}-\d{2}/.test(iso) && !Number.isNaN(parseISO(iso).getTime());
+}
+
 /** "30.11.2026" */
 export function dateDE(iso) {
-  if (!iso) return "–";
+  if (!validDate(iso)) return "–";
   const d = parseISO(iso);
   return `${d.getDate()}.${d.getMonth() + 1}.${d.getFullYear()}`;
 }
 
-/** "30. Nov." or with year if not the current one */
+/** "30. Nov" (compat) – new code uses dateShortDE. */
 export function dateShort(iso) {
-  if (!iso) return "–";
+  if (!validDate(iso)) return "–";
   const d = parseISO(iso);
   const sameYear = d.getFullYear() === new Date().getFullYear();
   return `${d.getDate()}. ${MONTHS_SHORT[d.getMonth()]}${sameYear ? "" : " " + d.getFullYear()}`;
 }
 
-/** "Heute", "Gestern", "Morgen", "Montag, 30. November" */
-export function dayLabel(iso) {
+/** "23. Dez.", "4. März", "1. Juni"; "23. Dez. 2025" when not this year. */
+export function dateShortDE(iso) {
+  if (!validDate(iso)) return "–";
   const d = parseISO(iso);
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const diff = Math.round((d - today) / 86400000);
+  return (d.getFullYear() === new Date().getFullYear() ? dayMonth : dayMonthYear).format(d);
+}
+
+/** Within ±7 days relative ("heute", "morgen", "übermorgen", "in 3 Tagen", "gestern", "vor 3 Tagen"), else dateShortDE. */
+export function relDay(iso) {
+  if (!validDate(iso)) return "–";
+  const diff = daysFromToday(iso);
+  if (diff === 0) return "heute";
+  if (diff === 1) return "morgen";
+  if (diff === 2) return "übermorgen";
+  if (diff === -1) return "gestern";
+  if (diff > 0 && diff <= 7) return `in ${diff} Tagen`;
+  if (diff < 0 && diff >= -7) return `vor ${-diff} Tagen`;
+  return dateShortDE(iso);
+}
+
+/** "Mi." */
+export function weekdayShort(iso) {
+  if (!validDate(iso)) return "";
+  return WEEKDAYS_SHORT[parseISO(iso).getDay()];
+}
+
+/** Day group header: "Heute, Di. 1. Dez.", "Gestern, Mo. 30. Nov.", "Fr. 27. Nov." */
+export function dayHead(iso) {
+  if (!validDate(iso)) return "";
+  const diff = daysFromToday(iso);
+  const base = `${weekdayShort(iso)} ${dateShortDE(iso)}`;
+  if (diff === 0) return `Heute, ${base}`;
+  if (diff === -1) return `Gestern, ${base}`;
+  if (diff === 1) return `Morgen, ${base}`;
+  return base;
+}
+
+/** "27. Nov. – 23. Dez." */
+export function periodLabel(start, end) {
+  if (!validDate(start) || !validDate(end)) return "";
+  return `${dateShortDE(start)} – ${dateShortDE(end)}`;
+}
+
+/** "Heute", "Gestern", "Morgen", "Montag, 30. November" (compat) */
+export function dayLabel(iso) {
+  if (!validDate(iso)) return "";
+  const d = parseISO(iso);
+  const diff = daysFromToday(iso);
   if (diff === 0) return "Heute";
   if (diff === -1) return "Gestern";
   if (diff === 1) return "Morgen";
-  const year = d.getFullYear() === today.getFullYear() ? "" : ` ${d.getFullYear()}`;
+  const year = d.getFullYear() === new Date().getFullYear() ? "" : ` ${d.getFullYear()}`;
   return `${WEEKDAYS[d.getDay()]}, ${d.getDate()}. ${MONTHS[d.getMonth()]}${year}`;
 }
 
-/** "in 3 Tagen", "vor 2 Tagen", "heute" */
+/** "in 3 Tagen", "vor 2 Tagen", "heute" (compat; new code uses relDay) */
 export function relativeDays(iso) {
-  const d = parseISO(iso);
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const diff = Math.round((d - today) / 86400000);
+  if (!validDate(iso)) return "";
+  const diff = daysFromToday(iso);
   if (diff === 0) return "heute";
   if (diff === 1) return "morgen";
   if (diff === -1) return "gestern";
@@ -88,7 +180,8 @@ export function relativeDays(iso) {
 
 /** "2026-11" -> "November 2026" */
 export function monthLabel(month, short = false) {
-  const [y, m] = month.split("-").map(Number);
+  const [y, m] = String(month).split("-").map(Number);
+  if (!y || !m) return "";
   return short ? `${MONTHS_SHORT[m - 1]} ${String(y).slice(2)}` : `${MONTHS[m - 1]} ${y}`;
 }
 
@@ -103,14 +196,37 @@ export function currentMonth() {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
 }
 
+/** 12.5 -> "12,5 %" (value is already a percentage). */
 export function pct(value, digits = 0) {
-  if (value === null || value === undefined || !Number.isFinite(value)) return "–";
-  return `${value.toLocaleString("de-DE", { maximumFractionDigits: digits, minimumFractionDigits: digits })} %`;
+  if (!isNumber(value)) return "–";
+  return `${value.toLocaleString("de-DE", { maximumFractionDigits: digits, minimumFractionDigits: digits })}${NBSP}%`;
 }
 
-export function timeAgo(isoUtc) {
-  if (!isoUtc) return "noch nie";
-  const then = new Date(isoUtc.endsWith("Z") ? isoUtc : isoUtc + "Z");
+/** Ratio against a baseline in words: -0.12 -> "12 % weniger", 0.3 -> "30 % mehr", ~0 -> "genauso viel". */
+export function pctWords(ratio, { more = "mehr", less = "weniger" } = {}) {
+  if (!isNumber(ratio)) return "–";
+  const percent = Math.round(Math.abs(ratio) * 100);
+  if (percent === 0) return "genauso viel";
+  return `${numFormat.format(percent)}${NBSP}% ${ratio > 0 ? more : less}`;
+}
+
+function parseUtc(isoUtc) {
+  if (!isoUtc) return null;
+  const text = String(isoUtc);
+  const date = new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(text) ? text : `${text}Z`);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+/** "9:12" (local time of a UTC timestamp) */
+export function timeHM(isoUtc) {
+  const date = parseUtc(isoUtc);
+  return date ? timeFormat.format(date) : "";
+}
+
+/** "gerade eben", "vor 5 Min.", "vor 2 Std.", "gestern", "vor 3 Tagen" */
+export function agoShort(isoUtc) {
+  const then = parseUtc(isoUtc);
+  if (!then) return "noch nie";
   const minutes = Math.round((Date.now() - then.getTime()) / 60000);
   if (minutes < 1) return "gerade eben";
   if (minutes < 60) return `vor ${minutes} Min.`;
@@ -120,21 +236,34 @@ export function timeAgo(isoUtc) {
   return days === 1 ? "gestern" : `vor ${days} Tagen`;
 }
 
+/** compat alias of agoShort */
+export function timeAgo(isoUtc) {
+  return agoShort(isoUtc);
+}
+
 /** Text a user types ("12,50", "1.200", "-3.5") -> cents, or null. */
 export function parseEuro(text) {
   if (text === null || text === undefined) return null;
-  let s = String(text).trim().replace(/[€\s]/g, "").replace("−", "-");
+  let s = String(text).trim().replace(/[€\s ]/g, "").replace(MINUS, "-");
   if (!s) return null;
   if (s.includes(",")) s = s.replace(/\./g, "").replace(",", ".");
-  else if (/^\-?\d{1,3}(\.\d{3})+$/.test(s)) s = s.replace(/\./g, "");
+  else if (/^-?\d{1,3}(\.\d{3})+$/.test(s)) s = s.replace(/\./g, "");
   const value = Number(s);
   return Number.isFinite(value) ? Math.round(value * 100) : null;
 }
 
 /** Cents -> editable text "12,50" */
 export function centsToInput(cents) {
-  if (cents === null || cents === undefined) return "";
+  if (!isNumber(cents)) return "";
   return (cents / 100).toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false });
+}
+
+/** Masked IBAN "DE…1234" (the server masks too; this is the client-side second line of defence). */
+export function maskIban(iban) {
+  const text = String(iban || "").replace(/\s+/g, "");
+  if (!text) return "";
+  if (text.includes("…") || text.length < 9) return text;
+  return `${text.slice(0, 2)}…${text.slice(-4)}`;
 }
 
 export const INTERVALS = [

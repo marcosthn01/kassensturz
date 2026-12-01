@@ -1,8 +1,11 @@
-// Pieces several pages use: transaction rows, the transaction detail sheet, the category picker.
+// Pieces several pages use: booking rows and day groups, the booking sheet (design-spec §5.5.2),
+// the category and account pickers, attention rows (§4.22) and the account menu.
 
 import { api } from "./api.js";
-import { $, avatar, busy, confirmDialog, esc, formData, html, icon, on, raw, sheet, showError, toast } from "./dom.js";
-import { dateDE, dayLabel, eur, eurShort, MONTHS } from "./format.js";
+import {
+  $, actionSheet, avatar, CHEVRON, disclosure, esc, html, icon, iconTile, menu, mount, on, raw, searchField, sheet, showError, switchRow, tag, toast,
+} from "./dom.js";
+import { ACCOUNT_TYPES, agoShort, dateShortDE, dayHead, eur, eurShort, maskIban, MONTHS, weekdayShort } from "./format.js";
 
 let categoryCache = null;
 let accountCache = null;
@@ -22,65 +25,178 @@ export function invalidateCaches() {
   accountCache = null;
 }
 
-/** One booking as a list row (button with data-tx). */
+const SHARED_GLYPH = () => html`<span class="shared-glyph" role="img" aria-label="Gemeinschaftskonto">${icon("shared", { size: 14 })}</span>`;
+
+/**
+ * One booking as a list row (§5.5): button with data-tx. Lead avatar, title (merchant, else
+ * counterparty, else "Unbekannt") + shared glyph, meta with state prefix · category · account,
+ * signed amount (income green, transfers and not-counted grey). No chevron: it opens a sheet.
+ */
 export function txRow(tx, { showDate = false, showAccount = true } = {}) {
-  const pending = tx.status && tx.status !== "booked";
+  const pending = Boolean(tx.status && tx.status !== "booked");
   const name = tx.merchant || tx.counterparty || "Unbekannt";
-  const metaParts = [tx.category];
-  if (showAccount && tx.account_name) metaParts.push(tx.account_name);
-  if (showDate) metaParts.unshift(dateDE(tx.booking_date));
-  return html`<button class="item" data-tx="${tx.id}">
+  const rest = [];
+  if (showDate && tx.booking_date) rest.push(dateShortDE(tx.booking_date));
+  let lead = "";
+  if (tx.is_transfer) {
+    lead = icon("arrows-left-right", { size: 13 });
+    rest.push("Zwischen deinen Konten");
+  } else {
+    if (pending) lead = icon("clock", { size: 13 });
+    if (tx.category) rest.push(tx.category);
+  }
+  if (showAccount && tx.account_name) rest.push(tx.account_name);
+  const prefix = tx.is_transfer ? "" : pending ? "vorgemerkt · " : tx.excluded ? "nicht mitgezählt · " : "";
+  const muted = tx.is_transfer || tx.excluded;
+  const tone = muted ? "muted" : tx.amount_cents > 0 ? "pos" : "";
+  return html`<button type="button" class="item tx-row" data-tx="${tx.id}">
     ${avatar(tx.group_key, tx.icon)}
     <span class="body">
-      <span class="title">${name}${tx.account_shared ? html` <span class="badge" title="Gemeinschaftskonto">${icon("shared")}</span>` : ""}</span>
-      <span class="meta">${metaParts.filter(Boolean).join(" · ")}</span>
+      <span class="title">${tx.account_shared ? html`<span class="title-text">${name}</span>${SHARED_GLYPH()}` : name}</span>
+      <span class="meta">${lead}<span>${prefix}${rest.join(" · ")}</span></span>
     </span>
-    <span class="end">
-      <span class="amount ${tx.amount_cents > 0 ? "pos" : ""}" style="${tx.is_transfer || tx.excluded ? "color:var(--ink-3)" : ""}">${eur(tx.amount_cents, { sign: true })}</span>
-      <span class="meta">${pending ? html`<span class="badge warn">vorgemerkt</span>` : tx.is_transfer ? "Umbuchung" : tx.excluded ? "ausgeschlossen" : tx.contract_id ? "Vertrag" : tx.emails ? html`${icon("receipt")}` : ""}</span>
-    </span>
+    <span class="end"><span class="amount ${tone}">${eur(tx.amount_cents, { sign: true })}</span></span>
   </button>`;
 }
 
-/** Group bookings by day with a day header and the day's sum. */
+/** Day groups (§5.5): a .group-head ("Heute, Di. 1. Dez." + day sum) and a .group of rows per day. */
 export function txListByDay(items) {
   const days = new Map();
-  for (const tx of items) {
+  for (const tx of items || []) {
     if (!days.has(tx.booking_date)) days.set(tx.booking_date, []);
     days.get(tx.booking_date).push(tx);
   }
   return html`${[...days.entries()].map(([day, txs]) => {
     const sum = txs.filter((t) => !t.is_transfer && !t.excluded).reduce((s, t) => s + t.amount_cents, 0);
-    return html`<div class="list-day"><span>${dayLabel(day)}</span><span class="num">${sum ? eur(sum, { sign: true }) : ""}</span></div>
-      <div class="list">${txs.map((tx) => txRow(tx))}</div>`;
+    return html`<div class="group-head day-head"><span>${dayHead(day)}</span><span>${sum ? eur(sum, { sign: true }) : ""}</span></div>
+      <div class="group list">${txs.map((tx) => txRow(tx))}</div>`;
   })}`;
 }
 
-/** Category picker sheet. Resolves with a category id or undefined. */
+// ---------------------------------------------------------------------------- pickers
+
+/** Category picker sheet (large). Resolves with a category id or undefined. */
 export async function pickCategory({ title = "Kategorie wählen", current = null, kind = null } = {}) {
-  const groups = await categories();
+  let groups;
+  try {
+    groups = await categories();
+  } catch (error) {
+    showError(error);
+    return undefined;
+  }
   const visible = groups.filter((g) => !kind || g.kind === kind || g.kind === "neutral");
   const s = sheet(title, html`
-    <div class="search mb-2">${icon("search")}<input class="input" placeholder="Kategorie suchen" data-filter></div>
-    <div data-groups>${visible.map((group) => html`
-      <div class="section-title" data-group-title="${group.id}">${group.name}</div>
-      <div class="card tight flat"><div class="list">
-        ${group.children.map((c) => html`<button class="item ${c.id === current ? "current" : ""}" data-pick="${c.id}" data-name="${c.name.toLowerCase()} ${group.name.toLowerCase()}" ${c.id === current ? raw('aria-current="true"') : ""}>
-          ${avatar(group.key, group.icon, true)}<span class="body"><span class="title">${c.name}</span></span>
-          ${c.id === current ? icon("check") : ""}</button>`)}
-      </div></div>`)}</div>`);
-  const filter = $("[data-filter]", s.element);
-  filter.addEventListener("input", () => {
-    const term = filter.value.trim().toLowerCase();
-    s.element.querySelectorAll("[data-pick]").forEach((b) => b.classList.toggle("hidden", term && !b.dataset.name.includes(term)));
+    <div class="pick-search">${searchField({ name: "category-search", placeholder: "Kategorie suchen", cancel: false })}</div>
+    <div class="pick-list" data-groups>${visible.map((g) => html`
+      <div data-pick-group>
+        <div class="group-head">${g.name}</div>
+        <div class="group">${(g.children || []).map((c) => html`<button type="button" class="item pick" data-pick="${c.id}" data-name="${`${c.name} ${g.name}`.toLowerCase()}" ${c.id === current ? raw('aria-current="true"') : ""}>
+          ${avatar(g.key, g.icon, { size: 29 })}<span class="body"><span class="title">${c.name}</span></span>${c.id === current ? icon("check", { size: 20, stroke: 2.4, cls: "check-glyph" }) : ""}</button>`)}</div>
+      </div>`)}
+      <p class="pick-none" hidden>Keine passende Kategorie.</p>
+    </div>`, { detent: "large" });
+  const input = $(".pick-search input", s.element);
+  input.addEventListener("input", () => {
+    const term = input.value.trim().toLowerCase();
+    let any = false;
+    s.element.querySelectorAll("[data-pick-group]").forEach((block) => {
+      let shown = 0;
+      block.querySelectorAll("[data-pick]").forEach((b) => {
+        const match = !term || b.dataset.name.includes(term);
+        b.hidden = !match;
+        if (match) shown += 1;
+      });
+      block.hidden = shown === 0;
+      any = any || shown > 0;
+    });
+    s.element.querySelector(".pick-none").hidden = any;
   });
   on(s.element, "click", "[data-pick]", (_e, target) => s.close(Number(target.dataset.pick)));
-  setTimeout(() => s.element.querySelector("[aria-current]")?.scrollIntoView({ block: "center" }), 80);
+  setTimeout(() => s.element.querySelector("[aria-current]")?.scrollIntoView({ block: "center" }), 120);
+  return s.done;
+}
+
+const ACCOUNT_ICONS = { giro: "bank", credit: "card", savings: "piggy", depot: "trend", cash: "banknote", other: "wallet" };
+
+/** Account picker sheet: pickAccount({title, current, filter(account)}) → Promise<id | undefined>. */
+export async function pickAccount({ title = "Konto wählen", current = null, filter = null } = {}) {
+  let list;
+  try {
+    list = (await accounts()).filter((a) => !a.hidden && (!filter || filter(a)));
+  } catch (error) {
+    showError(error);
+    return undefined;
+  }
+  const s = sheet(title, list.length
+    ? html`<div class="group pick-list">${list.map((a) => html`<button type="button" class="item setting pick" data-pick="${a.id}" ${String(a.id) === String(current) ? raw('aria-current="true"') : ""}>
+        ${iconTile(ACCOUNT_ICONS[a.type] || "wallet", { tint: false })}<span class="body"><span class="title">${a.name}</span><span class="meta">${ACCOUNT_TYPES[a.type] || "Konto"}${a.shared ? " · Gemeinsam" : ""}</span></span>
+        ${String(a.id) === String(current) ? icon("check", { size: 20, stroke: 2.4, cls: "check-glyph" }) : ""}</button>`)}</div>`
+    : html`<p class="sheet-sub">Noch kein Konto vorhanden.</p>`, { detent: "auto" });
+  on(s.element, "click", "[data-pick]", (_e, target) => s.close(Number(target.dataset.pick)));
   return s.done;
 }
 
 /**
- * Booking detail sheet. onChange() is called after anything was saved.
+ * Account filter menu (§4.29): „Alle Konten", „Nur Gemeinschaftskonto", „Nur private Konten" and
+ * each visible account. Resolves with "" | "shared" | "private" | "<id>" | undefined (dismissed).
+ */
+export async function accountMenu(anchorEl, current = "") {
+  let list = [];
+  try {
+    list = (await accounts()).filter((a) => !a.hidden);
+  } catch (error) {
+    showError(error);
+    return undefined;
+  }
+  const value = current === null || current === undefined ? "" : String(current);
+  const items = [{ value: "", label: "Alle Konten", checked: value === "" }];
+  if (list.some((a) => a.shared)) {
+    items.push({ value: "shared", label: "Nur Gemeinschaftskonto", checked: value === "shared" });
+    items.push({ value: "private", label: "Nur private Konten", checked: value === "private" });
+  }
+  list.forEach((a, i) => items.push({ value: String(a.id), label: a.name, checked: value === String(a.id), separatorBefore: i === 0 }));
+  return menu(anchorEl, items, { label: "Konten" });
+}
+
+/** Attention rows (§4.22) for connections with status needs_login or error. */
+export function attentionRows(attention) {
+  const list = (attention || []).filter((c) => c && (c.status === "needs_login" || c.status === "error"));
+  if (!list.length) return "";
+  return html`<div class="group attention" role="region" aria-label="Bankverbindungen mit Problemen">${list.map((c) => {
+    const login = c.status === "needs_login";
+    const since = c.last_sync_at || c.connection_last_sync_at;
+    const days = since ? Math.floor((Date.now() - new Date(/Z|[+-]\d\d:?\d\d$/.test(since) ? since : `${since}Z`).getTime()) / 86400000) : null;
+    const meta = days !== null && days >= 1
+      ? `Umsätze seit ${days === 1 ? "einem Tag" : `${days} Tagen`} nicht aktualisiert.`
+      : c.error || (login ? "Die Bank möchte, dass du dich neu anmeldest." : "Der letzte Abruf hat nicht geklappt.");
+    return html`<div class="item">
+      ${iconTile("triangle", { tone: "warning" })}
+      <span class="body"><span class="title">${c.name}: ${login ? "Anmeldung nötig" : "Abruf fehlgeschlagen"}</span><span class="meta">${meta}</span></span>
+      <a class="btn small" href="#/konten/verbindungen?login=${encodeURIComponent(c.id)}">${login ? "Anmelden" : "Ansehen"}</a>
+    </div>`;
+  })}</div>`;
+}
+
+// ---------------------------------------------------------------------------- booking sheet
+
+const splitTags = (text) => String(text || "").split(",").map((t) => t.trim()).filter(Boolean);
+let tagSuggestions = null;
+
+async function loadTagSuggestions() {
+  if (tagSuggestions) return tagSuggestions;
+  try {
+    const data = await api.get("/api/tags");
+    const items = Array.isArray(data) ? data : data?.items || [];
+    tagSuggestions = items.map((t) => (typeof t === "string" ? t : t.tag || t.name)).filter(Boolean);
+  } catch {
+    tagSuggestions = [];
+  }
+  return tagSuggestions;
+}
+
+/**
+ * Booking sheet (§5.5.2): medium detent, title „Buchung", trail „Fertig". Category and switches
+ * save at once, note and tags on blur and on „Fertig". onChange() runs after every save.
  */
 export async function openTransaction(id, { onChange } = {}) {
   let tx;
@@ -89,128 +205,295 @@ export async function openTransaction(id, { onChange } = {}) {
   } catch (error) {
     return showError(error);
   }
-  const name = tx.merchant || tx.counterparty || "Buchung";
-  const pending = tx.status !== "booked";
-  const emails = tx.emails || [];
-  const s = sheet(name, html`
-    <div class="row" style="align-items:flex-start">
-      ${avatar(tx.group_key, tx.icon)}
-      <div class="body" style="flex:1;min-width:0">
-        <div class="hero-value num" style="font-size:2rem;margin:0" >${eur(tx.amount_cents, { sign: true })}</div>
-        <div class="muted small">${dayLabel(tx.booking_date)} · ${tx.account_name}${tx.account_shared ? " (Gemeinschaftskonto)" : ""}</div>
-        <div class="row wrap mt-1" style="gap:6px">
-          ${pending ? html`<span class="badge warn">vorgemerkt</span>` : ""}
-          ${tx.is_transfer ? html`<span class="badge">${icon("repeat")} Umbuchung${tx.peer ? ` ↔ ${tx.peer.account_name}` : ""}</span>` : ""}
-          ${tx.excluded ? html`<span class="badge">${icon("eyeoff")} nicht in Auswertungen</span>` : ""}
-          ${tx.contract ? html`<a class="badge accent" href="#/vertraege/${tx.contract.id}">${icon("contract")} ${tx.contract.user_name || tx.contract.name}</a>` : ""}
-          ${tx.wallet ? html`<span class="badge info">${icon("wallet")} Apple Pay ${tx.wallet.card || ""}</span>` : ""}
-        </div>
-      </div>
-    </div>
-
-    <div class="card flat tight mt-2"><div class="list">
-      <button class="item" data-action="category">${avatar(tx.group_key, tx.icon, true)}
-        <span class="body"><span class="meta">Kategorie</span><span class="title">${tx.category}${tx.group && tx.group !== tx.category ? html` <span class="faint small">· ${tx.group}</span>` : ""}</span></span>${icon("right")}</button>
-      <button class="item" data-action="merchant">${icon("edit")}<span class="body"><span class="meta">Händler</span><span class="title">${name}</span></span>${icon("right")}</button>
-    </div></div>
-
-    <div class="mt-2 small">
-      ${tx.counterparty && tx.counterparty !== name ? html`<div class="row between"><span class="muted">${tx.amount_cents < 0 ? "Empfänger" : "Auftraggeber"}</span><span class="ellipsis" style="max-width:65%;text-align:right">${tx.counterparty}</span></div>` : ""}
-      ${tx.purpose ? html`<div class="mt-1"><span class="muted">Verwendungszweck</span><div style="overflow-wrap:anywhere">${tx.purpose}</div></div>` : ""}
-      ${tx.booking_text ? html`<div class="row between mt-1"><span class="muted">Buchungsart</span><span>${tx.booking_text}</span></div>` : ""}
-      ${tx.counterparty_iban ? html`<div class="row between mt-1"><span class="muted">IBAN</span><span class="mono">${tx.counterparty_iban}</span></div>` : ""}
-      ${tx.mandate_ref ? html`<div class="row between mt-1"><span class="muted">Mandatsreferenz</span><span class="mono">${tx.mandate_ref}</span></div>` : ""}
-    </div>
-
-    ${emails.length ? html`<div class="section-title">Belege aus dem Postfach</div>
-      <div class="card flat tight"><div class="list">${emails.map((m) => html`<div class="item">${icon("receipt")}<span class="body">
-        <span class="title">${m.subject}</span><span class="meta">${m.sender_name || m.sender_addr} · ${dateDE(m.date)}</span></span></div>`)}</div></div>` : ""}
-
-    <form data-form class="mt-3">
-      <label class="field"><span>Notiz</span><input class="input" name="note" value="${tx.note || ""}" placeholder="z. B. Geschenk für Lena"></label>
-      <label class="field"><span>Stichwörter</span><input class="input" name="tags" value="${tx.tags || ""}" placeholder="z. B. Urlaub Kreta, Hochzeit"></label>
-      <label class="check"><input type="checkbox" name="excluded" ${tx.excluded ? "checked" : ""}><span><b>Nicht in Auswertungen</b><br><span class="small muted">Zählt nicht zu Ausgaben, Budgets und Prognose (z. B. Auslage, die erstattet wird).</span></span></label>
-      <label class="check"><input type="checkbox" name="transfer" ${tx.is_transfer ? "checked" : ""}><span><b>Umbuchung zwischen eigenen Konten</b><br><span class="small muted">Weder Einnahme noch Ausgabe.</span></span></label>
-      <div class="sheet-actions">
-        ${["manual", "wallet", "csv"].includes(tx.source) ? html`<button type="button" class="btn danger" data-action="delete">${icon("trash")} Löschen</button>` : ""}
-        <span class="spacer"></span>
-        ${tx.merchant_key ? html`<a class="btn" href="#/buchungen?merchant=${encodeURIComponent(tx.merchant_key)}" title="Alle Buchungen von ${name}">Alle Buchungen</a>` : ""}
-        <button class="btn primary">Speichern</button>
-      </div>
-    </form>
-    ${tx.similar?.length ? html`<div class="section-title">Weitere Buchungen bei ${name}</div>
-      <div class="small">${tx.similar.map((o) => html`<div class="row between" style="padding:4px 0"><span class="muted">${dateDE(o.booking_date)}</span><span class="num ${o.amount_cents > 0 ? "pos" : ""}">${eur(o.amount_cents, { sign: true })}</span></div>`)}</div>` : ""}`);
-
+  const ui = { learn: null, purposeOpen: false, addingTag: false };
+  let savedNote = tx.note || "";
   const changed = () => {
     invalidateCaches();
     onChange?.();
   };
-  on(s.element, "click", "a[href]", () => s.close());
+  const name = () => tx.merchant || tx.counterparty || "Unbekannt";
 
-  on(s.element, "click", "[data-action=category]", async () => {
-    const category = await pickCategory({ current: tx.category_id, kind: tx.amount_cents > 0 ? "income" : "expense" });
-    if (!category) return;
-    let learn = false;
-    if (tx.merchant_key && tx.similar_count > 0) {
-      learn = await confirmDialog("Für alle übernehmen?", `Sollen alle ${tx.similar_count} weiteren Buchungen von „${name}“ und künftige Buchungen auch in diese Kategorie?`, { confirm: "Ja, für alle" });
-    }
+  const s = sheet("Buchung", html`<div class="tx-sheet" data-tx-body></div>`, {
+    detent: "medium",
+    trail: {
+      label: "Fertig",
+      strong: true,
+      action: async (sheetApi) => {
+        await saveNote();
+        sheetApi.close();
+      },
+    },
+  });
+  const root = s.body.querySelector("[data-tx-body]");
+
+  const reload = async () => {
+    tx = await api.get(`/api/transactions/${id}`);
+  };
+
+  const view = () => {
+    const pending = Boolean(tx.status && tx.status !== "booked");
+    const income = tx.amount_cents > 0 && !tx.is_transfer;
+    const states = [
+      pending ? tag("neutral", "vorgemerkt", "clock") : "",
+      tx.account_shared ? tag("shared", "Gemeinsam") : "",
+      tx.wallet ? tag("neutral", `Apple Pay${tx.wallet.card ? ` ${tx.wallet.card}` : ""}`, "wallet") : "",
+      tx.is_transfer ? tag("neutral", "Zwischen deinen Konten", "arrows-left-right") : "",
+      tx.excluded ? tag("neutral", "nicht mitgezählt", "eye-off") : "",
+    ].filter(Boolean);
+    const tags = splitTags(tx.tags);
+    const purpose = tx.sender_text ?? tx.purpose ?? "";
+    const counterpartyLabel = tx.amount_cents < 0 ? "Empfänger" : "Auftraggeber";
+    const details = [
+      tx.counterparty ? html`<div class="form-row"><span class="label">${counterpartyLabel}</span><span class="form-value"><span>${tx.counterparty}</span></span></div>` : "",
+      tx.counterparty_iban ? html`<div class="form-row"><span class="label">IBAN</span><span class="form-value mono"><span>${maskIban(tx.counterparty_iban)}</span></span></div>` : "",
+      tx.mandate_ref ? html`<div class="form-row"><span class="label">Mandatsreferenz</span><span class="form-value mono"><span>${tx.mandate_ref}</span></span></div>` : "",
+      tx.booking_text ? html`<div class="form-row"><span class="label">Buchungsart</span><span class="form-value"><span>${tx.booking_text}</span></span></div>` : "",
+    ].filter(Boolean);
+    const deletable = ["manual", "csv", "wallet"].includes(tx.source);
+    const options = html`
+      ${switchRow({ name: "transfer", label: "Zwischen deinen Konten", help: "Zählt weder als Einnahme noch als Ausgabe.", checked: Boolean(tx.is_transfer) })}
+      ${switchRow({ name: "excluded", label: "Nicht mitzählen", help: "Zählt nicht zu Ausgaben, Budgets und Prognose – z. B. eine Auslage, die du zurückbekommst.", checked: Boolean(tx.excluded) })}
+      <button type="button" class="item no-lead setting" data-tx-action="rename"><span class="body"><span class="title tint">Händler umbenennen</span></span></button>
+      ${tx.merchant_key ? html`<a class="item no-lead setting" href="#/buchungen?merchant=${encodeURIComponent(tx.merchant_key)}" data-tx-close><span class="body"><span class="title">Alle Buchungen bei ${name()}</span></span>${CHEVRON}</a>` : ""}
+      ${deletable ? html`<button type="button" class="item no-lead danger" data-tx-action="delete"><span class="body"><span class="title">Buchung löschen</span></span></button>` : ""}`;
+    return html`
+      <div class="sheet-hero">
+        ${avatar(tx.group_key, tx.icon, { size: 56 })}
+        <p class="merchant">${name()}</p>
+        <p class="sheet-amount ${income ? "pos" : ""}">${eur(tx.amount_cents, { sign: true })}</p>
+        <p class="meta">${weekdayShort(tx.booking_date)}, ${dateShortDE(tx.booking_date)}${tx.account_name ? ` · ${tx.account_name}` : ""}</p>
+        ${states.length ? html`<div class="tag-row">${states}</div>` : ""}
+      </div>
+      <div class="form-group tx-form">
+        <button type="button" class="form-row as-button" data-tx-action="category"><span class="label">Kategorie</span>
+          <span class="form-value">${avatar(tx.group_key, tx.icon, { size: 29 })}<span>${tx.category || "Ohne Kategorie"}</span>${CHEVRON}</span></button>
+        ${tx.contract
+          ? html`<a class="form-row as-button" href="#/vertraege/${tx.contract.id}" data-tx-close><span class="label">Vertrag</span><span class="form-value"><span>${tx.contract.user_name || tx.contract.name}</span>${CHEVRON}</span></a>`
+          : html`<div class="form-row"><span class="label">Vertrag</span><span class="form-value"><span>–</span></span></div>`}
+        <div class="form-row"><label for="tx-note-${tx.id}">Notiz</label><input id="tx-note-${tx.id}" name="note" value="${savedNote}" placeholder="Hinzufügen …" maxlength="500" autocomplete="off" enterkeyhint="done"></div>
+        <div class="form-row tags-row"><span class="label">Stichwörter</span>
+          <div class="tx-tags">
+            ${tags.map((t) => html`<span class="chip tagchip removable"><a class="chip-main" href="#/buchungen?tag=${encodeURIComponent(t)}" data-tx-close>${icon("tag", { size: 14 })}<span>${t}</span></a><button type="button" class="chip-x" data-tag-remove="${t}" aria-label="Stichwort entfernen: ${t}">${icon("close", { size: 12, stroke: 2.4 })}</button></span>`)}
+            ${ui.addingTag
+              ? html`<input class="tx-tag-input" data-tag-input list="tx-tag-list-${tx.id}" placeholder="Stichwort" aria-label="Neues Stichwort" autocomplete="off" enterkeyhint="done" maxlength="40"><datalist id="tx-tag-list-${tx.id}">${(tagSuggestions || []).filter((t) => !tags.includes(t)).slice(0, 30).map((t) => html`<option value="${t}"></option>`)}</datalist>`
+              : html`<button type="button" class="chip tagchip add" data-tx-action="add-tag" aria-label="Stichwort hinzufügen">${icon("plus", { size: 14, stroke: 2.2 })}</button>`}
+          </div>
+        </div>
+      </div>
+      ${ui.learn ? html`<div class="card learn-card" role="group" aria-label="Für alle übernehmen?">
+        <p>Auch die anderen ${ui.learn.n} Buchungen von ${name()} auf ‚${ui.learn.category}‘ setzen – und alle künftigen?</p>
+        <div class="actions"><button type="button" class="btn small" data-tx-action="learn-all">Für alle ${ui.learn.n}</button><button type="button" class="btn plain" data-tx-action="learn-one">Nur diese</button></div>
+      </div>` : ""}
+      ${purpose ? html`<div class="sender-text"><p class="label">Text des Absenders</p><p class="text ${ui.purposeOpen ? "" : "clamp"}">${purpose}</p>${!ui.purposeOpen && purpose.length > 80 ? html`<button type="button" class="btn plain" data-tx-action="purpose">Mehr</button>` : ""}</div>` : ""}
+      ${details.length ? html`<div class="group tx-more">${disclosure({ title: "Details", body: details, id: `tx-details-${tx.id}`, open: ui.detailsOpen })}</div>` : ""}
+      <div class="group tx-more">${disclosure({ title: "Weitere Optionen", body: options, id: `tx-options-${tx.id}`, open: ui.optionsOpen })}</div>`;
+  };
+
+  const paint = () => {
+    const note = root.querySelector('input[name="note"]');
+    if (note) savedNote = note.value;
+    mount(root, view());
+  };
+  // Remember the disclosure state the user chose. This listener runs before the document-level
+  // toggle in dom.js, so the new state is the opposite of the current attribute.
+  root.addEventListener("click", (event) => {
+    const disc = event.target.closest(".item[aria-controls]");
+    if (!disc) return;
+    const open = disc.getAttribute("aria-expanded") !== "true";
+    if (disc.getAttribute("aria-controls").startsWith("tx-details")) ui.detailsOpen = open;
+    else ui.optionsOpen = open;
+  });
+  paint();
+
+  async function saveNote() {
+    const input = root.querySelector('input[name="note"]');
+    if (!input) return;
+    const value = input.value.trim();
+    if (value === (tx.note || "")) return;
     try {
-      const result = await api.patch(`/api/transactions/${id}`, { category_id: category, learn });
-      toast(result.changed_others ? `Gespeichert, ${result.changed_others} weitere angepasst.` : "Kategorie geändert.");
-      s.close();
+      await api.patch(`/api/transactions/${id}`, { note: value });
+      tx.note = value;
+      savedNote = value;
+      toast("Gespeichert.");
       changed();
     } catch (error) {
       showError(error);
     }
-  });
+  }
 
-  on(s.element, "click", "[data-action=merchant]", async () => {
-    const value = prompt("Händlername", name);
-    if (value === null) return;
+  async function saveTags(list) {
     try {
-      await api.patch(`/api/transactions/${id}`, { merchant: value });
-      s.close();
+      await api.patch(`/api/transactions/${id}`, { tags: list.join(", ") });
+      tx.tags = list.join(", ");
       changed();
     } catch (error) {
       showError(error);
     }
-  });
+  }
 
-  on(s.element, "click", "[data-action=delete]", async () => {
-    if (!(await confirmDialog("Buchung löschen?", "Die Buchung wird endgültig entfernt.", { confirm: "Löschen", danger: true }))) return;
+  async function addTags(text) {
+    const add = splitTags(text).map((t) => t.slice(0, 40));
+    if (!add.length) return;
+    const current = splitTags(tx.tags);
+    const next = [...current, ...add.filter((t) => !current.includes(t))];
+    if (next.length !== current.length) await saveTags(next);
+  }
+
+  async function patch(body, message = "Gespeichert.") {
     try {
-      await api.del(`/api/transactions/${id}`);
-      s.close();
+      await api.patch(`/api/transactions/${id}`, body);
+      await reload();
+      paint();
+      if (message) toast(message);
       changed();
+      return true;
     } catch (error) {
       showError(error);
+      return false;
+    }
+  }
+
+  root.addEventListener("change", async (event) => {
+    const input = event.target;
+    if (!(input instanceof HTMLInputElement)) return;
+    if (input.name === "note") return saveNote();
+    if (input.name === "transfer") return patch({ transfer: input.checked });
+    if (input.name === "excluded") return patch({ excluded: input.checked });
+  });
+
+  root.addEventListener("keydown", async (event) => {
+    const input = event.target;
+    if (!(input instanceof HTMLInputElement)) return;
+    if (input.name === "note" && event.key === "Enter") {
+      event.preventDefault();
+      input.blur();
+    }
+    if (input.matches("[data-tag-input]")) {
+      if (event.key === "Enter" || event.key === ",") {
+        event.preventDefault();
+        const value = input.value;
+        input.value = "";
+        await addTags(value);
+        ui.addingTag = true;
+        paint();
+        root.querySelector("[data-tag-input]")?.focus();
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        ui.addingTag = false;
+        paint();
+      }
     }
   });
 
-  $("[data-form]", s.element).addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const data = formData(event.target);
-    const body = { note: data.note, tags: data.tags, excluded: data.excluded };
-    if (Boolean(data.transfer) !== Boolean(tx.is_transfer)) body.transfer = data.transfer;
-    await busy(event.submitter, async () => {
+  root.addEventListener("focusout", async (event) => {
+    const input = event.target;
+    if (!(input instanceof HTMLInputElement) || !input.matches("[data-tag-input]")) return;
+    setTimeout(async () => {
+      if (!input.isConnected || root.contains(document.activeElement) && document.activeElement === input) return;
+      const value = input.value;
+      ui.addingTag = false;
+      if (value.trim()) await addTags(value);
+      if (root.isConnected) paint();
+    }, 150);
+  });
+
+  on(root, "click", "[data-tx-close]", () => s.close());
+
+  on(root, "click", "[data-tag-remove]", async (_e, target) => {
+    const next = splitTags(tx.tags).filter((t) => t !== target.dataset.tagRemove);
+    await saveTags(next);
+    paint();
+  });
+
+  on(root, "click", "[data-tx-action]", async (_e, target) => {
+    const action = target.dataset.txAction;
+    if (action === "add-tag") {
+      ui.addingTag = true;
+      await loadTagSuggestions();
+      paint();
+      root.querySelector("[data-tag-input]")?.focus();
+    } else if (action === "purpose") {
+      ui.purposeOpen = true;
+      paint();
+    } else if (action === "category") {
+      const category = await pickCategory({ current: tx.category_id, kind: tx.amount_cents > 0 ? "income" : "expense" });
+      if (!category || category === tx.category_id) return;
+      const similar = Number(tx.similar_count) || 0;
+      const ok = await patch({ category_id: category, learn: false });
+      if (ok && tx.merchant_key && similar > 0) {
+        ui.learn = { n: similar, category: tx.category, categoryId: category };
+        paint();
+        const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+        requestAnimationFrame(() => root.querySelector(".learn-card")?.scrollIntoView({ block: "nearest", behavior: reduce ? "auto" : "smooth" }));
+      }
+    } else if (action === "learn-all") {
+      const learn = ui.learn;
+      if (!learn) return;
       try {
-        await api.patch(`/api/transactions/${id}`, body);
-        toast("Gespeichert.");
-        s.close();
+        const result = await api.patch(`/api/transactions/${id}`, { category_id: learn.categoryId, learn: true });
+        ui.learn = null;
+        await reload();
+        paint();
+        const n = Number(result?.changed_others) || 0;
+        toast(n ? `Gespeichert, ${n} weitere angepasst.` : "Gespeichert.");
         changed();
       } catch (error) {
         showError(error);
       }
-    });
+    } else if (action === "learn-one") {
+      ui.learn = null;
+      paint();
+    } else if (action === "rename") {
+      renameMerchant();
+    } else if (action === "delete") {
+      const ok = await actionSheet({ title: "Buchung löschen?", message: "Die Buchung wird endgültig entfernt.", actions: [{ label: "Löschen", value: true, danger: true }] });
+      if (ok !== true) return;
+      try {
+        await api.del(`/api/transactions/${id}`);
+        s.close();
+        toast("Buchung gelöscht.");
+        changed();
+      } catch (error) {
+        showError(error);
+      }
+    }
   });
+
+  function renameMerchant() {
+    const current = name();
+    const save = async (sheetApi) => {
+      const input = sheetApi.body.querySelector("input");
+      const value = input.value.trim();
+      if (!value || value === current) return sheetApi.close();
+      sheetApi.close();
+      await patch({ merchant: value });
+    };
+    const rename = sheet("Händler umbenennen", html`
+      <div class="form-group"><div class="form-row"><label for="tx-merchant-${tx.id}" class="sr-only">Name</label>
+        <input id="tx-merchant-${tx.id}" name="merchant" value="${current}" maxlength="80" autocomplete="off" enterkeyhint="done" autofocus style="text-align:left"></div></div>
+      <p class="section-foot">So heißt ${current} ab jetzt in deinen Buchungen.</p>`, {
+      detent: "medium",
+      lead: { label: "Abbrechen" },
+      trail: { label: "Sichern", strong: true, action: save },
+    });
+    rename.body.querySelector("input").addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        save(rename);
+      }
+    });
+  }
+
+  return s.done;
 }
 
-/** Account selector options (for filters). */
+/** Account selector options (for legacy <select> filters). */
 export function accountOptions(list, selected = "") {
   return html`<option value="">Alle Konten</option>
-    ${list.some((a) => a.shared) ? html`<option value="shared" ${selected === "shared" ? "selected" : ""}>Nur Gemeinschaftskonten</option>
+    ${list.some((a) => a.shared) ? html`<option value="shared" ${selected === "shared" ? "selected" : ""}>Nur Gemeinschaftskonto</option>
     <option value="private" ${selected === "private" ? "selected" : ""}>Nur private Konten</option>` : ""}
     ${list.filter((a) => !a.hidden).map((a) => html`<option value="${a.id}" ${String(selected) === String(a.id) ? "selected" : ""}>${a.name}</option>`)}`;
 }
 
-export { esc, eurShort, MONTHS, raw };
+export { agoShort, esc, eurShort, MONTHS, raw };

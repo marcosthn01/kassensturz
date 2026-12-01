@@ -1,4 +1,14 @@
-// DOM helpers: escaped HTML templates, icons, bottom sheets, toasts, confirmations.
+// DOM helpers and the shared components of the design system (design-spec §4):
+// escaped HTML templates, icons, page header, hero, sections, rows, sheets, action sheets,
+// menus, toasts, empty states and skeletons. Every helper returns markup built with html``
+// (escaped) unless it says otherwise; behaviour is attached by delegation (see "behaviour").
+//
+// Icons: own inline SVG paths in the style of Lucide (https://lucide.dev). Paths derived from
+// Lucide are used under the ISC License, Copyright (c) Lucide Contributors 2022; Copyright (c)
+// Feather Contributors (Cole Bemis) 2013-2022. Full text: lib/LICENSE-lucide.txt.
+// Nothing is loaded from anywhere else: no CDN, no icon font, no SF Symbols.
+
+import { eur, eurParts, eurSpoken, weekdayShort } from "./format.js";
 
 const ESCAPES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 
@@ -45,7 +55,7 @@ export function mount(element, template) {
 /** Event delegation: on(root, "click", "[data-action=save]", (event, target) => …) */
 export function on(root, type, selector, handler) {
   const listener = (event) => {
-    const target = event.target.closest(selector);
+    const target = event.target instanceof Element ? event.target.closest(selector) : null;
     if (target && root.contains(target)) handler(event, target);
   };
   root.addEventListener(type, listener);
@@ -73,214 +83,1104 @@ export function formData(form) {
   return out;
 }
 
-// ---------------------------------------------------------------------------- icons
-
-const PATHS = {
-  // navigation
-  start: '<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20h5v-6h4v6h5V9.5"/>',
-  list: '<path d="M8 6h13M8 12h13M8 18h13"/><circle cx="3.5" cy="6" r="1"/><circle cx="3.5" cy="12" r="1"/><circle cx="3.5" cy="18" r="1"/>',
-  chart: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
-  contract: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/>',
-  more: '<circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/>',
-  budget: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.2"/>',
-  wealth: '<path d="M3 17 9 11l4 4 8-8"/><path d="M15 7h6v6"/>',
-  settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
-  // categories (group icons from the taxonomy)
-  home: '<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/><path d="M10 20v-5h4v5"/>',
-  cart: '<circle cx="9" cy="20" r="1.5"/><circle cx="18" cy="20" r="1.5"/><path d="M2 3h3l2.7 12.2a2 2 0 0 0 2 1.6h7.6a2 2 0 0 0 2-1.5L21 8H6"/>',
-  utensils: '<path d="M4 3v7a3 3 0 0 0 6 0V3M7 3v18"/><path d="M17 21V3c-2 1-3.5 3.5-3.5 7s1.5 4 3.5 4"/>',
-  car: '<path d="M5 17h14M3 17v-5l2-5.5A2 2 0 0 1 6.9 5h10.2a2 2 0 0 1 1.9 1.5L21 12v5"/><path d="M3 12h18"/><circle cx="7" cy="17" r="2"/><circle cx="17" cy="17" r="2"/>',
-  bag: '<path d="M5 7h14l-1 14H6z"/><path d="M9 10V6a3 3 0 0 1 6 0v4"/>',
-  ticket: '<path d="M3 8a2 2 0 0 0 0 4v0a2 2 0 0 1 0 4v2h18v-2a2 2 0 0 1 0-4 2 2 0 0 0 0-4V6H3z"/><path d="M14 6v12" stroke-dasharray="2 2.5"/>',
-  plane: '<path d="M10.5 13.5 3 11l1.5-1.5 7.5 1L16.5 6a2 2 0 0 1 3 3L15 13.5l1 7.5-1.5 1.5-2.5-7.5L9 18v3l-1.5 1L6 18l-4-1.5L3 15h3z"/>',
-  heart: '<path d="M20.8 5.6a5 5 0 0 0-7.1 0L12 7.3l-1.7-1.7a5 5 0 0 0-7.1 7.1L12 21.5l8.8-8.8a5 5 0 0 0 0-7.1z"/>',
-  shield: '<path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z"/>',
-  landmark: '<path d="M3 21h18M5 21V10M9.5 21V10M14.5 21V10M19 21V10M2 10l10-6 10 6z"/>',
-  graduation: '<path d="M2 9l10-5 10 5-10 5z"/><path d="M6 11v5c3 2.5 9 2.5 12 0v-5M22 9v6"/>',
-  users: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><circle cx="17" cy="9" r="2.5"/><path d="M16 14.5a5 5 0 0 1 6 5"/>',
-  gift: '<path d="M3 11h18v10H3zM2 7h20v4H2zM12 7v14"/><path d="M12 7c-1.5-3-5.5-3.5-5.5-1S10 7 12 7c2 0 5.5-.5 5.5-2s-4-1-5.5 2z"/>',
-  banknote: '<rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="12" cy="12" r="2.5"/><path d="M6 12h.01M18 12h.01"/>',
-  dots: '<circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/>',
-  income: '<path d="M12 19V5M5 12l7-7 7 7"/>',
-  repeat: '<path d="M17 2l4 4-4 4"/><path d="M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4"/><path d="M21 13v2a3 3 0 0 1-3 3H3"/>',
-  // ui
-  search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
-  plus: '<path d="M12 5v14M5 12h14"/>',
-  close: '<path d="M18 6 6 18M6 6l12 12"/>',
-  right: '<path d="m9 6 6 6-6 6"/>',
-  left: '<path d="m15 6-6 6 6 6"/>',
-  down: '<path d="m6 9 6 6 6-6"/>',
-  refresh: '<path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/>',
-  check: '<path d="M20 6 9 17l-5-5"/>',
-  alert: '<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/>',
-  info: '<circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/>',
-  bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.9 1.9 0 0 0 3.4 0"/>',
-  link: '<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>',
-  upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/>',
-  download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/>',
-  trash: '<path d="M3 6h18M8 6V4h8v2M6 6l1 15h10l1-15"/>',
-  edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',
-  lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
-  logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>',
-  phone: '<rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M11 18h2"/>',
-  mail: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/>',
-  wallet: '<path d="M20 7V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4"/><path d="M21 11h-5a2 2 0 0 0 0 4h5z"/>',
-  card: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20M6 15h4"/>',
-  bank: '<path d="M3 21h18M4 10h16M12 3l9 5H3z"/><path d="M6 10v8M10 10v8M14 10v8M18 10v8"/>',
-  calendar: '<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>',
-  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
-  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
-  moon: '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>',
-  eyeoff: '<path d="M3 3l18 18M10.6 10.6a2 2 0 0 0 2.8 2.8M9.9 5.1A10.4 10.4 0 0 1 12 5c6.5 0 10 7 10 7a17.6 17.6 0 0 1-3.2 4.1M6.6 6.6C3.8 8.3 2 12 2 12s3.5 7 10 7a9.7 9.7 0 0 0 5.4-1.6"/>',
-  filter: '<path d="M3 5h18l-7 8v6l-4 2v-8z"/>',
-  copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>',
-  external: '<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
-  sparkle: '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/>',
-  up: '<path d="M12 19V5M5 12l7-7 7 7"/>',
-  arrowdown: '<path d="M12 5v14M19 12l-7 7-7-7"/>',
-  shared: '<circle cx="8" cy="8" r="3"/><circle cx="16" cy="8" r="3"/><path d="M2 20a6 6 0 0 1 12 0M10 20a6 6 0 0 1 12 0"/>',
-  file: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/>',
-  receipt: '<path d="M5 3v18l2.5-1.5L10 21l2-1.5L14 21l2.5-1.5L19 21V3l-2.5 1.5L14 3l-2 1.5L10 3 7.5 4.5z"/><path d="M8.5 9h7M8.5 13h7"/>',
-  pause: '<rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/>',
-  target: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.2"/>',
-  tag: '<path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1.3"/>',
-  note: '<path d="M4 4h16v12l-4 4H4z"/><path d="M16 20v-4h4M8 9h8M8 13h5"/>',
-};
-
-/** Inline SVG icon by name. */
-export function icon(name, extraClass = "") {
-  const body = PATHS[name] || PATHS.dots;
+/** data-* attributes from an object; keys are restricted to [a-z0-9-], values escaped. */
+function dataAttrs(data = {}) {
   return raw(
-    `<svg class="icon ${extraClass}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`,
+    Object.entries(data)
+      .filter(([key, value]) => /^[a-z][a-z0-9-]*$/.test(key) && value !== undefined && value !== null && value !== false)
+      .map(([key, value]) => ` data-${key}="${esc(value === true ? "" : value)}"`)
+      .join(""),
   );
 }
 
-/** Category avatar: colored square with the group's icon. */
-export function avatar(groupKey, iconName, small = false) {
-  return html`<span class="avatar ${small ? "sm" : ""}" data-group="${groupKey || ""}">${icon(iconName || "dots")}</span>`;
+const isNum = (value) => typeof value === "number" && Number.isFinite(value);
+const isTemplate = (value) => value instanceof Raw;
+
+// ---------------------------------------------------------------------------- shell state
+
+/**
+ * Filled by app.js (GET /api/auth/state) and read by pageHeader: {demo, test_instance, has_data,
+ * intro_seen, attention}. Pages never write it, except through setAttention().
+ */
+export const shellState = { demo: false, test_instance: false, has_data: true, intro_seen: true, attention: 0, navSeq: 0 };
+
+/** app.js calls this once per real navigation (not on refresh), for the adaptive subtitles. */
+export function noteNavigation() {
+  shellState.navSeq += 1;
 }
 
+/**
+ * Number of bank connections that need a login. Shows the 8 px dot on every gear button and
+ * changes its aria-label (§2.2). Pages that know it (Übersicht, Konten) call it after loading.
+ */
+export function setAttention(count) {
+  shellState.attention = Math.max(0, Number(count) || 0);
+  document.querySelectorAll("[data-gear]").forEach((gear) => {
+    gear.setAttribute("aria-label", gearLabel());
+    gear.classList.toggle("has-dot", shellState.attention > 0);
+  });
+}
+
+function gearLabel() {
+  const n = shellState.attention;
+  if (!n) return "Einstellungen";
+  return `Einstellungen – ${n} ${n === 1 ? "Bankverbindung braucht" : "Bankverbindungen brauchen"} eine Anmeldung`;
+}
+
+// ---------------------------------------------------------------------------- icons
+
+const DOT = (cx, cy, r = 1.3) => `<circle cx="${cx}" cy="${cy}" r="${r}" fill="currentColor" stroke="none"/>`;
+
+const PATHS = {
+  // navigation (outline / filled tab variants)
+  house: '<path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  "house.fill": '<path fill="currentColor" stroke="none" d="M10.94 2.5a1.6 1.6 0 0 1 2.12 0l7.6 6.5c.4.34.64.84.64 1.37V19.6a1.9 1.9 0 0 1-1.9 1.9H15.2a.7.7 0 0 1-.7-.7v-5.55a1.35 1.35 0 0 0-1.35-1.35h-2.3a1.35 1.35 0 0 0-1.35 1.35v5.55a.7.7 0 0 1-.7.7H4.6a1.9 1.9 0 0 1-1.9-1.9v-9.23c0-.53.23-1.03.64-1.37z"/>',
+  list: `<path d="M9 6h11M9 12h11M9 18h11"/>${DOT(4.5, 6)}${DOT(4.5, 12)}${DOT(4.5, 18)}`,
+  "list.fill": `<path d="M9 6h11M9 12h11M9 18h11" stroke-width="2.4"/>${DOT(4.5, 6, 1.8)}${DOT(4.5, 12, 1.8)}${DOT(4.5, 18, 1.8)}`,
+  chart: '<rect x="3.5" y="12" width="4.5" height="8.5" rx="1.2"/><rect x="9.75" y="3.5" width="4.5" height="17" rx="1.2"/><rect x="16" y="8" width="4.5" height="12.5" rx="1.2"/>',
+  "chart.fill": '<rect x="3.5" y="12" width="4.5" height="8.5" rx="1.2" fill="currentColor"/><rect x="9.75" y="3.5" width="4.5" height="17" rx="1.2" fill="currentColor"/><rect x="16" y="8" width="4.5" height="12.5" rx="1.2" fill="currentColor"/>',
+  doc: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8M16 13H8M16 17H8"/>',
+  "doc.fill": '<path fill="currentColor" stroke="none" fill-rule="evenodd" d="M6 1.1h8.6c.77 0 1.5.3 2.05.85l3.4 3.4c.55.55.85 1.28.85 2.05V20a2.9 2.9 0 0 1-2.9 2.9H6A2.9 2.9 0 0 1 3.1 20V4A2.9 2.9 0 0 1 6 1.1zM8 8.1h2.8v1.8H8zm0 4h8v1.8H8zm0 4h8v1.8H8z"/>',
+  wallet: '<path d="M20 7V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4"/><path d="M21 11h-5a2 2 0 0 0 0 4h5z"/>',
+  "wallet.fill": '<path fill="currentColor" stroke="none" d="M5.5 2.1h12.6a2.1 2.1 0 0 1 2.1 2.1V8h-3.8a3.6 3.6 0 0 0 0 7.2h3.8v3.6a2.1 2.1 0 0 1-2.1 2.1H5.5a2.6 2.6 0 0 1-2.6-2.6V4.7a2.6 2.6 0 0 1 2.6-2.6z"/><path fill="currentColor" stroke="none" d="M16.4 9.4h5.5v4.4h-5.5a2.2 2.2 0 0 1 0-4.4z"/>',
+  gear: '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
+  plus: '<path d="M5 12h14M12 5v14"/>',
+  "chevron-right": '<path d="m9 18 6-6-6-6"/>',
+  "chevron-left": '<path d="m15 18-6-6 6-6"/>',
+  "chevron-down": '<path d="m6 9 6 6 6-6"/>',
+  close: '<path d="M18 6 6 18M6 6l12 12"/>',
+  "close-circle": '<circle cx="12" cy="12" r="10"/><path d="m15 9-6 6M9 9l6 6"/>',
+  info: '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/>',
+  search: '<circle cx="11" cy="11" r="7.5"/><path d="m20.5 20.5-4.2-4.2"/>',
+  share: '<path d="M8.5 9.5H7a2 2 0 0 0-2 2V19a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-7.5a2 2 0 0 0-2-2h-1.5"/><path d="M12 14.5V3M8 6.5l4-4 4 4"/>',
+  filter: '<path d="M3 6h18M7 12h10M10 18h4"/>',
+  sort: '<path d="m21 16-4 4-4-4M17 20V4M3 8l4-4 4 4M7 4v16"/>',
+  table: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M12 3v18"/>',
+  more: `${DOT(5, 12, 1.6)}${DOT(12, 12, 1.6)}${DOT(19, 12, 1.6)}`,
+  // status
+  check: '<path d="M20 6 9 17l-5-5"/>',
+  "check-circle": '<circle cx="12" cy="12" r="10"/><path d="m8.5 12 2.5 2.5 4.5-5"/>',
+  "check-circle.fill": '<circle cx="12" cy="12" r="10" fill="currentColor"/><path d="m8.5 12 2.5 2.5 4.5-5" stroke="var(--glyph-on-status, #fff)" stroke-width="2.2"/>',
+  exclamation: '<path d="M12 5v9M12 19h.01"/>',
+  triangle: '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4M12 17h.01"/>',
+  "triangle.fill": '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" fill="currentColor"/><path d="M12 9v4M12 17h.01" stroke="var(--glyph-on-warning, #0b0b0b)" stroke-width="2.2"/>',
+  "exclamation-circle": '<circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/>',
+  clock: '<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>',
+  "arrow-up": '<path d="m5 12 7-7 7 7M12 19V5"/>',
+  "arrow-down": '<path d="M12 5v14M19 12l-7 7-7-7"/>',
+  "arrow-up-right": '<path d="M7 7h10v10M7 17 17 7"/>',
+  "arrows-left-right": '<path d="M8 3 4 7l4 4M4 7h16M16 21l4-4-4-4M20 17H4"/>',
+  // things
+  bank: '<path d="M3 22h18M6 18v-7M10 18v-7M14 18v-7M18 18v-7"/><path d="M12 2 20 7H4z"/>',
+  card: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20"/>',
+  piggy: '<path d="M19 5c-1.5 0-2.8 1.4-3 2-3.5-1.5-11-.3-11 5 0 1.8 0 3 2 4.5V20h4v-2h3v2h4v-4c1-.5 1.7-1 2-2h2v-4h-2c0-1-.5-1.5-1-2V5z"/><path d="M2 9v1c0 1.1.9 2 2 2h1M16 11h.01"/>',
+  trend: '<path d="M22 7 13.5 15.5 8.5 10.5 2 17"/><path d="M16 7h6v6"/>',
+  banknote: '<rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="12" cy="12" r="2"/><path d="M6 12h.01M18 12h.01"/>',
+  shared: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/>',
+  lock: '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+  bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
+  calendar: '<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>',
+  target: '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/>',
+  flag: '<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1zM4 22v-7"/>',
+  plane: '<path d="M17.8 19.2 16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2z"/>',
+  gift: '<rect x="3" y="8" width="18" height="4" rx="1"/><path d="M12 8v13M19 12v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-7"/><path d="M7.5 8a2.5 2.5 0 0 1 0-5A4.8 8 0 0 1 12 8a4.8 8 0 0 1 4.5-5 2.5 2.5 0 0 1 0 5"/>',
+  heart: '<path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/>',
+  car: '<path d="M19 17h2c.6 0 1-.4 1-1v-3c0-.9-.7-1.7-1.5-1.9C18.7 10.6 16 10 16 10s-1.3-1.4-2.2-2.3c-.5-.4-1.1-.7-1.8-.7H5c-.6 0-1.1.4-1.4.9l-1.4 2.9A3.7 3.7 0 0 0 2 12v4c0 .6.4 1 1 1h2"/><circle cx="7" cy="17" r="2"/><path d="M9 17h6"/><circle cx="17" cy="17" r="2"/>',
+  tag: '<path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/>' + DOT(7.5, 7.5, 1.2),
+  receipt: '<path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1Z"/><path d="M8 8h8M8 12h8M8 16h5"/>',
+  mail: '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>',
+  phone: '<rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/>',
+  sparkle: '<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/>',
+  refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
+  trash: '<path d="M3 6h18M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>',
+  edit: '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/>',
+  copy: '<rect x="8" y="8" width="14" height="14" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+  external: '<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+  eye: '<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/>',
+  "eye-off": '<path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49M14.084 14.158a3 3 0 0 1-4.242-4.242M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143M2 2l20 20"/>',
+  upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/>',
+  download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/>',
+  logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>',
+  moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>',
+  link: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
+  pause: '<rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/>',
+  file: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>',
+  note: '<path d="M4 4h16v12l-4 4H4z"/><path d="M16 20v-4h4M8 9h8M8 13h5"/>',
+  // category glyphs (group icons of the taxonomy)
+  home: '<path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M9 22V12h6v10"/>',
+  cart: '<circle cx="8" cy="21" r="1"/><circle cx="19" cy="21" r="1"/><path d="M2.05 2.05h2l2.66 12.42a2 2 0 0 0 2 1.58h9.78a2 2 0 0 0 1.95-1.57l1.65-7.43H5.12"/>',
+  utensils: '<path d="M3 2v7c0 1.1.9 2 2 2h4a2 2 0 0 0 2-2V2M7 2v20"/><path d="M21 15V2a5 5 0 0 0-5 5v6c0 1.1.9 2 2 2h3Zm0 0v7"/>',
+  bag: '<path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z"/><path d="M3 6h18M16 10a4 4 0 0 1-8 0"/>',
+  ticket: '<path d="M2 9a3 3 0 0 1 0 6v2a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-2a3 3 0 0 1 0-6V7a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2Z"/><path d="M13 5v2M13 17v2M13 11v2"/>',
+  shield: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>',
+  graduation: '<path d="M22 10v6M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c3 3 9 3 12 0v-5"/>',
+  income: '<path d="M12 19V5M5 12l7-7 7 7"/>',
+  repeat: '<path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/>',
+};
+PATHS.dots = PATHS.more;
+PATHS.users = PATHS.shared;
+PATHS.landmark = PATHS.bank;
+
+/** Old names keep working (§4.27). */
+const ALIASES = {
+  start: "house", contract: "doc", settings: "gear", right: "chevron-right", left: "chevron-left", down: "chevron-down",
+  alert: "triangle", up: "arrow-up", arrowdown: "arrow-down", wealth: "trend", budget: "target", eyeoff: "eye-off",
+};
+
+export const ICON_NAMES = Object.keys(PATHS);
+
+/**
+ * Inline SVG icon: icon(name, {size, filled, cls}). 24-unit viewBox, stroke 1.8 (2 at <= 17 px).
+ * Unknown names fall back to "dots". compat: icon(name, "extra-class").
+ */
+export function icon(name, options = {}) {
+  const opts = typeof options === "string" ? { cls: options } : options || {};
+  let key = ALIASES[name] || name;
+  if (opts.filled && PATHS[`${key}.fill`]) key = `${key}.fill`;
+  const body = PATHS[key] || PATHS.dots;
+  const size = isNum(opts.size) ? opts.size : null;
+  const stroke = opts.stroke || (size !== null && size <= 17 ? 2 : 1.8);
+  const style = size !== null ? ` style="width:${size}px;height:${size}px"` : "";
+  const cls = `icon${opts.cls ? ` ${esc(opts.cls)}` : ""}`;
+  return raw(
+    `<svg class="${cls}"${style} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${stroke}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${body}</svg>`,
+  );
+}
+
+/** Row chevron (9 × 15, stroke 2.2): only on rows that open a page. */
+export const CHEVRON = raw('<svg class="chev" viewBox="0 0 9 15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m1.5 1.5 6 6-6 6"/></svg>');
+const CHEVRON_DOWN = raw('<svg class="chev down" viewBox="0 0 15 9" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m1.5 1.5 6 6 6-6"/></svg>');
+const BACK_CHEVRON = raw('<svg class="back-chev" viewBox="0 0 12 20" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M10 2 2 10l8 8"/></svg>');
+
+/** App mark ("K" + dot) on the tint, for the sidebar, login and welcome. */
 export const LOGO = raw(
-  `<svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="var(--accent)"/><path d="M9 21.5V10.5M9 16l7.5-5.5M9 16l8 5.5" stroke="var(--accent-ink)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="22.5" cy="16" r="2.4" fill="var(--accent-ink)"/></svg>`,
+  '<svg class="logo" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><rect width="32" height="32" rx="7.2" fill="var(--tint-fill)"/><path d="M10.4 22.2V9.8M10.4 16l7.6-5.6M10.4 16l8 6.2" stroke="#fff" stroke-width="2.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="22.4" cy="16" r="2.4" fill="#fff"/></svg>',
 );
 
-// ---------------------------------------------------------------------------- overlays
+// ---------------------------------------------------------------------------- small pieces
+
+const SLOTTED = new Set(["wohnen", "lebensmittel", "essen", "mobilitaet", "shopping", "freizeit", "reisen", "versicherungen"]);
+
+/** Category avatar (tinted squircle): avatar(groupKey, iconName, {size: 29|36|56}); compat: avatar(g, i, true) = small. */
+export function avatar(groupKey, iconName, options = {}) {
+  const size = options === true ? 29 : options && isNum(options.size) ? options.size : 36;
+  const sizeClass = size >= 56 ? "lg" : size <= 29 ? "sm" : "";
+  const key = String(groupKey || "");
+  const color = SLOTTED.has(key) ? `var(--cat-${key})` : "var(--cat-other)";
+  return html`<span class="avatar ${sizeClass}" data-group="${key}" style="--c: ${raw(color)}" aria-hidden="true">${icon(iconName || "dots")}</span>`;
+}
+
+/** Account monogram ("DKB", "TR") in the avatar shape, on the tint. */
+export function monogram(text, { size = 36 } = {}) {
+  const letters = String(text || "").replace(/[^A-Za-zÄÖÜäöü0-9]/g, "").slice(0, 3).toUpperCase() || "?";
+  return html`<span class="avatar monogram ${size >= 56 ? "lg" : ""}" aria-hidden="true">${letters}</span>`;
+}
+
+/** 29 px settings icon tile; tint: true only for "Bankverbindungen"; tone: "warning" for attention rows. */
+export function iconTile(name, { tint = false, tone = "" } = {}) {
+  return html`<span class="icon-tile ${tint ? "tint" : ""} ${tone}" aria-hidden="true">${icon(name, { size: 17 })}</span>`;
+}
+
+/** 40 × 44 date tile ("MI" over "2") for upcoming rows. */
+export function dateTile(iso) {
+  const day = String(iso || "").slice(8, 10).replace(/^0/, "");
+  return html`<span class="date-tile" aria-hidden="true"><span class="wd">${weekdayShort(iso).replace(".", "")}</span><span class="d">${day}</span></span>`;
+}
+
+const TAG_GLYPHS = { good: "check-circle", warning: "triangle", critical: "exclamation-circle", shared: "shared" };
+
+/** State or fact label: tag("warning", "wird knapp"); neutral tags take a context glyph (clock, repeat …). */
+export function tag(tone, text, iconName) {
+  const t = ["good", "warning", "critical", "neutral", "shared"].includes(tone) ? tone : "neutral";
+  const glyph = iconName === null ? null : iconName || TAG_GLYPHS[t];
+  return html`<span class="tag ${t}">${glyph ? icon(glyph, { size: 13 }) : ""}${text}</span>`;
+}
+
+/** 20 px status dot with glyph (good = check, warning/critical = exclamation). */
+export function statusDot(tone = "good") {
+  const t = ["good", "warning", "critical"].includes(tone) ? tone : "good";
+  return html`<span class="status-dot ${t}" aria-hidden="true">${icon(t === "good" ? "check" : "exclamation", { size: 13, stroke: 3 })}</span>`;
+}
+
+// ---------------------------------------------------------------------------- page header
+
+const visitedSeq = {};
+
+/** Adaptive subtitle (§4.4): `explain` for the first 3 visits, then `context`. */
+function adaptiveSubtitle(subtitle) {
+  if (!subtitle) return "";
+  if (typeof subtitle === "string" || isTemplate(subtitle)) return subtitle;
+  const { key, explain = "", context = "" } = subtitle;
+  if (!key || !context) return explain || context;
+  try {
+    // Session storage on purpose: security-model §3.12 allows only `ks-theme` and the deep link
+    // in localStorage. See docs/ui-guide.md ("Adaptive subtitles") for the open decision.
+    const store = window.sessionStorage;
+    const visits = JSON.parse(store.getItem("ks-visits") || "{}") || {};
+    if (visitedSeq[key] !== shellState.navSeq) {
+      visitedSeq[key] = shellState.navSeq;
+      visits[key] = (Number(visits[key]) || 0) + 1;
+      store.setItem("ks-visits", JSON.stringify(visits));
+    }
+    return visits[key] <= 3 ? explain : context;
+  } catch {
+    return explain;
+  }
+}
+
+function actionButton(action, cls) {
+  const label = action.label || "";
+  if (action.href) return html`<a class="${cls}" href="${action.href}" aria-label="${label}">${icon(action.icon || "plus")}</a>`;
+  return html`<button type="button" class="${cls}" data-action="${action.action || ""}" aria-label="${label}">${icon(action.icon || "plus")}</button>`;
+}
+
+function gearButton(cls) {
+  return html`<a class="${cls} gear ${shellState.attention ? "has-dot" : ""}" href="#/einstellungen" data-gear aria-label="${gearLabel()}">${icon("gear")}<span class="dot" aria-hidden="true"></span></a>`;
+}
+
+/** Demo pill (§4.23); on the test instance a non-interactive span. */
+export function demoPill() {
+  if (shellState.test_instance) return html`<span class="demo-pill static">${icon("sparkle", { size: 16 })}<span>Testversion mit Beispieldaten</span></span>`;
+  return html`<a class="demo-pill" href="#/konten/verbinden">${icon("sparkle", { size: 16 })}<span>Beispieldaten · Eigene Konten verbinden ›</span></a>`;
+}
+
+/**
+ * The top of every page (§4.4): compact nav bar, large (or inline) title with the title-row
+ * buttons, adaptive subtitle, demo pill, sentinel for the compact bar.
+ * pageHeader({title, subtitle: "…" | {key, explain, context}, actions: [{icon, label, href | action}],
+ *             settings = true, back: {label, href}, inline = false, modal = false, attention})
+ */
+export function pageHeader({ title, subtitle, actions = [], settings = true, back = null, inline = false, modal = false, attention } = {}) {
+  if (isNum(attention)) shellState.attention = attention;
+  const detail = Boolean(back);
+  const root = !detail;
+  const gear = root && settings && !modal;
+  const done = modal && root;
+  const sub = adaptiveSubtitle(subtitle);
+  const plain = actions.map((a) => actionButton(a, "nav-plain"));
+  const round = actions.slice(0, gear ? 1 : 2).map((a) => actionButton(a, "nav-btn"));
+  return html`
+    <header class="navbar ${detail ? "detail" : ""}" data-navbar>
+      <div class="navbar-lead">${detail ? html`<a class="back-btn" href="${back.href}" data-back aria-label="Zurück zu ${back.label}">${BACK_CHEVRON}<span>${back.label}</span></a>` : ""}</div>
+      <div class="navbar-title" aria-hidden="true">${title}</div>
+      <div class="navbar-trail">${plain}${gear ? gearButton("nav-plain") : ""}${done ? html`<button type="button" class="done-btn" data-close-modal>Fertig</button>` : ""}</div>
+    </header>
+    <div class="titlebar ${inline ? "inline" : ""}">
+      ${inline ? html`<h1 class="inline-title">${title}</h1>` : html`<h1 class="large-title">${title}</h1>`}
+      ${root ? html`<div class="title-actions">${round}${gear ? gearButton("nav-btn") : ""}${done ? html`<button type="button" class="done-btn" data-close-modal>Fertig</button>` : ""}</div>` : ""}
+    </div>
+    ${sub ? html`<p class="subtitle">${sub}</p>` : ""}
+    ${root && !modal && shellState.demo ? demoPill() : ""}
+    <div class="title-sentinel" aria-hidden="true"></div>`;
+}
+
+// ---------------------------------------------------------------------------- hero
+
+/**
+ * The one number of a view (§4.5).
+ * hero({label, cents | whole, size: "lg"|"md", status: {tone, text, extra}, delta: {dir, good, text},
+ *       explain, link: {label, action | href}, valueLabel, id})
+ */
+export function hero({ label, cents, whole, size = "lg", status, delta, explain, link, valueLabel, id = "hero" } = {}) {
+  let value;
+  let spoken = valueLabel || "";
+  let negative = false;
+  if (whole !== undefined && whole !== null) {
+    value = html`${whole}`;
+    negative = /^[−-]/.test(String(whole));
+    if (!spoken) spoken = String(whole).replace("−", "minus ").replace(/\s?€$/, " Euro");
+  } else if (isNum(cents)) {
+    const [euros, rest] = eurParts(cents);
+    value = html`${euros}<span class="cents">${rest}</span>`;
+    negative = cents < 0;
+    if (!spoken) spoken = eurSpoken(cents);
+  } else {
+    value = html`–`;
+  }
+  const deltaTone = delta ? (delta.good === true ? "good" : delta.good === false ? "bad" : "neutral") : "";
+  const deltaGlyph = delta && delta.dir === "up" ? "arrow-up" : delta && delta.dir === "down" ? "arrow-down" : null;
+  return html`<section class="hero ${size === "md" ? "md" : ""}" aria-labelledby="${id}-label">
+    <p class="hero-label" id="${id}-label">${label}</p>
+    <p class="hero-value ${negative ? "alert" : ""}" aria-label="${spoken}">${value}</p>
+    ${status ? html`<p class="hero-status">${statusDot(status.tone)}<span class="status-text"><span class="status-word">${status.text}</span>${status.extra ? html`<span class="status-extra"> · ${String(status.extra).replace(/^[\s·]+/, "")}</span>` : ""}</span></p>` : ""}
+    ${delta ? html`<p class="hero-delta ${deltaTone}">${deltaGlyph ? icon(deltaGlyph, { size: 16 }) : ""}<span>${delta.text}</span></p>` : ""}
+    ${explain !== undefined && explain !== null ? html`<p class="hero-explain" data-hero-explain>${explain}</p>` : ""}
+    ${link ? (link.href
+      ? html`<a class="hero-link" href="${link.href}">${icon("info", { size: 16 })}<span>${link.label}</span></a>`
+      : html`<button type="button" class="hero-link" data-action="${link.action || "explain"}">${icon("info", { size: 16 })}<span>${link.label}</span></button>`) : ""}
+  </section>`;
+}
+
+/**
+ * Temporarily replace the hero explain line (chart scrubbing), null restores it (§4.13).
+ * The line is never hidden.
+ */
+export function setHeroExplain(root, text) {
+  const line = (root || document).querySelector("[data-hero-explain]");
+  if (!line) return;
+  if (line.dataset.original === undefined) line.dataset.original = line.textContent;
+  line.textContent = text === null || text === undefined ? line.dataset.original : text;
+}
+
+// ---------------------------------------------------------------------------- sections, groups, rows
+
+/** section({title, link: {label, href}, count, body, foot, id, cls}) */
+export function section({ title, link, count, body, foot, id, cls = "" } = {}) {
+  return html`<section class="section ${cls}" ${id ? raw(`id="${esc(id)}"`) : ""}>
+    ${title ? html`<div class="section-head"><h2>${title}</h2>${link ? html`<a class="section-link" href="${link.href}">${link.label}</a>` : count !== undefined && count !== null ? html`<span class="section-count">${count}</span>` : ""}</div>` : ""}
+    ${body || ""}
+    ${foot ? html`<p class="section-foot">${foot}</p>` : ""}
+  </section>`;
+}
+
+/** group(rows, {footer, tag = "div", cls}) – an inset grouped list. */
+export function group(rows, { footer, tag: tagName = "div", cls = "" } = {}) {
+  const t = ["div", "ul", "ol", "nav"].includes(tagName) ? tagName : "div";
+  const items = t === "ul" || t === "ol" ? (rows || []).map((r) => html`<li>${r}</li>`) : rows;
+  return html`${raw(`<${t} class="group ${esc(cls)}">`)}${items}${raw(`</${t}>`)}${footer ? html`<p class="section-foot">${footer}</p>` : ""}`;
+}
+
+/**
+ * One list row (§4.7).
+ * row({lead, title, titleGlyph, meta, amount, amountTone: "pos"|"alert"|"muted", end, endMeta, href,
+ *      action, data = {}, chevron, kind: "data"|"setting"|"plain"|"danger", value, cls, label})
+ * amount: preformatted text, or cents (then signed, income "pos").
+ */
+export function row({ lead = null, title, titleGlyph, meta, amount, amountTone, end, endMeta, href, action, data = {}, chevron, kind = "data", value, cls = "", label } = {}) {
+  const leadText = lead ? String(lead) : "";
+  const isDate = leadText.includes('class="date-tile');
+  const classes = ["item", kind === "setting" ? "setting" : "", kind === "danger" ? "danger" : "", !lead ? "no-lead" : "", isDate ? "date-lead" : "", cls].filter(Boolean).join(" ");
+  let amountText = amount;
+  let tone = amountTone || "";
+  if (isNum(amount)) {
+    amountText = eur(amount, { sign: true });
+    if (!amountTone && amount > 0) tone = "pos";
+  }
+  const showChevron = chevron ?? (Boolean(href) && kind !== "danger");
+  const inner = html`${lead || ""}
+    <span class="body">
+      <span class="title">${titleGlyph ? html`<span class="title-text">${title}</span>${titleGlyph}` : title}</span>
+      ${meta ? html`<span class="meta">${meta}</span>` : ""}
+    </span>
+    ${amountText !== undefined && amountText !== null && amountText !== "" || end || endMeta ? html`<span class="end">
+      ${end || ""}${amountText !== undefined && amountText !== null && amountText !== "" ? html`<span class="amount ${tone}">${amountText}</span>` : ""}
+      ${endMeta ? html`<span class="meta">${endMeta}</span>` : ""}</span>` : ""}
+    ${value !== undefined && value !== null && value !== "" ? html`<span class="value">${value}</span>` : ""}
+    ${showChevron ? CHEVRON : ""}`;
+  const extra = dataAttrs(data);
+  const aria = label ? raw(` aria-label="${esc(label)}"`) : "";
+  if (href) return html`<a class="${classes}" href="${href}"${extra}${aria}>${inner}</a>`;
+  if (action) return html`<button type="button" class="${classes}" data-action="${action}"${extra}${aria}>${inner}</button>`;
+  return html`<div class="${classes}"${extra}>${inner}</div>`;
+}
+
+let disclosureSeq = 0;
+
+/**
+ * Disclosure row + collapsible body (§4.7): disclosure({title, lead, meta, amount, body, open, id}).
+ * amount: preformatted text shown at the end (e.g. the Alltagskonten total).
+ */
+export function disclosure({ title, lead = null, meta, amount, body, open = false, id } = {}) {
+  const bodyId = id || `disclosure-${++disclosureSeq}`;
+  return html`<button type="button" class="item ${lead ? "" : "no-lead"} disclosure" aria-expanded="${open ? "true" : "false"}" aria-controls="${bodyId}">
+      ${lead || ""}<span class="body"><span class="title">${title}</span>${meta ? html`<span class="meta">${meta}</span>` : ""}</span>${amount ? html`<span class="end"><span class="amount">${amount}</span></span>` : ""}${CHEVRON_DOWN}</button>
+    <div class="disclosure-body" id="${bodyId}" ${open ? raw("data-open") : raw("inert")}><div class="disclosure-inner">${body}</div></div>`;
+}
+
+// ---------------------------------------------------------------------------- controls
+
+/** Segmented control (§4.12). Emits a bubbling `change` CustomEvent {detail: {value}} on [data-seg=name]. */
+export function segmented({ name, options = [], value, label = "" } = {}) {
+  const index = Math.max(0, options.findIndex((o) => String(o.value) === String(value)));
+  return html`<div class="segmented" role="tablist" aria-label="${label}" data-seg="${name}" style="--n: ${options.length}; --i: ${index}">
+    <span class="seg-thumb" aria-hidden="true"></span>
+    ${options.map((o, i) => html`<button type="button" role="tab" aria-selected="${i === index ? "true" : "false"}" tabindex="${i === index ? 0 : -1}" data-value="${o.value}">${o.label}</button>`)}
+  </div>`;
+}
+
+/**
+ * Chips (§4.12): chips([{label, value, active, menu, removable}], {name, radio, label}).
+ * radio: single choice (role=radiogroup, emits `change` with detail.value on [data-chips=name]).
+ * removable: the chip shows a ✕ button with data-remove=value. menu: trailing chevron-down.
+ */
+export function chips(items = [], { name = "", radio = false, label = "", wrap = false } = {}) {
+  return html`<div class="chips ${wrap ? "wrap" : ""}" data-chips="${name}" ${radio ? raw(`role="radiogroup" aria-label="${esc(label)}"`) : label ? raw(`aria-label="${esc(label)}"`) : ""}>
+    ${items.map((item) => {
+      if (item.removable) {
+        return html`<span class="chip removable active"><button type="button" class="chip-main" data-value="${item.value ?? ""}">${item.label}</button><button type="button" class="chip-x" data-remove="${item.value ?? ""}" aria-label="Filter entfernen: ${item.label}">${icon("close", { size: 13, stroke: 2.4 })}</button></span>`;
+      }
+      if (radio) {
+        return html`<button type="button" class="chip" role="radio" aria-checked="${item.active ? "true" : "false"}" tabindex="${item.active ? 0 : -1}" data-value="${item.value ?? ""}">${icon("check", { size: 14, stroke: 2.4, cls: "chip-check" })}<span>${item.label}</span></button>`;
+      }
+      return html`<button type="button" class="chip ${item.menu ? "menu" : ""}" aria-pressed="${item.active ? "true" : "false"}" data-value="${item.value ?? ""}">${item.label}${item.menu ? icon("chevron-down", { size: 12, stroke: 2.4 }) : ""}</button>`;
+    })}
+  </div>`;
+}
+
+/** Switch row (§4.19): the whole row toggles. switchRow({name, label, help, checked, disabled}). */
+export function switchRow({ name, label, help, checked = false, disabled = false } = {}) {
+  return html`<label class="item switch-row no-lead"><span class="body"><span class="title">${label}</span>${help ? html`<span class="meta wrap">${help}</span>` : ""}</span>
+    <input type="checkbox" role="switch" class="switch" name="${name}" ${checked ? raw("checked") : ""} ${disabled ? raw("disabled") : ""}></label>`;
+}
+
+/** Amount field (§4.19): large, centred, decimal keyboard; parse with parseEuro. */
+export function amountInput(name, cents, { label = "Betrag", placeholder = "0,00 €" } = {}) {
+  const value = isNum(cents) ? (Math.abs(cents) / 100).toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : "";
+  return html`<input class="amount-input" name="${name}" inputmode="decimal" autocomplete="off" enterkeyhint="done" placeholder="${placeholder}" aria-label="${label}" value="${value}">`;
+}
+
+/** Search field (§4.19) with clear button and the phone-only "Abbrechen". */
+export function searchField({ name = "q", placeholder = "Suchen", value = "", cancel = true } = {}) {
+  return html`<div class="search-wrap ${value ? "has-value" : ""}">
+    <div class="search-field">${icon("search", { size: 17, cls: "search-glass" })}
+      <input type="search" name="${name}" value="${value}" placeholder="${placeholder}" aria-label="${placeholder}" enterkeyhint="search" autocomplete="off" autocorrect="off" spellcheck="false">
+      <button type="button" class="search-clear" aria-label="Suche löschen">${icon("close-circle", { size: 17 })}</button>
+    </div>
+    ${cancel ? html`<button type="button" class="search-cancel">Abbrechen</button>` : ""}
+  </div>`;
+}
+
+// ---------------------------------------------------------------------------- behaviour (delegated once)
+
+function emit(element, value) {
+  element.dispatchEvent(new CustomEvent("change", { bubbles: true, detail: { value } }));
+}
+
+function selectSegment(button, focus = false) {
+  const seg = button.closest("[data-seg]");
+  if (!seg) return;
+  const buttons = [...seg.querySelectorAll(":scope > button")];
+  const index = buttons.indexOf(button);
+  if (index < 0) return;
+  const changed = button.getAttribute("aria-selected") !== "true";
+  buttons.forEach((b, i) => {
+    b.setAttribute("aria-selected", i === index ? "true" : "false");
+    b.tabIndex = i === index ? 0 : -1;
+  });
+  seg.style.setProperty("--i", index);
+  if (focus) button.focus();
+  if (changed) emit(seg, button.dataset.value);
+}
+
+function selectChip(chip, focus = false) {
+  const groupEl = chip.closest('[data-chips][role="radiogroup"]');
+  if (!groupEl) return;
+  const all = [...groupEl.querySelectorAll('[role="radio"]')];
+  const changed = chip.getAttribute("aria-checked") !== "true";
+  all.forEach((c) => {
+    c.setAttribute("aria-checked", c === chip ? "true" : "false");
+    c.tabIndex = c === chip ? 0 : -1;
+  });
+  if (focus) chip.focus();
+  if (changed) emit(groupEl, chip.dataset.value);
+}
+
+function toggleDisclosure(rowEl) {
+  const body = document.getElementById(rowEl.getAttribute("aria-controls") || "");
+  if (!body) return;
+  const open = rowEl.getAttribute("aria-expanded") !== "true";
+  rowEl.setAttribute("aria-expanded", open ? "true" : "false");
+  if (open) {
+    body.setAttribute("data-open", "");
+    body.removeAttribute("inert");
+  } else {
+    body.removeAttribute("data-open");
+    body.setAttribute("inert", "");
+  }
+}
+
+function installBehaviour() {
+  if (typeof document === "undefined" || document.documentElement.dataset.ksBehaviour) return;
+  document.documentElement.dataset.ksBehaviour = "1";
+  // iOS only applies :active press states when a touch listener exists.
+  document.addEventListener("touchstart", () => {}, { passive: true });
+  document.addEventListener("click", (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+    const segButton = target.closest("[data-seg] > button");
+    if (segButton) return selectSegment(segButton);
+    const radio = target.closest('[data-chips][role="radiogroup"] [role="radio"]');
+    if (radio) return selectChip(radio);
+    const disc = target.closest('.item[aria-expanded][aria-controls]');
+    if (disc) return toggleDisclosure(disc);
+    const clear = target.closest(".search-clear");
+    if (clear) {
+      const input = clear.closest(".search-wrap")?.querySelector("input");
+      if (input) {
+        input.value = "";
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.focus();
+      }
+      return;
+    }
+    const cancel = target.closest(".search-cancel");
+    if (cancel) {
+      const wrap = cancel.closest(".search-wrap");
+      const input = wrap?.querySelector("input");
+      if (input) {
+        if (input.value) {
+          input.value = "";
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+        input.blur();
+      }
+      wrap?.classList.remove("is-focused");
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+    const keys = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"];
+    if (!keys.includes(event.key)) return;
+    const seg = target.closest("[data-seg] > button");
+    const chip = target.closest('[data-chips][role="radiogroup"] [role="radio"]');
+    const current = seg || chip;
+    if (!current) return;
+    const list = seg ? [...seg.parentElement.querySelectorAll(":scope > button")] : [...chip.closest("[data-chips]").querySelectorAll('[role="radio"]')];
+    let index = list.indexOf(current);
+    if (event.key === "Home") index = 0;
+    else if (event.key === "End") index = list.length - 1;
+    else index = (index + (event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 1) + list.length) % list.length;
+    event.preventDefault();
+    if (seg) selectSegment(list[index], true);
+    else selectChip(list[index], true);
+  });
+  document.addEventListener("input", (event) => {
+    const input = event.target;
+    if (input instanceof HTMLInputElement && input.closest(".search-wrap")) {
+      input.closest(".search-wrap").classList.toggle("has-value", Boolean(input.value));
+    }
+  });
+  document.addEventListener("focusin", (event) => {
+    const wrap = event.target instanceof Element ? event.target.closest(".search-wrap") : null;
+    if (wrap && event.target.matches("input")) wrap.classList.add("is-focused");
+  });
+  document.addEventListener("focusout", (event) => {
+    const wrap = event.target instanceof Element ? event.target.closest(".search-wrap") : null;
+    if (!wrap) return;
+    setTimeout(() => {
+      if (!wrap.contains(document.activeElement)) wrap.classList.remove("is-focused");
+    }, 120);
+  });
+}
+installBehaviour();
+
+// ---------------------------------------------------------------------------- menu / popover
+
+let openMenu = null;
+
+/** Close an open popover menu (resolves it with undefined). */
+export function closeMenus() {
+  openMenu?.(undefined);
+}
+
+/**
+ * Popover menu anchored to a button (§4.12). Resolves with the chosen value, or undefined.
+ * menu(anchorEl, [{value, label, checked, danger, separatorBefore}], {label})
+ */
+export function menu(anchorEl, items = [], { label = "" } = {}) {
+  closeMenus();
+  return new Promise((resolve) => {
+    const pop = document.createElement("div");
+    pop.className = "popover";
+    pop.setAttribute("role", "menu");
+    if (label) pop.setAttribute("aria-label", label);
+    const hasChecks = items.some((item) => item.checked !== undefined);
+    pop.innerHTML = render(html`${items.map((item, i) => html`${item.separatorBefore ? html`<div class="menu-sep" role="separator"></div>` : ""}<button type="button" class="menu-item ${item.danger ? "danger" : ""}" role="${hasChecks ? "menuitemradio" : "menuitem"}" ${hasChecks ? raw(`aria-checked="${item.checked ? "true" : "false"}"`) : ""} data-i="${i}">${item.checked ? icon("check", { size: 16, stroke: 2.4, cls: "menu-check" }) : ""}<span>${item.label}</span></button>`)}`);
+    document.body.append(pop);
+    const box = anchorEl?.getBoundingClientRect?.() || { left: 16, right: 16, top: 80, bottom: 80, width: 0 };
+    const width = pop.offsetWidth;
+    const height = pop.offsetHeight;
+    const vw = document.documentElement.clientWidth;
+    const vh = window.innerHeight;
+    let left = Math.min(Math.max(16, box.left), vw - width - 16);
+    let top = box.bottom + 6;
+    let originY = "top";
+    if (top + height > vh - 16 && box.top - height - 6 > 16) {
+      top = box.top - height - 6;
+      originY = "bottom";
+    }
+    top = Math.max(16, Math.min(top, vh - height - 16));
+    left = Math.max(16, left);
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+    pop.style.transformOrigin = `${Math.max(0, Math.min(width, box.left + box.width / 2 - left))}px ${originY}`;
+    anchorEl?.setAttribute?.("aria-expanded", "true");
+    requestAnimationFrame(() => pop.classList.add("is-open"));
+    const buttons = [...pop.querySelectorAll(".menu-item")];
+    (buttons.find((b) => b.getAttribute("aria-checked") === "true") || buttons[0])?.focus({ preventScroll: true });
+    const finish = (value) => {
+      if (openMenu !== finish) return;
+      openMenu = null;
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("keydown", keys, true);
+      window.removeEventListener("resize", dismiss);
+      anchorEl?.setAttribute?.("aria-expanded", "false");
+      pop.classList.remove("is-open");
+      setTimeout(() => pop.remove(), 160);
+      if (anchorEl?.isConnected && value === undefined) anchorEl.focus?.({ preventScroll: true });
+      resolve(value);
+    };
+    const dismiss = () => finish(undefined);
+    const outside = (event) => {
+      if (!pop.contains(event.target) && !(anchorEl && anchorEl.contains(event.target))) finish(undefined);
+    };
+    const keys = (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        finish(undefined);
+        return;
+      }
+      if (event.key === "Tab") return finish(undefined);
+      const index = buttons.indexOf(document.activeElement);
+      if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
+        event.preventDefault();
+        let next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : index + (event.key === "ArrowDown" ? 1 : -1);
+        next = (next + buttons.length) % buttons.length;
+        buttons[next]?.focus();
+      }
+    };
+    pop.addEventListener("click", (event) => {
+      const button = event.target.closest(".menu-item");
+      if (button) finish(items[Number(button.dataset.i)]?.value);
+    });
+    openMenu = finish;
+    setTimeout(() => {
+      document.addEventListener("pointerdown", outside, true);
+      window.addEventListener("resize", dismiss);
+    }, 0);
+    document.addEventListener("keydown", keys, true);
+  });
+}
+
+// ---------------------------------------------------------------------------- toast
 
 let toastHost;
 
-export function toast(message, { error = false, timeout = 3200 } = {}) {
-  if (!toastHost) {
+/** Glass toast (§4.16): toast(message, {error, action: {label, onClick}, timeout}). */
+export function toast(message, { error = false, action = null, timeout } = {}) {
+  if (!toastHost || !toastHost.isConnected) {
     toastHost = document.createElement("div");
     toastHost.className = "toast-host";
     toastHost.setAttribute("role", "status");
+    toastHost.setAttribute("aria-live", "polite");
     document.body.append(toastHost);
   }
+  while (toastHost.children.length >= 2) toastHost.firstElementChild.remove();
   const element = document.createElement("div");
   element.className = `toast ${error ? "error" : ""}`;
-  element.textContent = message;
+  element.innerHTML = String(icon(error ? "exclamation-circle" : "check", { size: 18, stroke: error ? 2 : 2.4 }));
+  const text = document.createElement("span");
+  text.className = "toast-text";
+  text.textContent = message;
+  element.append(text);
+  let timer;
+  const remove = () => {
+    clearTimeout(timer);
+    element.classList.add("is-out");
+    setTimeout(() => element.remove(), 260);
+  };
+  if (action && action.label) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn plain strong toast-action";
+    button.textContent = action.label;
+    button.addEventListener("click", () => {
+      remove();
+      action.onClick?.();
+    });
+    element.append(button);
+  }
   toastHost.append(element);
-  setTimeout(() => element.remove(), timeout);
+  requestAnimationFrame(() => element.classList.add("is-in"));
+  timer = setTimeout(remove, timeout || (error ? 6000 : action ? 5000 : 3000));
+  return { close: remove };
 }
 
 /** Show an error from an API call (or any Error) as a toast. */
 export function showError(error) {
   console.warn(error);
-  toast(error?.message || "Etwas ist schiefgelaufen.", { error: true, timeout: 5000 });
+  toast(error?.message || "Etwas ist schiefgelaufen.", { error: true });
+}
+
+// ---------------------------------------------------------------------------- sheets
+
+const openSheets = [];
+let sheetSeq = 0;
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+const prefersReducedMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+const isDialogWidth = () => window.matchMedia?.("(min-width: 700px)").matches;
+
+function headButton(button, slot) {
+  if (!button) return "";
+  return html`<button type="button" class="btn plain ${button.strong ? "strong" : ""}" data-sheet-${raw(slot)} ${button.disabled ? raw("disabled") : ""}>${button.label}</button>`;
+}
+
+/** Close every open sheet (route change). */
+export function closeAllSheets() {
+  [...openSheets].reverse().forEach((s) => s.close(undefined, { instant: true }));
+  document.querySelectorAll(".action-overlay, .popover").forEach((el) => el.remove());
+  document.documentElement.classList.remove("has-sheet");
 }
 
 /**
- * Open a bottom sheet (dialog on desktop). Returns {element, body, close, done}.
- * `content` is an html`` template; `done` resolves with the value passed to close().
+ * Bottom sheet; a centred dialog at >= 700 px (§4.18).
+ * sheet(title, content, {detent = "auto"|"medium"|"large", lead, trail, foot, onClose, wide,
+ *                        dismissible = true, className, ariaLabel})
+ *   lead / trail = {label, action(sheetApi) | "close", strong, disabled}; with no trail there is a close circle.
+ * Returns {element, body, foot, close(value), done, setTitle(text), setDetent(d), markClean()}.
+ * Legacy content keeps working: [data-close] closes, .sheet-actions is styled.
  */
-export function sheet(title, content, { wide = false, onClose } = {}) {
+export function sheet(title, content, options = {}) {
+  const { detent = "auto", lead = null, trail = null, foot = null, onClose, wide = false, dismissible = true, className = "", ariaLabel = "" } = options;
+  const titleId = `sheet-title-${++sheetSeq}`;
+  const opener = document.activeElement;
   const overlay = document.createElement("div");
   overlay.className = "overlay";
+  overlay.style.zIndex = String(50 + openSheets.length * 2);
+  const showHead = Boolean(title || lead || trail || dismissible);
   overlay.innerHTML = render(html`
-    <div class="sheet" role="dialog" aria-modal="true" aria-label="${title}" style="${wide ? "max-width:860px" : ""}">
-      <div class="grabber"></div>
-      <div class="sheet-head"><h2>${title}</h2><button class="btn ghost icon" data-close aria-label="Schließen">${icon("close")}</button></div>
+    <div class="sheet ${wide ? "wide" : ""} ${dismissible ? "" : "fixed"} ${className}" role="dialog" aria-modal="true" ${title ? raw(`aria-labelledby="${titleId}"`) : raw(`aria-label="${esc(ariaLabel || "Dialog")}"`)} data-detent="medium" tabindex="-1">
+      ${dismissible ? html`<button type="button" class="sheet-grabber" aria-label="Größe ändern"></button>` : ""}
+      ${showHead ? html`<div class="sheet-head">
+        <div class="sheet-lead">${headButton(lead, "lead")}</div>
+        <h2 class="sheet-title" id="${titleId}">${title || ""}</h2>
+        <div class="sheet-trail">${trail ? headButton(trail, "trail") : dismissible ? html`<button type="button" class="sheet-close" data-close aria-label="Schließen">${icon("close", { size: 12, stroke: 2.4 })}</button>` : ""}</div>
+      </div>` : ""}
       <div class="sheet-body">${content}</div>
+      ${foot ? html`<div class="sheet-foot">${foot}</div>` : ""}
     </div>`);
   document.body.append(overlay);
-  document.body.style.overflow = "hidden";
+  document.documentElement.classList.add("has-sheet");
+  const element = overlay.querySelector(".sheet");
+  const body = element.querySelector(".sheet-body");
+  let dirty = false;
+  let closed = false;
   let resolveDone;
   const done = new Promise((resolve) => (resolveDone = resolve));
-  const close = (value) => {
-    if (!overlay.isConnected) return;
-    overlay.remove();
-    if (!document.querySelector(".overlay")) document.body.style.overflow = "";
-    document.removeEventListener("keydown", onKey);
-    onClose?.(value);
-    resolveDone(value);
+
+  const api = {
+    element,
+    overlay,
+    body,
+    get foot() {
+      return element.querySelector(".sheet-foot");
+    },
+    done,
+    close: (value, { instant = false } = {}) => close(value, instant),
+    setTitle(text) {
+      const h = element.querySelector(".sheet-title");
+      if (h) h.textContent = text;
+    },
+    setDetent(value) {
+      element.dataset.detent = value === "large" ? "large" : "medium";
+    },
+    markClean() {
+      dirty = false;
+    },
+    markDirty() {
+      dirty = true;
+    },
+    get dirty() {
+      return dirty;
+    },
   };
-  const onKey = (event) => {
-    if (event.key === "Escape") close(undefined);
-  };
-  document.addEventListener("keydown", onKey);
+
+  function close(value, instant = false) {
+    if (closed) return;
+    closed = true;
+    const index = openSheets.indexOf(api);
+    if (index >= 0) openSheets.splice(index, 1);
+    document.removeEventListener("keydown", onKey, true);
+    const finish = () => {
+      overlay.remove();
+      if (!openSheets.length && !document.querySelector(".action-overlay")) document.documentElement.classList.remove("has-sheet");
+    };
+    if (instant) finish();
+    else {
+      overlay.classList.remove("is-open");
+      overlay.classList.add("is-closing");
+      element.style.transform = "";
+      const ms = prefersReducedMotion() ? 140 : 300;
+      setTimeout(finish, ms);
+    }
+    if (!instant && opener && opener.isConnected && typeof opener.focus === "function") opener.focus({ preventScroll: true });
+    try {
+      onClose?.(value);
+    } finally {
+      resolveDone(value);
+    }
+  }
+
+  async function requestClose() {
+    if (!dismissible) return;
+    if (dirty) {
+      const discard = await actionSheet({ title: "Änderungen verwerfen?", actions: [{ label: "Verwerfen", value: true, danger: true }], cancel: "Weiter bearbeiten" });
+      if (discard !== true) return;
+    }
+    close(undefined);
+  }
+
+  function onKey(event) {
+    if (openSheets[openSheets.length - 1] !== api || document.querySelector(".action-overlay, .popover")) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      requestClose();
+    } else if (event.key === "Tab") {
+      const items = [...element.querySelectorAll(FOCUSABLE)].filter((el) => el.offsetParent !== null || el === document.activeElement);
+      if (!items.length) {
+        event.preventDefault();
+        element.focus();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (event.shiftKey && (document.activeElement === first || document.activeElement === element)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+  }
+  document.addEventListener("keydown", onKey, true);
+
+  if (lead || options.confirmDiscard) {
+    element.addEventListener("input", (event) => {
+      if (body.contains(event.target)) dirty = true;
+    });
+  }
+
   overlay.addEventListener("click", (event) => {
-    if (event.target === overlay || event.target.closest("[data-close]")) close(undefined);
+    if (event.target === overlay) return requestClose();
+    const closer = event.target.closest("[data-close]");
+    if (closer && element.contains(closer)) return close(undefined);
+    const leadButton = event.target.closest("[data-sheet-lead]");
+    const trailButton = event.target.closest("[data-sheet-trail]");
+    const spec = leadButton ? lead : trailButton ? trail : null;
+    if (spec) {
+      if (typeof spec.action === "function") spec.action(api);
+      else close(undefined);
+    }
+    if (event.target.closest(".sheet-grabber")) api.setDetent(element.dataset.detent === "large" ? "medium" : "large");
   });
-  const element = overlay.querySelector(".sheet");
-  // On phones a focused field opens the keyboard over a sheet that was only opened to read.
+
+  // Detent: medium if the content fits, otherwise large.
+  const fit = () => {
+    if (detent === "large" || detent === "medium") {
+      element.dataset.detent = detent;
+      return;
+    }
+    element.dataset.detent = "medium";
+    const overflowing = body.scrollHeight > body.clientHeight + 1;
+    if (overflowing) element.dataset.detent = "large";
+  };
+  fit();
+  requestAnimationFrame(() => {
+    if (detent === "auto") fit();
+    requestAnimationFrame(() => overlay.classList.add("is-open"));
+  });
+
+  enableDrag(api, element, dismissible, requestClose);
+
+  // Focus: the field marked autofocus, the first field on desktop, else the dialog itself
+  // (on phones a focused field opens the keyboard over a sheet that was only opened to read).
   const touch = window.matchMedia?.("(pointer: coarse), (hover: none)").matches;
   setTimeout(() => {
-    const target = element.querySelector("[autofocus]") || (touch ? null : element.querySelector("input:not([type=hidden]), select, textarea"));
-    target?.focus({ preventScroll: true });
+    if (closed) return;
+    const target = element.querySelector("[autofocus]") || (touch ? null : body.querySelector("input:not([type=hidden]):not([type=checkbox]), select, textarea"));
+    (target || element).focus({ preventScroll: true });
   }, 60);
-  return { element, body: element.querySelector(".sheet-body"), close, done };
+
+  openSheets.push(api);
+  return api;
 }
 
-/** Yes/no question. Resolves true/false. */
-export function confirmDialog(title, text, { confirm = "OK", danger = false } = {}) {
-  const s = sheet(title, html`
-    <p class="muted">${text}</p>
-    <div class="sheet-actions">
-      <button class="btn" data-close>Abbrechen</button>
-      <button class="btn ${danger ? "danger" : "primary"}" data-ok>${confirm}</button>
+/** [P1] drag the grabber or head: down to close, up to grow (phones only). */
+function enableDrag(api, element, dismissible, requestClose) {
+  let start = null;
+  const handle = (event) => event.target.closest(".sheet-grabber, .sheet-head") && !event.target.closest("button:not(.sheet-grabber), a, input");
+  element.addEventListener("pointerdown", (event) => {
+    if (isDialogWidth() || !handle(event) || event.button > 0) return;
+    start = { y: event.clientY, t: performance.now(), id: event.pointerId, moved: false };
+  });
+  element.addEventListener("pointermove", (event) => {
+    if (!start || event.pointerId !== start.id) return;
+    const dy = event.clientY - start.y;
+    if (!start.moved && Math.abs(dy) < 6) return;
+    if (!start.moved) {
+      start.moved = true;
+      element.setPointerCapture?.(event.pointerId);
+      element.classList.add("is-dragging");
+    }
+    const offset = dy > 0 ? (dismissible ? dy : dy * 0.3) : dy * 0.3;
+    element.style.transform = `translateY(${offset}px)`;
+    start.dy = dy;
+    start.v = dy / Math.max(1, performance.now() - start.t);
+  });
+  const end = (event) => {
+    if (!start || event.pointerId !== start.id) return;
+    const { dy = 0, v = 0, moved } = start;
+    start = null;
+    element.classList.remove("is-dragging");
+    element.style.transform = "";
+    if (!moved) return;
+    const height = element.offsetHeight || 1;
+    if (dismissible && (dy > height * 0.25 || v > 0.5)) requestClose();
+    else if (element.dataset.detent === "medium" && dy < -60) api.setDetent("large");
+  };
+  element.addEventListener("pointerup", end);
+  element.addEventListener("pointercancel", end);
+}
+
+/**
+ * Action sheet (§4.18): actionSheet({title, message, actions: [{label, value, danger, bold}], cancel})
+ * → Promise<value | undefined>. On desktop a centred alert.
+ */
+export function actionSheet({ title = "", message = "", actions = [], cancel = "Abbrechen" } = {}) {
+  return new Promise((resolve) => {
+    const opener = document.activeElement;
+    const id = `as-${++sheetSeq}`;
+    const overlay = document.createElement("div");
+    overlay.className = "action-overlay";
+    overlay.style.zIndex = String(60 + openSheets.length * 2);
+    overlay.innerHTML = render(html`<div class="action-sheet" role="alertdialog" aria-modal="true" tabindex="-1" ${title ? raw(`aria-labelledby="${id}-t"`) : ""} ${message ? raw(`aria-describedby="${id}-m"`) : ""}>
+      <div class="as-group">
+        ${title || message ? html`<div class="as-head">${title ? html`<p class="as-title" id="${id}-t">${title}</p>` : ""}${message ? html`<p class="as-message" id="${id}-m">${message}</p>` : ""}</div>` : ""}
+        ${actions.map((a, i) => html`<button type="button" class="as-btn ${a.danger ? "danger" : ""} ${a.bold ? "bold" : ""}" data-as="${i}">${a.label}</button>`)}
+      </div>
+      <div class="as-group cancel"><button type="button" class="as-btn as-cancel" data-as-cancel>${cancel}</button></div>
     </div>`);
-  s.element.querySelector("[data-ok]").addEventListener("click", () => s.close(true));
-  return s.done.then((value) => value === true);
+    document.body.append(overlay);
+    document.documentElement.classList.add("has-sheet");
+    requestAnimationFrame(() => requestAnimationFrame(() => overlay.classList.add("is-open")));
+    let finished = false;
+    const finish = (value) => {
+      if (finished) return;
+      finished = true;
+      document.removeEventListener("keydown", onKey, true);
+      overlay.classList.remove("is-open");
+      overlay.classList.add("is-closing");
+      setTimeout(() => {
+        overlay.remove();
+        if (!openSheets.length && !document.querySelector(".action-overlay")) document.documentElement.classList.remove("has-sheet");
+      }, prefersReducedMotion() ? 120 : 260);
+      if (opener && opener.isConnected) opener.focus?.({ preventScroll: true });
+      resolve(value);
+    };
+    const buttons = [...overlay.querySelectorAll(".as-btn")];
+    const onKey = (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        finish(undefined);
+      } else if (event.key === "Tab") {
+        event.preventDefault();
+        const index = buttons.indexOf(document.activeElement);
+        const next = index < 0 ? (event.shiftKey ? buttons.length - 1 : 0) : (index + (event.shiftKey ? -1 : 1) + buttons.length) % buttons.length;
+        buttons[next].focus();
+      }
+    };
+    document.addEventListener("keydown", onKey, true);
+    overlay.addEventListener("click", (event) => {
+      if (event.target === overlay) return finish(undefined);
+      if (event.target.closest("[data-as-cancel]")) return finish(undefined);
+      const button = event.target.closest("[data-as]");
+      if (button) finish(actions[Number(button.dataset.as)]?.value);
+    });
+    // Focus the dialog itself (title and message are read first); Tab reaches the buttons.
+    setTimeout(() => overlay.querySelector(".action-sheet")?.focus({ preventScroll: true }), 40);
+  });
 }
 
-/** Put a button into a busy state while an async action runs. */
+/** Yes/no question as an action sheet. Resolves true/false. (compat) */
+export function confirmDialog(title, text, { confirm = "OK", danger = false } = {}) {
+  return actionSheet({ title, message: text, actions: [{ label: confirm, value: true, danger, bold: !danger }] }).then((value) => value === true);
+}
+
+// ---------------------------------------------------------------------------- busy, copy
+
+/** Button loading state (§4.11): label stays, spinner replaces the leading glyph, width locked. */
 export async function busy(button, action) {
   if (!button) return action();
-  const label = button.innerHTML;
-  const text = button.textContent.trim();
-  button.classList.add("loading");
-  button.disabled = true;
+  const lockWidth = button.style.minWidth;
+  button.style.minWidth = `${button.offsetWidth}px`;
   const spinner = document.createElement("span");
   spinner.className = "spinner";
-  spinner.style.cssText = "width:16px;height:16px";
-  button.replaceChildren(spinner, document.createTextNode(` ${text}`));
+  spinner.setAttribute("aria-hidden", "true");
+  const leading = [...button.children].find((child) => child.tagName.toLowerCase() === "svg" && child === button.firstElementChild);
+  if (leading) leading.replaceWith(spinner);
+  else button.prepend(spinner);
+  button.setAttribute("aria-busy", "true");
+  button.classList.add("loading");
+  const wasDisabled = button.disabled;
+  if ("disabled" in button) button.disabled = true;
   try {
     return await action();
   } finally {
+    if (spinner.isConnected) {
+      if (leading) spinner.replaceWith(leading);
+      else spinner.remove();
+    }
+    button.removeAttribute("aria-busy");
     button.classList.remove("loading");
-    button.disabled = false;
-    button.innerHTML = label;
+    if ("disabled" in button) button.disabled = wasDisabled;
+    button.style.minWidth = lockWidth;
   }
 }
 
 export async function copyText(text) {
   try {
     await navigator.clipboard.writeText(text);
-    toast("Kopiert.");
   } catch {
     const area = document.createElement("textarea");
     area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
     document.body.append(area);
     area.select();
     document.execCommand("copy");
     area.remove();
-    toast("Kopiert.");
   }
+  toast("Kopiert.");
 }
 
-export function skeleton(lines = 3) {
-  return html`<div class="stack" style="gap:10px">${Array.from({ length: lines }, (_, i) => html`<div class="skeleton" style="height:${i === 0 ? 72 : 44}px"></div>`)}</div>`;
+// ---------------------------------------------------------------------------- empty, skeleton
+
+/**
+ * Empty state (§4.17): emptyState({icon, title, text, action}); action is markup or
+ * {label, href | action, primary}. compat: emptyState(icon, title, text, actionHtml).
+ */
+export function emptyState(a, b, c, d) {
+  const o = a && typeof a === "object" && !isTemplate(a) ? a : { icon: a, title: b, text: c, action: d };
+  let action = o.action || "";
+  if (action && typeof action === "object" && !isTemplate(action) && action.label) {
+    const cls = `btn ${action.primary ? "primary" : ""}`;
+    action = action.href ? html`<a class="${cls}" href="${action.href}">${action.label}</a>` : html`<button type="button" class="${cls}" data-action="${action.action || ""}">${action.label}</button>`;
+  }
+  return html`<div class="empty"><span class="empty-icon" aria-hidden="true">${icon(o.icon || "dots", { size: 28 })}</span>
+    ${o.title ? html`<h3>${o.title}</h3>` : ""}${o.text ? html`<p>${o.text}</p>` : ""}${action ? html`<div class="empty-action">${action}</div>` : ""}</div>`;
 }
 
-export function emptyState(iconName, title, text, action = "") {
-  return html`<div class="empty">${icon(iconName)}<h3>${title}</h3><p>${text}</p>${action}</div>`;
+const skRows = (n) => html`<div class="group sk-group">${Array.from({ length: n }, () => html`<div class="sk-row"><span class="skeleton sk-avatar"></span><span class="sk-lines"><span class="skeleton sk-line w60"></span><span class="skeleton sk-line w40"></span></span></div>`)}</div>`;
+const skHero = () => html`<div class="sk-hero"><span class="skeleton sk-line w55"></span><span class="skeleton sk-value"></span><span class="skeleton sk-line w80"></span><span class="skeleton sk-line w60"></span></div>`;
+
+/**
+ * Loading placeholder in the shape of the final layout (§4.17): "list" (title + rows), "hero"
+ * (title + hero), "start" (title, hero, card, rows) for a whole page; a number n = only n rows,
+ * for a part of a page (compat).
+ */
+export function skeleton(kind = "list") {
+  if (isNum(kind)) return html`<div class="skeleton-rows" aria-busy="true" aria-label="Wird geladen">${skRows(Math.max(1, Math.min(8, kind)))}</div>`;
+  const title = html`<div class="sk-titlebar"><span class="skeleton sk-title"></span></div>`;
+  let content;
+  if (kind === "hero") content = html`${title}${skHero()}`;
+  else if (kind === "start") content = html`${title}${skHero()}<div class="skeleton sk-card"></div>${skRows(3)}`;
+  else content = html`${title}${skRows(5)}`;
+  return html`<div class="skeleton-page" aria-busy="true" aria-label="Wird geladen">${content}</div>`;
 }

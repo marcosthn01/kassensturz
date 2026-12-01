@@ -5,20 +5,25 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Kassensturz</title>
   <meta name="description" content="Dein privates Haushaltsbuch: Konten, Verträge, Budgets und Prognose an einem Ort.">
-  <meta name="theme-color" content="#0e6e5a" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#0e1211" media="(prefers-color-scheme: dark)">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="Kassensturz">
+  <meta name="format-detection" content="telephone=no">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="icon-180.png">
   <link rel="stylesheet" href="styles.css">
+  <link rel="modulepreload" href="lib/dom.js">
+  <link rel="modulepreload" href="lib/format.js">
+  <link rel="modulepreload" href="lib/api.js">
   <script type="module" src="app.js"></script>
 </head>
 <body>
-  <div id="app"><div class="auth"><span class="spinner"></span></div></div>
+  <div id="app"><div class="auth"><span class="spinner" aria-label="Wird geladen"></span></div></div>
   <noscript>Kassensturz braucht JavaScript.</noscript>
 </body>
 </html>

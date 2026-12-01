@@ -1,24 +1,30 @@
-// SVG charts following the dataviz rules: thin marks, 4px rounded data ends, 2px lines,
-// hairline grid, one axis, legend for 2+ series, hover tooltips, table view.
+// Charts following the dataviz rules (design-spec §4.13): one hue per job, 2 px lines, 8 px
+// markers with a 2 px surface ring, columns <= 24 px with a 4 px rounded data end and a square
+// base, solid 1 px hairlines, at most one (right-hand) axis, selective direct labels, a
+// crosshair/tooltip layer, keyboard access, an answer sentence as aria-label and a table view.
+// Labels and values in tooltips are written with textContent (they can come from bank data).
 
-import { esc, html, raw } from "./dom.js";
-import { eur, eurShort } from "./format.js";
+import { esc, html, icon, raw } from "./dom.js";
+import { dateShortDE, eur, eurAxis, eurWhole, todayISO, weekdayShort } from "./format.js";
 
 const SERIES = ["var(--series-1)", "var(--series-2)", "var(--series-3)", "var(--series-4)", "var(--series-5)", "var(--series-6)", "var(--series-7)", "var(--series-8)"];
+const CATEGORY_KEYS = ["wohnen", "lebensmittel", "essen", "mobilitaet", "shopping", "freizeit", "reisen", "versicherungen"];
 
-/** Fixed colors for the spending groups that are big enough to get one; the rest is "Weitere". */
-export const GROUP_COLORS = {
-  wohnen: SERIES[0], lebensmittel: SERIES[1], essen: SERIES[2], mobilitaet: SERIES[3],
-  shopping: SERIES[4], freizeit: SERIES[5], reisen: SERIES[6], versicherungen: SERIES[7],
-};
+/** compat: fixed colours of the eight slotted spending groups. */
+export const GROUP_COLORS = Object.fromEntries(CATEGORY_KEYS.map((key, i) => [key, SERIES[i]]));
 export const OTHER_COLOR = "var(--series-other)";
 export const seriesColor = (index) => SERIES[index % SERIES.length];
+/** Category identity colour token: "var(--cat-wohnen)", else "var(--cat-other)". */
+export const groupColor = (key) => (CATEGORY_KEYS.includes(key) ? `var(--cat-${key})` : "var(--cat-other)");
 
-/** Only CSS variables and hex colors go into style and fill attributes. */
-function safeColor(color) {
+/** Only CSS variables and hex colours go into style and fill attributes. */
+function safeColor(color, fallback = OTHER_COLOR) {
   const text = String(color ?? "");
-  return /^var\(--[a-z0-9-]+\)$/.test(text) || /^#[0-9a-f]{3,8}$/i.test(text) ? text : OTHER_COLOR;
+  return /^var\(--[a-z0-9-]+\)$/.test(text) || /^#[0-9a-f]{3,8}$/i.test(text) ? text : fallback;
 }
+
+const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+const fmt = (n) => (Math.round(n * 10) / 10).toString();
 
 function niceStep(range, targetTicks) {
   const rough = range / Math.max(1, targetTicks);
@@ -28,59 +34,39 @@ function niceStep(range, targetTicks) {
   return nice * power;
 }
 
-function ticks(min, max, count = 4) {
-  if (min === max) max = min + 100;
-  const step = niceStep(max - min, count);
+/** Nice ticks covering [min, max] (cents): 3–4 values, whole euros. */
+function niceTicks(min, max, count = 3) {
+  if (!(max > min)) max = min + 10000;
+  const step = Math.max(100, niceStep(max - min, count));
   const start = Math.floor(min / step) * step;
-  const end = Math.ceil(max / step) * step;  // the top line is never below the largest value
+  const end = Math.ceil(max / step) * step;
   const out = [];
   for (let v = start; v <= end + step * 0.01; v += step) out.push(Math.round(v));
   return out;
 }
 
-function roundedTop(x, y, w, h, r, downward = false) {
-  // Bar with a rounded data end (top for positive values), square at the baseline.
-  r = Math.min(r, w / 2, Math.abs(h));
-  if (h <= 0) return "";
-  if (!downward) {
-    return `M${x},${y + h}V${y + r}Q${x},${y} ${x + r},${y}H${x + w - r}Q${x + w},${y} ${x + w},${y + r}V${y + h}Z`;
-  }
-  return `M${x},${y}V${y + h - r}Q${x},${y + h} ${x + r},${y + h}H${x + w - r}Q${x + w},${y + h} ${x + w},${y + h - r}V${y}Z`;
+function rootFontPx() {
+  return parseFloat(getComputedStyle(document.documentElement).fontSize) || 17;
 }
 
-function tooltip(container) {
-  let tip = container.querySelector(".chart-tip");
-  if (!tip) {
-    tip = document.createElement("div");
-    tip.className = "chart-tip hidden";
-    container.append(tip);
-  }
-  return {
-    show(content, x, y) {
-      tip.innerHTML = String(content);
-      tip.classList.remove("hidden");
-      const box = container.getBoundingClientRect();
-      const width = tip.offsetWidth;
-      const left = Math.min(Math.max(4, x - width / 2), box.width - width - 4);
-      tip.style.left = `${left}px`;
-      tip.style.top = `${Math.max(0, y - tip.offsetHeight - 12)}px`;
-    },
-    hide() {
-      tip.classList.add("hidden");
-    },
-  };
+/** Estimated width of caption text (12 px at the default size) – enough to size the axis band. */
+function captionWidth(text) {
+  return String(text).length * rootFontPx() * 0.706 * 0.56;
 }
 
+/** Redraw on width changes; survives being drawn while detached or hidden. */
 function observe(element, draw) {
   draw();
   if (!("ResizeObserver" in window)) return;
   let width = element.clientWidth;
+  let seen = element.isConnected;
   const observer = new ResizeObserver(() => {
     if (!element.isConnected) {
-      observer.disconnect();
+      if (seen) observer.disconnect();
       return;
     }
-    if (Math.abs(element.clientWidth - width) > 4) {
+    seen = true;
+    if (Math.abs(element.clientWidth - width) > 1) {
       width = element.clientWidth;
       draw();
     }
@@ -88,185 +74,547 @@ function observe(element, draw) {
   observer.observe(element);
 }
 
-/** Legend for two or more series: [{name, color, line}] */
+/** One floating tooltip per chart; content built with textContent. */
+function tooltip(container) {
+  let tip = container.querySelector(".chart-tip");
+  if (!tip) {
+    tip = document.createElement("div");
+    tip.className = "chart-tip";
+    tip.hidden = true;
+    tip.setAttribute("aria-hidden", "true");
+    container.append(tip);
+  }
+  return {
+    /** rows: [{value, label, key, muted}] – the first line is the value (strong), then the label. */
+    show({ value, label, rows = [] }, x, y) {
+      tip.replaceChildren();
+      if (value !== undefined) {
+        const v = document.createElement("div");
+        v.className = "tip-value";
+        v.textContent = value;
+        tip.append(v);
+      }
+      if (label) {
+        const l = document.createElement("div");
+        l.className = "tip-label";
+        l.textContent = label;
+        tip.append(l);
+      }
+      for (const r of rows) {
+        const line = document.createElement("div");
+        line.className = `tip-row${r.muted ? " muted" : ""}`;
+        const name = document.createElement("span");
+        if (r.key) {
+          const key = document.createElement("i");
+          key.className = "tip-key";
+          key.style.background = safeColor(r.key);
+          name.append(key);
+        }
+        name.append(document.createTextNode(r.name ?? ""));
+        line.append(name);
+        if (r.value !== undefined) {
+          const val = document.createElement("span");
+          val.className = "tip-num";
+          val.textContent = r.value;
+          line.append(val);
+        }
+        tip.append(line);
+      }
+      tip.hidden = false;
+      const box = container.getBoundingClientRect();
+      const w = tip.offsetWidth;
+      const h = tip.offsetHeight;
+      const left = Math.min(Math.max(0, x - w / 2), Math.max(0, box.width - w));
+      const top = y - h - 14 < -8 ? y + 14 : y - h - 14;
+      tip.style.left = `${left}px`;
+      tip.style.top = `${top}px`;
+    },
+    hide() {
+      tip.hidden = true;
+    },
+  };
+}
+
+/** Hidden polite live region for keyboard scrubbing. */
+function liveRegion(container) {
+  let live = container.querySelector(".chart-live");
+  if (!live) {
+    live = document.createElement("div");
+    live.className = "chart-live sr-only";
+    live.setAttribute("aria-live", "polite");
+    container.append(live);
+  }
+  return live;
+}
+
+function roundedTop(x, y, w, h, r) {
+  if (h <= 0) return "";
+  r = Math.min(r, w / 2, h);
+  return `M${fmt(x)},${fmt(y + h)}V${fmt(y + r)}Q${fmt(x)},${fmt(y)} ${fmt(x + r)},${fmt(y)}H${fmt(x + w - r)}Q${fmt(x + w)},${fmt(y)} ${fmt(x + w)},${fmt(y + r)}V${fmt(y + h)}Z`;
+}
+
+function roundedBottom(x, y, w, h, r) {
+  if (h <= 0) return "";
+  r = Math.min(r, w / 2, h);
+  return `M${fmt(x)},${fmt(y)}V${fmt(y + h - r)}Q${fmt(x)},${fmt(y + h)} ${fmt(x + r)},${fmt(y + h)}H${fmt(x + w - r)}Q${fmt(x + w)},${fmt(y + h)} ${fmt(x + w)},${fmt(y + h - r)}V${fmt(y)}Z`;
+}
+
+const textEl = (cls, x, y, anchor, text, extra = "") => `<text class="${cls}" x="${fmt(x)}" y="${fmt(y)}" text-anchor="${anchor}"${extra}>${esc(text)}</text>`;
+
+// ---------------------------------------------------------------------------- line chart
+
+function defaultXLabel(point, index) {
+  if (index === 0 && point.x === todayISO()) return "heute";
+  return dateShortDE(point.x);
+}
+
+function scrubText(point, format) {
+  const day = /^\d{4}-\d{2}-\d{2}/.test(point.x) ? `${weekdayShort(point.x)}, ${dateShortDE(point.x)}` : point.title || point.x;
+  return `${day}: ${format(point.y)}`;
+}
+
+/**
+ * Line chart for a single magnitude series (balance). lineChart(el, opts):
+ *   points [{x: "2026-12-10", y: cents, events: [{name, amount}], title, label, note}]
+ *   height (96 compact, 140, 200), axis "right" | "none", markers [{index, label}] (<= 3),
+ *   threshold {value, label} (compat: a number), format, onScrub(point|null, index), onTap(),
+ *   ariaLabel (the answer sentence), xLabel(point, i) (compat), zero (compat: include 0).
+ * Compact mode (axis "none"): no ticks or labels inside the SVG; the marker labels become HTML
+ * captions below the chart, the first left-aligned and the last right-aligned.
+ */
+export function lineChart(element, options = {}) {
+  const {
+    points = [], height = 180, markers = [], format = eur, onScrub = null, onTap = null, ariaLabel = "",
+    xLabel = defaultXLabel, zero = false,
+  } = options;
+  const axis = options.axis || (height <= 110 ? "none" : "right");
+  const compact = axis === "none";
+  let threshold = options.threshold;
+  if (isNum(threshold)) threshold = { value: threshold, label: threshold === 0 ? "0 €" : eurWhole(threshold) };
+  if (threshold && !isNum(threshold.value)) threshold = null;
+  const color = safeColor(options.color, "var(--chart-line)");
+  element.classList.add("chart", "line-chart");
+  element.classList.toggle("compact", compact);
+  if (!element.hasAttribute("tabindex") && points.length) element.tabIndex = 0;
+  if (ariaLabel) element.setAttribute("aria-label", ariaLabel);
+  element.setAttribute("role", "group");
+  if (!element.getAttribute("aria-roledescription")) element.setAttribute("aria-roledescription", "Diagramm");
+
+  const state = { index: null };
+
+  const draw = () => {
+    if (!points.length) {
+      element.replaceChildren();
+      return;
+    }
+    const width = Math.max(240, element.clientWidth || 320);
+    const values = points.map((p) => p.y);
+    let min = Math.min(...values);
+    let max = Math.max(...values);
+    const range = Math.max(1, max - min);
+    if (threshold && threshold.value >= min - range * 0.1 && threshold.value <= max + range * 0.1) {
+      min = Math.min(min, threshold.value);
+      max = Math.max(max, threshold.value);
+    }
+    if (zero || (min > 0 && min - range * 0.1 <= 0) || (max < 0 && max + range * 0.1 >= 0)) {
+      min = Math.min(min, 0);
+      max = Math.max(max, 0);
+    }
+    let ticksY = [];
+    let lo;
+    let hi;
+    if (compact) {
+      const pad = Math.max(1, (max - min) * 0.12);
+      lo = min - pad;
+      hi = max + pad;
+    } else {
+      ticksY = niceTicks(min, max, 3);
+      lo = Math.min(...ticksY);
+      hi = Math.max(...ticksY);
+    }
+    const band = compact ? 0 : Math.min(76, Math.max(44, Math.max(...ticksY.map((t) => captionWidth(eurAxis(t)))) + 10));
+    const xBand = compact ? 0 : 22;
+    const top = compact ? 6 : 10;
+    const plotW = width - band - (compact ? 0 : 6);
+    const plotH = height - top - xBand - (compact ? 6 : 4);
+    const x = (i) => (points.length === 1 ? plotW / 2 : 4 + (i / (points.length - 1)) * (plotW - 8));
+    const y = (v) => top + plotH - ((v - lo) / (hi - lo || 1)) * plotH;
+    let svg = "";
+    if (!compact) {
+      for (const t of ticksY) {
+        const ty = y(t);
+        svg += `<line class="${t === 0 ? "axis-line" : "grid-line"}" x1="0" x2="${fmt(plotW)}" y1="${fmt(ty)}" y2="${fmt(ty)}"/>`;
+        svg += textEl("tick-label", width, ty + 4, "end", eurAxis(t));
+      }
+    } else if (lo < 0 && hi > 0) {
+      svg += `<line class="axis-line" x1="0" x2="${fmt(plotW)}" y1="${fmt(y(0))}" y2="${fmt(y(0))}"/>`;
+    }
+    const line = points.map((p, i) => `${i ? "L" : "M"}${fmt(x(i))},${fmt(y(p.y))}`).join("");
+    const baseY = top + plotH;
+    svg += `<path class="area" d="${line}L${fmt(x(points.length - 1))},${fmt(baseY)}L${fmt(x(0))},${fmt(baseY)}Z" fill="${color}"/>`;
+    // The threshold is drawn only when it lies inside the domain (it is included when the data
+    // comes within 10 % of it); far away it would only squash the line.
+    if (threshold && threshold.value >= lo && threshold.value <= hi) {
+      const ty = y(threshold.value);
+      svg += `<line class="threshold" x1="0" x2="${fmt(plotW)}" y1="${fmt(ty)}" y2="${fmt(ty)}"/>`;
+      if (!compact && threshold.label) svg += textEl("mark-label", plotW - 2, ty - 5, "end", threshold.label);
+    }
+    svg += `<path class="series-line" d="${line}" stroke="${color}"/>`;
+    const captions = [];
+    for (const marker of markers.slice(0, 3)) {
+      const p = points[marker.index];
+      if (!p) continue;
+      const mx = x(marker.index);
+      const my = y(p.y);
+      svg += `<circle class="marker" cx="${fmt(mx)}" cy="${fmt(my)}" r="4" fill="${color}"/>`;
+      if (!marker.label) continue;
+      if (compact) {
+        captions.push(marker);
+        continue;
+      }
+      // On the side the line is not on: below a local low, above a local high; at the ends
+      // opposite to where the line comes from. Always inside the plot.
+      const prev = points[marker.index - 1];
+      const next = points[marker.index + 1];
+      const around = [prev, next].filter(Boolean).map((q) => q.y);
+      const lineAbove = around.length ? around.reduce((a, b) => a + b, 0) / around.length > p.y : false;
+      const nearRight = mx > plotW - 90;
+      const nearLeft = mx < 90;
+      const anchor = nearRight ? "end" : nearLeft ? "start" : "middle";
+      let below = lineAbove;
+      if (below && my + 20 > baseY) below = false;
+      if (!below && my - 12 < top + 8) below = true;
+      const ly = below ? my + 20 : my - 10;
+      const lx = anchor === "end" ? mx - 6 : anchor === "start" ? mx + 6 : mx;
+      svg += textEl("mark-label", lx, Math.min(baseY - 3, Math.max(top + 10, ly)), anchor, marker.label);
+    }
+    if (!compact) {
+      const idx = [...new Set([0, Math.round((points.length - 1) / 2), points.length - 1])];
+      idx.forEach((i, n) => {
+        const anchor = n === 0 ? "start" : n === idx.length - 1 ? "end" : "middle";
+        svg += textEl("tick-label x", x(i) + (anchor === "start" ? -4 : anchor === "end" ? 4 : 0), height - 6, anchor, xLabel(points[i], i));
+      });
+    }
+    svg += `<line class="crosshair" x1="0" x2="0" y1="${fmt(top)}" y2="${fmt(baseY)}" visibility="hidden"/>`;
+    svg += `<circle class="cross-dot" r="4" fill="${color}" visibility="hidden"/>`;
+    svg += `<rect class="hit" x="0" y="0" width="${fmt(plotW)}" height="${height}"/>`;
+    const captionHtml = compact && captions.length
+      ? `<div class="chart-captions"><span>${esc(captions[0].label)}</span>${captions.length > 1 ? `<span>${esc(captions[captions.length - 1].label)}</span>` : ""}</div>`
+      : "";
+    element.innerHTML = `<svg viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="${esc(ariaLabel || "Verlauf")}" preserveAspectRatio="none">${svg}</svg>${captionHtml}`;
+    const svgEl = element.querySelector("svg");
+    const cross = element.querySelector(".crosshair");
+    const dot = element.querySelector(".cross-dot");
+    const tip = compact ? null : tooltip(element);
+    const live = liveRegion(element);
+
+    const showAt = (i, { announce = false } = {}) => {
+      i = Math.max(0, Math.min(points.length - 1, i));
+      state.index = i;
+      const p = points[i];
+      cross.setAttribute("x1", fmt(x(i)));
+      cross.setAttribute("x2", fmt(x(i)));
+      cross.setAttribute("visibility", "visible");
+      dot.setAttribute("cx", fmt(x(i)));
+      dot.setAttribute("cy", fmt(y(p.y)));
+      dot.setAttribute("visibility", "visible");
+      if (tip) {
+        const events = Array.isArray(p.events) ? p.events : [];
+        const rows = events.slice(0, 3).map((e) => ({ name: e.name, value: eur(e.amount, { sign: true }) }));
+        if (events.length > 3) rows.push({ name: `+${events.length - 3} weitere`, muted: true });
+        if (!events.length && p.note) rows.push({ name: p.note, muted: true });
+        const scale = svgEl.getBoundingClientRect().width / width || 1;
+        const day = /^\d{4}-\d{2}-\d{2}/.test(p.x) ? `${weekdayShort(p.x)}, ${dateShortDE(p.x)}` : "";
+        tip.show({ value: format(p.y), label: p.title || day || xLabel(p, i), rows }, x(i) * scale, y(p.y) * scale);
+      }
+      onScrub?.(p, i);
+      if (announce) live.textContent = scrubText(p, format);
+    };
+    const hide = () => {
+      state.index = null;
+      cross.setAttribute("visibility", "hidden");
+      dot.setAttribute("visibility", "hidden");
+      tip?.hide();
+      onScrub?.(null, -1);
+    };
+    const indexAt = (clientX) => {
+      const box = svgEl.getBoundingClientRect();
+      const px = ((clientX - box.left) / box.width) * width;
+      return Math.round(((px - 4) / Math.max(1, plotW - 8)) * (points.length - 1));
+    };
+    const hit = element.querySelector(".hit");
+    let press = null;
+    hit.addEventListener("pointerdown", (event) => {
+      press = { x: event.clientX, y: event.clientY, t: performance.now(), id: event.pointerId, scrub: event.pointerType === "mouse", moved: false };
+      if (event.pointerType !== "mouse") {
+        press.timer = setTimeout(() => {
+          if (press && !press.cancel) {
+            press.scrub = true;
+            showAt(indexAt(press.x));
+          }
+        }, 120);
+      }
+    });
+    hit.addEventListener("pointermove", (event) => {
+      if (event.pointerType === "mouse" && !press) {
+        showAt(indexAt(event.clientX));
+        return;
+      }
+      if (!press || event.pointerId !== press.id) return;
+      const dx = Math.abs(event.clientX - press.x);
+      const dy = Math.abs(event.clientY - press.y);
+      if (dx > 8 || dy > 8) press.moved = true;
+      if (!press.scrub && dx > 8) press.scrub = true;
+      if (!press.scrub && dy > 8) {
+        press.cancel = true;
+        clearTimeout(press.timer);
+      }
+      if (press.scrub) {
+        hit.setPointerCapture?.(event.pointerId);
+        showAt(indexAt(event.clientX));
+      }
+    });
+    const release = (event) => {
+      if (!press || (event && event.pointerId !== press.id)) return;
+      clearTimeout(press.timer);
+      const tap = !press.moved && performance.now() - press.t < 250;
+      const mouse = event?.pointerType === "mouse";
+      press = null;
+      if (!mouse) hide();
+      if (tap && event?.type === "pointerup") onTap?.();
+    };
+    hit.addEventListener("pointerup", release);
+    hit.addEventListener("pointercancel", (event) => {
+      if (press) clearTimeout(press.timer);
+      press = null;
+      if (event.pointerType !== "mouse") hide();
+    });
+    hit.addEventListener("pointerleave", (event) => {
+      if (event.pointerType === "mouse") hide();
+    });
+    // The keyboard handler (installed once per element) always talks to the latest drawing.
+    element._ksChart = { state, count: points.length, showAt, hide, onTap };
+    if (state.index !== null) showAt(state.index);
+  };
+
+  if (!element.dataset.chartKeys) {
+    element.dataset.chartKeys = "1";
+    element.addEventListener("keydown", (event) => {
+      const chart = element._ksChart;
+      if (!chart || !chart.count) return;
+      const last = chart.count - 1;
+      let i = chart.state.index ?? -1;
+      if (event.key === "ArrowRight") i = Math.min(last, i + 1);
+      else if (event.key === "ArrowLeft") i = i < 0 ? 0 : Math.max(0, i - 1);
+      else if (event.key === "Home") i = 0;
+      else if (event.key === "End") i = last;
+      else if (event.key === "Escape") {
+        if (chart.state.index !== null) {
+          event.preventDefault();
+          chart.hide();
+        }
+        return;
+      } else if (event.key === "Enter" && chart.onTap) {
+        chart.onTap();
+        return;
+      } else return;
+      event.preventDefault();
+      chart.showAt(i, { announce: true });
+    });
+    element.addEventListener("blur", () => {
+      const chart = element._ksChart;
+      if (chart && chart.state.index !== null) chart.hide();
+    });
+  }
+  observe(element, draw);
+}
+
+// ---------------------------------------------------------------------------- column chart
+
+/**
+ * Single-series emphasis columns (§4.13). columnChart(el, opts):
+ *   data [{label: "Nov.", title, value, rows: [{name, value}], running}], selected, onSelect(i),
+ *   average {value, label}, height (160), format, ariaLabel.
+ * compat: the old multi-series form {data: [{label, title, values: {key: cents}, extra}],
+ *   series: [{key, name, color}]} still renders (one series → emphasis form; two or more →
+ *   grouped columns with a legend).
+ */
+export function columnChart(element, options = {}) {
+  const { series } = options;
+  if (Array.isArray(series) && series.length > 1) return groupedColumns(element, options);
+  const key = Array.isArray(series) && series.length === 1 ? series[0].key : null;
+  const data = (options.data || []).map((d) => ({
+    ...d,
+    value: key ? Number(d.values?.[key]) || 0 : Number(d.value) || 0,
+    rows: d.rows || (key ? [{ name: series[0].name, value: Number(d.values?.[key]) || 0 }] : []),
+    note: d.extra || d.note,
+  }));
+  const { selected = null, onSelect = null, average = null, height = 160, format = eur } = options;
+  const ariaLabel = options.ariaLabel || (selected !== null && data[selected] ? `${data[selected].title || data[selected].label}: ${eurWhole(data[selected].value)}` : "Säulendiagramm");
+  element.classList.add("chart", "column-chart");
+  element.setAttribute("role", "group");
+  element.setAttribute("aria-label", ariaLabel);
+
+  const draw = () => {
+    if (!data.length) {
+      element.replaceChildren();
+      return;
+    }
+    const width = Math.max(240, element.clientWidth || 320);
+    const maxValue = Math.max(0, ...data.map((d) => d.value), average && isNum(average.value) ? average.value : 0);
+    const minValue = Math.min(0, ...data.map((d) => d.value));
+    const step = niceStep(Math.max(1, maxValue - minValue), 4);
+    const topValue = Math.max(step, Math.ceil(maxValue / step) * step);
+    const bottomValue = Math.min(0, Math.floor(minValue / step) * step);
+    const band = Math.min(64, Math.max(40, captionWidth(eurAxis(topValue)) + 8));
+    const labelBand = 22;
+    const top = 20;
+    const plotW = width - band;
+    const plotH = height - top - labelBand;
+    const y = (v) => top + plotH - ((v - bottomValue) / (topValue - bottomValue || 1)) * plotH;
+    const slot = plotW / data.length;
+    const colW = Math.max(6, Math.min(24, slot * 0.42, 20 * Math.max(1, slot / 53)));
+    let svg = "";
+    for (const t of [bottomValue, topValue].filter((v, i, a) => a.indexOf(v) === i)) {
+      svg += `<line class="${t === 0 ? "axis-line" : "grid-line"}" x1="0" x2="${fmt(plotW)}" y1="${fmt(y(t))}" y2="${fmt(y(t))}"/>`;
+      svg += textEl("tick-label", width, y(t) + 4, "end", eurAxis(t));
+    }
+    if (bottomValue < 0) svg += `<line class="axis-line" x1="0" x2="${fmt(plotW)}" y1="${fmt(y(0))}" y2="${fmt(y(0))}"/>`;
+    data.forEach((d, i) => {
+      const cx = slot * i + slot / 2;
+      const base = y(0);
+      const h = Math.abs(y(d.value) - base);
+      const path = d.value >= 0 ? roundedTop(cx - colW / 2, base - h, colW, h, 4) : roundedBottom(cx - colW / 2, base, colW, h, 4);
+      const isSel = selected === i;
+      if (path) svg += `<path class="col ${isSel ? "sel" : ""}" d="${path}"/>`;
+      if (isSel) svg += textEl("value-label", cx, (d.value >= 0 ? base - h : base) - 6, "middle", eurWhole(d.value));
+      svg += textEl(`tick-label x ${isSel ? "sel" : ""}`, cx, height - 6, "middle", d.label);
+    });
+    if (average && isNum(average.value)) {
+      const ay = y(average.value);
+      svg += `<line class="avg-line" x1="0" x2="${fmt(plotW)}" y1="${fmt(ay)}" y2="${fmt(ay)}"/>`;
+      svg += textEl("mark-label", plotW - 2, ay - 5, "end", average.label || `Ø ${eurWhole(average.value)}`);
+    }
+    data.forEach((d, i) => {
+      const label = `${d.title || d.label}: ${format(d.value)}${d.running ? ", läuft noch" : ""}`;
+      svg += `<rect class="hit${onSelect ? " pick" : ""}" data-i="${i}" x="${fmt(slot * i)}" y="0" width="${fmt(slot)}" height="${height}" tabindex="0" role="${onSelect ? "button" : "img"}" aria-label="${esc(label)}"${selected === i ? ' aria-current="true"' : ""}/>`;
+    });
+    element.innerHTML = `<svg viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" preserveAspectRatio="none">${svg}</svg>`;
+    const tip = tooltip(element);
+    const svgEl = element.querySelector("svg");
+    const show = (i) => {
+      const d = data[i];
+      const scale = svgEl.getBoundingClientRect().width / width || 1;
+      const rows = (d.rows || []).map((r) => ({ name: r.name, value: format(r.value) }));
+      if (d.note) rows.push({ name: d.note, muted: true });
+      if (d.running) rows.push({ name: "läuft noch", muted: true });
+      tip.show({ value: format(d.value), label: d.title || d.label, rows: rows.length > 1 || d.note || d.running ? rows : [] }, (slot * i + slot / 2) * scale, y(Math.max(0, d.value)) * scale);
+      element.querySelectorAll(".col").forEach((c, n) => c.classList.toggle("hover", n === i));
+    };
+    const hide = () => {
+      tip.hide();
+      element.querySelectorAll(".col.hover").forEach((c) => c.classList.remove("hover"));
+    };
+    element.querySelectorAll(".hit").forEach((hit) => {
+      const i = Number(hit.dataset.i);
+      hit.addEventListener("pointerenter", () => show(i));
+      hit.addEventListener("pointerleave", hide);
+      hit.addEventListener("focus", () => show(i));
+      hit.addEventListener("blur", hide);
+      if (onSelect) {
+        hit.addEventListener("click", () => onSelect(i));
+        hit.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            onSelect(i);
+          }
+        });
+      }
+    });
+  };
+  observe(element, draw);
+}
+
+/** compat: grouped columns for 2+ series (e.g. Einnahmen / Ausgaben), with a 2 px gap and legend. */
+function groupedColumns(element, { data = [], series = [], height = 200, selected = null, onSelect = null, format = eur }) {
+  element.classList.add("chart", "column-chart");
+  element.setAttribute("role", "group");
+  const draw = () => {
+    const width = Math.max(240, element.clientWidth || 320);
+    const all = data.flatMap((d) => series.map((s) => Number(d.values?.[s.key]) || 0));
+    const max = Math.max(0, ...all);
+    const min = Math.min(0, ...all);
+    const ticksY = niceTicks(min, max, 3);
+    const lo = Math.min(...ticksY);
+    const hi = Math.max(...ticksY);
+    const band = Math.min(70, Math.max(40, Math.max(...ticksY.map((t) => captionWidth(eurAxis(t)))) + 8));
+    const top = 10;
+    const plotW = width - band;
+    const plotH = height - top - 22;
+    const y = (v) => top + plotH - ((v - lo) / (hi - lo || 1)) * plotH;
+    const slot = plotW / Math.max(1, data.length);
+    const barW = Math.max(3, Math.min(24, (slot * 0.7 - 2 * (series.length - 1)) / series.length));
+    const groupW = barW * series.length + 2 * (series.length - 1);
+    let svg = "";
+    for (const t of ticksY) {
+      svg += `<line class="${t === 0 ? "axis-line" : "grid-line"}" x1="0" x2="${fmt(plotW)}" y1="${fmt(y(t))}" y2="${fmt(y(t))}"/>`;
+      svg += textEl("tick-label", width, y(t) + 4, "end", eurAxis(t));
+    }
+    const labelStep = Math.ceil(data.length / Math.max(1, Math.floor(plotW / 44)));
+    data.forEach((d, i) => {
+      const x0 = slot * i + (slot - groupW) / 2;
+      if (selected === i) svg += `<rect class="sel-band" x="${fmt(slot * i + 1)}" y="${top}" width="${fmt(slot - 2)}" height="${fmt(plotH)}" rx="6"/>`;
+      series.forEach((s, j) => {
+        const value = Number(d.values?.[s.key]) || 0;
+        const bx = x0 + j * (barW + 2);
+        const base = y(0);
+        const h = Math.abs(y(value) - base);
+        const path = value >= 0 ? roundedTop(bx, base - h, barW, h, 4) : roundedBottom(bx, base, barW, h, 4);
+        if (path) svg += `<path d="${path}" fill="${safeColor(s.color)}"/>`;
+      });
+      if ((data.length - 1 - i) % labelStep === 0) svg += textEl(`tick-label x ${selected === i ? "sel" : ""}`, slot * i + slot / 2, height - 6, "middle", d.label);
+      svg += `<rect class="hit${onSelect ? " pick" : ""}" data-i="${i}" x="${fmt(slot * i)}" y="0" width="${fmt(slot)}" height="${height}" tabindex="0" role="${onSelect ? "button" : "img"}" aria-label="${esc(`${d.title || d.label}: ${series.map((s) => `${s.name} ${format(Number(d.values?.[s.key]) || 0)}`).join(", ")}`)}"/>`;
+    });
+    element.innerHTML = `<svg viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" preserveAspectRatio="none">${svg}</svg>`;
+    const tip = tooltip(element);
+    const svgEl = element.querySelector("svg");
+    element.querySelectorAll(".hit").forEach((hit) => {
+      const i = Number(hit.dataset.i);
+      const show = () => {
+        const d = data[i];
+        const scale = svgEl.getBoundingClientRect().width / width || 1;
+        const rows = series.map((s) => ({ name: s.name, value: format(Number(d.values?.[s.key]) || 0), key: s.color }));
+        if (d.extra) rows.push({ name: d.extra, muted: true });
+        tip.show({ label: d.title || d.label, rows }, (slot * i + slot / 2) * scale, top * scale + 20);
+      };
+      hit.addEventListener("pointerenter", show);
+      hit.addEventListener("focus", show);
+      hit.addEventListener("pointerleave", () => tip.hide());
+      hit.addEventListener("blur", () => tip.hide());
+      if (onSelect) {
+        hit.addEventListener("click", () => onSelect(i));
+        hit.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            onSelect(i);
+          }
+        });
+      }
+    });
+  };
+  observe(element, draw);
+}
+
+// ---------------------------------------------------------------------------- figures
+
+/** compat: legend for two or more series: [{name, color, line}] */
 export function legend(items) {
   return html`<div class="legend">${items.map(
     (item) => html`<span><i class="key ${item.line ? "line" : ""}" style="background:${raw(safeColor(item.color))}"></i>${item.name}</span>`,
   )}</div>`;
 }
 
-/**
- * Column chart. data: [{label, title, values: {seriesKey: cents}}], series: [{key, name, color}].
- * Options: height, selected (index), onSelect(index), format(cents).
- */
-export function columnChart(element, { data, series, height = 200, selected = null, onSelect = null, format = eur }) {
-  element.classList.add("chart");
-  const draw = () => {
-    const width = Math.max(260, element.clientWidth || 320);
-    const pad = { top: 12, right: 6, bottom: 24, left: 52 };
-    const innerW = width - pad.left - pad.right;
-    const innerH = height - pad.top - pad.bottom;
-    const allValues = data.flatMap((d) => series.map((s) => d.values[s.key] || 0));
-    const max = Math.max(0, ...allValues);
-    const min = Math.min(0, ...allValues);
-    const tickValues = ticks(min, max, 4);
-    const top = Math.max(...tickValues);
-    const bottom = Math.min(...tickValues);
-    const y = (v) => pad.top + innerH - ((v - bottom) / (top - bottom || 1)) * innerH;
-    const band = innerW / data.length;
-    const groupGap = Math.min(10, band * 0.25);
-    const barW = Math.max(3, Math.min(24, (band - groupGap) / series.length - 2));
-    const groupW = barW * series.length + 2 * (series.length - 1);
-    let svg = "";
-    for (const t of tickValues) {
-      svg += `<line class="${t === 0 ? "axis-line" : "grid-line"}" x1="${pad.left}" x2="${width - pad.right}" y1="${y(t)}" y2="${y(t)}"/>`;
-      svg += `<text class="tick-label" x="${pad.left - 8}" y="${y(t) + 4}" text-anchor="end">${esc(eurShort(t))}</text>`;
-    }
-    data.forEach((d, i) => {
-      const x0 = pad.left + band * i + (band - groupW) / 2;
-      if (selected === i) {
-        svg += `<rect x="${pad.left + band * i + 1}" y="${pad.top}" width="${band - 2}" height="${innerH}" rx="6" fill="var(--surface-3)" opacity="0.7"/>`;
-      }
-      series.forEach((s, j) => {
-        const value = d.values[s.key] || 0;
-        const x = x0 + j * (barW + 2);
-        const base = y(0);
-        const h = Math.abs(y(value) - base);
-        const path = value >= 0 ? roundedTop(x, base - h, barW, h, 4) : roundedTop(x, base, barW, h, 4, true);
-        if (path) svg += `<path d="${path}" fill="${safeColor(s.color)}"/>`;
-      });
-      const step = Math.ceil(data.length / Math.max(1, Math.floor(innerW / 44)));
-      // Counted from the last column, so the newest one always has its label and the gaps stay even.
-      if ((data.length - 1 - i) % step === 0) {
-        svg += `<text class="tick-label" x="${pad.left + band * i + band / 2}" y="${height - 6}" text-anchor="middle" ${selected === i ? 'style="font-weight:700;fill:var(--ink)"' : ""}>${esc(d.label)}</text>`;
-      }
-      svg += `<rect class="hit" data-i="${i}" x="${pad.left + band * i}" y="${pad.top}" width="${band}" height="${innerH + pad.bottom}"/>`;
-    });
-    element.innerHTML = `<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Säulendiagramm">${svg}</svg>`;
-    const tip = tooltip(element);
-    element.querySelectorAll(".hit").forEach((hit) => {
-      const i = Number(hit.dataset.i);
-      const showTip = () => {
-        const d = data[i];
-        const rows = series.map((s) => `<div class="tip-row"><span><i class="key" style="background:${safeColor(s.color)}"></i> ${esc(s.name)}</span><span>${esc(format(d.values[s.key] || 0))}</span></div>`).join("");
-        const extra = d.extra ? `<div class="tip-row faint"><span>${esc(d.extra)}</span></div>` : "";
-        tip.show(`<div class="tip-title">${esc(d.title || d.label)}</div>${rows}${extra}`, pad.left + band * i + band / 2, y(Math.max(0, ...series.map((s) => d.values[s.key] || 0))));
-      };
-      hit.addEventListener("pointerenter", showTip);
-      hit.addEventListener("pointerleave", () => tip.hide());
-      if (onSelect) {
-        hit.style.cursor = "pointer";
-        hit.addEventListener("click", () => onSelect(i));
-      }
-    });
-  };
-  observe(element, draw);
-}
-
-/**
- * Line chart with an area wash. points: [{x: label/iso, y: cents, title}], options:
- * color, height, zero (draw the zero line strongly), markers: [{index, label}], format, xLabel(point).
- */
-export function lineChart(element, { points, color: rawColor = "var(--line-series)", height = 180, zero = true, markers = [], format = eur, xLabel = (p) => p.x, threshold = null }) {
-  element.classList.add("chart");
-  const color = safeColor(rawColor);
-  const draw = () => {
-    if (!points.length) {
-      element.innerHTML = "";
-      return;
-    }
-    const width = Math.max(260, element.clientWidth || 320);
-    const pad = { top: 14, right: 14, bottom: 24, left: 56 };
-    const innerW = width - pad.left - pad.right;
-    const innerH = height - pad.top - pad.bottom;
-    const values = points.map((p) => p.y);
-    let min = Math.min(...values);
-    let max = Math.max(...values);
-    if (zero) {
-      min = Math.min(min, 0);
-      max = Math.max(max, 0);
-    }
-    const tickValues = ticks(min, max, 4);
-    const top = Math.max(...tickValues);
-    const bottom = Math.min(...tickValues);
-    const x = (i) => pad.left + (points.length === 1 ? innerW / 2 : (i / (points.length - 1)) * innerW);
-    const y = (v) => pad.top + innerH - ((v - bottom) / (top - bottom || 1)) * innerH;
-    let svg = "";
-    for (const t of tickValues) {
-      svg += `<line class="${t === 0 && zero ? "axis-line" : "grid-line"}" x1="${pad.left}" x2="${width - pad.right}" y1="${y(t)}" y2="${y(t)}"/>`;
-      svg += `<text class="tick-label" x="${pad.left - 8}" y="${y(t) + 4}" text-anchor="end">${esc(eurShort(t))}</text>`;
-    }
-    const line = points.map((p, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(p.y).toFixed(1)}`).join("");
-    const baseY = y(Math.max(bottom, Math.min(0, top)));
-    svg += `<path d="${line}L${x(points.length - 1)},${baseY}L${x(0)},${baseY}Z" fill="${color}" opacity="0.1"/>`;
-    if (threshold !== null && min < threshold) {
-      // Part of the curve below the threshold, drawn in the critical status color.
-      svg += `<clipPath id="below-${element.id || "c"}"><rect x="${pad.left}" y="${y(threshold)}" width="${innerW}" height="${Math.max(0, pad.top + innerH - y(threshold))}"/></clipPath>`;
-    }
-    svg += `<path d="${line}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
-    if (threshold !== null && min < threshold) {
-      svg += `<path d="${line}" fill="none" stroke="var(--critical)" stroke-width="2" stroke-linejoin="round" clip-path="url(#below-${element.id || "c"})"/>`;
-    }
-    const labelCount = Math.max(2, Math.floor(innerW / 80));
-    const step = Math.max(1, Math.ceil(points.length / labelCount));
-    points.forEach((p, i) => {
-      const fromEnd = points.length - 1 - i;
-      if (fromEnd % step === 0) {
-        const anchor = i === 0 ? "start" : fromEnd === 0 ? "end" : "middle";
-        svg += `<text class="tick-label" x="${x(i)}" y="${height - 6}" text-anchor="${anchor}">${esc(xLabel(p, i))}</text>`;
-      }
-    });
-    for (const marker of markers) {
-      const p = points[marker.index];
-      if (!p) continue;
-      svg += `<circle cx="${x(marker.index)}" cy="${y(p.y)}" r="4" fill="${color}" stroke="var(--chart-surface)" stroke-width="2"/>`;
-      if (marker.label) {
-        // Beside the point, on the side the line is not heading to, so the line never crosses the text.
-        const next = points[marker.index + 1];
-        const rising = next && next.y > p.y;
-        const nearRight = x(marker.index) > width - 70;
-        const left = rising || nearRight;
-        const tx = x(marker.index) + (left ? -7 : 7);
-        svg += `<text class="label" x="${tx}" y="${y(p.y) + 4}" text-anchor="${left ? "end" : "start"}">${esc(marker.label)}</text>`;
-      }
-    }
-    const last = points.length - 1;
-    svg += `<circle cx="${x(last)}" cy="${y(points[last].y)}" r="4.5" fill="${color}" stroke="var(--chart-surface)" stroke-width="2"/>`;
-    svg += `<line class="crosshair hidden" x1="0" x2="0" y1="${pad.top}" y2="${pad.top + innerH}"/>`;
-    svg += `<circle class="cross-dot hidden" r="4.5" fill="${color}" stroke="var(--chart-surface)" stroke-width="2"/>`;
-    svg += `<rect class="hit" x="${pad.left}" y="0" width="${innerW}" height="${height}"/>`;
-    element.innerHTML = `<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Verlaufsdiagramm">${svg}</svg>`;
-    const tip = tooltip(element);
-    const svgEl = element.querySelector("svg");
-    const hit = element.querySelector(".hit");
-    const cross = element.querySelector(".crosshair");
-    const dot = element.querySelector(".cross-dot");
-    const move = (event) => {
-      const box = svgEl.getBoundingClientRect();
-      const px = ((event.clientX - box.left) / box.width) * width;
-      const i = Math.max(0, Math.min(points.length - 1, Math.round(((px - pad.left) / innerW) * (points.length - 1))));
-      const p = points[i];
-      cross.setAttribute("x1", x(i));
-      cross.setAttribute("x2", x(i));
-      cross.classList.remove("hidden");
-      dot.setAttribute("cx", x(i));
-      dot.setAttribute("cy", y(p.y));
-      dot.classList.remove("hidden");
-      const scale = box.width / width;
-      tip.show(`<div class="tip-title">${esc(p.title || xLabel(p, i))}</div><div class="tip-row"><span>${esc(p.label || "Stand")}</span><span>${esc(format(p.y))}</span></div>${p.note ? `<div class="faint">${esc(p.note)}</div>` : ""}`, x(i) * scale, y(p.y) * scale);
-    };
-    hit.addEventListener("pointermove", move);
-    hit.addEventListener("pointerdown", move);
-    hit.addEventListener("pointerleave", () => {
-      tip.hide();
-      cross.classList.add("hidden");
-      dot.classList.add("hidden");
-    });
-  };
-  observe(element, draw);
-}
-
-/** One whole split into parts: parts [{name, value, color}] -> html (with legend). */
+/** compat only (unused in this release): one whole split into parts [{name, value, color}]. */
 export function segmentedBar(parts, { legendItems = true } = {}) {
   const total = parts.reduce((sum, p) => sum + Math.max(0, p.value), 0) || 1;
   const visible = parts.filter((p) => p.value > 0);
@@ -277,16 +625,46 @@ export function segmentedBar(parts, { legendItems = true } = {}) {
     ${legendItems ? legend(visible.map((p) => ({ name: `${p.name} ${Math.round((p.value / total) * 100)} %`, color: p.color }))) : ""}`;
 }
 
-/** Collapsible table view for a chart: rows = [[cell, …]], headers = [..]; numeric columns right-aligned. */
+/**
+ * "Als Tabelle" (§4.13): tableView(headers, rows, numericCols). rows = [[cell, …]]; numeric
+ * columns are right-aligned and tabular.
+ */
 export function tableView(headers, rows, numeric = []) {
-  return html`<details class="table-toggle"><summary class="muted">Als Tabelle anzeigen</summary>
-    <table class="data mt-1"><thead><tr>${headers.map((h, i) => html`<th class="${numeric.includes(i) ? "r" : ""}">${h}</th>`)}</tr></thead>
-    <tbody>${rows.map((row) => html`<tr>${row.map((cell, i) => html`<td class="${numeric.includes(i) ? "r" : ""}">${cell}</td>`)}</tr>`)}</tbody></table></details>`;
+  return html`<details class="table-toggle"><summary>${icon("table", { size: 16 })}<span>Als Tabelle</span></summary>
+    <div class="table-scroll"><table class="data"><thead><tr>${headers.map((h, i) => html`<th scope="col" class="${numeric.includes(i) ? "r" : ""}">${h}</th>`)}</tr></thead>
+    <tbody>${rows.map((row) => html`<tr>${row.map((cell, i) => html`<td class="${numeric.includes(i) ? "r" : ""}">${cell}</td>`)}</tr>`)}</tbody></table></div></details>`;
 }
 
-/** Budget/progress meter: ratio 0..1+, state ok|warn|over. tickRatio marks "today" within the period. */
-export function meter(ratio, state = "ok", tickRatio = null) {
-  const width = Math.max(0, Math.min(1, ratio)) * 100;
-  return html`<div class="meter ${state === "ok" ? "" : state}" role="progressbar" aria-valuenow="${Math.round(ratio * 100)}" aria-valuemin="0" aria-valuemax="100">
-    <span style="width:${width.toFixed(1)}%"></span>${tickRatio !== null ? html`<i class="tick" style="left:${(Math.min(1, tickRatio) * 100).toFixed(1)}%"></i>` : ""}</div>`;
+const METER_STATES = { ok: "", good: "", warn: "warn", warning: "warn", over: "over", critical: "over", neutral: "neutral" };
+
+/**
+ * Meter (§4.14): meter(ratio, state = "ok"|"warn"|"over"|"neutral", tick (0..1, "today"),
+ * {valuetext, dense}). Text always sits next to it (remainder left, tag right, meta line).
+ */
+export function meter(ratio, state = "ok", tick = null, { valuetext = "", dense = false } = {}) {
+  const r = isNum(ratio) ? ratio : 0;
+  const width = Math.max(0, Math.min(1, r)) * 100;
+  const cls = METER_STATES[state] ?? "";
+  const now = Math.round(Math.max(0, r) * 100);
+  return html`<div class="meter ${cls} ${dense ? "dense" : ""}" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.min(100, now)}" ${valuetext ? raw(`aria-valuetext="${esc(valuetext)}"`) : raw(`aria-valuetext="${now} %"`)}>
+    <span style="width:${width.toFixed(1)}%"></span>${isNum(tick) ? html`<i class="tick" style="left:${(Math.max(0, Math.min(1, tick)) * 100).toFixed(1)}%"></i>` : ""}</div>`;
+}
+
+/**
+ * „Geld vs. Zeit" (§4.14): two bars on one 0–100 % scale.
+ * meterPair({money (0..1+), moneyState, time (0..1), moneyText ("13 %"), timeText ("Tag 5 von 27")})
+ */
+export function meterPair({ money = 0, moneyState = "ok", time = 0, moneyText = "", timeText = "" } = {}) {
+  const pct = (v) => (Math.max(0, Math.min(1, isNum(v) ? v : 0)) * 100).toFixed(1);
+  const cls = METER_STATES[moneyState] ?? "";
+  return html`<div class="meter-pair">
+    <div class="mp-row"><span class="mp-label">Geld</span><div class="meter ${cls}" role="meter" aria-label="Geld" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(Math.min(1, money) * 100)}" aria-valuetext="${moneyText}"><span style="width:${pct(money)}%"></span></div><span class="mp-value">${moneyText}</span></div>
+    <div class="mp-row"><span class="mp-label">Zeit</span><div class="meter neutral" role="meter" aria-label="Zeit" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(Math.min(1, time) * 100)}" aria-valuetext="${timeText}"><span style="width:${pct(time)}%"></span></div><span class="mp-value">${timeText}</span></div>
+  </div>`;
+}
+
+/** Ranked bar inside a row (§4.13): one hue for the whole list; ratio = value / largest value. */
+export function rankBar(ratio) {
+  const r = Math.max(0, Math.min(1, isNum(ratio) ? ratio : 0));
+  return html`<span class="rank-bar" style="--r: ${r.toFixed(4)}" aria-hidden="true"></span>`;
 }
