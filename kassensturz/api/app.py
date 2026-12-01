@@ -21,6 +21,7 @@ from typing import Any, Optional
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.background import BackgroundTask
+import anyio
 from starlette.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
 
@@ -146,6 +147,14 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         except ValueError:
             raise HTTPException(400, "Ungültige Daten.") from None
 
+    # Password checks run one after another (128 MB each); waiting requests queue here, not in worker threads.
+    hash_limiter = anyio.CapacityLimiter(1)
+
+    async def hashing(fn, *args):
+        if hash_limiter.statistics().tasks_waiting >= 8:
+            raise HTTPException(429, "Gerade kommen sehr viele Anmeldeversuche an. Bitte versuche es gleich noch einmal.")
+        return await anyio.to_thread.run_sync(lambda: fn(*args), limiter=hash_limiter)
+
     def is_https(request: Request) -> bool:
         return request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "") == "https"
 
@@ -171,14 +180,14 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     @app.post("/api/auth/setup")
     async def auth_setup(request: Request, response: Response):
         data = await small_json(request)
-        token = await run_in_threadpool(state.security.set_up, str(data.get("password") or ""))
+        token = await hashing(state.security.set_up, str(data.get("password") or ""))
         set_cookie(response, token, request)
         return {"ok": True}
 
     @app.post("/api/auth/login")
     async def auth_login(request: Request, response: Response):
         data = await small_json(request)
-        token = await run_in_threadpool(state.security.login, str(data.get("password") or ""), client_of(request))
+        token = await hashing(state.security.login, str(data.get("password") or ""), client_of(request))
         set_cookie(response, token, request)
         return {"ok": True}
 
@@ -191,7 +200,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     @app.post("/api/password")
     async def change_password(request: Request):
         data = await small_json(request)
-        await run_in_threadpool(state.security.change_password, str(data.get("old") or ""), str(data.get("new") or ""),
+        await hashing(state.security.change_password, str(data.get("old") or ""), str(data.get("new") or ""),
                                 client_of(request), request.cookies.get(COOKIE))
         return {"ok": True}
 
@@ -731,6 +740,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.get("/api/connectors")
     def get_connectors():
+        if state.config.test_instance:
+            off = "In der Testversion im Internet aus. Verbinde deine Konten in Kassensturz auf deinem Rechner."
+            return [{**cls.describe(), "available": off} for cls in CONNECTORS.values()]
         return [cls.describe() for cls in CONNECTORS.values()]
 
     @app.get("/api/connections")
@@ -935,7 +947,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         if "auto_unlock" in data:
             if data["auto_unlock"]:
                 # Storing the key on disk is a security decision: confirm it with the password.
-                await run_in_threadpool(state.security.verify_password, str(data.get("password") or ""), client_of(request))
+                await hashing(state.security.verify_password, str(data.get("password") or ""), client_of(request))
             state.security.set_auto_unlock(bool(data["auto_unlock"]))
         if any(k in data for k in ("owner_name", "partner_name")):
             refresh(db, full=True)

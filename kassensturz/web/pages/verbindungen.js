@@ -172,7 +172,7 @@ function connectionsPage(connections, connectors, accounts, settings) {
     </div>
     ${document.documentElement.dataset.testInstance ? html`<div class="callout warn mb-2">${icon("alert")}<div><div class="title">In der Testversion sind Verbindungen aus</div>
       <div class="text">Diese Kopie läuft im Internet und wird regelmäßig zurückgesetzt. Deine Bank-Zugänge gehören nur auf deinen eigenen Rechner: Dort startest du Kassensturz mit start.command und verbindest DKB, Trade Republic und E-Mail.</div></div></div>` : ""}
-    <p class="vb-lock">${icon("lock")}<span>Deine Zugangsdaten werden mit deinem App-Passwort verschlüsselt und nur hier auf deinem Rechner gespeichert.</span></p>
+    ${document.documentElement.dataset.testInstance ? "" : html`<p class="vb-lock">${icon("lock")}<span>Deine Zugangsdaten werden mit deinem App-Passwort verschlüsselt und nur hier auf deinem Rechner gespeichert.</span></p>`}
     ${demo ? html`<div class="callout info mb-2">${icon("sparkle")}<div><div class="title">Du siehst Beispieldaten</div>
       <div class="text">Die Beispielkonten haben keine echte Verbindung und stehen deshalb nicht in dieser Liste. Beispieldaten entfernst du unter <a href="#/mehr/einstellungen">Einstellungen</a>.</div></div></div>` : ""}
     <div class="vb-grid">

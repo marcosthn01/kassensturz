@@ -41,12 +41,17 @@ class VaultLocked(Exception):
     pass
 
 
+# Each hash needs 128 MB of memory: several at once could exhaust a small server (a NAS, a free cloud plan).
+_HASH_LOCK = threading.Lock()
+
+
 def _scrypt(password: str, salt: bytes, n: int = SCRYPT_N) -> bytes:
     if len(password) > MAX_PASSWORD_LENGTH:
         raise AuthError("Das Passwort ist zu lang.")
-    return hashlib.scrypt(
-        password.encode("utf-8"), salt=salt, n=n, r=SCRYPT_R, p=SCRYPT_P, maxmem=256 * 1024 * 1024, dklen=32
-    )
+    with _HASH_LOCK:
+        return hashlib.scrypt(
+            password.encode("utf-8"), salt=salt, n=n, r=SCRYPT_R, p=SCRYPT_P, maxmem=256 * 1024 * 1024, dklen=32
+        )
 
 
 def _b64(data: bytes) -> str:

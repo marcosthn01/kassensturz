@@ -39,8 +39,7 @@ def load_config() -> Config:
     return Config(
         data_dir=data_dir,
         host=os.environ.get("KASSENSTURZ_HOST", "127.0.0.1"),
-        # Hosting services such as Render tell the app its port in PORT.
-        port=int(os.environ.get("KASSENSTURZ_PORT") or os.environ.get("PORT") or "8484"),
+        port=int(os.environ.get("KASSENSTURZ_PORT") or "8484"),
         trusted_proxies=os.environ.get("KASSENSTURZ_TRUSTED_PROXIES", "127.0.0.1"),
         test_instance=_flag("KASSENSTURZ_TEST_INSTANCE"),
     )
@@ -65,6 +64,8 @@ def prepare_hosted(config: Config) -> list[str]:
     if password and not security.is_set_up():
         security.set_up(password)
         done.append("Passwort aus KASSENSTURZ_INITIAL_PASSWORD gesetzt")
+    elif not security.is_set_up() and _flag("KASSENSTURZ_TEST_INSTANCE"):
+        done.append("Achtung: kein KASSENSTURZ_INITIAL_PASSWORD – wer die Adresse zuerst öffnet, legt das Passwort fest")
     if demo and not db.scalar("SELECT 1 FROM accounts LIMIT 1"):
         from .demo import load_demo
 

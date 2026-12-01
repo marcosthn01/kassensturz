@@ -11,13 +11,14 @@ from kassensturz.security import Security
 H = {"X-Kassensturz": "1"}
 
 
-def test_port_comes_from_the_hosting_service(monkeypatch, tmp_path):
+def test_only_kassensturz_port_moves_the_port(monkeypatch, tmp_path):
     monkeypatch.setenv("KASSENSTURZ_DATA", str(tmp_path))
     monkeypatch.delenv("KASSENSTURZ_PORT", raising=False)
-    monkeypatch.setenv("PORT", "10000")
-    assert load_config().port == 10000
-    monkeypatch.setenv("KASSENSTURZ_PORT", "8484")
+    # A PORT exported for other tools on the Mac must not move Kassensturz off 8484.
+    monkeypatch.setenv("PORT", "3000")
     assert load_config().port == 8484
+    monkeypatch.setenv("KASSENSTURZ_PORT", "10000")
+    assert load_config().port == 10000
     assert load_config().test_instance is False
 
 
@@ -61,9 +62,40 @@ def test_test_instance_switches_bank_connections_off(test_client):
     assert c.post("/api/auth/setup", json={"password": "lang-genug-1"}, headers=H).status_code == 200
     r = c.post("/api/connections", json={"type": "fints", "name": "DKB", "values": {}}, headers=H)
     assert r.status_code == 403 and "Testversion" in r.json()["detail"]
+    # The wizard offers no connector at all, so nobody types a PIN into the public copy.
+    assert all(c_["available"] for c_ in c.get("/api/connectors").json())
     assert c.get("/api/overview").json()["test_instance"] is True
 
 
 def test_the_hosting_address_is_allowed(test_client):
     assert test_client.get("/api/health", headers={"Host": "kassensturz-test.onrender.com"}).status_code == 200
     assert test_client.get("/api/health", headers={"Host": "evil.example"}).status_code == 400
+
+
+def test_password_hashes_run_one_at_a_time(monkeypatch):
+    """Each scrypt needs 128 MB; parallel logins must not add up on a small server."""
+    import threading
+    import time
+
+    import kassensturz.security as sec
+
+    running, peak = 0, 0
+    lock = threading.Lock()
+
+    def fake_scrypt(*_args, **_kwargs):
+        nonlocal running, peak
+        with lock:
+            running += 1
+            peak = max(peak, running)
+        time.sleep(0.05)
+        with lock:
+            running -= 1
+        return b"x" * 32
+
+    monkeypatch.setattr(sec.hashlib, "scrypt", fake_scrypt)
+    threads = [threading.Thread(target=sec._scrypt, args=("passwort", b"salz")) for _ in range(6)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert peak == 1

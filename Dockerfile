@@ -5,7 +5,7 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY kassensturz ./kassensturz
 RUN pip install --no-cache-dir .
-ENV KASSENSTURZ_DATA=/data KASSENSTURZ_HOST=0.0.0.0 KASSENSTURZ_PORT=8484 TZ=Europe/Berlin
+ENV PYTHONUNBUFFERED=1 KASSENSTURZ_DATA=/data KASSENSTURZ_HOST=0.0.0.0 KASSENSTURZ_PORT=8484 TZ=Europe/Berlin
 VOLUME /data
 EXPOSE 8484
 CMD ["kassensturz", "serve"]
