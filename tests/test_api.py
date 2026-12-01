@@ -23,7 +23,7 @@ def test_login_is_required_and_csrf_is_checked(client):
     assert client.post("/api/auth/setup", json={"password": "lang-genug-1"}).status_code == 403
     assert client.post("/api/auth/setup", content="password=x", headers={**H, "Content-Type": "text/plain"}).status_code == 415
     assert client.get("/api/health", headers={"Host": "evil.example"}).status_code == 400
-    assert client.post("/api/auth/setup", json={"password": "kurz"}, headers=H).status_code == 401
+    assert client.post("/api/auth/setup", json={"password": "kurz"}, headers=H).status_code == 400  # password policy
     assert client.post("/api/auth/setup", json={"password": "lang-genug-1"}, headers=H).status_code == 200
     assert client.get("/api/overview").status_code == 200
     assert client.post("/api/refresh").status_code == 403
@@ -53,7 +53,9 @@ def test_demo_household_through_the_api(client):
 
 def test_apple_pay_hook_needs_the_secret_link(client):
     client.post("/api/auth/setup", json={"password": "lang-genug-1"}, headers=H)
-    path = client.get("/api/wallet").json()["path"]
+    # The link is shown once, after „Link erneuern“; only its hash is stored (security-model §3.15).
+    assert "path" not in client.get("/api/wallet").json()
+    path = client.post("/api/wallet/token", headers=H).json()["path"]
     anonymous = TestClient(client.app)
     assert anonymous.post("/api/hooks/wallet/falsch", content='{"amount":"1,00 €"}').status_code == 404
     response = anonymous.post(path, content='{"amount":"4,20 €","merchant":"Bäcker","card":"Visa"}')
@@ -77,12 +79,17 @@ def test_csv_upload_creates_the_account(client):
 
 
 def test_csv_export_neutralises_formulas(client):
+    from kassensturz import export
+
     client.post("/api/auth/setup", json={"password": "lang-genug-1"}, headers=H)
     account = client.post("/api/accounts", json={"name": "Bargeld", "type": "cash"}, headers=H).json()["id"]
     client.post("/api/transactions", json={"account_id": account, "amount": "1,00", "date": "2026-11-01",
                                            "counterparty": '=HYPERLINK("https://evil.example")'}, headers=H)
-    text = client.get("/api/export/transactions.csv").content.decode("utf-8-sig")
-    assert "'=HYPERLINK" in text
+    # No export over the network any more (security-model §3.13); only `kassensturz export` in the Terminal.
+    assert client.get("/api/export/transactions.csv").status_code == 404
+    assert client.get("/api/export/backup").status_code == 404
+    data, count = export.render(client.app.state.ks.db)
+    assert count == 1 and "'=HYPERLINK" in data.decode("utf-8-sig")
 
 
 def test_contract_note_can_be_cleared(client):
@@ -375,11 +382,14 @@ def test_a_database_with_old_credentials_serves_nothing(tmp_path):
 def test_a_mac_installation_waits_for_kassensturz_setup(tmp_path):
     from kassensturz import security_migration
 
+    from .gate_helpers import AllClear, gate_client, pins
+
     config = Config(data_dir=tmp_path)
     config.mode = "mac"
     db = Database(":memory:")
-    app = create_app(config, db=db, scheduler=False)
-    with TestClient(app) as c:
+    db.set_setting("tailnet", pins())
+    app = create_app(config, db=db, scheduler=False, checks=AllClear())
+    with gate_client(app) as c:
         assert c.get("/api/overview").status_code == 503
         assert c.post("/api/auth/setup", json={"password": PASSWORD}, headers=H).status_code == 503
         security_migration.prepare(db, tmp_path, tempdir=tmp_path / "tmp-none")
@@ -403,6 +413,9 @@ def test_a_running_sync_never_undoes_a_new_consent(owner, fake_eb):
 
     token = state["auth_state"]
     TestClient(owner.app).get(f"/api/eb/callback?state={token}&code=abc")  # the new consent arrives (sess-1 again in the fake)
+    running = ks.jobs.running_for(connection_id)  # the callback starts a sync; the direct _save below takes no lock
+    if running is not None:
+        wait_for(owner, running.id)
     secrets, current = ks.sync._vault(ks.db.one("SELECT * FROM connections WHERE id=?", (connection_id,)))
     current["session_id"] = "sess-2"
     ks.sync._save(connection_id, secrets, current)
@@ -418,5 +431,5 @@ def test_the_server_never_reads_a_key_file(tmp_path):
     (tmp_path / ".vaultkey").write_bytes(Fernet.generate_key())
     db = Database(":memory:")
     app = create_app(Config(data_dir=tmp_path), db=db, scheduler=False)
-    assert app.state.ks.security.unlocked is False and app.state.ks.security.keyfile is None
+    assert app.state.ks.security.unlocked is False and not hasattr(app.state.ks.security, "keyfile")
     db.close()

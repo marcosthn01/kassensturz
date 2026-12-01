@@ -1,8 +1,15 @@
+# Nur zum Ausprobieren: eine Testversion mit Beispieldaten, nur auf diesem Computer unter http://127.0.0.1:8585
+# (Passwort steht auf der Anmeldeseite). Für deine echten Konten: Kassensturz am Mac einrichten
+# (install-mac.command), nie im Container. Die Schutzmaßnahmen aus docs/security-model.md gelten hier nicht.
 services:
   kassensturz:
     build: .
     restart: unless-stopped
     ports:
-      - "8484:8484"
+      - "127.0.0.1:8585:8484"
+    environment:
+      KASSENSTURZ_TEST_INSTANCE: "1"
+      KASSENSTURZ_DEMO: "1"
+      KASSENSTURZ_AUTO_UPDATE: "0"
     volumes:
       - ./daten:/data

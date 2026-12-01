@@ -404,12 +404,23 @@ def test_apple_pay_text_file_is_read_incrementally(db, tmp_path):
     assert db.scalar("SELECT COUNT(*) FROM wallet_events") == 2
 
 
-def test_apple_pay_file_must_stay_in_allowed_folders(tmp_path):
-    with pytest.raises(ValueError):
-        wallet.check_wallet_path("~/.ssh/id_ed25519", tmp_path)
-    with pytest.raises(ValueError):
-        wallet.check_wallet_path(str(tmp_path / "x.sqlite"), tmp_path)
-    assert wallet.check_wallet_path(str(tmp_path / "applepay.txt"), tmp_path).name == "applepay.txt"
+def test_apple_pay_file_only_from_the_data_folder(tmp_path, db):
+    """The iCloud text file is gone (security-model §3.15): only <data>/applepay.txt, never a link, never a
+    path from a setting."""
+    outside = tmp_path / "icloud"
+    outside.mkdir()
+    (outside / "applepay.txt").write_text("2026-11-03|Bäcker|4,20 €|Visa\n")
+    data = tmp_path / "data"
+    data.mkdir()
+    db.set_setting("wallet_file", str(outside / "applepay.txt"))  # left over from an older version: ignored
+    assert wallet.import_file(db, data) == 0
+    (data / "applepay.txt").symlink_to(outside / "applepay.txt")
+    assert wallet.import_file(db, data) == 0  # a link is never followed
+    (data / "applepay.txt").unlink()
+    (data / "applepay.txt").write_text("2026-11-03|Bäcker|4,20 €|Visa\n")
+    assert wallet.import_file(db, data) == 1
+    assert wallet.import_file(db, data) == 0  # read once
+    assert wallet.import_file(db, None) == 0
 
 
 # ---------------------------------------------------------------- e-mail receipts

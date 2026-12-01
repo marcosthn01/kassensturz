@@ -261,8 +261,11 @@ def test_umstieg_erledigt_and_reset_password(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("builtins.input", lambda _prompt="": "ja")
     assert main(["umstieg", "erledigt"]) == 0
     assert security_migration.open_todos(db) == []
+    # reset-password asks for the new password first (twice, policy), so there is never a moment without one.
+    monkeypatch.setattr("kassensturz.cli_auth.getpass", lambda _prompt="": "ein-neues-passwort-1")
     assert main(["reset-password"]) == 0
-    assert db.get_setting("auth") is None and db.scalar("SELECT vault_blob FROM connections") is None
+    assert db.scalar("SELECT vault_blob FROM connections") is None
+    Security(db).verify_password("ein-neues-passwort-1", "test")  # raises when wrong
     out = capsys.readouterr().out
     assert "kassensturz setup" in out and "Erledigt" in out
     db.close()

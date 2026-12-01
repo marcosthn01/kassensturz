@@ -287,7 +287,8 @@ def build_forecast(db: Database, today: Optional[date] = None, horizon_days: int
         if runway_date is None and running < 0:
             runway_date = day
 
-    projected_end = start_balance + income_in - fixed_out - pace * max(0, days_left - 1)
+    # The Rücklage counts here too, so the status and the forecast Hinweise use the same value as `free`.
+    projected_end = start_balance + income_in - fixed_out - reserve - pace * max(0, days_left - 1)
     if projected_end < 0:
         status = "short"
     elif projected_end < max(pace * 7, 5000):

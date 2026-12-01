@@ -1,214 +1,302 @@
 # Kassensturz – dein privates Haushaltsbuch
 
-Kassensturz holt sich die Umsätze deiner Konten, sortiert sie in Kategorien, findet Verträge und Abos
-und sagt dir jeden Tag: **Wie viel Geld ist noch frei bis zum nächsten Gehalt? Reicht das? Und wie lange
-reicht dein Geld, wenn du so weitermachst?**
+Kassensturz liest die Umsätze deiner Konten, sortiert sie in Kategorien, findet Verträge und Abos und sagt dir jeden
+Tag: **Wie viel ist bis zum nächsten Gehalt noch frei? Reicht das? Und wie lange reicht dein Geld, wenn du so
+weitermachst?**
 
-Es läuft auf deinem eigenen Rechner. Deine Bankdaten liegen nur dort, verschlüsselt mit deinem Passwort.
-Bedienen kannst du es im Browser am Rechner oder als App auf dem Handy-Home-Bildschirm.
+Kassensturz läuft auf deinem eigenen Mac, deine Daten liegen nur dort. Auf dem iPhone öffnest du es wie eine App vom
+Home-Bildschirm, über [Tailscale](https://tailscale.com): ein privates, verschlüsseltes Netz nur zwischen deinen
+Geräten. Aus dem Internet und aus deinem WLAN ist es nicht erreichbar.
 
-## Was es kann
+**Kassensturz kann nur lesen.** Es kann kein Geld bewegen, nichts kaufen und nichts verkaufen.
 
-- **Alle Konten an einem Ort:** DKB-Girokonto, **DKB-Gemeinschaftskonto (Partnerkonto)**, DKB-Visa, Tagesgeld,
-  Trade Republic (Verrechnungskonto und Depot), Bargeld und beliebige andere Banken per CSV.
-- **Frei verfügbar:** Kontostand minus alle noch fälligen Verträge und Sparraten plus erwartete Einnahmen bis
-  zum nächsten Gehalt, als Betrag pro Tag. Dazu die Kontostand-Prognose als Kurve: Wann wird es knapp, was bleibt
-  am Monatsende übrig, wie lange reicht das Geld beim jetzigen Tempo?
-- **Verträge & Abos automatisch erkannt:** Miete, Strom, Handy, Streaming, Versicherungen, Sparpläne, auch
-  Gehalt und regelmäßige Einnahmen. Mit Rhythmus, nächstem Termin, Jahreskosten und Preisverlauf, Warnung bei
-  Preiserhöhungen und ausgebliebenen Zahlungen. Kündigungsfristen eintragen und ein **Kündigungsschreiben** erzeugen.
-- **Kategorien:** über 50 Kategorien und ein Händler-Wörterbuch für deutsche Läden und Dienste (REWE, dm, Lieferando,
-  DB, PayPal-Händler …). Korrigierst du eine Buchung, lernt Kassensturz das für alle Buchungen dieses Händlers.
-- **Analyse:** Einnahmen, Ausgaben, Gespartes und Sparquote pro Monat, 12-Monats-Verlauf, Kategorien und Händler im
-  Vergleich zum Durchschnitt, Fixkosten gegen variable Ausgaben, Auswertung nur fürs Gemeinschaftskonto oder nur privat.
-- **Budgets** pro Kategorie, auf Wunsch mit Übertrag in den nächsten Monat, und eine Hochrechnung, wo du am Ende landest.
-- **Hinweise:** Gehalt ist da, Preiserhöhung, doppelte Abbuchung, ungewöhnlich hohe Ausgabe, Erstattung erhalten,
-  Budget fast aufgebraucht, Konto im Minus, Kündigungsfrist läuft ab, Preisänderung per Mail angekündigt.
-- **Mitteilungen aufs Handy:** wichtige Hinweise als Push-Mitteilung, freitags dazu, was fürs Wochenende noch frei ist.
-- **Vermögen:** Nettovermögen und Verlauf, Depotpositionen mit Gewinn/Verlust, Notgroschen-Check.
-- **Apple Pay sofort sichtbar:** Ein iOS-Kurzbefehl meldet jede Apple-Pay-Zahlung, sie zählt sofort als „vorgemerkt“
-  und wird später automatisch mit der Bankbuchung zusammengeführt.
-- **E-Mail-Belege:** Rechnungen, Bestellungen und PayPal-Zahlungen aus deinem Postfach hängen an der passenden Buchung.
-  Bei PayPal-Abbuchungen steht dann der echte Händler statt nur „PayPal“.
-- **Export** aller Buchungen als CSV für Excel und eine komplette Sicherung.
+- **Einrichten:** [Schritt für Schritt am Mac](docs/mac-einrichtung.md), einmalig, etwa eine Stunde.
+- **Sicherheit im Detail:** [docs/security-model.md](docs/security-model.md). Abschnitt 1 ist für dich geschrieben.
 
-## Schnellstart
+## Was Kassensturz kann
 
-1. **Herunterladen:** <https://github.com/marcosthn01/kassensturz/archive/refs/heads/main.zip>
-   (eingeloggt bei GitHub), entpacken.
-2. **Starten:**
-   - **Mac:** Programm „Terminal“ öffnen, `bash ` tippen (mit Leerzeichen), die Datei `start.command`
-     ins Terminal-Fenster ziehen, Enter. (Ein Doppelklick wird von macOS bei Dateien aus dem Internet blockiert.)
-     Wer Git nutzt: `git clone https://github.com/marcosthn01/kassensturz.git`, später `git pull` für Updates.
-   - **Windows:** Doppelklick auf `start.bat`.
+- **Noch frei bis zum Gehalt:** der Stand deiner Alltagskonten minus alles, was bis zum nächsten Gehalt noch abgeht
+  (Verträge, Sparraten, vorgemerkte Zahlungen, Puffer, auf Wunsch die Rücklage für Jahresverträge), plus erwartete
+  Einnahmen. Als Betrag und pro Tag. Dazu die Prognose: Wann wird es knapp, was bleibt am Ende des Gehaltsmonats,
+  wie lange reicht das Geld beim jetzigen Tempo?
+- **Alle Konten an einem Ort:** DKB-Girokonto, Gemeinschaftskonto, DKB-Visa, Tagesgeld, Trade Republic (Konto und
+  Depot), Bargeld und andere Banken per CSV-Datei.
+- **Verträge und Abos** erkennt Kassensturz selbst: Miete, Strom, Handy, Streaming, Versicherungen, Sparpläne, auch
+  Gehalt und andere regelmäßige Einnahmen. Mit Rhythmus, nächstem Termin, Jahreskosten und Preisverlauf, Warnung bei
+  Preiserhöhungen und ausgebliebenen Zahlungen. Kündigungsfrist eintragen, „Spätestens kündigen bis“ sehen und ein
+  Kündigungsschreiben als E-Mail-Entwurf erzeugen.
+- **Kategorien:** über 50 Kategorien und ein Händler-Wörterbuch für deutsche Läden und Dienste. Korrigierst du eine
+  Buchung, lernt Kassensturz das für alle Buchungen dieses Händlers. Dazu Stichwörter für eigene Sammlungen.
+- **Ausgaben:** pro Gehaltsmonat, im Verlauf, Kategorien im Vergleich zum Üblichen, feste Kosten gegen flexible
+  Ausgaben, gemeinsam oder privat, Monatsrückblick. **Budgets** pro Kategorie mit Hochrechnung.
+- **Hinweise:** Gehalt ist da, es wird knapp, Konto im Minus, Kontowecker, doppelt abgebucht, Geld zurück, teurer
+  geworden, Kündigungsfrist, Budget, Sparziel erreicht. Dazu Sicherheits-Hinweise: neue Lastschrift von einem
+  unbekannten Gläubiger, Mini-Überweisung mit Text (ein typischer Betrugstrick), Bankfreigabe bald erneuern.
+- **Mitteilungen aufs iPhone** mit festen, nichtssagenden Texten („Neuer Hinweis“). Beträge nur, wenn du es
+  einschaltest. Fast jede Art einzeln abschaltbar; nur die Sicherheits-Hinweise kommen immer.
+- **Konten und Vermögen:** Nettovermögen und Verlauf, Depotpositionen aus dem Trade-Republic-Export, Sparziele,
+  Notgroschen-Check, Kapitalerträge im Vergleich zum Sparer-Pauschbetrag.
+- **Apple Pay sofort sichtbar:** Ein iPhone-Kurzbefehl meldet jede Apple-Pay-Zahlung. Sie zählt sofort als
+  „vorgemerkt“ und wird später mit der Buchung der Bank zusammengeführt.
+- **Verschlüsselte Sicherungen** schreibt der Mac jeden Tag selbst. Öffnen kann sie nur dein Kassensturz-Passwort.
 
-   Beim ersten Mal richtet sich alles selbst ein (Python und Pakete über [uv](https://docs.astral.sh/uv/)), das dauert
-   etwa eine Minute. Danach öffnet sich der Browser.
-3. **Passwort festlegen.** Damit werden auch deine Bank-Zugangsdaten verschlüsselt. Gut merken.
-4. Erst mal umschauen? **„Beispieldaten ansehen“** zeigt einen ausgedachten Haushalt mit Gemeinschaftskonto und Trade
-   Republic. Mit „Beispieldaten entfernen“ ist alles wieder weg.
+## Was Kassensturz nie kann
 
-Deine Daten liegen in `~/Kassensturz-Daten` (Windows: `C:\Users\<Name>\Kassensturz-Daten`). Eine neue Version einfach
-wieder herunterladen und starten, die Daten bleiben erhalten.
+Das gilt durch den Aufbau des Programms, nicht durch eine Einstellung:
+
+- **Kein Geld bewegen.** Es gibt keine Überweisung, keine Lastschrift, keine Wertpapier-Order, keinen Sparplan, keine
+  Auszahlung und keinen Überweisungs-QR-Code. Ein automatischer Test schlägt Alarm, sobald jemand so etwas einbaut.
+  Ein Update, das so etwas enthält, installiert Kassensturz nicht.
+- **Nie nach PIN, TAN, SMS-Code oder Bank-Passwort fragen.** Es fordert dich auch nie auf, etwas in einer Bank-App zu
+  bestätigen. Die einzige Ausnahme ist die Bankfreigabe, die du selbst startest. Dann zeigt die DKB-App nur einen
+  **Zugriff auf Kontoinformationen**, nie einen Betrag und nie einen Empfänger.
+- **Keinen Schlüssel speichern, mit dem man Geld bewegen könnte:** keine DKB-PIN, kein Online-Banking-Passwort,
+  keine Trade-Republic-PIN oder -Sitzung, kein E-Mail-Passwort.
+- **Keinen Bankzugang über das Netz anlegen oder ändern.** Das geht nur am Mac im Terminal (`kassensturz bank`).
+- **Nicht aus dem Internet oder dem WLAN erreichbar sein.** Nur die Geräte, die du am Mac freigibst (normalerweise
+  dein iPhone), kommen über Tailscale heran, und auch nur mit deinem Kassensturz-Passwort.
+- **Keine Finanzdaten auf dem iPhone speichern.** Gespeichert ist nur die App selbst. Beim Abmelden löscht
+  Kassensturz alles, was es auf dem Gerät hatte.
+- **Keinen kompletten Export in der App anbieten** und kein Passwort in der App ändern lassen. Beides geht nur am Mac
+  im Terminal. Ein Dieb mit deinem iPhone kann also weder alles herunterladen noch dich aussperren.
+- **Sich nicht selbst aktualisieren.** Ein Update installiert Kassensturz nur, wenn du am Mac `ja` tippst.
+
+Was trotzdem passieren kann, steht ehrlich in [Abschnitt 1.3 des Sicherheitsmodells](docs/security-model.md). Kurz:
+Wer deinen entsperrten Mac in der Hand hat oder dort Schadsoftware laufen lässt, kann deine Finanzdaten lesen.
+Enable Banking sieht als zugelassener Kontoinformationsdienst die abgerufenen Kontodaten. Und wer dein GitHub-Konto
+übernimmt, könnte ein schädliches Update vorbereiten. Aktiv wird es erst, wenn du am Mac `ja` tippst, und die Prüfung
+meldet verbotene Änderungen.
+
+## Einrichten
+
+Die einzige echte Installation ist **Kassensturz auf deinem Mac, das iPhone über Tailscale**. Die Anleitung mit
+jedem Klick steht in **[docs/mac-einrichtung.md](docs/mac-einrichtung.md)**. Kurzfassung:
+
+1. Am Mac FileVault einschalten. Tailscale auf Mac und iPhone installieren, beide mit demselben Konto. In der
+   Tailscale-Verwaltung HTTPS und Tailnet Lock einschalten.
+2. `install-mac.command` herunterladen und im Terminal starten. Es installiert Kassensturz nach
+   `~/Kassensturz-Programm` und führt dich durch die Einrichtung (Geräte, Passwort, Hintergrunddienst).
+3. In einem neuen Terminal-Fenster `kassensturz check`: Am Ende soll „Alles in Ordnung.“ stehen.
+4. Auf dem iPhone die angezeigte Adresse in Safari öffnen und zum Home-Bildschirm hinzufügen.
+5. DKB verbinden: am Mac `kassensturz bank` (siehe unten).
+
+Voraussetzungen: macOS 12 oder neuer, FileVault an, Tailscale (die Standalone-Version von tailscale.com), ein iPhone.
+Kassensturz läuft im Hintergrund, auch nach einem Neustart, solange du am Mac angemeldet bist. Ist der Mac aus oder im
+Ruhezustand, ist Kassensturz nicht erreichbar.
+
+| Ordner | Inhalt |
+|---|---|
+| `~/Kassensturz-Programm` | das Programm (nie von Hand ändern) |
+| `~/Kassensturz-Daten` | deine Daten, nur für dich lesbar, nicht in Time Machine |
+| `~/Kassensturz-Sicherungen` | die verschlüsselten Sicherungen (bewusst in Time Machine) |
+
+**Hast du Kassensturz schon früher benutzt?** Die Einrichtung stellt deine bisherigen Daten auf die Nur-Lesen-Version
+um. Sie fragt dein bisheriges Passwort, löscht alle gespeicherten Bank- und Mail-Zugangsdaten (Konten und Buchungen
+bleiben), verlangt ein neues Passwort und druckt dir eine persönliche Umstiegs-Liste, zum Beispiel „DKB-Passwort und
+PIN ändern“. Abhaken geht nur am Mac mit `kassensturz umstieg erledigt`.
 
 ## Konten verbinden
 
-Alles unter **Mehr → Verbindungen → + Verbindung**.
+### DKB über Enable Banking (nur lesen)
 
-### DKB (empfohlen: offizielle PSD2-Schnittstelle)
+[Enable Banking](https://enablebanking.com) ist ein zugelassener Kontoinformationsdienst, für Privatleute und eigene
+Konten kostenlos. Kassensturz bekommt darüber eine **Lese-Freigabe** für deine DKB-Konten. Sie gilt höchstens 180 Tage
+und lässt sich nur mit deiner Bestätigung in der DKB-App erneuern. Kassensturz ruft dann automatisch ab, höchstens
+alle 6 Stunden.
 
-Über den Dienst [Enable Banking](https://enablebanking.com), für Privatleute und eigene Konten kostenlos.
-Einmal in der DKB-App freigeben, dann holt Kassensturz Kontostand und Umsätze **180 Tage lang automatisch**
-(etwa alle 6 Stunden).
+1. Am Mac im Terminal: `kassensturz bank`. Es fragt dein Kassensturz-Passwort und erzeugt den Schlüssel selbst. Der
+   geheime Teil liegt nur verschlüsselt im Tresor von Kassensturz, nie als Datei. Abgelegt wird nur das Zertifikat
+   `~/Kassensturz-Daten/eb-zertifikat.pem` (der öffentliche Teil, harmlos). Dazu zeigt es dir die Redirect-URL.
+2. Auf enablebanking.com im Control Panel eine neue Application anlegen: Umgebung **PRODUCTION**, das Zertifikat
+   hochladen, die Redirect-URL genau übernehmen, nur Kontoinformationen. Dann „Activate by linking accounts“ und dein
+   DKB-Girokonto verknüpfen.
+3. Die Application-ID im Terminal eingeben. Kassensturz macht einen Test-Abruf.
+4. Auf dem iPhone in Kassensturz: Konten → Bankverbindungen → DKB → „Bei der Bank freigeben“ und in der DKB-App
+   bestätigen. Dort steht nur ein Zugriff auf Kontoinformationen. **Steht dort ein Betrag: ablehnen.**
 
-1. Auf enablebanking.com ein kostenloses Konto anlegen.
-2. Im Kontrollzentrum unter *Applications* eine neue Application anlegen: Environment **Production**, Schlüssel
-   „Generate in the browser“, als Redirect-URL genau `http://localhost:8484/api/eb/callback` eintragen.
-   Die heruntergeladene `.pem`-Datei aufheben.
-3. In Kassensturz „DKB über PSD2“ wählen, Application-ID und den Inhalt der `.pem`-Datei einfügen, speichern.
-4. „Bei der Bank freigeben“ → DKB-Login → in der DKB-App bestätigen. Fertig.
+Weitere Fälle:
 
-**Gemeinschaftskonto:** Euer Partnerkonto erscheint automatisch, wenn es in deinem DKB-Zugang sichtbar ist. Jede
-Abbuchung davon zählt voll zu deinen Ausgaben, also Miete, Strom und gemeinsame Einkäufe. Überweisungen von deinem
-Girokonto aufs Gemeinschaftskonto sind Umbuchungen und zählen nicht doppelt. Einzahlungen deiner Partnerin werden als
-„Beitrag Partner/in“ (Einnahme) gezählt. Trag ihren Namen unter **Mehr → Einstellungen** ein, dann klappt die
-Erkennung auch bei abweichender Schreibweise. Unter **Analyse** kannst du „Gemeinsam“ und „Privat“ getrennt ansehen.
+- `kassensturz bank --weitere` legt eine zweite DKB-Verbindung mit demselben Schlüssel an.
+- `kassensturz bank --neuer-schluessel` erzeugt ein neues Schlüsselpaar, zum Beispiel nach einer Wiederherstellung
+  oder wenn der Schlüssel in falsche Hände geraten sein könnte. Die bisherigen Freigaben enden dabei.
+- Nimmt Enable Banking kein hochgeladenes Zertifikat an: dort den Schlüssel im Browser erzeugen lassen, die
+  `.pem`-Datei **am Mac** herunterladen (nie am iPhone), sofort in den Ordner `~/Kassensturz-Daten/import` verschieben
+  und `kassensturz bank --neuer-schluessel` aufrufen. Kassensturz übernimmt den Schlüssel, überschreibt die Datei und
+  löscht sie.
+- „Erneuern“ bietet Kassensturz nur in den letzten 14 Tagen vor Ablauf an. Eine Aufforderung zu einem anderen
+  Zeitpunkt kommt nicht von Kassensturz. „Freigabe beenden“ geht jederzeit.
 
-Die DKB-Visa-Kreditkarte liefert die PSD2-Schnittstelle derzeit nicht. Die Karte bekommst du über CSV oder den DKB-Web-Login.
-Die Visa-Debitkarte bucht direkt aufs Girokonto, da fehlt nichts.
+**Gemeinschaftskonto:** Es erscheint, wenn die DKB es über Enable Banking liefert (beim Verknüpfen mit auswählen).
+Sonst nimmst du die CSV-Datei. Jede Abbuchung davon zählt voll zu deinen Ausgaben. Überweisungen von deinem Girokonto
+aufs Gemeinschaftskonto zählen nicht doppelt. Einzahlungen deiner Partnerin oder deines Partners zählen als Beitrag
+(Einnahme); trag den Namen unter Einstellungen → Angaben ein. Unter Ausgaben siehst du „Gemeinsam“ und „Privat“
+getrennt.
 
-### DKB – weitere Wege
+**DKB-Visa (Kreditkarte):** liefert die Schnittstelle derzeit nicht, also per CSV-Datei. Die Visa-Debitkarte bucht
+direkt aufs Girokonto, da fehlt nichts.
 
-- **CSV-Import (immer möglich):** Im DKB-Banking beim Konto bzw. der Karte → Umsätze → Zeitraum wählen → als CSV
-  herunterladen. In Kassensturz unter **Mehr → Import & Export** hochladen. Konto, Kontostand und doppelte Buchungen
-  erkennt Kassensturz selbst. Neue und alte DKB-Formate (vor 2023) werden verstanden.
-- **FinTS/HBCI:** braucht eine kostenlose Produkt-ID, die du bei der Deutschen Kreditwirtschaft beantragst
-  ([fints.org → Produktregistrierung](https://www.fints.org/de/hersteller/produktregistrierung), ca. 2–3 Wochen).
-  Die DKB verlangt bei jedem Abruf eine Freigabe in der App.
-- **DKB-Web-Login (liest auch die Kreditkarte):** nutzt die Bibliothek [dkb-robo](https://github.com/grindsa/dkb-robo).
-  Bei jedem Abruf öffnet sich kurz Chrome für die DKB-Sicherheitsabfrage, dann gibst du in der App frei.
-  Einschalten: im Datenordner eine leere Datei `.dkb-web` anlegen (Mac: `touch ~/Kassensturz-Daten/.dkb-web`) und neu
-  starten. Google Chrome muss installiert sein.
+### CSV-Dateien (DKB-Visa, ältere Umsätze, andere Banken)
 
-### Trade Republic
+Im Online-Banking beim Konto oder der Karte → Umsätze → Zeitraum wählen → als CSV herunterladen. In Kassensturz unter
+Einstellungen → Import & Export hochladen. Konto, Kontostand und doppelte Buchungen erkennt Kassensturz selbst. DKB
+(auch die Formate vor 2023), Trade Republic und die meisten anderen Banken werden verstanden.
 
-Handynummer und PIN eintragen. Beim Abruf schickt Trade Republic eine Bestätigung in die App, die du einmal
-antippst. Kassensturz liest Kartenzahlungen, Überweisungen, Zinsen, Sparpläne, Käufe und Verkäufe sowie das Depot mit
-aktuellen Kursen. Die Anmeldung hält eine Weile, danach fragt Kassensturz erneut.
-Trade Republic hat dafür keine offizielle Schnittstelle. Kassensturz nutzt die der Web-App, wie das Open-Source-Projekt
-[pytr](https://github.com/pytr-org/pytr). Ändert Trade Republic etwas, kann der Abruf ausfallen. Dann geht der
-**Transaktionsexport (CSV)** aus der App (Profil → Kontoauszüge) immer über den Import.
+### Trade Republic (nur CSV)
 
-### E-Mail-Belege
-
-Für Yahoo, Gmail, GMX, WEB.DE, iCloud, Outlook und andere per IMAP. Nötig ist ein **App-Passwort**:
-
-- Yahoo: login.yahoo.com → Kontosicherheit → „App-Passwort erstellen“
-- Gmail: myaccount.google.com/apppasswords (2-Faktor-Anmeldung muss an sein)
-
-Kassensturz liest nur Mails, die nach Beleg aussehen (Bestellung, Rechnung, Zahlung, Preisänderung), und speichert
-davon Absender, Betreff, Datum, Beträge und einen kurzen Auszug. Die Mails bleiben ungelesen und unverändert.
+Kassensturz fragt nie nach deiner Trade-Republic-Nummer oder -PIN. Stattdessen: In der Trade-Republic-App unter
+Profil den Transaktionsexport als CSV anfordern und in Kassensturz unter Einstellungen → Import & Export hochladen.
+Kassensturz bucht die Geldbewegungen aufs Trade-Republic-Konto und berechnet das Depot (Stückzahl, Einstandspreis,
+letzter Kurs aus dem Export) aus allen importierten Käufen und Verkäufen. Dieselbe Datei noch einmal hochladen ändert
+nichts. Für einen neuen Stand einfach einen neuen Export hochladen.
 
 ### Apple Pay
 
-Unter **Mehr → Apple Pay** steht dein persönlicher Link und eine Schritt-für-Schritt-Anleitung für die Kurzbefehle-App:
-Automation „Wallet/Transaktion“ → „Sofort ausführen“ → „Inhalte von URL abrufen“ (POST, JSON mit Betrag, Händler, Karte).
-Jede kontaktlose Apple-Pay-Zahlung erscheint dann sofort als vorgemerkte Buchung.
-Das Handy muss den Rechner dafür erreichen: im selben WLAN (Starter-Frage mit „j“ beantworten) oder unterwegs per
-[Tailscale](https://tailscale.com) (kostenlos). Ohne Verbindung gibt es eine Offline-Variante über eine Textdatei in iCloud Drive.
-Ein direkter Zugriff auf Wallet-Daten (FinanceKit) ist für deutsche Bankkarten von Apple nicht freigegeben. Der Kurzbefehl
-ist deshalb der Weg.
+In Kassensturz: Einstellungen → Apple Pay → „Link erneuern“. Der Link erscheint **nur dieses eine Mal**: kopieren und
+in eine Kurzbefehle-Automation eintragen (Kurzbefehle → Automation → Wallet → deine Karten, „Sofort ausführen“ →
+Aktion „Inhalte von URL abrufen“, Methode POST, Anfragetext JSON mit `amount` = Betrag, `merchant` = Händler,
+`card` = Karte oder Ausweis). Jede kontaktlose Apple-Pay-Zahlung erscheint dann sofort als vorgemerkte Buchung.
 
-## Auf dem Handy
+Der Link kann nur Zahlungen eintragen, nichts lesen. Das iPhone muss den Mac dafür über Tailscale erreichen. Die
+frühere Textdatei in iCloud Drive gibt es nicht mehr. Einen direkten Zugriff auf Wallet-Daten (FinanceKit) gibt Apple
+für deutsche Bankkarten nicht frei.
 
-Starte Kassensturz mit „im WLAN erreichbar“. Der Starter zeigt die Adresse an, etwa `http://192.168.178.20:8484`.
-Öffne sie in Safari → Teilen → „Zum Home-Bildschirm“. Dann sieht Kassensturz aus wie eine App.
-Im WLAN ist die Verbindung unverschlüsselt. Nutze das nur im eigenen Heimnetz.
+### E-Mail-Belege
 
-**Besser und auch unterwegs: [Tailscale](https://tailscale.com)** (kostenlos). Installiere es auf Rechner und Handy und
-melde dich auf beiden mit demselben Konto an. Starte Kassensturz normal (ohne WLAN-Freigabe) und gib dann einmal im
-Terminal ein:
+Diese Version liest kein Postfach und speichert kein Mail-Passwort. Bereits erkannte Belege bleiben an ihren
+Buchungen. Geplant ist ein eigener, abgeschotteter Abholer für dein Yahoo-Postfach, der nur lesen kann und das
+Postfach nie verändert ([docs/build-plan.md](docs/build-plan.md) §4). Er ist noch nicht enthalten.
 
-```bash
-tailscale serve --bg 8484
-```
+## Befehle am Mac
 
-Kassensturz ist danach verschlüsselt unter `https://<rechnername>.<dein-tailnet>.ts.net` erreichbar, aber nur für
-deine eigenen Geräte. Diese Adresse nimmst du auch für den Apple-Pay-Kurzbefehl.
-Der Rechner muss dafür laufen. Wer das dauerhaft will, startet Kassensturz auf einem NAS oder Raspberry Pi (siehe Docker).
+Im Terminal (ein neues Fenster nach der Einrichtung, damit der Befehl `kassensturz` bekannt ist). Passwörter fragt
+Kassensturz immer verdeckt ab; beim Tippen erscheint nichts. `kassensturz --help` zeigt alle Befehle.
 
-**Mitteilungen:** Auf der Startseite unter Hinweise → „Mitteilungen“ einschalten. Auf dem iPhone geht das nur, wenn
-Kassensturz über https läuft (Tailscale, siehe oben) und vom Home-Bildschirm geöffnet wird. Am Rechner klappt es in Chrome,
-Edge und Firefox direkt.
+| Befehl | Wofür |
+|---|---|
+| `kassensturz setup` | Einrichtung, auch erneut, wenn sich etwas geändert hat (`--tcp`: Anschluss 48484 statt Datei-Verbindung) |
+| `kassensturz check` | Selbstprüfung: was in Ordnung ist und was du tun musst |
+| `kassensturz bank` | Enable Banking einrichten (`--weitere`, `--neuer-schluessel`) |
+| `kassensturz geraete` | freigegebene Geräte zeigen; `geraete hinzufuegen`, `geraete entfernen <name>` |
+| `kassensturz umstieg` | Umstiegs-Liste zeigen; `umstieg erledigt` hakt Punkte ab |
+| `kassensturz passwort` | Kassensturz-Passwort ändern |
+| `kassensturz reset-password` | Passwort vergessen: neues Passwort, der Tresor wird gelöscht (danach `kassensturz bank --neuer-schluessel`) |
+| `kassensturz auto-entsperren` | Stand zeigen; `an` oder `aus`: nach einem Neustart von selbst weiter abrufen |
+| `kassensturz notfall` | Notfall-Sperre: alle Anmeldungen beenden, Tresor sperren, Bankfreigabe beenden |
+| `kassensturz entsperren` | Notfall-Sperre aufheben |
+| `kassensturz sicherung` | jetzt eine verschlüsselte Sicherung schreiben |
+| `kassensturz wiederherstellen <datei>` | eine Sicherung (`.kbak`) zurückspielen; ersetzt die jetzigen Daten |
+| `kassensturz export [datei] [--jahr 2026]` | alle Umsätze als CSV-Datei, **unverschlüsselt** |
+| `kassensturz update` | neue Version holen, prüfen und nach deinem `ja` installieren; `update --zurueck` geht zur vorherigen |
+| `kassensturz alte-kopien` | alte Kassensturz-Kopien suchen und in den Papierkorb legen |
+| `kassensturz deinstallieren` | Kassensturz entfernen; Daten bleiben, außer du tippst `löschen` |
+
+Dazu die Dateien zum Doppelklicken: `install-mac.command` (einrichten), `update-mac.command` (aktualisieren),
+`uninstall-mac.command` (entfernen) und `start.command` (Hintergrunddienst neu starten, Adresse fürs iPhone zeigen).
+
+## Updates
+
+`update-mac.command` öffnen (oder `kassensturz update`). Es holt die neueste Version über HTTPS von GitHub. Deine
+**installierte** Version prüft die neue, bevor irgendetwas davon läuft, und zeigt dir, was sich ändert. Erst wenn du
+genau `ja` tippst, wird sie installiert, Kassensturz neu gestartet und die Selbstprüfung gemacht. Die bisherige Version
+bleibt aufbewahrt; zurück geht es mit `kassensturz update --zurueck`. Ältere Versionen installiert es nie.
+
+Nie: fremde `.command`-Dateien öffnen, eine ZIP-Datei über den Programmordner entpacken oder eine alte
+Kassensturz-Version starten.
+
+## Notfall
+
+- **iPhone verloren:** auf einem beliebigen Gerät login.tailscale.com öffnen und das iPhone entfernen. Am Mac danach
+  `kassensturz notfall` und `kassensturz geraete entfernen <name>`.
+- **Verdacht, dass jemand mitliest:** in der App die Notfall-Sperre (Einstellungen → Sicherheit) oder am Mac
+  `kassensturz notfall`. Im Enable-Banking-Control-Panel die Application löschen.
+- **Die DKB-App zeigt einen Betrag oder Empfänger,** ohne dass du etwas ausgelöst hast: ablehnen, dann Notfall-Sperre.
+- **„Kassensturz“ fragt nach PIN, TAN oder Code:** nichts eingeben. Das ist nicht Kassensturz.
+
+Die ganze Tabelle steht im [Sicherheitsmodell, Abschnitt 1.5](docs/security-model.md).
 
 ## Wie rechnet Kassensturz?
 
-- **Frei verfügbar** = Stand der Alltagskonten (Giro, Gemeinschaftskonto, Kreditkarte, Trade-Republic-Konto)
-  − vorgemerkte Zahlungen + erwartete Einnahmen − noch fällige Verträge und Sparraten bis zum nächsten Gehalt − Puffer.
-  Welche Konten mitzählen, stellst du unter Mehr → Konten ein. Statt „bis zum nächsten Gehalt“ geht auch „bis Monatsende“
-  oder „ab einem festen Tag“.
-- **Reicht das?** Zusätzlich rechnet Kassensturz mit deinem üblichen Tempo außerhalb der Verträge (Durchschnitt der
-  letzten 90 Tage). Daraus entstehen der voraussichtliche Rest am Periodenende, die Prognose-Kurve und das Datum, an dem
-  das Geld ausgehen würde.
-- **Verträge** sind Zahlungen an denselben Empfänger in einem festen Rhythmus (wöchentlich bis jährlich) mit
-  ähnlichem Betrag. Einkäufe im Supermarkt zählen nie als Vertrag. Was fälschlich erkannt wurde, markierst du mit
-  „Kein Vertrag“.
-- **Umbuchungen** zwischen eigenen Konten (über die IBAN erkannt) zählen weder als Einnahme noch als Ausgabe. Geld, das von
-  Alltagskonten auf Tagesgeld oder ins Depot geht, zählt als **gespart**.
+- **Noch frei** = Stand der Alltagskonten (Giro, Gemeinschaftskonto, Kreditkarte, Trade-Republic-Konto)
+  − vorgemerkte Zahlungen + erwartete Einnahmen − noch fällige Verträge und Sparraten bis zum nächsten Gehalt − Puffer
+  (und, wenn eingeschaltet, die Rücklage für Jahresverträge). Welche Konten mitzählen, stellst du bei den Konten ein.
+  Statt „bis zum nächsten Gehalt“ geht auch „Kalendermonat“ oder „fester Stichtag“.
+- **Reicht das?** Zusätzlich rechnet Kassensturz mit deinem üblichen Tempo außerhalb der Verträge (die letzten
+  90 Tage). Daraus entstehen der voraussichtliche Rest am Ende des Gehaltsmonats, die Prognose-Kurve und das Datum, an
+  dem das Geld ausgehen würde.
+- **Verträge** sind Zahlungen an denselben Empfänger in festem Rhythmus (wöchentlich bis jährlich) mit ähnlichem
+  Betrag. Einkäufe im Supermarkt zählen nie als Vertrag. Was fälschlich erkannt wurde, markierst du mit „Das ist kein
+  Vertrag“.
+- **Zwischen deinen Konten:** Überweisungen zwischen eigenen Konten (an der IBAN erkannt) zählen weder als Einnahme
+  noch als Ausgabe. Geld, das von Alltagskonten auf Tagesgeld oder ins Depot geht, zählt als gespart.
 
 ## Datenschutz und Sicherheit
 
-- Alles liegt lokal in einer SQLite-Datei. Es gibt keinen Kassensturz-Server und keine Cloud.
-- Bank-Zugangsdaten sind mit einem Schlüssel verschlüsselt, den nur dein Passwort entsperrt (scrypt + Fernet).
-- Standardmäßig ist Kassensturz nur auf deinem Rechner erreichbar. Fürs Handy gibst du es bewusst frei (WLAN oder Tailscale).
-  Ein Login mit Passwort ist immer nötig. Nach fünf Fehlversuchen wird das Login verzögert. Eine Anmeldung gilt höchstens
-  90 Tage. Wer das Passwort ändert, meldet alle anderen Geräte ab.
-- Ändert jemand Server, Benutzer oder Nummer einer Verbindung, muss er das Bank-Passwort neu eingeben. So lassen sich
-  gespeicherte Zugangsdaten nicht an einen fremden Server umleiten.
-- Andere Webseiten im selben Browser können Kassensturz nichts befehlen: Jede Änderung braucht eine Kennung, die nur die
-  App selbst mitschickt, und Kassensturz antwortet nur unter seinen eigenen Adressen.
-- Die Datenbank im Datenordner kann nur dein Benutzerkonto lesen. Beim CSV-Export werden Zellen, die Excel als Formel
-  ausführen würde, entschärft.
-- „Automatisch entsperren“ (Einstellungen, mit Passwort zu bestätigen) erlaubt Abrufe nach einem Neustart ohne Passwort.
-  Der Schlüssel liegt dann in einer geschützten Datei im Datenordner. Das ist bequem, aber weniger sicher. Standard ist aus.
-- Beim PSD2-Weg sieht Enable Banking als lizenzierter Kontoinformationsdienst die abgerufenen Daten.
+- Alles liegt auf deinem Mac in einer Datenbank, die nur dein Benutzer lesen kann. Es gibt keinen
+  Kassensturz-Server und keine Cloud. **FileVault ist Pflicht**; ohne FileVault zeigt Kassensturz keine Daten.
+- Kassensturz nimmt Verbindungen nur auf dem Mac selbst an. Tailscale leitet nur Anfragen deiner freigegebenen Geräte
+  weiter. Ist auf dem Mac zusätzlich etwas öffentlich freigegeben (Tailscale Funnel) oder lässt sich das nicht prüfen,
+  zeigt Kassensturz keine Daten.
+- Der Bankschlüssel liegt verschlüsselt im Tresor, den nur dein Kassensturz-Passwort öffnet. Damit nach einem
+  Neustart weiter abgerufen wird, kann der Tresor-Schlüssel im Schlüsselbund deines Macs liegen
+  (`kassensturz auto-entsperren`). Die Sicherungen hängen nicht davon ab.
+- Am iPhone setzt Face ID dein Passwort ein. Nach 5 Minuten ohne Tippen löscht die App die Anzeige und fragt das
+  Passwort wieder. Heikle Schritte (Bankfreigabe, Apple-Pay-Link, neues Gerät für Mitteilungen) brauchen eine frische
+  Passwort-Bestätigung.
+- Volle IBANs zeigt die App nicht, nur `DE…1234`. Texte von Fremden (Verwendungszweck) stehen sichtbar als
+  „Text des Absenders“ da.
+- Kassensturz läuft am Mac in einer Sandbox und kommt nicht an deine übrigen Dateien heran. Klappt die Sandbox auf
+  deinem Mac nicht, fragt dich die Einrichtung einmal, ob es ohne weitergehen soll; die Selbstprüfung zeigt das dann
+  gelb an.
+- Der laufende Kassensturz spricht ins Internet nur mit Enable Banking und den Mitteilungsdiensten von Apple, Google,
+  Mozilla und Microsoft. Neue Versionen holen nur `install-mac.command` und `update-mac.command` von GitHub.
+- Der CSV-Export (`kassensturz export`) ist unverschlüsselt. Lösch die Datei, wenn du sie nicht mehr brauchst.
 
-## Testversion im Internet (Render)
+## Testversion und Docker (nur Beispieldaten)
 
-Zum Ausprobieren ohne Installation, zum Beispiel vom Handy aus: bei [Render](https://render.com) angemeldet
-**<https://render.com/deploy?repo=https://github.com/marcosthn01/kassensturz>** öffnen, bei
-`KASSENSTURZ_INITIAL_PASSWORD` ein Passwort eintragen und *Deploy Blueprint* tippen. Nach ein paar Minuten steht
-die Adresse (`https://kassensturz-test….onrender.com`) beim Dienst *kassensturz-test*. Die Kopie
+Zum Ausprobieren gibt es Kopien mit einem ausgedachten Haushalt. **Für sie gilt keine der Schutzmaßnahmen oben.**
+Sie starten nicht, sobald ihre Datenbank echte Konten enthält. Bankzugang, CSV-Import, Konten mit IBAN und der
+Apple-Pay-Link sind dort aus.
 
-- startet mit dem Beispiel-Haushalt, Anmeldung mit dem Passwort von eben,
-- Bank-, Trade-Republic- und E-Mail-Verbindungen sind dort aus (`KASSENSTURZ_TEST_INSTANCE=1`),
-- nach etwa 15 Minuten ohne Nutzung schläft der Dienst ein, beim nächsten Aufruf startet er neu
-  (dauert rund eine Minute) und alles ist wieder auf dem Stand der Beispieldaten,
-- bei jedem Start holt er sich die neueste Version von GitHub: Neues ist ohne erneutes Deployen da.
+**Render (im Internet):** bei [Render](https://render.com) angemeldet
+**<https://render.com/deploy?repo=https://github.com/marcosthn01/kassensturz>** öffnen und *Deploy Blueprint* tippen.
+Das Feld `KASSENSTURZ_INITIAL_PASSWORD` leer lassen: Dann steht das öffentliche Demo-Passwort `kassensturz-demo` auf
+der Anmeldeseite. Willst du ein eigenes, nimm ein Wegwerf-Passwort, **nie dein echtes Kassensturz-Passwort**. Nach
+etwa 15 Minuten ohne Nutzung schläft der Dienst ein und startet beim nächsten Aufruf neu, wieder mit den
+Beispieldaten und der neuesten Version von GitHub.
 
-Deine echten Konten gehören nur auf deinen eigenen Rechner.
-
-## Docker (NAS, Raspberry Pi)
+**Docker (auf einem anderen Rechner, nicht auf dem Mac mit deinem echten Kassensturz):**
 
 ```bash
 docker compose up -d
 ```
 
-Daten landen in `./daten`, erreichbar unter `http://<gerät>:8484`. Der DKB-Web-Login (Chrome) ist im Container nicht
-enthalten.
+Danach unter <http://127.0.0.1:8585>, nur auf diesem Rechner. Das Demo-Passwort steht auf der Anmeldeseite.
 
 ## Für Entwickler
 
 ```bash
 uv sync --python 3.12
-uv run kassensturz demo      # Beispieldaten in den Datenordner laden
-uv run kassensturz serve     # http://localhost:8484
+export KASSENSTURZ_MODE=dev KASSENSTURZ_DATA=/tmp/kassensturz-entwicklung   # nie dein echter Datenordner
+uv run kassensturz demo      # Beispieldaten laden
+uv run kassensturz serve     # http://localhost:8484, nur auf diesem Rechner
 uv run pytest
 ```
 
-Aufbau: `kassensturz/engine` (Kategorien, Umbuchungen, Vertragserkennung, Prognose, Analyse, Budgets, Hinweise),
-`kassensturz/connectors` (Enable Banking, FinTS, dkb-robo, Trade Republic, IMAP, Apple Pay, CSV),
-`kassensturz/api/app.py` (FastAPI), `kassensturz/web` (Web-App ohne Build-Schritt, siehe `docs/ui-guide.md`).
-Passwort vergessen: `uv run kassensturz reset-password` (gespeicherte Bank-Zugänge müssen danach neu eingegeben werden).
+`KASSENSTURZ_MODE=dev` ist auf einem Mac Pflicht, sonst startet Kassensturz im Mac-Modus der echten Installation. Ein
+eigener `KASSENSTURZ_DATA`-Ordner verhindert, dass du aus Versehen mit deinen echten Daten arbeitest. Beim ersten
+Öffnen legst du im Browser ein Passwort fest (das geht nur im Entwicklungsmodus). `start.command` (Linux) und
+`start.bat` (Windows) starten Kassensturz zum Ausprobieren, nur auf diesem Rechner (127.0.0.1:8484). Echte Bankdaten
+gehören auf den eingerichteten Mac.
 
-Die Trade-Republic-Anbindung folgt dem Open-Source-Projekt pytr (MIT-Lizenz, © 2020 nborrmann).
+Aufbau:
+
+- `kassensturz/engine`: Kategorien, Umbuchungen, Vertragserkennung, Prognose, Analyse, Budgets, Ziele, Hinweise.
+- `kassensturz/connectors`: Enable Banking (nur lesen), CSV-Import, Apple Pay, die Bankliste.
+- `kassensturz/api/app.py`: FastAPI. Jeder Endpunkt steht in `docs/api-contract.md`.
+- `kassensturz/web`: die Web-App ohne Build-Schritt, siehe `docs/ui-guide.md` und `docs/design-spec.md`.
+- Sicherheit: `security.py`, `keychain.py`, `net.py` (der einzige Weg ins Internet), `netgate.py`, `selfcheck.py`,
+  `backup.py`, `emergency.py`. Mac-Einrichtung: `setup_mac.py`, `macos.py`, `update_scan.py`, `macos/`.
+- `tests/test_security_model.py` sind die Leitplanken. Sie prüfen auch jede neue Version vor einem Update.
+
+Regeln für Änderungen stehen in `docs/security-model.md`. Es hat bei allem, was Sicherheit betrifft, Vorrang vor
+`docs/design-spec.md`.

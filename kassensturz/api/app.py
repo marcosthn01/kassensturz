@@ -2,33 +2,36 @@
 
 from __future__ import annotations
 
-import csv
+import hashlib
 import hmac
-import io
 import ipaddress
 import logging
 import os
-import shutil
 import json
 import re
 import secrets
-import sqlite3
-import tempfile
+import threading
+import time
 from contextlib import asynccontextmanager
+from functools import partial
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
-from starlette.background import BackgroundTask
+from starlette.datastructures import MutableHeaders
 import anyio
-from starlette.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
 
-from .. import push, security_migration
+from .. import backup as backup_module
+from .. import emergency, push, security_migration, selfcheck, tailnet
+from .. import keychain as keychain_module
 from ..config import WEB_DIR, Config
+from ..engine.wealth import tr_holdings
+from ..netgate import NetGate
 from ..connectors import enablebanking as eb
 from ..connectors import wallet
 from ..connectors.banks import bank_list
@@ -40,19 +43,53 @@ from ..engine import analysis, budgets, categorize, goals, recurring, reports, w
 from ..engine.forecast import (build_forecast, current_period, emergency_fund, first_offset, period_at, period_for_month,
                                period_list)
 from ..engine.importer import ensure_account, set_balance, upsert_transactions
-from ..engine.insights import count_insights, list_insights, public_insight, refresh_insights
+from ..engine.insights import SECURITY_KINDS, count_insights, list_insights, public_insight, refresh_insights
 from ..engine.pipeline import refresh
 from ..engine.taxonomy import Categories, seed_categories
 from ..engine.text import format_date_de, mask_iban, normalize_iban, parse_amount, parse_date
 from ..jobs import Job, JobManager, NeedsUser
 from ..net import NetError
-from ..security import AuthError, Security, VaultLocked
+from ..security import (DEMO_PASSWORD, SESSION_MAX, STEP_UP_SECONDS, AuthError, PasswordPolicyError, Security,
+                        SessionInfo, VaultLocked, device_label, idle_seconds, test_instance_password)
 from ..sync import CONNECTORS, LOCKED, CallbackError, RenewalNotAllowed, SyncService, eb_redirect_url
 
 log = logging.getLogger("kassensturz.api")
 
-COOKIE = "ks_session"
-PUBLIC_PREFIXES = ("/api/auth/", "/api/hooks/", "/api/eb/callback", "/api/health")
+COOKIE = "ks_session"  # dev mode and the test instance
+COOKIE_MAC = "__Host-ks_session"  # mac mode (security-model §3.7): Secure, HttpOnly, Path=/, no Domain
+MAC_SAMESITE = "strict"  # "lax" if V6 shows that Strict breaks the home-screen web app
+CLEAR_SITE_DATA = '"cache", "storage"'
+ACTIVITY_HEADER = "x-kassensturz-activity"
+# No session needed (the endpoint decides itself where it needs one: unlock, confirm).
+PUBLIC_PREFIXES = ("/api/auth/", "/api/hooks/", "/api/eb/callback", "/api/health", "/api/emergency/bank")
+# Never count as activity, even with the header: polling and status (security-model §3.7).
+PASSIVE_PREFIXES = ("/api/jobs", "/api/auth/state", "/api/health")
+# Answered for an idle-locked session: protective actions only.
+LOCKED_ALLOWED = ("/api/emergency", "/api/logout-everywhere")
+LOCKED_TEXT = "Kassensturz ist gesperrt. Bitte gib dein Passwort ein."
+LOGIN_TEXT = "Bitte anmelden."
+STEP_UP_TEXT = "Bitte bestätige das mit deinem Passwort."
+SETUP_IN_TERMINAL = "Das Passwort legst du am Mac fest: Terminal → kassensturz setup"
+PASSWORD_IN_TERMINAL = "Am Mac ändern: Terminal → kassensturz passwort"
+TEST_INSTANCE_PASSWORD = "Die Testversion hat ein festes Passwort; es steht auf der Anmeldeseite."
+AUTO_UNLOCK_IN_TERMINAL = "„Automatisch entsperren“ stellst du am Mac um: Terminal → kassensturz auto-entsperren an oder aus"
+VAULT_LOCKED_PUSH = ("Mitteilungen gehen nur, solange der Tresor entsperrt ist. Melde dich einmal mit deinem Passwort an.")
+SESSION_ID = re.compile(r"[0-9a-f]{16}")
+HOST_NAME = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+", re.ASCII)
+# On every response, static files, sw.js and error pages included (security-model §3.8).
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; "
+       "connect-src 'self'; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; "
+       "frame-ancestors 'none'; form-action 'self'")
+SECURITY_HEADERS = (
+    ("Content-Security-Policy", CSP),
+    ("X-Frame-Options", "DENY"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "same-origin"),
+    ("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=(), bluetooth=(), serial=(), hid=()"),
+    ("Cross-Origin-Opener-Policy", "same-origin"),
+    ("Cross-Origin-Resource-Policy", "same-origin"),
+)
+HSTS = "max-age=31536000"  # only over https; no includeSubDomains, no preload
 HOSTNAME_SUFFIXES = (".local", ".lan", ".home", ".fritz.box", ".ts.net", ".internal", ".home.arpa")
 # Request bodies are capped before they are read (security-model §3.16).
 MAX_AUTH_BODY = 4096
@@ -63,6 +100,14 @@ MAX_CSV_BODY = 20 * 1024 * 1024 + 64 * 1024  # the file plus its multipart envel
 UNBLOCKED_PATHS = ("/api/health", "/api/auth/state")
 BLOCKED_TEXTS = {
     "migration": "Kassensturz wird gerade auf die Nur-Lesen-Version umgestellt. Am Mac im Terminal: kassensturz setup",
+    "remote_lock": ("Die Notfall-Sperre ist aktiv: Kassensturz zeigt keine Daten. Aufheben geht nur am Mac im Terminal: "
+                    "kassensturz entsperren"),
+    "password_change": ("Dein Kassensturz-Passwort ist zu schwach. Ändere es am Mac im Terminal: kassensturz passwort"),
+}
+# What still answers in each blocked mode (besides UNBLOCKED_PATHS). Prefixes.
+BLOCKED_ALLOWED = {
+    "remote_lock": ("/api/emergency/bank",),
+    "password_change": ("/api/auth/", "/api/emergency", "/api/logout-everywhere"),
 }
 CALLBACK_REFUSED = {
     "access_denied": "Du hast die Freigabe bei der Bank abgelehnt oder abgebrochen. Es wurde nichts verändert.",
@@ -77,6 +122,11 @@ NO_PERIOD = "Kein Zeitraum mit Daten."
 MONTH = re.compile(r"\d{4}-(0[1-9]|1[0-2])")
 EMAIL = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63})*\.[A-Za-z]{2,24}")
 ACCOUNT_TYPES = ("giro", "credit", "cash", "savings", "depot", "other")
+ACCOUNT_PATCH_KEYS = {"name", "type", "include_liquid", "include_networth", "hidden", "shared", "holders", "sort",
+                      "low_balance_cents", "balance"}
+TX_PATCH_KEYS = {"note", "tags", "excluded", "merchant", "transfer", "category_id", "learn"}
+CONTRACT_PATCH_KEYS = {"user_state", "user_name", "user_category_id", "note", "notice_kind", "cancel_notice_days", "term_end",
+                       "provider_email", "provider_address", "is_salary"}
 MAX_CENTS = 100_000_000_00
 MAILTO_MAX_BODY = 1800
 PRICE_SENTENCE = ("Wegen der Preiserhöhung mache ich von meinem Sonderkündigungsrecht Gebrauch und kündige zum "
@@ -84,10 +134,12 @@ PRICE_SENTENCE = ("Wegen der Preiserhöhung mache ich von meinem Sonderkündigun
 
 # What a failed job means for the owner (`job.error_kind`). The job's `error` is always one of these fixed
 # sentences (or another fixed one), so the kind is looked up by the exact text, never parsed from it.
+# `credentials`: Enable Banking refused or lacks the application's key or id (HTTP 401/403 outside a
+# session); the fix is on the Mac (`kassensturz bank`), never a form in the app.
 ERROR_KINDS: dict[str, str] = {}
-for _code, _kind in (("missing_credentials", "setup"), ("bad_app_id", "setup"), ("bad_key", "setup"), ("unauthorized", "setup"),
-                     ("bank_error", "bank_down"), ("unavailable", "bank_down"), ("rate_limit", "rate_limit"),
-                     ("not_found", "consent")):
+for _code, _kind in (("missing_credentials", "credentials"), ("bad_app_id", "credentials"), ("bad_key", "credentials"),
+                     ("unauthorized", "credentials"), ("bank_error", "bank_down"), ("unavailable", "bank_down"),
+                     ("rate_limit", "rate_limit"), ("not_found", "consent")):
     ERROR_KINDS[eb.MESSAGES[_code]] = _kind
 for _text in (eb.SESSION_GONE, eb.NO_CONSENT, eb.CONSENT_EXPIRED):
     ERROR_KINDS[_text] = "consent"
@@ -134,6 +186,20 @@ def _bool(value: Any, label: str) -> bool:
     return value
 
 
+def _id(value: Any, message: str) -> int:
+    """An id from a request body: an int (or digits as text). Anything else is a 400 with `message`."""
+    if isinstance(value, bool) or not isinstance(value, (int, str)) or not str(value).strip().isdigit():
+        raise ValueError(message)
+    number = int(str(value).strip())
+    if not 0 < number < 2**62:
+        raise ValueError(message)
+    return number
+
+
+def _optional_id(value: Any, message: str) -> Optional[int]:
+    return None if value in (None, "", 0) else _id(value, message)
+
+
 def _cents_or_none(value: Any, label: str) -> Optional[int]:
     if value is None:
         return None
@@ -143,8 +209,8 @@ def _cents_or_none(value: Any, label: str) -> Optional[int]:
 
 
 def body_limit(path: str) -> int:
-    if path.startswith("/api/auth/"):
-        return MAX_AUTH_BODY
+    if path.startswith(("/api/auth/", "/api/emergency")):
+        return MAX_AUTH_BODY  # bodies that carry a password
     if path.startswith("/api/hooks/"):
         return MAX_WALLET_BODY
     if path == "/api/import/csv":
@@ -201,6 +267,39 @@ class BodyLimit:
         await JSONResponse({"detail": "Die Anfrage ist zu groß."}, status_code=413)(scope, receive, send)
 
 
+class SecurityHeaders:
+    """Outermost layer: the security headers on every response, including static files, `sw.js`, the
+    EB callback page and the error answers of every other layer (security-model §3.8)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        forwarded = dict(scope.get("headers") or []).get(b"x-forwarded-proto", b"")
+        https = scope.get("scheme") == "https" or forwarded.strip().lower() == b"https"
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                for name, value in SECURITY_HEADERS:
+                    headers[name] = value
+                if https:
+                    headers["Strict-Transport-Security"] = HSTS
+                if path.startswith("/api/"):
+                    headers["Cache-Control"] = "no-store"
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+class StepUpRequired(Exception):
+    """A sensitive action without a password confirmation in the last 120 seconds."""
+
+
 class WebFiles(StaticFiles):
     """The web app's files. Unknown /api/ paths get a JSON 404 instead of a static-file answer."""
 
@@ -227,22 +326,58 @@ def host_allowed(host_header: str, extra: set[str]) -> bool:
         return host.endswith(HOSTNAME_SUFFIXES) or "." not in host
 
 
-def safe_cell(value: Any) -> str:
-    """CSV cell that Excel will not run as a formula."""
-    text = "" if value is None else str(value)
-    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+WALLET_RATE = 60  # Apple Pay hook calls per hour (security-model §3.15)
+WALLET_LINK_ONCE = ("Den Link zeigt Kassensturz nur einmal, direkt nach „Link erneuern“. Kopiere ihn jetzt in den "
+                    "Kurzbefehl; ein alter Link funktioniert nicht mehr.")
+
+
+def wallet_token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def hash_wallet_token(db: Database) -> None:
+    """Only a hash of the Apple Pay link is stored (security-model §3.15). An older version kept the
+    token itself: it is hashed once and the plain value deleted, so the existing Shortcut keeps working."""
+    token = db.get_setting("wallet_token")
+    if token is None:
+        return
+    with db.transaction():
+        if isinstance(token, str) and token and not db.get_setting("wallet_token_hash"):
+            db.set_setting("wallet_token_hash", wallet_token_hash(token))
+        db.execute("DELETE FROM settings WHERE key='wallet_token'")
+
+
+def home_relative(path: Any) -> str:
+    """A folder as the owner reads it, without the macOS user name (security-model §3.23)."""
+    text = str(path)
+    home = str(Path.home())
+    if text == home or text.startswith(home + os.sep):
+        return "~" + text[len(home):]
+    return Path(text).name or text
 
 
 class AppState:
-    def __init__(self, config: Config, db: Database):
+    def __init__(self, config: Config, db: Database, checks: Any = None):
         self.config = config
         self.db = db
         self.mac_mode = getattr(config, "mode", None) == "mac"
         self.migrated = False
         # No key file (security-model §3.10): `.vaultkey` is never read or written; the migration deletes it.
-        self.security = Security(db)
+        # The login keychain only in mac mode; elsewhere the vault key lives in memory only.
+        self.keychain = keychain_module.default(config)
+        self.security = Security(db, keychain=self.keychain)
+        self.security.on_failed_logins = self._alert_failed_logins
         self.jobs = JobManager()
-        self.sync = SyncService(db, self.security, self.jobs, config.data_dir, blocked=self.blocked_reason)
+        self.sync = SyncService(db, self.security, self.jobs, config.data_dir, blocked=self.blocked_reason,
+                                backup_dir=config.backups)
+        # Self-check (security-model §4.7): in mac mode its failures put the server into blocked mode.
+        self.checks = checks if checks is not None else selfcheck.SelfCheckService(
+            config, db, security=self.security, sync=self.sync, keychain=self.keychain, push_send=self._push_security)
+        hash_wallet_token(db)
+        if config.test_instance and not self.mac_mode and not self.security.is_set_up():
+            # A test copy never waits for "whoever comes first" (build-plan §1.4, security-model §3.20).
+            password, demo = test_instance_password()
+            self.security.set_password(password, policy=False, demo=demo)
 
     def blocked_reason(self) -> Optional[str]:
         """Why the server serves no data right now, or None. (Blocked mode, security-model §4.7.)"""
@@ -250,27 +385,68 @@ class AppState:
             if security_migration.pending(self.db, mac_mode=self.mac_mode):
                 return "migration"
             self.migrated = True  # the switch cannot be undone while the server runs
+        if self.security.remote_lock() is not None:
+            return "remote_lock"
+        if self.mac_mode:
+            # A failed or unverifiable check of the Mac (FileVault, sandbox, serve, devices, …), or a serve
+            # check older than 2 minutes (`serve_unverified`).
+            reason = self.checks.blocked()
+            if reason:
+                return reason
+            if self.security.password_change_needed():
+                return "password_change"
         return None
 
+    def blocked_text(self, reason: str) -> str:
+        return BLOCKED_TEXTS.get(reason) or self.checks.explain(reason)
 
-def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool = True) -> FastAPI:
+    def _push_security(self, kind: str) -> int:
+        return push.send(self.db, kind, push.SECURITY_PAGE, vault=self.security)
+
+    def _alert_failed_logins(self) -> None:
+        """Many failed logins: a content-free push to the owner's devices, in the background."""
+        threading.Thread(target=push.send, args=(self.db, "failed_logins", push.SECURITY_PAGE),
+                         kwargs={"vault": self.security}, name="push-failed-logins", daemon=True).start()
+
+
+def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool = True, checks: Any = None) -> FastAPI:
+    """The app. ``checks`` replaces the self-check service (tests only); in mac mode the network gate
+    (kassensturz/netgate.py) always runs first."""
     database = db or Database(config.db_path)
     seed_categories(database)
-    state = AppState(config, database)
+    state = AppState(config, database, checks)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        if state.mac_mode and state.security.try_auto_unlock(force=True):
+            after_unlock()  # after a restart: the key from the login keychain, if auto-unlock is on
         if scheduler:
+            state.checks.start()
             state.sync.start_scheduler()
         yield
         state.sync.stop()
+        state.checks.stop()
 
     app = FastAPI(title="Kassensturz", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.ks = state
+    # The security headers wrap the whole stack, so even a 500 from Starlette's error layer carries them.
+    # In mac mode the network gate sits right inside them, before anything else reads the request.
+    build_stack = app.build_middleware_stack
+    if state.mac_mode:
+        bind_path = tailnet.socket_bind_path(config.socket_file) if config.transport == "socket" else None
+        app.build_middleware_stack = lambda: SecurityHeaders(NetGate(
+            build_stack(), pins=lambda: tailnet.load_pins(database), transport=config.transport, socket_path=bind_path))
+    else:
+        app.build_middleware_stack = lambda: SecurityHeaders(build_stack())
 
     @app.exception_handler(ValueError)
     async def value_error(_request: Request, exc: ValueError):
         return JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(_request: Request, _exc: RequestValidationError):
+        # A malformed query or form field (e.g. ?offset=abc): a fixed German text, never FastAPI's English list.
+        return JSONResponse({"detail": "Ungültige Anfrage."}, status_code=400)
 
     @app.exception_handler(VaultLocked)
     async def vault_locked(_request: Request, exc: VaultLocked):
@@ -279,6 +455,20 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     @app.exception_handler(AuthError)
     async def auth_error(_request: Request, exc: AuthError):
         return JSONResponse({"detail": str(exc)}, status_code=401)
+
+    @app.exception_handler(PasswordPolicyError)
+    async def password_policy(_request: Request, exc: PasswordPolicyError):
+        return JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @app.exception_handler(StepUpRequired)
+    async def step_up_required(_request: Request, _exc: StepUpRequired):
+        return JSONResponse({"detail": STEP_UP_TEXT, "step_up": True}, status_code=403)
+
+    @app.exception_handler(Exception)
+    async def unexpected(_request: Request, exc: Exception):
+        # Details only in the (redacted) log, never in the answer.
+        log.error("Unerwarteter Fehler bei einer Anfrage", exc_info=(type(exc), exc, exc.__traceback__))
+        return JSONResponse({"detail": "Unerwarteter Fehler. Die Einzelheiten stehen im Protokoll am Mac."}, status_code=500)
 
     @app.exception_handler(NetError)
     async def net_error(_request: Request, exc: NetError):
@@ -300,23 +490,28 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         path = request.url.path
         if not host_allowed(request.headers.get("host", ""), allowed_hosts):
             return JSONResponse({"detail": "Unbekannte Adresse."}, status_code=400)
-        if path.startswith("/api/"):
-            # Every changing request needs the custom header, which other websites cannot send.
-            if request.method not in ("GET", "HEAD") and not path.startswith("/api/hooks/") and request.headers.get("x-kassensturz") != "1":
+        if not path.startswith("/api/"):
+            return await call_next(request)
+        # Every changing request needs the custom header (other websites cannot send it) and, when the
+        # browser names one, our own origin (security-model §3.7).
+        if request.method not in ("GET", "HEAD") and not path.startswith("/api/hooks/"):
+            if request.headers.get("x-kassensturz") != "1" or not origin_ok(request):
                 return JSONResponse({"detail": "Ungültige Anfrage."}, status_code=403)
-            if path not in UNBLOCKED_PATHS:
-                reason = state.blocked_reason()
-                if reason:
-                    return JSONResponse({"blocked": reason, "detail": BLOCKED_TEXTS.get(reason, "")}, status_code=503,
-                                        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
-            if not path.startswith(PUBLIC_PREFIXES) and not state.security.check_session(request.cookies.get(COOKIE)):
-                return JSONResponse({"detail": "Bitte anmelden.", "login": True}, status_code=401)
-        response = await call_next(request)
-        if path.startswith("/api/"):
-            response.headers["Cache-Control"] = "no-store"
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Referrer-Policy"] = "same-origin"
-        return response
+        if path not in UNBLOCKED_PATHS:
+            reason = state.blocked_reason()
+            if reason and not path.startswith(BLOCKED_ALLOWED.get(reason, ())):
+                return JSONResponse({"blocked": reason, "detail": state.blocked_text(reason)},
+                                    status_code=423 if reason == "remote_lock" else 503)
+        if not path.startswith(PUBLIC_PREFIXES):
+            info = session_of(request)
+            if info is None:
+                return JSONResponse({"detail": LOGIN_TEXT, "login": True}, status_code=401)
+            if info.locked and not path.startswith(LOCKED_ALLOWED):
+                return JSONResponse({"detail": LOCKED_TEXT, "locked": True}, status_code=401)
+            # Only a request the owner started moves the idle timer; polling never does.
+            if request.headers.get(ACTIVITY_HEADER) == "1" and not path.startswith(PASSIVE_PREFIXES):
+                state.security.touch(info)
+        return await call_next(request)
 
     db = database
     allowed_hosts = {h.strip().lower() for h in os.environ.get("KASSENSTURZ_ALLOWED_HOSTS", "").split(",") if h.strip()}
@@ -338,8 +533,95 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             raise HTTPException(400, "Ungültige Daten.")
         return data
 
+    def pinned_device(request: Request) -> Optional[dict]:
+        """In mac mode: the pinned tailnet device of this request (X-Forwarded-For holds exactly one
+        address and it belongs to a pinned device), else None. The network gate (B4) enforces it."""
+        if not state.mac_mode:
+            return None
+        forwarded = [part.strip() for part in request.headers.get("x-forwarded-for", "").split(",") if part.strip()]
+        if len(forwarded) != 1:
+            return None
+        try:
+            address = ipaddress.ip_address(forwarded[0])
+        except ValueError:
+            return None
+        tailnet = db.get_setting("tailnet") or {}
+        for device in (tailnet.get("devices") or []) if isinstance(tailnet, dict) else []:
+            if not isinstance(device, dict) or not isinstance(device.get("stable_id"), str):
+                continue
+            for ip in device.get("ips") or []:
+                try:
+                    if ipaddress.ip_address(str(ip)) == address:
+                        return device
+                except ValueError:
+                    continue
+        return None
+
     def client_of(request: Request) -> str:
+        """The throttle key: the pinned device (not rotatable), else the connecting address."""
+        device = pinned_device(request)
+        if device is not None:
+            return "device:" + device["stable_id"]
         return request.client.host if request.client else "unknown"
+
+    def device_name(request: Request) -> Optional[str]:
+        device = pinned_device(request)
+        return str(device.get("name") or "")[:60] or None if device else None
+
+    def pinned_host() -> Optional[str]:
+        tailnet = db.get_setting("tailnet") or {}
+        host = str(tailnet.get("host") or "").strip().lower().rstrip(".") if isinstance(tailnet, dict) else ""
+        return host if host and HOST_NAME.fullmatch(host) else None
+
+    def _origin(text: str) -> str:
+        text = text.strip().lower().rstrip("/")
+        for scheme, port in (("https://", ":443"), ("http://", ":80")):
+            if text.startswith(scheme) and text.endswith(port):
+                text = text[: -len(port)]
+        return text
+
+    def origin_ok(request: Request) -> bool:
+        """No Origin header (older clients) is fine; a present one must be exactly ours."""
+        origin = request.headers.get("origin")
+        if origin is None:
+            return True
+        if state.mac_mode:
+            host = pinned_host()
+            return host is not None and _origin(origin) == f"https://{host}"
+        scheme = "https" if is_https(request) else request.url.scheme
+        return _origin(origin) == _origin(f"{scheme}://{request.headers.get('host', '')}")
+
+    def cookie_name() -> str:
+        return COOKIE_MAC if state.mac_mode else COOKIE
+
+    _no_session = object()
+
+    def session_of(request: Request) -> Optional[SessionInfo]:
+        """The request's session (cached for the request), with its idle-lock state."""
+        cached = getattr(request.state, "ks_session", _no_session)
+        if cached is not _no_session:
+            return cached
+        info = state.security.session(request.cookies.get(cookie_name()))
+        request.state.ks_session = info
+        return info
+
+    def require_step_up(request: Request) -> SessionInfo:
+        """403 {step_up: true} unless the password was confirmed in the last 120 seconds."""
+        info = session_of(request)
+        if info is None or not state.security.step_up_ok(info):
+            raise StepUpRequired()
+        return info
+
+    def after_unlock() -> None:
+        """The vault is open: make sure the push key exists (created only inside the vault)."""
+        try:
+            push.ensure_keys(db, state.security)
+        except Exception:  # noqa: BLE001 - pushes are optional
+            log.exception("Schlüssel für Mitteilungen nicht angelegt")
+
+    def password_field(data: dict) -> str:
+        value = data.get("password")
+        return value if isinstance(value, str) else ""
 
     async def small_json(request: Request) -> dict:
         if "application/json" not in request.headers.get("content-type", ""):
@@ -355,17 +637,34 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     # Password checks run one after another (128 MB each); waiting requests queue here, not in worker threads.
     hash_limiter = anyio.CapacityLimiter(1)
 
-    async def hashing(fn, *args):
+    async def hashing(fn, *args, **kwargs):
         if hash_limiter.statistics().tasks_waiting >= 8:
             raise HTTPException(429, "Gerade kommen sehr viele Anmeldeversuche an. Bitte versuche es gleich noch einmal.")
-        return await anyio.to_thread.run_sync(lambda: fn(*args), limiter=hash_limiter)
+        return await anyio.to_thread.run_sync(partial(fn, *args, **kwargs), limiter=hash_limiter)
 
     def is_https(request: Request) -> bool:
         return request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "") == "https"
 
     def set_cookie(response: Response, token: str, request: Request) -> None:
-        response.set_cookie(COOKIE, token, max_age=90 * 24 * 3600, httponly=True, samesite="lax",
-                            secure=is_https(request), path="/")
+        if state.mac_mode:
+            # __Host- prefix: Secure, Path=/, no Domain; the browser refuses it otherwise.
+            response.set_cookie(COOKIE_MAC, token, max_age=SESSION_MAX, httponly=True, secure=True,
+                                samesite=MAC_SAMESITE, path="/")
+        else:
+            response.set_cookie(COOKIE, token, max_age=SESSION_MAX, httponly=True, samesite="lax",
+                                secure=is_https(request), path="/")
+
+    def clear_cookie(response: Response) -> None:
+        if state.mac_mode:
+            response.delete_cookie(COOKIE_MAC, path="/", secure=True, httponly=True, samesite=MAC_SAMESITE)
+        else:
+            response.delete_cookie(COOKIE, path="/")
+
+    def wiped(body: dict, status_code: int = 200) -> JSONResponse:
+        """Answer that ends the session on this device: cookie gone, caches and storage wiped (§3.12)."""
+        response = JSONResponse(body, status_code=status_code, headers={"Clear-Site-Data": CLEAR_SITE_DATA})
+        clear_cookie(response)
+        return response
 
     # -- auth --------------------------------------------------------------------------------
 
@@ -376,46 +675,138 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     @app.get("/api/auth/state")
     def auth_state(request: Request):
         blocked = state.blocked_reason()
+        info = None if blocked else session_of(request)
+        demo = state.config.test_instance and not state.mac_mode and state.security.is_demo_password()
         return {
             "setup": state.security.is_set_up(),
-            "logged_in": False if blocked else state.security.check_session(request.cookies.get(COOKIE)),
-            "unlocked": state.security.unlocked,
+            "logged_in": info is not None,
+            "locked": bool(info is not None and info.locked),
             "blocked": blocked,
             "test_instance": state.config.test_instance,
+            "demo_password": DEMO_PASSWORD if demo else None,
         }
 
     @app.post("/api/auth/setup")
     async def auth_setup(request: Request, response: Response):
+        # The password is set only in the Terminal (security-model §3.6); a test copy has a fixed one.
+        if state.mac_mode:
+            raise HTTPException(403, SETUP_IN_TERMINAL)
+        if state.config.test_instance:
+            raise HTTPException(403, TEST_INSTANCE_PASSWORD)
         data = await small_json(request)
-        token = await hashing(state.security.set_up, str(data.get("password") or ""))
+        token = await hashing(state.security.set_up, password_field(data),
+                              label=device_label(request.headers.get("user-agent")), device=device_name(request))
         set_cookie(response, token, request)
+        after_unlock()
         return {"ok": True}
 
     @app.post("/api/auth/login")
     async def auth_login(request: Request, response: Response):
         data = await small_json(request)
-        token = await hashing(state.security.login, str(data.get("password") or ""), client_of(request))
+        previous = request.cookies.get(cookie_name())
+        token = await hashing(state.security.login, password_field(data), client_of(request),
+                              label=device_label(request.headers.get("user-agent")), device=device_name(request))
+        if previous and previous != token:
+            state.security.end_session(previous)  # the browser's old session must not linger for 30 days
         set_cookie(response, token, request)
+        after_unlock()
         return {"ok": True}
+
+    @app.post("/api/auth/unlock")
+    async def auth_unlock(request: Request):
+        """Idle lock → the password again. Also counts as step-up."""
+        info = session_of(request)
+        if info is None:
+            return JSONResponse({"detail": LOGIN_TEXT, "login": True}, status_code=401)
+        data = await small_json(request)
+        await hashing(state.security.unlock, password_field(data), client_of(request))
+        state.security.mark_auth(info)
+        after_unlock()
+        return {"ok": True}
+
+    @app.post("/api/auth/confirm")
+    async def auth_confirm(request: Request):
+        """Step-up: the password confirms a sensitive action for the next 120 seconds."""
+        info = session_of(request)
+        if info is None:
+            return JSONResponse({"detail": LOGIN_TEXT, "login": True}, status_code=401)
+        if info.locked:
+            return JSONResponse({"detail": LOCKED_TEXT, "locked": True}, status_code=401)
+        data = await small_json(request)
+        await hashing(state.security.unlock, password_field(data), client_of(request))
+        state.security.mark_auth(info)
+        after_unlock()
+        return {"ok": True, "valid_seconds": STEP_UP_SECONDS}
 
     @app.post("/api/auth/logout")
-    def auth_logout(request: Request, response: Response):
-        state.security.logout(request.cookies.get(COOKIE))
-        response.delete_cookie(COOKIE, path="/")
-        return {"ok": True}
-
-    @app.post("/api/password")
-    async def change_password(request: Request):
-        data = await small_json(request)
-        await hashing(state.security.change_password, str(data.get("old") or ""), str(data.get("new") or ""),
-                                client_of(request), request.cookies.get(COOKIE))
-        return {"ok": True}
+    def auth_logout(request: Request):
+        state.security.end_session(request.cookies.get(cookie_name()))
+        return wiped({"ok": True})
 
     @app.post("/api/logout-everywhere")
-    def logout_everywhere(response: Response):
-        state.security.logout_everywhere()
-        response.delete_cookie(COOKIE, path="/")
-        return {"ok": True}
+    async def logout_everywhere(request: Request):
+        data = await json_object(request)
+        rotate = data.get("rotate_wallet", True)
+        if not isinstance(rotate, bool) or set(data) - {"rotate_wallet"}:
+            raise HTTPException(400, "Ungültige Daten.")
+        result = emergency.logout_everywhere(db, state.security, rotate_wallet=rotate)
+        return wiped({"ok": True, "wallet": result["wallet"]})
+
+    @app.post("/api/password")
+    def change_password():
+        # Changing the password over the network is gone (security-model §3.6, §3.7).
+        raise HTTPException(403, PASSWORD_IN_TERMINAL)
+
+    # -- sessions and Notfall-Sperre --------------------------------------------------------
+
+    @app.get("/api/sessions")
+    def list_sessions(request: Request):
+        return state.security.list_sessions(session_of(request))
+
+    @app.delete("/api/sessions/{session_id}")
+    def end_session(session_id: str, request: Request):
+        """„Abmelden" in the session list. No step-up: it only protects."""
+        if not SESSION_ID.fullmatch(session_id):
+            raise HTTPException(404, "Sitzung nicht gefunden.")
+        current = session_of(request)
+        if not state.security.end_session_id(session_id):
+            raise HTTPException(404, "Sitzung nicht gefunden.")
+        if current is not None and current.id == session_id:
+            return wiped({"ok": True, "current": True})
+        return {"ok": True, "current": False}
+
+    @app.get("/api/emergency")
+    def emergency_status():
+        """The last Notfall-Sperre for the Sicherheit page (after `kassensturz entsperren`), or null."""
+        record = emergency.state(db)
+        if record is None:
+            return {"last": None, "history": []}
+        history = db.get_setting(emergency.LOG, []) or []
+        return {"last": {"since": record.get("since"), "by": record.get("by"), "steps": record.get("steps") or {},
+                         "bank_pending": bool(record.get("bank_pending")),
+                         "bank_finished_at": record.get("bank_finished_at"), "lifted_at": record.get("lifted_at")},
+                "history": [{"at": h.get("at"), "by": h.get("by")} for h in history if isinstance(h, dict)][-10:]}
+
+    @app.post("/api/emergency")
+    def emergency_lock():
+        """Notfall-Sperre (no step-up). Every step reports its own result."""
+        record = emergency.lock_everything(db, state.security, state.sync, by="app")
+        return wiped({"steps": record["steps"], "bank_pending": bool(record["bank_pending"]), "since": record["since"],
+                      "detail": BLOCKED_TEXTS["remote_lock"]})
+
+    @app.post("/api/emergency/bank")
+    async def emergency_bank(request: Request):
+        """While the Notfall-Sperre holds and step 1 failed: the password ends the bank consent.
+        The only data endpoint answered during the lock; it creates no session."""
+        if not emergency.bank_pending(db):
+            return JSONResponse({"detail": "Es gibt keine Bankfreigabe, die noch beendet werden muss.", "bank": None},
+                                status_code=409)
+        data = await small_json(request)
+        result = await hashing(emergency.finish_bank, db, state.security, state.sync, password_field(data),
+                               client_of(request))
+        if result == "not_revoked":
+            return JSONResponse({"bank": result, "detail": emergency.BANK_TEXTS["not_revoked"]}, status_code=502)
+        return {"bank": result, "detail": emergency.BANK_TEXTS.get(result, "")}
 
     # -- helpers -----------------------------------------------------------------------------
 
@@ -430,11 +821,20 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             ids = [int(x) for x in raw.split(",") if x.strip().isdigit()]
         return ids or [-1]
 
-    def account_payload(row: dict, pending: int = 0) -> dict:
+    def global_low_balance() -> Optional[int]:
+        value = db.get_setting("low_balance_cents")
+        return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+    def account_payload(row: dict, pending: int = 0, low_balance_default: Optional[int] = None) -> dict:
         """One account with explicit fields; the IBAN only masked (security-model §3.23)."""
         out = {key: row.get(key) for key in ACCOUNT_FIELDS}
         for key in ("include_liquid", "include_networth", "hidden", "shared", "demo"):
             out[key] = int(bool(out[key]))
+        # Kontowecker in effect: the account's own threshold, else the global one; None = off.
+        own = out["low_balance_cents"]
+        effective = own if own is not None else low_balance_default
+        watched = bool(out["include_liquid"]) and not out["hidden"] and out["type"] in ("giro", "cash")
+        out["low_balance_effective"] = effective if watched and effective else None
         out["iban"] = mask_iban(row.get("iban"))
         out["connection_type"] = row.get("connection_type")
         out["connection_name"] = row.get("connection_name")
@@ -452,7 +852,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         )
         pending = {r["account_id"]: r["total"] for r in db.all(
             "SELECT account_id, SUM(amount_cents) AS total FROM transactions WHERE status='pending' GROUP BY account_id")}
-        return [account_payload(row, pending.get(row["id"], 0) or 0) for row in rows]
+        default = global_low_balance()
+        return [account_payload(row, pending.get(row["id"], 0) or 0, default) for row in rows]
 
     def tx_payload(row: dict, cats: Categories, accounts: Optional[dict] = None) -> dict:
         """A booking in a list. The purpose text is third-party text: it is `sender_text` ("Text des Absenders")."""
@@ -534,6 +935,13 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     UPCOMING_CAP = 5
     HINTS_CAP = 2
     BUDGETS_AT_RISK_CAP = 2
+    SEVERITY_RANK = {"alert": 0, "warn": 1, "good": 2, "info": 3}
+
+    def top_hints() -> list[dict]:
+        """The ≤ 2 most important Hinweise: security warnings first, then by severity, newest first within each."""
+        items = list_insights(db, 100)  # newest first
+        items.sort(key=lambda i: (i["kind"] not in SECURITY_KINDS, SEVERITY_RANK.get(i["severity"], 4)))
+        return items[:HINTS_CAP]
 
     @app.get("/api/overview")
     def overview():
@@ -559,7 +967,6 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             c = recurring.effective(row)
             day = c["due_day"] or (to_day(c["next_date"]) if c["next_date"] else None)
             salary = {"contract_id": c["id"], "name": c["name"], "amount": c["amount_cents"], "day": day}
-        real = [c for c in connections]
         return {
             "today": today.isoformat(),
             "has_data": has_data,
@@ -578,7 +985,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             "upcoming_week": [{key: e[key] for key in UPCOMING_FIELDS} for e in week[:UPCOMING_CAP]],
             "upcoming_week_count": len(week),
             "upcoming_week_sum": sum(e["amount"] for e in week),
-            "hints": list_insights(db, HINTS_CAP),
+            "hints": top_hints(),
             "hints_count": count_insights(db),
             "budgets_at_risk": at_risk[:BUDGETS_AT_RISK_CAP],
             "budgets_count": len(budget_items),
@@ -595,8 +1002,11 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
                 "salary_candidate": salary,
                 "dismissed": db.get_setting("setup_dismissed", False) is True,
             },
-            "last_sync_at": max((c["last_sync_at"] for c in real if c["last_sync_at"]), default=None),
-            "connections_count": len(real),
+            # Real connections only (demo data has none in this list).
+            "last_sync_at": max((c["last_sync_at"] for c in connections if c["last_sync_at"]), default=None),
+            "connections_count": len(connections),
+            # Red self-check results (security-model §4.7): open migration to-dos, an unfinished Notfall-Sperre.
+            "security": {"red": [{key: c[key] for key in ("id", "title", "detail", "fix")} for c in state.checks.red()]},
         }
 
     # -- accounts ----------------------------------------------------------------------------
@@ -607,7 +1017,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.post("/api/accounts")
     async def create_account(request: Request):
-        data = body_of(await request.json())
+        data = await json_object(request)
         name = str(data.get("name") or "").strip()
         if not name:
             raise ValueError("Bitte einen Namen angeben.")
@@ -616,41 +1026,69 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         kind = str(data.get("type") or "cash")
         if kind not in ACCOUNT_TYPES:
             raise ValueError("Unbekannte Kontoart.")
+        if state.config.test_instance and str(data.get("iban") or "").strip():
+            raise HTTPException(403, "In der Testversion lassen sich keine Konten mit IBAN anlegen. Nie echte Daten eingeben.")
+        balance = None
+        if data.get("balance") not in (None, ""):
+            balance = parse_amount(data["balance"]) if isinstance(data["balance"], (str, int, float)) else None
+            if balance is None or abs(balance) > MAX_CENTS:
+                raise ValueError("Bitte den Kontostand als Betrag angeben, z. B. 250,00.")
         account_id = ensure_account(db, connection_id=None, external_id=f"manual:{secrets.token_hex(4)}", name=name,
                                     institution=str(data.get("institution") or "Manuell")[:60], type=kind,
                                     iban=data.get("iban"), shared=bool(data.get("shared")), holders=str(data.get("holders") or ""))
         if data.get("shared"):
             db.execute("UPDATE accounts SET shared=1, holders=? WHERE id=?", (str(data.get("holders") or ""), account_id))
-        balance = parse_amount(str(data.get("balance"))) if data.get("balance") not in (None, "") else None
         set_balance(db, account_id, balance or 0, date.today().isoformat())
         return {"id": account_id}
 
     @app.patch("/api/accounts/{account_id}")
     async def update_account(account_id: int, request: Request):
-        data = body_of(await request.json())
-        if not db.scalar("SELECT 1 FROM accounts WHERE id=?", (account_id,)):
+        data = await json_object(request)
+        account = db.one("SELECT connection_id FROM accounts WHERE id=?", (account_id,))
+        if account is None:
             raise HTTPException(404, "Konto nicht gefunden.")
-        allowed = {"name": str, "type": str, "include_liquid": int, "include_networth": int, "hidden": int, "shared": int, "holders": str, "sort": int}
-        sets, values = [], []
-        for key, cast in allowed.items():
+        if set(data) - ACCOUNT_PATCH_KEYS:
+            raise ValueError("Dieses Feld lässt sich hier nicht ändern.")
+        sets: dict[str, Any] = {}
+        if "name" in data:
+            name = " ".join(data["name"].split()) if isinstance(data["name"], str) else ""
+            if not 0 < len(name) <= 60:
+                raise ValueError("Bitte einen Namen mit höchstens 60 Zeichen angeben.")
+            sets["name"] = name
+        if "type" in data:
+            if data["type"] not in ACCOUNT_TYPES:
+                raise ValueError("Unbekannte Kontoart.")
+            sets["type"] = data["type"]
+        for key in ("include_liquid", "include_networth", "hidden", "shared"):
             if key in data:
-                value = cast(data[key])
-                if key == "name" and not (0 < len(value.strip()) <= 60):
-                    raise ValueError("Bitte einen Namen mit höchstens 60 Zeichen angeben.")
-                if key == "type" and value not in ACCOUNT_TYPES:
-                    raise ValueError("Unbekannte Kontoart.")
-                sets.append(f"{key}=?")
-                values.append(value.strip() if isinstance(value, str) else value)
+                # true/false, or 1/0 as older pages send it.
+                if data[key] not in (True, False, 0, 1) or isinstance(data[key], float):
+                    raise ValueError("Bitte an oder aus.")
+                sets[key] = int(bool(data[key]))
+        if "holders" in data:
+            holders = " ".join(data["holders"].split()) if isinstance(data["holders"], str) else None
+            if holders is None or len(holders) > 120:
+                raise ValueError("Bitte die Kontoinhaber mit höchstens 120 Zeichen angeben.")
+            sets["holders"] = holders
+        if "sort" in data:
+            if isinstance(data["sort"], bool) or not isinstance(data["sort"], int) or not 0 <= data["sort"] <= 1_000_000:
+                raise ValueError("Ungültige Reihenfolge.")
+            sets["sort"] = data["sort"]
         if "low_balance_cents" in data:
             # Kontowecker for this account: null = the global setting, 0 = off.
-            sets.append("low_balance_cents=?")
-            values.append(_cents_or_none(data["low_balance_cents"], "Kontowecker"))
-        if sets:
-            db.execute(f"UPDATE accounts SET {', '.join(sets)} WHERE id=?", (*values, account_id))
+            sets["low_balance_cents"] = _cents_or_none(data["low_balance_cents"], "Kontowecker")
+        balance = None
         if "balance" in data:
-            account = db.one("SELECT connection_id FROM accounts WHERE id=?", (account_id,))
-            if account and account["connection_id"] is None:
-                set_balance(db, account_id, parse_amount(str(data["balance"])) or 0, date.today().isoformat())
+            if account["connection_id"] is not None:
+                raise ValueError("Den Kontostand eines verbundenen Kontos liefert die Bank.")
+            balance = parse_amount(data["balance"]) if isinstance(data["balance"], (str, int, float)) and \
+                not isinstance(data["balance"], bool) else None
+            if balance is None or abs(balance) > MAX_CENTS:
+                raise ValueError("Bitte den Kontostand als Betrag angeben, z. B. 250,00.")
+        if sets:
+            db.execute(f"UPDATE accounts SET {', '.join(f'{k}=?' for k in sets)} WHERE id=?", (*sets.values(), account_id))
+        if balance is not None:
+            set_balance(db, account_id, balance, date.today().isoformat())
         if set(data) <= {"low_balance_cents"}:
             refresh_insights(db)
         else:
@@ -658,7 +1096,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         return {"ok": True}
 
     @app.delete("/api/accounts/{account_id}")
-    def delete_account(account_id: int):
+    def delete_account(account_id: int, request: Request):
+        if db.scalar("SELECT 1 FROM transactions WHERE account_id=? LIMIT 1", (account_id,)):
+            require_step_up(request)  # deletes all its bookings at once (security-model §3.7)
         db.execute("DELETE FROM accounts WHERE id=?", (account_id,))
         refresh(db, full=True)
         return {"ok": True}
@@ -749,7 +1189,16 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             "transfer_peer_id": row["transfer_peer_id"],
             "transfer_account_id": row["transfer_account_id"],
         })
-        tx["emails"] = db.all("SELECT id, date, sender_name, sender_addr, subject, amounts, kind FROM emails WHERE tx_id=?", (tx_id,))
+        tx["emails"] = []
+        # Linked receipts: the sender's name and the subject (third-party text, shown labelled); never the
+        # sender's address (security-model §3.23: what the page does not need does not leave the Mac).
+        for email in db.all("SELECT id, date, sender_name, subject, amounts, kind FROM emails WHERE tx_id=?", (tx_id,)):
+            try:
+                amounts = json.loads(email["amounts"] or "[]")
+            except ValueError:
+                amounts = []
+            email["amounts"] = [a for a in amounts if isinstance(a, int) and not isinstance(a, bool)] if isinstance(amounts, list) else []
+            tx["emails"].append(email)
         tx["wallet"] = db.one("SELECT ts, merchant, card FROM wallet_events WHERE tx_id=? OR pending_tx_id=?", (tx_id, tx_id))
         tx["contract"] = db.one("SELECT id, name, user_name, interval FROM contracts WHERE id=?", (tx["contract_id"],)) if tx["contract_id"] else None
         tx["peer"] = db.one("SELECT t.id, a.name AS account_name FROM transactions t JOIN accounts a ON a.id=t.account_id WHERE t.id=?", (tx["transfer_peer_id"],)) if tx["transfer_peer_id"] else None
@@ -762,10 +1211,21 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.patch("/api/transactions/{tx_id}")
     async def update_transaction(tx_id: int, request: Request):
-        data = body_of(await request.json())
+        data = await json_object(request)
         tx = db.one("SELECT * FROM transactions WHERE id=?", (tx_id,))
         if tx is None:
             raise HTTPException(404, "Buchung nicht gefunden.")
+        if set(data) - TX_PATCH_KEYS:
+            raise ValueError("Dieses Feld lässt sich hier nicht ändern.")
+        for key in ("excluded", "transfer", "learn"):
+            if key in data and not isinstance(data[key], bool):
+                raise ValueError("Bitte an oder aus.")
+        for key in ("note", "merchant"):
+            if key in data and not isinstance(data[key], str):
+                raise ValueError("Bitte einen Text angeben.")
+        if "tags" in data and not isinstance(data["tags"], (str, list)):
+            raise ValueError("Bitte die Stichwörter als Text angeben.")
+        category_id = _optional_id(data.get("category_id"), "Unbekannte Kategorie.")
         changed_others = 0
         now = utcnow()
         if "note" in data or "tags" in data or "excluded" in data:
@@ -783,11 +1243,11 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
                     raise ValueError("Zu viele Stichwörter.")
             db.execute(
                 "UPDATE transactions SET note=?, tags=?, excluded=?, updated_at=? WHERE id=?",
-                (str(data.get("note", tx["note"]))[:500], tags, int(bool(data.get("excluded", tx["excluded"]))), now, tx_id),
+                (str(data.get("note", tx["note"]))[:500], tags, int(data.get("excluded", bool(tx["excluded"]))), now, tx_id),
             )
         if "merchant" in data:
             db.execute("UPDATE transactions SET merchant_override=?, merchant_key=NULL, updated_at=? WHERE id=?",
-                       ((str(data["merchant"]).strip() or None), now, tx_id))
+                       ((" ".join(data["merchant"].split())[:80] or None), now, tx_id))
         if "transfer" in data:
             cats = Categories.load(db)
             if data["transfer"]:
@@ -796,8 +1256,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             else:
                 db.execute("UPDATE transactions SET is_transfer=0, transfer_peer_id=NULL, transfer_account_id=NULL, category_src=NULL, merchant_key=NULL, updated_at=? WHERE id=?",
                            (now, tx_id))
-        if data.get("category_id"):
-            category_id = int(data["category_id"])
+        if category_id:
             if category_id not in Categories.load(db).by_id:
                 raise ValueError("Unbekannte Kategorie.")
             db.execute("UPDATE transactions SET category_id=?, category_src='user', updated_at=? WHERE id=?", (category_id, now, tx_id))
@@ -809,13 +1268,16 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.post("/api/transactions")
     async def create_transaction(request: Request):
-        data = body_of(await request.json())
-        account_id = int(data.get("account_id") or 0)
+        data = await json_object(request)
+        account_id = _id(data.get("account_id"), "Bitte ein Konto wählen.")
         if not db.scalar("SELECT 1 FROM accounts WHERE id=?", (account_id,)):
             raise ValueError("Bitte ein Konto wählen.")
+        category_id = _optional_id(data.get("category_id"), "Unbekannte Kategorie.")
+        if category_id and category_id not in Categories.load(db).by_id:
+            raise ValueError("Unbekannte Kategorie.")
         cents = parse_amount(str(data.get("amount") or ""))
         day = parse_date(str(data.get("date") or date.today().isoformat()))
-        if not cents or not day:
+        if not cents or not day or abs(cents) > MAX_CENTS:
             raise ValueError("Bitte Betrag und Datum angeben.")
         if data.get("direction", "out") == "out":
             cents = -abs(cents)
@@ -823,8 +1285,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
               "counterparty": str(data.get("counterparty") or ""), "purpose": str(data.get("purpose") or "")}
         upsert_transactions(db, account_id, [tx], "manual", replace_pending=False)
         new_id = db.scalar("SELECT id FROM transactions WHERE account_id=? AND uid=?", (account_id, f"manual:{tx['uid']}"))
-        if data.get("category_id"):
-            db.execute("UPDATE transactions SET category_id=?, category_src='user' WHERE id=?", (int(data["category_id"]), new_id))
+        if category_id:
+            db.execute("UPDATE transactions SET category_id=?, category_src='user' WHERE id=?", (category_id, new_id))
         account = db.one("SELECT connection_id, balance_cents FROM accounts WHERE id=?", (account_id,))
         if account and account["connection_id"] is None:
             set_balance(db, account_id, (account["balance_cents"] or 0) + cents, date.today().isoformat())
@@ -1002,10 +1464,12 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.patch("/api/contracts/{contract_id}")
     async def update_contract(contract_id: int, request: Request):
-        data = body_of(await request.json())
+        data = await json_object(request)
         row = db.one("SELECT * FROM contracts WHERE id=?", (contract_id,))
         if row is None:
             raise HTTPException(404, "Vertrag nicht gefunden.")
+        if set(data) - CONTRACT_PATCH_KEYS:
+            raise ValueError("Dieses Feld lässt sich hier nicht ändern.")
         sets: dict[str, Any] = {}
         if "user_state" in data:
             if data["user_state"] not in (None, "", "confirmed", "ignored", "cancelled"):
@@ -1086,21 +1550,33 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.post("/api/contracts")
     async def create_contract(request: Request):
-        data = body_of(await request.json())
+        data = await json_object(request)
         cents = parse_amount(str(data.get("amount") or ""))
         interval = str(data.get("interval") or "monthly")
         next_date = parse_date(str(data.get("next_date") or ""))
-        if not cents or interval not in recurring.BY_KEY or not next_date or not str(data.get("name") or "").strip():
+        name = " ".join(data["name"].split()) if isinstance(data.get("name"), str) else ""
+        if not cents or interval not in recurring.BY_KEY or not next_date or not name:
             raise ValueError("Bitte Name, Betrag, Rhythmus und nächstes Datum angeben.")
-        direction = "in" if data.get("direction") == "in" else "out"
+        if len(name) > 80:
+            raise ValueError("Der Name darf höchstens 80 Zeichen lang sein.")
+        if abs(cents) > MAX_CENTS:
+            raise ValueError("Der Betrag ist nicht möglich.")
+        if data.get("direction", "out") not in ("in", "out"):
+            raise ValueError("Bitte Ausgabe oder Einnahme wählen.")
+        category_id = _optional_id(data.get("category_id"), "Unbekannte Kategorie.")
+        if category_id and category_id not in Categories.load(db).by_id:
+            raise ValueError("Unbekannte Kategorie.")
+        account_id = _optional_id(data.get("account_id"), "Konto nicht gefunden.")
+        if account_id and not db.scalar("SELECT 1 FROM accounts WHERE id=?", (account_id,)):
+            raise ValueError("Konto nicht gefunden.")
+        direction = data.get("direction", "out")
         amount = abs(cents) if direction == "in" else -abs(cents)
         now = utcnow()
         new_id = db.execute(
             """INSERT INTO contracts(key, name, direction, interval, amount_cents, next_date, last_date, status, category_id,
                                      account_id, manual, occurrences, created_at, updated_at)
                VALUES(?, ?, ?, ?, ?, ?, NULL, 'active', ?, ?, 1, 0, ?, ?)""",
-            (f"manual:{secrets.token_hex(6)}", str(data["name"]).strip(), direction, interval, amount, next_date,
-             data.get("category_id") or None, data.get("account_id") or None, now, now),
+            (f"manual:{secrets.token_hex(6)}", name, direction, interval, amount, next_date, category_id, account_id, now, now),
         ).lastrowid
         return {"id": new_id}
 
@@ -1160,13 +1636,14 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         return {
             "period": period.as_dict(today),
             "offset": offset,
-            "items": budgets.budget_status(db, min(today, period.end), period),
+            # budget_status clamps the days left itself (min(today, period.end)); a past period has none.
+            "items": budgets.budget_status(db, today, period),
             "suggestions": budgets.suggestions(db, today),
         }
 
     @app.put("/api/budgets/{category_id}")
     async def put_budget(category_id: int, request: Request):
-        data = body_of(await request.json())
+        data = await json_object(request)
         cents = data["amount_cents"] if isinstance(data.get("amount_cents"), int) and not isinstance(data.get("amount_cents"), bool) \
             else parse_amount(str(data.get("amount") or ""))
         if not cents or cents <= 0 or cents > MAX_CENTS:
@@ -1298,9 +1775,12 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             "test_instance": state.config.test_instance,
         }
 
+    CATEGORY_FIELDS = ("id", "key", "parent_id", "name", "kind", "icon", "color", "sort", "builtin")
+    RULE_FIELDS = ("id", "field", "op", "pattern", "category_id", "amount_sign", "source", "created_at")
+
     @app.get("/api/categories")
     def get_categories():
-        rows = Categories.load(db).rows
+        rows = [{key: r.get(key) for key in CATEGORY_FIELDS} for r in Categories.load(db).rows]
         groups = [dict(r, children=[]) for r in rows if r["parent_id"] is None]
         by_id = {g["id"]: g for g in groups}
         for row in rows:
@@ -1310,8 +1790,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.post("/api/categories")
     async def create_category(request: Request):
-        data = body_of(await request.json())
-        parent = db.one("SELECT * FROM categories WHERE id=? AND parent_id IS NULL", (int(data.get("parent_id") or 0),))
+        data = await json_object(request)
+        parent = db.one("SELECT * FROM categories WHERE id=? AND parent_id IS NULL",
+                        (_optional_id(data.get("parent_id"), "Bitte Hauptkategorie und Namen angeben.") or 0,))
         name = str(data.get("name") or "").strip()
         if parent is None or not name:
             raise ValueError("Bitte Hauptkategorie und Namen angeben.")
@@ -1323,7 +1804,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.patch("/api/categories/{category_id}")
     async def rename_category(category_id: int, request: Request):
-        data = body_of(await request.json())
+        data = await json_object(request)
         name = str(data.get("name") or "").strip()
         if not name:
             raise ValueError("Bitte einen Namen angeben.")
@@ -1344,7 +1825,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     @app.get("/api/rules")
     def get_rules():
         cats = Categories.load(db)
-        rows = db.all("SELECT * FROM rules ORDER BY id DESC")
+        rows = db.all(f"SELECT {', '.join(RULE_FIELDS)} FROM rules ORDER BY id DESC")
         for row in rows:
             row["category"] = cats.name(row["category_id"])
             row["merchant"] = db.scalar("SELECT merchant FROM transactions WHERE merchant_key=? LIMIT 1", (row["pattern"],)) if row["field"] == "merchant" else None
@@ -1352,14 +1833,17 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.post("/api/rules")
     async def create_rule(request: Request):
-        data = body_of(await request.json())
+        data = await json_object(request)
         pattern = str(data.get("pattern") or "").strip()
-        category_id = int(data.get("category_id") or 0)
+        category_id = _optional_id(data.get("category_id"), "Bitte Suchtext und Kategorie angeben.") or 0
+        amount_sign = data.get("amount_sign") or 0
+        if amount_sign not in (-1, 0, 1) or isinstance(amount_sign, bool):
+            raise ValueError("Ungültiges Vorzeichen.")
         if not pattern or category_id not in Categories.load(db).by_id:
             raise ValueError("Bitte Suchtext und Kategorie angeben.")
         db.execute(
             "INSERT OR REPLACE INTO rules(field, op, pattern, category_id, amount_sign, source, created_at) VALUES('text', 'contains', ?, ?, ?, 'user', ?)",
-            (pattern, category_id, int(data.get("amount_sign") or 0), utcnow()),
+            (pattern[:100], category_id, amount_sign, utcnow()),
         )
         refresh(db, full=True)
         return {"ok": True}
@@ -1396,11 +1880,14 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         data = await json_object(request)
         if set(data) - {"name", "auto_sync"}:
             raise HTTPException(400, ONLY_NAME_AND_AUTO_SYNC)
+        if "name" in data:
+            require_step_up(request)
         state.sync.update(connection_id, data.get("name"), data.get("auto_sync"))
         return {"ok": True}
 
     @app.delete("/api/connections/{connection_id}")
-    def delete_connection(connection_id: int, delete_data: bool = False):
+    def delete_connection(connection_id: int, request: Request, delete_data: bool = False):
+        require_step_up(request)
         result = state.sync.delete(connection_id, delete_data)
         return {"ok": True, "bank": result["bank"]}
 
@@ -1428,9 +1915,10 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         return {"jobs": jobs}
 
     @app.post("/api/connections/{connection_id}/authorize")
-    def authorize_connection(connection_id: int):
+    def authorize_connection(connection_id: int, request: Request):
         """Start the consent at the bank. 409 unless there is none or it ends within 14 days."""
         refuse_on_test_instance()
+        require_step_up(request)
         redirect = eb_redirect_url(db, mac_mode=state.mac_mode, port=state.config.port)
         return {"url": state.sync.start_authorization(connection_id, redirect)}
 
@@ -1486,6 +1974,10 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.post("/api/import/csv")
     async def import_csv(file: UploadFile = File(...), account_id: Optional[int] = Form(None)):
+        if state.config.test_instance:
+            # Real bank data never lands in a public test copy by mistake (security-model §3.20).
+            raise HTTPException(403, "In der Testversion lassen sich keine Kontoauszüge einlesen. Deine echten Umsätze "
+                                     "liest Kassensturz auf deinem Mac ein.")
         data = await file.read()
         if len(data) > 20 * 1024 * 1024:
             raise ValueError("Die Datei ist zu groß.")
@@ -1522,49 +2014,51 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             set_balance(db, account_id, parsed.balance_cents, parsed.balance_date or date.today().isoformat())
         elif account["balance_date"] is None:
             set_balance(db, account_id, sum(t["amount_cents"] for t in parsed.transactions if t.get("status", "booked") == "booked"), date.today().isoformat())
+        warnings = list(parsed.warnings)
+        depot = None
+        if parsed.format == "traderepublic":
+            # Depot holdings from the whole imported trade history of this account (security-model §3.1).
+            holdings = tr_holdings(db, account_id)
+            depot = holdings["account_id"]
+            warnings += holdings["warnings"]
         stats = refresh(db)
-        return {"format": parsed.label, "account_id": account_id, **result, "warnings": parsed.warnings,
-                "contracts": stats["contracts"]["contracts"]}
+        return {"format": parsed.label, "account_id": account_id, **result, "warnings": warnings,
+                "contracts": stats["contracts"]["contracts"], "depot_account_id": depot}
 
-    @app.get("/api/export/transactions.csv")
-    def export_csv():
-        cats = Categories.load(db)
-        rows = db.all(
-            """SELECT t.*, a.name AS account_name FROM transactions t JOIN accounts a ON a.id=t.account_id
-               ORDER BY t.booking_date, t.id"""
-        )
-        buffer = io.StringIO()
-        writer = csv.writer(buffer, delimiter=";")
-        writer.writerow(["Datum", "Konto", "Händler", "Gegenpartei", "Verwendungszweck", "Hauptkategorie", "Kategorie", "Betrag",
-                         "Status", "Umbuchung", "Ausgeschlossen", "Vertrag", "Notiz", "Tags"])
-        contracts = {c["id"]: c["user_name"] or c["name"] for c in db.all("SELECT id, name, user_name FROM contracts")}
-        for r in rows:
-            group = cats.group(r["category_id"])
-            writer.writerow([format_date_de(r["booking_date"]), safe_cell(r["account_name"]), safe_cell(r["merchant"]),
-                             safe_cell(r["counterparty"]), safe_cell(r["purpose"]), group["name"] if group else "",
-                             safe_cell(cats.name(r["category_id"])), f"{r['amount_cents'] / 100:.2f}".replace(".", ","),
-                             "gebucht" if r["status"] == "booked" else "vorgemerkt",
-                             "ja" if r["is_transfer"] else "", "ja" if r["excluded"] else "",
-                             safe_cell(contracts.get(r["contract_id"], "")), safe_cell(r["note"]), safe_cell(r["tags"])])
-        data = ("﻿" + buffer.getvalue()).encode("utf-8")
-        return Response(data, media_type="text/csv; charset=utf-8",
-                        headers={"Content-Disposition": f'attachment; filename="kassensturz-{date.today().isoformat()}.csv"'})
+    # No export over the network (security-model §3.13): the CSV export is `kassensturz export` in the
+    # Terminal, backups are written encrypted on the Mac. The app shows only their status.
 
-    @app.get("/api/export/backup")
-    def export_backup():
-        target = Path(tempfile.mkdtemp()) / f"kassensturz-backup-{date.today().isoformat()}.sqlite"
-        destination = sqlite3.connect(target)
-        db.conn().backup(destination)
-        destination.close()
-        return FileResponse(target, filename=target.name, media_type="application/octet-stream",
-                            background=BackgroundTask(shutil.rmtree, target.parent, ignore_errors=True))
+    @app.get("/api/backup/status")
+    def backup_status():
+        """„Sicherungen legt der Mac jeden Tag verschlüsselt an. Letzte: <Datum>.“ No file names, no paths."""
+        info = backup_module.status(db, state.config.backups)
+        last = info["last_at"]
+        if not info["set_up"]:
+            text = "Die verschlüsselten Sicherungen sind noch nicht eingerichtet. Am Mac im Terminal: kassensturz sicherung"
+        elif last:
+            moment = datetime.fromisoformat(last.replace("Z", "+00:00")).astimezone()
+            text = f"Sicherungen legt der Mac jeden Tag verschlüsselt an. Letzte: {moment.strftime('%d.%m.%Y, %H:%M')} Uhr."
+        else:
+            text = "Sicherungen legt der Mac jeden Tag verschlüsselt an. Es gibt noch keine."
+        return {"set_up": info["set_up"], "last_at": last, "count": info["count"],
+                "old_password_count": len(info["old_key_files"]), "text": text,
+                "export_text": "Export am Mac: Terminal → kassensturz export"}
+
+    @app.get("/api/security/status")
+    def security_status():
+        """Einstellungen › Sicherheit: the self-check (security-model §4.7), in table order."""
+        checks = state.checks.snapshot()
+        return {"mode": state.config.mode, "checks": checks,
+                "red": sum(1 for c in checks if c["effect"] == "red" and c["status"] == "fail"),
+                "warnings": sum(1 for c in checks if c["status"] in ("warn", "unknown"))}
 
     # -- settings ----------------------------------------------------------------------------
 
     # Owner settings with their defaults (design-spec §7.1). There is no `owner_address` (security-model §3.21).
     SETTINGS = {"period_mode": "salary", "buffer_cents": 0, "owner_name": "", "partner_name": "", "emergency_months": 3,
                 "sync_hours": None, "reserve_in_free": False, "low_balance_cents": None, "push_types": {},
-                "saver_allowance_cents": 100000, "intro_seen": False, "setup_dismissed": False, "salary_confirmed": False}
+                "saver_allowance_cents": 100000, "intro_seen": False, "setup_dismissed": False, "salary_confirmed": False,
+                "push_details": False, "idle_lock_minutes": 5}
 
     def setting(key: str) -> Any:
         """A setting as the API reports it: the stored value when it is valid, else the default."""
@@ -1611,8 +2105,12 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             if len(text) > 80:
                 raise ValueError("Der Name darf höchstens 80 Zeichen lang sein.")
             return text
-        if key in ("reserve_in_free", "intro_seen", "setup_dismissed", "salary_confirmed"):
+        if key in ("reserve_in_free", "intro_seen", "setup_dismissed", "salary_confirmed", "push_details"):
             return _bool(value, "Einstellung")
+        if key == "idle_lock_minutes":
+            if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 15:
+                raise ValueError("Automatisch sperren: bitte 1 bis 15 Minuten.")
+            return value
         if key == "low_balance_cents":
             return _cents_or_none(value, "Kontowecker")
         if key == "push_types":
@@ -1622,28 +2120,37 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     @app.get("/api/settings")
     def get_settings():
         values = {key: setting(key) for key in SETTINGS}
-        values["auto_unlock"] = state.security.auto_unlock
-        values["wallet_file"] = db.get_setting("wallet_file") or str(wallet.default_icloud_path())
-        values["data_dir"] = str(state.config.data_dir)
+        # Read-only here: only `kassensturz auto-entsperren` in the Terminal switches it (security-model §3.10).
+        auto = keychain_module.status(db, state.keychain)
+        values["auto_unlock"] = auto["on"]
+        values["auto_unlock_text"] = auto["text"]
+        # Without the macOS user name (security-model §3.23); there is no Apple Pay file setting any more (§3.15).
+        values["data_dir"] = home_relative(state.config.data_dir)
         return values
+
+    # Keys PATCH /api/settings accepts besides SETTINGS; anything else is refused (fail closed), so
+    # e.g. an `owner_address` (security-model §3.21, §3.23) or a file path can never be stored by a client.
+    SETTINGS_EXTRA: tuple = ()
 
     @app.patch("/api/settings")
     async def patch_settings(request: Request):
-        data = body_of(await request.json())
+        data = await json_object(request)
+        if "auto_unlock" in data:
+            raise HTTPException(400, AUTO_UNLOCK_IN_TERMINAL)
+        unknown = [key for key in data if key not in SETTINGS and key not in SETTINGS_EXTRA]
+        if unknown:
+            raise HTTPException(400, "Unbekannte Einstellung.")
         changes = {key: validate_setting(key, data[key]) for key in SETTINGS if key in data}
+        # Step-up (security-model §3.7, §3.11): amounts on the lock screen, a longer idle lock.
+        if changes.get("push_details") is True and setting("push_details") is not True:
+            require_step_up(request)
+        if "idle_lock_minutes" in changes and changes["idle_lock_minutes"] * 60 > idle_seconds(db):
+            require_step_up(request)
         for key, value in changes.items():
             if key == "push_types":
                 stored = db.get_setting("push_types", {}) or {}
                 value = {**(stored if isinstance(stored, dict) else {}), **value}  # one switch at a time
             db.set_setting(key, value)
-        if "wallet_file" in data:
-            value = str(data["wallet_file"] or "").strip()
-            db.set_setting("wallet_file", str(wallet.check_wallet_path(value, state.config.data_dir)) if value else None)
-        if "auto_unlock" in data:
-            if data["auto_unlock"]:
-                # Storing the key on disk is a security decision: confirm it with the password.
-                await hashing(state.security.verify_password, str(data.get("password") or ""), client_of(request))
-            state.security.set_auto_unlock(bool(data["auto_unlock"]))
         if any(k in data for k in ("owner_name", "partner_name")):
             refresh(db, full=True)
         else:
@@ -1653,72 +2160,127 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     # -- push notifications ------------------------------------------------------------------
 
     @app.get("/api/push")
-    def push_state():
-        return {"available": push.available(), "public_key": push.keys(db)["public"] if push.available() else None,
-                "devices": [{"label": s.get("label", ""), "created": s.get("created"), "endpoint": s["subscription"]["endpoint"]}
-                            for s in push.subscriptions(db)]}
+    def push_state(request: Request):
+        # Creates nothing (no state change on GET): the key pair is made when the vault is unlocked.
+        info = session_of(request)
+        return {"available": push.available(), "public_key": push.public_key(db),
+                "amounts": db.get_setting("push_details", False) is True,
+                "devices": push.devices(db, info.id if info else None)}
 
     @app.post("/api/push/subscribe")
-    async def push_subscribe(request: Request):
-        data = body_of(await request.json())
-        return {"devices": push.subscribe(db, body_of(data.get("subscription")), str(data.get("label") or ""))}
+    async def push_subscribe(request: Request, background: BackgroundTasks):
+        """A new device for Mitteilungen: step-up; bound to this session; the other devices are told."""
+        info = require_step_up(request)
+        data = await json_object(request)
+        if push.ensure_keys(db, state.security) is None:
+            raise VaultLocked(VAULT_LOCKED_PUSH)
+        label = " ".join(str(data.get("label") or "").split())[:60] or device_label(request.headers.get("user-agent"))
+        item = push.subscribe(db, data.get("subscription"), label, session_id=info.id)
+        state.security.set_session_push(info, item["id"])
+        background.add_task(push.send, db, "new_push_device", push.SECURITY_PAGE, vault=state.security,
+                            exclude={item["id"]})
+        return {"devices": len(push.devices(db)), "id": item["id"]}
+
+    @app.post("/api/push/check")
+    async def push_check(request: Request):
+        """Stale-subscription cleanup on every app start (security-model §3.11)."""
+        data = await json_object(request)
+        info = session_of(request)
+        return {"known": push.check(db, data.get("endpoint"), info.id if info else None),
+                "public_key": push.public_key(db)}
 
     @app.post("/api/push/unsubscribe")
     async def push_unsubscribe(request: Request):
-        push.unsubscribe(db, str(body_of(await request.json()).get("endpoint") or ""))
+        push.unsubscribe(db, (await json_object(request)).get("endpoint"))
+        return {"ok": True}
+
+    @app.delete("/api/push/devices/{device_id}")
+    def push_remove_device(device_id: str):
+        """„Entfernen" on the Sicherheit page. No step-up: it only protects."""
+        if not push.remove_device(db, device_id):
+            raise HTTPException(404, "Gerät nicht gefunden.")
+        return {"ok": True}
+
+    @app.post("/api/push/devices/{device_id}/confirm")
+    def push_confirm_device(device_id: str, request: Request):
+        """The owner confirms a device: only then may it show amounts (step-up)."""
+        require_step_up(request)
+        if not push.confirm_device(db, device_id):
+            raise HTTPException(404, "Gerät nicht gefunden.")
         return {"ok": True}
 
     @app.post("/api/push/test")
     def push_test():
-        sent = push.send(db, "test", "/#/start")
+        if push.subscriptions(db) and not push.can_send(db, state.security):
+            raise VaultLocked(VAULT_LOCKED_PUSH)
+        sent = push.send(db, "test", "/#/start", vault=state.security)
         if not sent:
             raise ValueError("Die Mitteilung kam nicht an. Ist das Gerät noch angemeldet?")
         return {"sent": sent}
 
     # -- Apple Pay ---------------------------------------------------------------------------
 
-    def wallet_token() -> str:
-        token = db.get_setting("wallet_token")
-        if not token:
-            token = secrets.token_urlsafe(24)
-            db.set_setting("wallet_token", token)
-        return token
+    # Apple Pay (security-model §3.15): only the token's hash is stored; the link is shown once.
+    wallet_calls: list[float] = []
+    wallet_lock = threading.Lock()
+
+    def wallet_rate_ok() -> bool:
+        now = time.monotonic()
+        with wallet_lock:
+            while wallet_calls and now - wallet_calls[0] > 3600:
+                wallet_calls.pop(0)
+            if len(wallet_calls) >= WALLET_RATE:
+                return False
+            wallet_calls.append(now)
+            return True
 
     @app.get("/api/wallet")
     def get_wallet():
+        """No link here (it exists only as a hash) and no state change."""
         events = db.all("SELECT id, ts, merchant, amount_cents, card, tx_id, pending_tx_id FROM wallet_events ORDER BY ts DESC LIMIT 30")
         cards = sorted({e["card"] for e in db.all("SELECT DISTINCT card FROM wallet_events WHERE card<>''")})
         return {
-            "path": f"/api/hooks/wallet/{wallet_token()}",
+            "has_link": isinstance(db.get_setting("wallet_token_hash"), str),
+            "available": not state.config.test_instance,
             "cards": cards,
             "mapping": db.get_setting("wallet_cards", {}) or {},
             "default_account": db.get_setting("wallet_default_account"),
             "events": events,
-            "file": db.get_setting("wallet_file") or str(wallet.default_icloud_path()),
         }
 
     @app.post("/api/wallet/token")
-    def new_wallet_token():
-        db.set_setting("wallet_token", secrets.token_urlsafe(24))
-        return {"path": f"/api/hooks/wallet/{wallet_token()}"}
+    def new_wallet_token(request: Request):
+        """„Link erneuern“ (step-up): a new link, shown this once; the old one stops working."""
+        if state.config.test_instance:
+            raise HTTPException(403, "In der Testversion gibt es keinen Apple-Pay-Link.")
+        require_step_up(request)  # security-model §3.7
+        token = secrets.token_urlsafe(24)
+        with db.transaction():
+            db.execute("DELETE FROM settings WHERE key='wallet_token'")
+            db.set_setting("wallet_token_hash", wallet_token_hash(token))
+        return {"path": f"/api/hooks/wallet/{token}", "detail": WALLET_LINK_ONCE}
 
     @app.patch("/api/wallet")
     async def patch_wallet(request: Request):
-        data = body_of(await request.json())
+        data = await json_object(request)
+        if set(data) - {"mapping", "default_account"}:
+            # The iCloud text file is gone (security-model §3.15); a path is never set over the network.
+            raise HTTPException(400, "Dieses Feld lässt sich hier nicht ändern.")
         if "mapping" in data:
-            db.set_setting("wallet_cards", {str(k): int(v) for k, v in body_of(data["mapping"]).items() if v})
+            db.set_setting("wallet_cards", {str(k)[:60]: _id(v, "Konto nicht gefunden.")
+                                            for k, v in body_of(data["mapping"]).items() if v})
         if "default_account" in data:
-            db.set_setting("wallet_default_account", int(data["default_account"]) if data["default_account"] else None)
-        if "file" in data:
-            value = str(data["file"] or "").strip()
-            db.set_setting("wallet_file", str(wallet.check_wallet_path(value, state.config.data_dir)) if value else None)
+            db.set_setting("wallet_default_account", _optional_id(data["default_account"], "Konto nicht gefunden."))
         return {"ok": True}
 
     @app.post("/api/hooks/wallet/{token}")
     async def wallet_hook(token: str, request: Request):
-        expected = db.get_setting("wallet_token") or ""
-        if not expected or not hmac.compare_digest(token, expected):
+        expected = db.get_setting("wallet_token_hash")
+        if state.config.test_instance or not isinstance(expected, str) or len(token) > 128 or \
+                not hmac.compare_digest(wallet_token_hash(token), expected):
             return JSONResponse({"detail": "Unbekannter Link."}, status_code=404)
+        if not wallet_rate_ok():
+            return JSONResponse({"detail": "Zu viele Zahlungen in kurzer Zeit. Später noch einmal."}, status_code=429)
         raw = await request.body()
         if len(raw) > 20000:
             return JSONResponse({"detail": "Zu groß."}, status_code=413)

@@ -90,9 +90,10 @@ def eb_redirect_url(db: Database, *, mac_mode: bool, port: int = 8484) -> str:
 
 class SyncService:
     def __init__(self, db: Database, security: Security, jobs: JobManager, data_dir=None,
-                 blocked: Optional[Callable[[], Optional[str]]] = None):
+                 blocked: Optional[Callable[[], Optional[str]]] = None, backup_dir=None):
         self.db = db
         self.data_dir = data_dir
+        self.backup_dir = backup_dir
         self.security = security
         self.jobs = jobs
         self.blocked = blocked or (lambda: None)
@@ -316,6 +317,20 @@ class SyncService:
         self.db.execute("UPDATE connections SET status='new', last_error=NULL WHERE id=?", (connection_id,))
         return result
 
+    def application_info(self, connection_id: int) -> dict:
+        """`GET /application` with this connection's key, for the self-check `eb_app` (security-model §3.4).
+        Reads only; raises VaultLocked, EBError or NetError like any other call."""
+        row = self._row(connection_id)
+        secrets, _state = self._vault(row)
+        try:
+            config = json.loads(row["config"] or "{}")
+        except ValueError:
+            config = {}
+        from .connectors.enablebanking import EBClient
+
+        info = EBClient(str(config.get("app_id") or ""), str(secrets.get("private_key") or "")).application()
+        return info if isinstance(info, dict) else {}
+
     # -- syncing -----------------------------------------------------------------------------
 
     def start_sync(self, connection_id: int, interactive: bool = True) -> Job:
@@ -383,9 +398,33 @@ class SyncService:
                 out.append(row["id"])
         return out
 
+    def daily_backup(self) -> None:
+        """The encrypted daily backup (security-model §3.13). It needs no secret and holds none, so it also
+        runs in blocked mode, except before the switch to read-only (the old columns are still there)."""
+        if self.backup_dir is None:
+            return
+        try:
+            from . import backup
+
+            backup.maybe_daily(self.db, self.backup_dir)
+        except Exception:
+            log.exception("Tägliche Sicherung fehlgeschlagen")
+
     def tick(self) -> None:
-        if self.blocked():
-            return  # blocked mode: no sync, no push, nothing
+        reason = self.blocked()
+        if reason:
+            if reason != "migration":
+                self.daily_backup()
+            return  # blocked mode (also the Notfall-Sperre): no sync, no push, nothing else
+        self.daily_backup()
+        try:
+            # Ended sessions (30 days) go, with their push devices; after a restart or a key rotation in
+            # the Terminal the vault key comes back from the keychain when auto-unlock is on.
+            self.security.prune_sessions()
+            if self.security.try_auto_unlock():
+                push.ensure_keys(self.db, self.security)
+        except Exception:
+            log.exception("Sitzungen oder Tresor: Prüfung fehlgeschlagen")
         try:
             wallet.import_file(self.db, self.data_dir)
         except Exception:
@@ -400,8 +439,8 @@ class SyncService:
             refresh(self.db)
             self.db.set_setting("last_daily_refresh", today)
         try:
-            push.notify_insights(self.db)
-            push.weekend_note(self.db)
+            push.notify_insights(self.db, vault=self.security)
+            push.weekend_note(self.db, vault=self.security)
         except Exception:
             log.exception("Push-Mitteilung fehlgeschlagen")
 

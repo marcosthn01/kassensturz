@@ -102,9 +102,15 @@ def period_report(db: Database, period: Period, account_ids: Optional[list[int]]
     budgets = {}
     if running:
         budgets = {b["category_id"]: b for b in budget_status(db, today, period)}
+    # The period right before (whole), as month_report's `previous`; None when it lies outside the history.
+    previous = None
+    if index + 1 < len(periods) and history and history[0] == periods[index + 1]:
+        previous = _summary(db, history[0], today, classifier, account_ids)
     for group in summary["groups"]:
         group["typical"] = _avg([next((g["total"] for g in s["groups"] if g["key"] == group["key"]), 0) for s in cut_summaries])
         group["average"] = _avg([next((g["total"] for g in s["groups"] if g["key"] == group["key"]), 0) for s in full_summaries])
+        group["previous"] = (next((g["total"] for g in previous["groups"] if g["key"] == group["key"]), 0)
+                             if previous else None)
         budget = budgets.get(group["id"])
         group["budget"] = ({"available": budget["available"], "spent": budget["spent"], "left": budget["left"],
                             "state": budget["state"]} if budget else None)
@@ -126,11 +132,9 @@ def period_report(db: Database, period: Period, account_ids: Optional[list[int]]
         "history_months": len(pairs),
         "avg_expenses": _avg([s["expenses"] for s in full_summaries]),
         "avg_income": _avg([s["income"] for s in full_summaries]),
-        "previous": None,
+        "previous": ({"income": previous["income"], "expenses": previous["expenses"], "saved": previous["saved"]}
+                     if previous else None),
     })
-    if index + 1 < len(periods) and history and history[0] == periods[index + 1]:
-        previous = _summary(db, history[0], today, classifier, account_ids)
-        summary["previous"] = {"income": previous["income"], "expenses": previous["expenses"], "saved": previous["saved"]}
     return summary
 
 
@@ -286,7 +290,7 @@ def review_report(db: Database, month: str, today: date) -> Optional[dict]:
 
     budgets = [{"category_id": b["category_id"], "name": b["name"], "group_key": b["group_key"], "icon": b["icon"],
                 "available": b["available"], "spent": b["spent"], "left": b["left"], "state": b["state"]}
-               for b in budget_status(db, min(today, period.end), period)]
+               for b in budget_status(db, today, period)]
     return {
         "period": period.as_dict(today),
         "offset": offset,

@@ -30,7 +30,7 @@ from typing import Any, Callable, Optional
 from cryptography.fernet import Fernet, InvalidToken
 
 from .db import KEPT_CONNECTION_TYPES, SECURITY_VERSION, Database
-from .security import AuthError, Security
+from .security import AuthError, Security, password_problem
 
 log = logging.getLogger("kassensturz.migration")
 
@@ -112,21 +112,11 @@ def mark_done(db: Database, todo_id: str) -> bool:
 
 
 def check_new_password(password: str) -> None:
-    """Policy for the new password (security-model §3.6)."""
-    if not isinstance(password, str) or len(password) < MIN_PASSWORD:
-        raise MigrationError(f"Das Passwort braucht mindestens {MIN_PASSWORD} Zeichen.")
-    if len(password) > MAX_PASSWORD:
-        raise MigrationError("Das Passwort ist zu lang.")
-    if "kassensturz" in password.lower():
-        raise MigrationError("Das Passwort darf „kassensturz“ nicht enthalten.")
-    common = Path(__file__).resolve().parent / "data" / "common-passwords.txt"
-    if common.is_file():
-        try:
-            words = {line.strip().lower() for line in common.read_text(encoding="utf-8", errors="ignore").splitlines()}
-        except OSError:
-            words = set()
-        if password.lower() in words:
-            raise MigrationError("Dieses Passwort gehört zu den häufigsten Passwörtern. Bitte ein anderes wählen.")
+    """Policy for the new password (security-model §3.6): the one in security.py, shared by every
+    place that sets a password."""
+    problem = password_problem(password)
+    if problem:
+        raise MigrationError(problem)
 
 
 # -- steps 2–9 ---------------------------------------------------------------------------------

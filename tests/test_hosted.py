@@ -58,8 +58,12 @@ def test_client(monkeypatch, tmp_path):
 
 def test_test_instance_switches_bank_connections_off(test_client):
     c = test_client
-    assert c.get("/api/auth/state").json()["test_instance"] is True
-    assert c.post("/api/auth/setup", json={"password": "lang-genug-1"}, headers=H).status_code == 200
+    state = c.get("/api/auth/state").json()
+    assert state["test_instance"] is True and state["setup"] is True
+    # The test copy has its password from the start (build-plan §1.4): the public demo password.
+    assert state["demo_password"] == "kassensturz-demo"
+    assert c.post("/api/auth/setup", json={"password": "lang-genug-1"}, headers=H).status_code == 403
+    assert c.post("/api/auth/login", json={"password": "kassensturz-demo"}, headers=H).status_code == 200
     # No copy accepts a bank connection over the network any more; the test copy also refuses consents.
     r = c.post("/api/connections", json={"type": "fints", "name": "DKB", "values": {}}, headers=H)
     assert r.status_code in (404, 405)
@@ -153,3 +157,147 @@ def test_update_archive_is_unpacked_safely(monkeypatch, tmp_path):
     root = entry.fetch("https://example.invalid/main.tar.gz")
     assert root == tmp_path / "latest" / "kassensturz-main"
     assert entry.dependencies(root) == []
+
+
+# -- modes (security-model §3.20) and no self-update on real data (§3.17) ------------------------------
+
+
+def test_the_mode_is_picked_from_the_environment(monkeypatch, tmp_path):
+    from kassensturz.config import Config, ConfigError, MAC_PORT
+
+    monkeypatch.setenv("KASSENSTURZ_DATA", str(tmp_path))
+    for name in ("KASSENSTURZ_MODE", "KASSENSTURZ_TEST_INSTANCE", "KASSENSTURZ_PORT", "KASSENSTURZ_TRANSPORT"):
+        monkeypatch.delenv(name, raising=False)
+    assert load_config(platform="linux").mode == "dev"
+    mac = load_config(platform="darwin")
+    assert mac.mode == "mac" and mac.port == MAC_PORT and mac.transport == "socket" and mac.test_instance is False
+    monkeypatch.setenv("KASSENSTURZ_TEST_INSTANCE", "1")
+    assert load_config(platform="darwin").mode == "test-instance"  # then it refuses the Mac's data folder at start
+    monkeypatch.setenv("KASSENSTURZ_MODE", "mac")  # the LaunchAgent: mac wins, never a test copy
+    config = load_config(platform="linux")
+    assert config.mode == "mac" and config.test_instance is False
+    monkeypatch.setenv("KASSENSTURZ_MODE", "irgendwas")
+    with pytest.raises(ConfigError):
+        load_config()
+    assert Config(data_dir=tmp_path).mode == "dev"  # code and tests default to dev
+    assert Config(data_dir=tmp_path, test_instance=True).mode == "test-instance"
+    assert Config(data_dir=tmp_path, mode="mac", test_instance=True).test_instance is False
+
+
+def test_a_test_copy_refuses_real_data_the_macs_folder_and_the_macs_port(monkeypatch, tmp_path):
+    from kassensturz.config import MAC_PORT, Config, default_data_dir, test_instance_refusal
+    from kassensturz.engine.importer import ensure_account
+
+    config = Config(data_dir=tmp_path, test_instance=True)
+    db = Database(":memory:")
+    assert test_instance_refusal(config, db, platform="linux") is None
+    from kassensturz.demo import load_demo
+    from kassensturz.engine.taxonomy import seed_categories
+
+    seed_categories(db)
+    load_demo(db)
+    assert test_instance_refusal(config, db, platform="linux") is None  # demo data is fine
+    ensure_account(db, connection_id=None, external_id="x", name="Echt", institution="DKB", type="giro")
+    assert "echte Konten" in test_instance_refusal(config, db, platform="linux")
+    db.close()
+    mac_port = Config(data_dir=tmp_path, test_instance=True, port=MAC_PORT)
+    assert "48484" in test_instance_refusal(mac_port, None, platform="linux")
+    on_mac = Config(data_dir=default_data_dir(), test_instance=True)
+    assert "Datenordner" in test_instance_refusal(on_mac, None, platform="darwin")
+    assert test_instance_refusal(Config(data_dir=tmp_path), None) is None  # only test copies
+
+
+def test_the_serve_command_of_a_test_copy_with_real_data_exits_2(monkeypatch, tmp_path):
+    from kassensturz.__main__ import main
+    from kassensturz.engine.importer import ensure_account
+
+    monkeypatch.setattr("kassensturz.logsetup.setup", lambda *_a, **_k: None)
+    monkeypatch.setenv("KASSENSTURZ_DATA", str(tmp_path))
+    monkeypatch.setenv("KASSENSTURZ_TEST_INSTANCE", "1")
+    monkeypatch.delenv("KASSENSTURZ_MODE", raising=False)
+    db = Database(tmp_path / "kassensturz.sqlite")
+    ensure_account(db, connection_id=None, external_id="x", name="Echt", institution="DKB", type="giro")
+    db.close()
+    assert main(["serve", "--host", "0.0.0.0", "--port", "18999"]) == 2
+    monkeypatch.setenv("KASSENSTURZ_PORT", "48484")
+    assert main(["serve"]) == 2
+
+
+def test_a_test_copy_takes_no_real_data(test_client):
+    from .test_connectors import DKB_GIRO
+
+    c = test_client
+    c.post("/api/auth/login", json={"password": "kassensturz-demo"}, headers=H)
+    r = c.post("/api/import/csv", files={"file": ("dkb.csv", DKB_GIRO.encode(), "text/csv")}, headers=H)
+    assert r.status_code == 403 and "Testversion" in r.json()["detail"]
+    r = c.post("/api/accounts", json={"name": "Giro", "type": "giro", "iban": "DE02120300000012345678"}, headers=H)
+    assert r.status_code == 403
+    assert c.post("/api/accounts", json={"name": "Bargeld", "type": "cash"}, headers=H).status_code == 200
+    assert c.post("/api/wallet/token", headers=H).status_code == 403
+    db = c.app.state.ks.db
+    db.set_setting("wallet_token_hash", __import__("hashlib").sha256(b"geheim").hexdigest())
+    assert TestClient(c.app).post("/api/hooks/wallet/geheim", content='{"amount": "1,00"}').status_code == 404
+    assert c.get("/api/wallet").json()["available"] is False
+
+
+def test_the_demo_is_never_loaded_on_the_mac(monkeypatch, tmp_path):
+    from kassensturz.config import Config
+
+    monkeypatch.setenv("KASSENSTURZ_DEMO", "1")
+    monkeypatch.setenv("KASSENSTURZ_INITIAL_PASSWORD", "irgendein-passwort-1")
+    assert prepare_hosted(Config(data_dir=tmp_path / "mac", mode="mac")) == ["KASSENSTURZ_DEMO wird auf dem Mac nicht beachtet."]
+    assert not (tmp_path / "mac").exists()
+
+
+def test_no_self_update_on_the_mac_or_on_real_data(monkeypatch, tmp_path):
+    from kassensturz.engine.importer import ensure_account
+
+    entry = _entrypoint()
+    monkeypatch.setenv("KASSENSTURZ_AUTO_UPDATE", "1")
+    monkeypatch.setenv("KASSENSTURZ_MODE", "mac")
+    assert entry.wanted() is False  # mac mode ignores KASSENSTURZ_AUTO_UPDATE
+    monkeypatch.delenv("KASSENSTURZ_MODE")
+    assert entry.wanted() is True
+    assert entry.holds_real_data(tmp_path) is False  # no database yet
+    db = Database(tmp_path / "kassensturz.sqlite")
+    from kassensturz.demo import load_demo
+    from kassensturz.engine.taxonomy import seed_categories
+
+    seed_categories(db)
+    load_demo(db)
+    db.close()
+    assert entry.holds_real_data(tmp_path) is False
+    db = Database(tmp_path / "kassensturz.sqlite")
+    ensure_account(db, connection_id=None, external_id="x", name="Echt", institution="DKB", type="giro")
+    db.close()
+    assert entry.holds_real_data(tmp_path) is True
+    broken = tmp_path / "kaputt"
+    broken.mkdir()
+    (broken / "kassensturz.sqlite").write_bytes(b"keine datenbank")
+    assert entry.holds_real_data(broken) is True  # unreadable counts as real (fail closed)
+
+    started = []
+
+    def start(code_dir):
+        started.append(code_dir)
+        raise SystemExit(0)
+
+    monkeypatch.setattr(entry, "start", start)
+    monkeypatch.setattr(entry, "fetch", lambda _url: (_ for _ in ()).throw(AssertionError("must not download")))
+    monkeypatch.setenv("KASSENSTURZ_DATA", str(tmp_path))
+    with pytest.raises(SystemExit):
+        entry.main()
+    assert started == [entry.BUILT_IN]
+
+
+def test_compose_dockerfile_and_render_are_demo_only():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    compose = (root / "docker-compose.yml").read_text()
+    assert '"127.0.0.1:8585:8484"' in compose and 'KASSENSTURZ_AUTO_UPDATE: "0"' in compose
+    assert 'KASSENSTURZ_TEST_INSTANCE: "1"' in compose and "8484:8484" not in compose.replace("8585:8484", "")
+    dockerfile = (root / "Dockerfile").read_text()
+    assert "KASSENSTURZ_TEST_INSTANCE=1" in dockerfile
+    render = (root / "render.yaml").read_text()
+    assert "KASSENSTURZ_TEST_INSTANCE" in render and "48484" not in render

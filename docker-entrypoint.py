@@ -6,7 +6,12 @@ always up to date without anyone pressing "Deploy". Any problem (no network, bro
 install) falls back to the version built into the image.
 
 Auto-update is on for a test copy (KASSENSTURZ_TEST_INSTANCE=1) unless KASSENSTURZ_AUTO_UPDATE=0,
-and on wherever KASSENSTURZ_AUTO_UPDATE=1. A normal installation (NAS, Raspberry Pi) never updates itself.
+and on wherever KASSENSTURZ_AUTO_UPDATE=1 – but never on real data (security-model §3.17):
+- ``KASSENSTURZ_MODE=mac`` ignores KASSENSTURZ_AUTO_UPDATE entirely;
+- a database that holds any non-demo account or connection (or that cannot be read) is never started
+  with downloaded code.
+The real installation on the Mac never updates itself; it takes new versions only through
+update-mac.command, after the installed version has checked them.
 """
 
 from __future__ import annotations
@@ -14,6 +19,7 @@ from __future__ import annotations
 import io
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -36,10 +42,36 @@ def flag(name: str) -> str:
 
 
 def wanted() -> bool:
+    if flag("KASSENSTURZ_MODE") == "mac":
+        return False  # the real installation never updates itself, whatever KASSENSTURZ_AUTO_UPDATE says
     setting = flag("KASSENSTURZ_AUTO_UPDATE")
     if setting in ("0", "false", "no", "nein"):
         return False
     return setting in ("1", "true", "yes", "ja") or flag("KASSENSTURZ_TEST_INSTANCE") in ("1", "true", "yes", "ja")
+
+
+def holds_real_data(data_dir: Path) -> bool:
+    """True when the database holds a non-demo account or connection. Unreadable counts as real (fail closed)."""
+    path = data_dir / "kassensturz.sqlite"
+    if not path.exists():
+        return False
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+        try:
+            tables = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "accounts" in tables and con.execute("SELECT 1 FROM accounts WHERE demo=0 LIMIT 1").fetchone():
+                return True
+            if "connections" in tables and con.execute("SELECT 1 FROM connections WHERE type<>'demo' LIMIT 1").fetchone():
+                return True
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return True
+    return False
+
+
+def data_dir() -> Path:
+    return Path(os.environ.get("KASSENSTURZ_DATA") or "/data")
 
 
 def dependencies(project_dir: Path) -> list[str]:
@@ -71,6 +103,9 @@ def start(code_dir: Path) -> None:
 
 def main() -> None:
     if not wanted():
+        start(BUILT_IN)
+    if holds_real_data(data_dir()):
+        log("Keine Aktualisierung: Diese Datenbank enthält echte Konten (oder ist nicht lesbar). Starte die eingebaute Version.")
         start(BUILT_IN)
     url = os.environ.get("KASSENSTURZ_UPDATE_URL", DEFAULT_URL)
     try:

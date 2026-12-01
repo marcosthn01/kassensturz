@@ -8,6 +8,7 @@ import csv
 import io
 import re
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import Optional
 
 from ..engine.text import fold, normalize_iban, parse_amount, parse_date, squash
@@ -25,6 +26,7 @@ class ParsedFile:
     balance_date: Optional[str] = None
     transactions: list[dict] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    trades: int = 0  # Trade Republic: bookings that bought or sold a security (holdings, engine.wealth)
 
 
 def decode(data: bytes) -> str:
@@ -163,23 +165,70 @@ def _dkb_card(rows: list[list[str]], start: int, parsed: ParsedFile, old: bool) 
         })
 
 
+ISIN = re.compile(r"[A-Z]{2}[A-Z0-9]{9}[0-9]")
+TRADE = re.compile(r"buy|sell|trade|saving|sparplan|order|round|spare|saveback|kauf")
+NOT_TRADE = re.compile(r"dividend|distribution|interest|zins|tax|steuer|coupon|fee|gebuehr|gebühr")
+BUY = re.compile(r"buy|kauf|saving|sparplan|round|spare|saveback")
+SELL = re.compile(r"sell|verkauf")
+
+
+def _decimal(text: str) -> Optional[Decimal]:
+    """A number as the TR export writes it (``1.2``, ``0.123456``, ``1,5``). None when unreadable."""
+    value = (text or "").strip().replace(" ", "")
+    if not value:
+        return None
+    if "," in value and "." not in value:
+        value = value.replace(",", ".")
+    elif "," in value and "." in value:
+        value = value.replace(",", "")
+    if not re.fullmatch(r"-?\d+(\.\d+)?", value):
+        return None
+    try:
+        number = Decimal(value)
+    except InvalidOperation:
+        return None
+    return number if number.is_finite() else None
+
+
+def _trade_details(row: list[str], col: dict, kind: str, cents: int) -> Optional[dict]:
+    """The security part of a trade row (ISIN, shares, price, buy or sell), kept with the cash booking so
+    that the holdings can be computed from the whole imported history (``engine.wealth``)."""
+    isin = _cell(row, col["symbol"]).upper()
+    shares = _decimal(_cell(row, col["shares"]))
+    if not ISIN.fullmatch(isin) or shares is None or shares == 0 or not TRADE.search(kind) or NOT_TRADE.search(kind):
+        return None
+    if SELL.search(kind):
+        side = "sell"
+    elif BUY.search(kind):
+        side = "buy"
+    else:
+        side = "buy" if cents < 0 else "sell"  # buying costs money, selling brings it
+    price = _decimal(_cell(row, col["price"]))
+    return {"isin": isin, "name": squash(_cell(row, col["name"]))[:80] or isin, "shares": str(abs(shares)),
+            "price": str(abs(price)) if price else "", "side": side,
+            "at": _cell(row, col["datetime"])[:25] or _cell(row, col["date"])[:10]}
+
+
 def _trade_republic(rows: list[list[str]], start: int, parsed: ParsedFile) -> None:
     header = rows[start]
     col = {name: _col(header, name) for name in (
         "datetime", "date", "account_type", "category", "type", "name", "amount", "fee", "tax", "currency", "description",
-        "transaction_id", "counterparty_name", "counterparty_iban", "payment_reference")}
+        "transaction_id", "counterparty_name", "counterparty_iban", "payment_reference", "symbol", "shares", "price")}
+    no_cash = 0
     for row in rows[start + 1:]:
         day = parse_date(_cell(row, col["date"]) or _cell(row, col["datetime"]))
         raw = _cell(row, col["amount"])
-        if not day or not raw:
+        if not day:
             continue
         try:
             cents = int(round(float(raw.replace(",", "")) * 100)) if re.fullmatch(r"-?[\d,]*\.?\d+", raw) else parse_amount(raw)
         except ValueError:
             cents = parse_amount(raw)
-        if not cents:
-            continue
         kind = fold(f"{_cell(row, col['category'])} {_cell(row, col['type'])}")
+        if not cents:
+            if ISIN.fullmatch(_cell(row, col["symbol"]).upper()) and _decimal(_cell(row, col["shares"])):
+                no_cash += 1  # shares without money (a gift, a split, a transfer in): not in the history
+            continue
         hint = None
         if re.search(r"buy|sell|trade|saving|sparplan|order|round|spare", kind):
             hint = "sparen"
@@ -190,12 +239,20 @@ def _trade_republic(rows: list[list[str]], start: int, parsed: ParsedFile) -> No
         elif re.search(r"atm|withdrawal", kind):
             hint = "abhebung"
         counterparty = _cell(row, col["counterparty_name"]) or _cell(row, col["name"]) or _cell(row, col["description"])
-        parsed.transactions.append({
+        tx = {
             "uid": _cell(row, col["transaction_id"]) or None, "booking_date": day, "amount_cents": cents,
             "counterparty": counterparty, "counterparty_iban": normalize_iban(_cell(row, col["counterparty_iban"])) or None,
             "purpose": _cell(row, col["payment_reference"]) or _cell(row, col["description"]),
             "booking_text": _cell(row, col["type"]) or _cell(row, col["category"]), "category_hint": hint,
-        })
+        }
+        trade = _trade_details(row, col, kind, cents)
+        if trade is not None:
+            tx["raw"] = {"tr": trade}
+            parsed.trades += 1
+        parsed.transactions.append(tx)
+    if no_cash:
+        parsed.warnings.append(f"{no_cash} Wertpapier-Buchung(en) ohne Geldbetrag (z. B. Geschenk-Aktien oder ein Übertrag) "
+                               "zählen nicht zum Depotbestand. Prüfe die Stückzahlen im Depot.")
 
 
 def _generic(rows: list[list[str]], parsed: ParsedFile) -> None:

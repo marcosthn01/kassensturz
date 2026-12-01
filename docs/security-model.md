@@ -1,6 +1,6 @@
 # Kassensturz – Sicherheitsmodell für „Weg 1"
 
-**Status:** decided, amended after the red-team review (§7), ready for implementation · 2026-12-01
+**Status:** decided, amended after the red-team review (§7), amended again for the lead decisions in `docs/build-plan.md` §1 (no release signing, sandbox fallback, test-copy password) and for what the implementation does differently (§8) · 2026-12-01. Nothing in it has run on a real Mac yet (§6).
 **Scope:** the real installation on the owner's MacBook (macOS), reached from his iPhone through Tailscale. The Render test copy and Docker are demo-only and outside these guarantees (§3.20).
 **Audience:** section 1 and the owner's checklists in section 4 are written in German for the owner. Everything else is in English for the engineers who build it (same convention as `docs/ui-guide.md` and `docs/design-spec.md`).
 **Precedence:** for anything security-related this document wins over `docs/design-spec.md`: data sources and connectors, login and lock, sessions, exports and backups, push texts, what the phone stores, outbound requests, which texts from third parties appear where. Known conflicts are listed in §3.21. It does not plan styling.
@@ -23,9 +23,9 @@ Confidence of external facts is marked where it matters: *verified* (read in sou
 8. **Push texts are fixed texts chosen on the phone.** The service worker never shows free text from a push payload; amounts are opt-in. A notification can only open Kassensturz itself (§3.11).
 9. **No full data export over the network.** Backups are written on the Mac, encrypted with a key that depends only on the app password (not on the Mac's keychain) and without any bank key. The CSV export exists only in the Terminal (§3.13).
 10. **Emergency lock** ("Notfall-Sperre") from any signed-in device: it ends all sessions and push subscriptions, locks the vault and ends the bank consent (or says that it could not, and how to finish it). Only the Terminal on the Mac lifts it (§3.18).
-11. **The server runs in a macOS sandbox** that denies it the rest of the owner's home folder (browser cookies, SSH keys, other downloads) (§3.22).
+11. **The server runs in a macOS sandbox** that denies it the rest of the owner's home folder (browser cookies, SSH keys, other downloads). If the sandbox cannot work on his Mac, `kassensturz setup` asks him once whether to continue without it; that answer is stored and the self-check shows it in yellow (§3.22, build-plan §1.3).
 12. **Self-check** in the app and as `kassensturz check`. Critical failures put the server into a blocked state that serves no data (§4.7).
-13. **No self-update, no build step on the real installation.** Installs use `uv sync --locked --no-install-project`; updates accept only signed, newer tags, checked by the installed version's guard rails before any new code runs (§3.17).
+13. **No self-update, no build step on the real installation.** Installs use `uv sync --locked --no-install-project`. Updates come only over HTTPS from `github.com/marcosthn01/kassensturz` as newer version tags; the **installed** version's guard rails check the new tree before any of its code runs, and the owner must type `ja`. Releases are **not signed** (build-plan §1.1); the residual risk is a takeover of the owner's GitHub account (§1.3, §3.17).
 14. **Third-party text is marked as such.** Hinweis titles and error messages use fixed wording; IBANs are masked in the app (§3.23).
 
 ---
@@ -50,18 +50,18 @@ Confidence of external facts is marked where it matters: *verified* (read in sou
 - **Auf dem iPhone speichert Kassensturz keine Finanzdaten.** Gespeichert ist nur die App selbst. Beim Abmelden löscht Kassensturz alles, was es auf dem Gerät hatte.
 - **Mitteilungen verraten nichts und lassen sich nicht fälschen.** Die App auf dem iPhone zeigt nur ihre eigenen festen Texte („Neuer Hinweis" usw.), auch wenn jemand eine Mitteilung mit anderem Text schickt. Beträge nur, wenn du es einschaltest. Ein Tipp öffnet immer nur Kassensturz.
 - **Sicherungen** schreibt der Mac selbst, verschlüsselt. Öffnen kann sie nur dein Kassensturz-Passwort – nicht das Mac-Passwort, nicht der Schlüsselbund. Sie enthalten keinen Bankschlüssel.
-- **Kassensturz läuft in einer Sandbox.** Es kommt nicht an deine übrigen Dateien heran (Browser-Anmeldungen, SSH-Schlüssel, Downloads). Ohne Sandbox zeigt es keine Daten.
+- **Kassensturz läuft in einer Sandbox.** Es kommt nicht an deine übrigen Dateien heran (Browser-Anmeldungen, SSH-Schlüssel, Downloads). Klappt die Sandbox auf deinem Mac nicht, fragt dich `kassensturz setup` einmal, ob es ohne weitergehen soll. Sagst du nein, läuft Kassensturz nicht. Sagst du ja, merkt es sich das und die Selbstprüfung zeigt es dir gelb an. Schaltet sich die Sandbox ohne deine Zustimmung ab, zeigt Kassensturz keine Daten.
 - **Volle IBANs zeigt die App nicht**, nur `DE…1234`. Hinweise und Fehlermeldungen enthalten keine Texte, die Fremde gewählt haben; Überweisungstexte stehen sichtbar als „Text des Absenders" da.
 - **Der Apple-Pay-Link kann nur Zahlungen eintragen, nichts lesen.**
 - **Notfall-Sperre:** Von jedem deiner Geräte aus beendest du mit einem Tipp alle Anmeldungen und Mitteilungen und sperrst den Tresor. Die Bankfreigabe beendet sie gleich mit, wenn der Tresor offen ist; sonst sagt sie dir das und beendet sie nach Eingabe deines Passworts. Weiter geht es danach nur am Mac im Terminal.
 - **Selbstprüfung:** In den Einstellungen unter „Sicherheit" und am Mac mit `kassensturz check`.
-- **Kein heimliches Update.** Kassensturz aktualisiert sich nie selbst. Updates nimmt es nur als signierte, neuere Version an, und die schon installierte Version prüft die neue, bevor irgendetwas davon läuft.
+- **Kein heimliches Update.** Kassensturz aktualisiert sich nie selbst. `update-mac.command` holt eine neuere Version über HTTPS von GitHub, die schon installierte Version prüft sie, bevor irgendetwas davon läuft, und zeigt dir, was sich ändert. Installiert wird erst, wenn du `ja` tippst. Ältere Versionen nimmt es nie an. Die bisherige Version bleibt aufbewahrt (`kassensturz update --zurueck`).
 
 ### 1.2 Was dafür wegfällt
 
 - **DKB über FinTS** und **DKB-Web-Login**: entfernt. Beide brauchten dein Banking-Passwort, mit dem man auch überweisen kann. Ersatz: PSD2 (Enable Banking) für Giro- und Gemeinschaftskonto, CSV-Import für die Visa-Karte.
 - **Trade Republic live**: entfernt, auch über PSD2. Die TR-Freigabe hätte dich alle 90 Tage deine TR-PIN auf einer weitergeleiteten Webseite eintippen lassen – genau das, was ein Betrüger will. Ersatz: der CSV-Transaktionsexport aus der TR-App (Depot und Verrechnungskonto).
-- **E-Mail-Belege**: in Weg 1 aus. Ein App-Passwort öffnet immer das ganze Postfach. Bereits erkannte Belege bleiben.
+- **E-Mail-Belege**: vorerst aus. Ein App-Passwort öffnet immer das ganze Postfach, deshalb bekommt der Kassensturz-Server nie eines. Bereits erkannte Belege bleiben. Zurück kommen sie nur als eigener, abgeschotteter Abholer für dein Yahoo-Postfach, der nur lesen kann (`docs/build-plan.md` §4). Er ist noch nicht gebaut; bis dahin gilt dieser Punkt.
 - **Bank-Abfragen „Bitte in der App bestätigen" / „TAN eingeben" in Kassensturz**: entfernt.
 - **WLAN-Modus**: entfernt. Unterwegs und zu Hause geht alles über Tailscale.
 - **„Komplette Sicherung" und CSV-Export in der App**: entfernt. Ersatz: verschlüsselte Sicherungen auf dem Mac, Export am Mac mit `kassensturz export`.
@@ -79,7 +79,9 @@ Nichts ist zu 100 % sicher. Das hier kann trotz allem passieren:
 - **Stiehlt jemand den Enable-Banking-Schlüssel**, kann er deine Konten lesen, bis du die Freigabe beendest oder die Application löschst. Falls die Application Zahlungen anstoßen kann (das prüfen wir, §6 V17), könnte er eine Zahlung vorbereiten – ausführen kann sie nur deine Bestätigung mit Betrag und Empfänger in der DKB-App.
 - **Alte Kopien von früher** (Time Machine, Schnappschüsse, heruntergeladene Sicherungen) enthalten Bank-PINs, Passwörter und TR-Sitzungen, falls du FinTS, DKB-Web, Trade Republic oder E-Mail früher eingerichtet hattest. Eine noch gültige TR-Sitzung könnte handeln. Deshalb änderst du diese Zugangsdaten einmal; `kassensturz check` bleibt rot, bis du das am Mac bestätigst (§4.8).
 - **Gibt es weitere Benutzer, Gastzugang, Docker oder virtuelle Maschinen auf dem Mac**, können deren Programme sich als Kassensturz ausgeben, solange Kassensturz nicht läuft, oder es direkt ansprechen. Mit dem Unix-Socket (§6 V15) geht das nicht; ohne ihn bleibt dein Passwort die Hürde. Die Selbstprüfung warnt.
-- **Ein bösartiges Update**, das du selbst freigibst und das die Prüfungen nicht erkennen, könnte Daten ausleiten. Fremde .command-Dateien nie öffnen.
+- **Ein bösartiges Update**, das du selbst freigibst und das die Prüfungen nicht erkennen, könnte Daten ausleiten. Updates sind nicht signiert: Wer dein GitHub-Konto übernimmt, könnte ein schädliches Update vorbereiten. Aktiv wird es erst, wenn du am Mac ja tippst, und die Prüfung meldet verbotene Änderungen. Tippe `ja` deshalb nur bei einem Update, das du erwartest, und schütze dein GitHub-Konto mit Zwei-Faktor. Dasselbe gilt für die erste Installation. Fremde .command-Dateien nie öffnen.
+- **Ohne Sandbox** (falls du bei der Einrichtung zugestimmt hast) könnte ein gekapertes Kassensturz auch deine übrigen Dateien lesen, etwa Browser-Anmeldungen. Bleib auf diesem Mac dann nicht dauerhaft im Browser bei Broker oder PayPal angemeldet.
+- **Die Testversion im Internet** (Render) und Docker-Kopien sind nur für Beispieldaten. Für sie gilt nichts aus diesem Dokument. Nimm dort nie dein echtes Kassensturz-Passwort.
 - **Ein schwaches Kassensturz-Passwort** könnte aus einer gestohlenen Sicherung offline erraten werden. Alte Sicherungsversionen in Time Machine oder iCloud bleiben mit dem Passwort lesbar, das damals galt.
 - **Exportierte CSV-Dateien** sind unverschlüsselt.
 - **Mit IBAN und Namen** können Betrüger Lastschriften einreichen, ganz ohne Kassensturz (deine IBAN steht auf jeder Rechnung). Kassensturz warnt bei einem neuen Lastschrift-Gläubiger; zurückholen kannst du sie 8 Wochen lang, ohne Mandat 13 Monate.
@@ -133,7 +135,7 @@ Nichts ist zu 100 % sicher. Das hier kann trotz allem passieren:
 | T9 | **The internet** | Nothing unless Funnel, a TCP forward or a port forward is set | Socket or loopback only. Funnel removed in the tailnet policy, rejected per request, and any Funnel entry, TCP handler or extra handler on the host blocks the app within 60 s; an unverifiable serve state also blocks (§3.5, §4.7). | The machine name is in public CT logs (*verified*); a neutral name hides the purpose. |
 | T10 | **Malicious bank text, CSV, Shortcut payload** (rendering) | XSS if rendering slipped; resource exhaustion | Escaping `html` template (audited), strict CSP (§3.8), a test that pins every raw HTML sink, size caps (§3.16), formula neutralisation, parameterised SQL. | A new escaping bug would be contained by the CSP. Low. |
 | T11 | **Malicious web page on the phone or the Mac** | CSRF, DNS rebinding, reading responses | `X-Kassensturz` header plus Origin check; `SameSite=Strict` `__Host-` cookie; exact Host pinning; no CORS; `frame-ancestors 'none'` (§3.7, §3.8). | None found. |
-| T12 | **Compromised dependency, malicious update, GitHub takeover, installer pipe** | Code execution as the owner: data read, exfiltration, reading the owner's other money sessions | Fewer dependencies. `uv sync --locked --no-install-project` (no build backend runs). Pinned uv tarball with hash. Signed, newer tags only; the installed version's guard-rail scan runs against the new tree first (§3.17). Sandbox limits what a compromised process can read (§3.22). Outbound allowlist in Kassensturz's own HTTP layer (§3.16). | A malicious change that passes the scan and that the owner approves can leak data (inside the sandbox: Kassensturz's own data). Never money without the owner's SCA. |
+| T12 | **Compromised dependency, malicious update, GitHub takeover, installer pipe** | Code execution as the owner: data read, exfiltration, reading the owner's other money sessions | Fewer dependencies. `uv sync --locked --no-install-project` (no build backend runs). Pinned uv tarball with hash. Newer version tags only, fetched over HTTPS from GitHub; the installed version's guard-rail scan runs against the new tree first and the owner types `ja` (§3.17). No release signing (build-plan §1.1). Sandbox limits what a compromised process can read (§3.22). Outbound allowlist in Kassensturz's own HTTP layer (§3.16). | Whoever takes over the owner's GitHub account can publish a malicious version; it activates only when the owner types `ja` at the Mac, and the scan reports forbidden changes. A malicious change that passes the scan and that the owner approves can leak data (inside the sandbox: Kassensturz's own data). The same holds for the first install. Never money without the owner's SCA. |
 | T13 | **Tailscale** (coordination server, DERP, ts.net DNS, cert issuance) | Without Tailnet Lock: inject a node, or give the Mac's address a different key and intercept the phone's TLS with a valid certificate | WireGuard end-to-end; Tailnet Lock MUST and blocking when off (§4.2, §4.7). | Tailscale controls MagicDNS and the `ts.net` zone; a compromised coordination server could still point the name elsewhere and obtain a certificate. Optional CT monitoring by the owner detects new certificates. Metadata is visible to Tailscale. |
 | T14 | **Enable Banking, or a thief of the EB key** | All AIS data; with the key, reads until consent expiry; possibly a payment *initiation* through EB's own `/payments` if the app has PIS (*unsure*) | Restricted production app, accounts linked in the Control Panel (*likely*). Key generated on the Mac, never a file (§3.3). Self-check of the application's capabilities (§3.4, V17). Revoke via `DELETE /sessions/{id}` and by deleting the application. | EB sees the data. A payment would still need the owner's SCA with amount and payee (dynamic linking, *verified*), which rule 1 covers. |
 | T15 | **Apple** (Web Push, iCloud) | Push metadata; iCloud Drive files | Content-free push (§3.11). iCloud Apple Pay file removed (§3.15). No export in the app. | Push timing. iCloud copies of `.kbak` files are ciphertext. |
@@ -160,7 +162,7 @@ Nichts ist zu 100 % sicher. Das hier kann trotz allem passieren:
 | DKB Visa | **CSV import** (DKB 2023 format, already parsed). Check once whether EB lists a CARD account; use it if so. Never fall back to storing DKB web or FinTS credentials. | None | No. |
 | Trade Republic Verrechnungskonto | **CSV import only** of the TR "Transaktionsexport". No EB connection for TR: its consent flow would train entering the TR phone number and PIN on a redirected page every 90 days (§7, R12). | None | No. |
 | Trade Republic Depot | **CSV import** of the TR Transaktionsexport; holdings computed from the trade history (SHOULD, `tr-csv-holdings`). Values: last known price from the export or manual entry. | None | No. |
-| Kassenbelege per E-Mail | **Off in Weg 1.** The IMAP connector is deleted; existing receipts stay; the parsing helpers move to `engine/receipts.py`. A later re-enable is a separate decision. | None | — |
+| Kassenbelege per E-Mail | **Off until package M1.** The IMAP connector is deleted; existing receipts stay; the parsing helpers live in `engine/receipts.py`. Build-plan §1.5 and §4 decided the way back: a separate, sandboxed, read-only Yahoo fetcher (`kassensturz_mail/`, own LaunchAgent and profile, app password in the login keychain via `kassensturz yahoo einrichten`, `EXAMINE` and `BODY.PEEK[]` only) that writes parsed receipts to a spool folder. The web server never holds a mail credential and never imports `imaplib`/`smtplib`. **Not built yet** (no `kassensturz_mail/`, no `yahoo` command); M1 adds its own section here with the residual risk. | None in the server; later the app password, only in the keychain, read only by the fetcher | — |
 | Apple Pay | **Shortcut webhook** `POST /api/hooks/wallet/<token>` through the tailnet. Write-only. The iCloud Drive text file is removed in mac mode (§3.15). | Token **hash** only | No. Integrity only (A4). |
 | Manual accounts, CSV from other banks | Unchanged. | None | No. |
 
@@ -201,7 +203,8 @@ Acceptance: a fixture DB with one row of each removed type (secrets encrypted, a
 - Enable Banking connections are created only in the Mac's Terminal: `kassensturz bank`. It **generates an RSA-4096 key pair itself**, stores the private key directly in the vault and writes only the public certificate (`~/Kassensturz-Daten/eb-zertifikat.pem`, harmless) for upload in the EB Control Panel (*likely* supported, V16). It then asks for the application id and makes one test call (`GET /aspsps`). The private key never exists as a file, so it cannot linger in Downloads, iCloud's "Zuletzt gelöscht", Time Machine or APFS snapshots.
 - Fallback only if V16 fails (EB insists on browser-generated keys): download the `.pem` on the Mac into `~/Kassensturz-Daten/import/` (excluded from Time Machine); `kassensturz bank` reads it from there, overwrites and deletes it. Never on the iPhone.
 - `kassensturz bank --weitere` adds a second DKB connection with the same key. `kassensturz bank --neuer-schluessel` replaces the key pair after a rotation or a restore.
-- The redirect URL is not a setting. In mac mode it is always `https://<pinned-host>/api/eb/callback`.
+- The redirect URL is not a setting. In mac mode it is always `https://<pinned-host>/api/eb/callback` (dev mode: `http://localhost:<port>/api/eb/callback`).
+- As built (`kassensturz/cli_bank.py`): a skipped or failed test call keeps the key and the connection, and the next `kassensturz bank` resumes at the application id. The `import/` fallback is read on a first setup and by `--neuer-schluessel` (which first tries to end the old consents with the old key): no links followed, at most 64 KB, RSA ≥ 2048 bits, no passphrase; the file is overwritten and deleted after reading.
 - The web UI may: show status and consent expiry, start the consent (only in the renewal window, §3.4), sync, revoke the consent, rename, toggle auto-sync, and delete (with step-up). The manual "paste the URL" completion (`POST /api/connections/{id}/authorize/complete`) is removed; only the callback with a valid `state` completes a consent.
 
 ### 3.4 Enable Banking hardening
@@ -254,11 +257,12 @@ Tests (MUST): a request missing any single condition gets 403; Funnel header →
 
 - **First factor is the network** (a pinned device of the owner, §3.5). **Second is the app password.** Both are always required.
 - **Password policy (MUST):** at least 12 characters, at most 1024; rejected if it appears (case-insensitive) in the bundled list of the 10,000 most common passwords (`kassensturz/data/common-passwords.txt`, SecLists, MIT) or contains "kassensturz". An existing shorter password still logs in, but blocked mode `password_change` holds until `kassensturz passwort` is run on the Mac.
-- **Setting, changing and resetting only in the Terminal (MUST in mac mode):** `kassensturz setup`, `kassensturz passwort` and `kassensturz reset-password` read the password twice with `getpass`. `POST /api/auth/setup` and any password-change endpoint return 403 in mac mode ("Am Mac: Terminal → kassensturz passwort"). A thief with the phone cannot lock the owner out or re-key future backups. Setup warns: "Nicht dasselbe Passwort wie in der Testversion."
+- **Setting, changing and resetting only in the Terminal (MUST in mac mode):** `kassensturz setup`, `kassensturz passwort` and `kassensturz reset-password` read the password twice with `getpass`. `POST /api/auth/setup` and any password-change endpoint return 403 in mac mode ("Am Mac: Terminal → kassensturz passwort"). A thief with the phone cannot lock the owner out or re-key future backups. Setup warns: "Nicht dasselbe Passwort wie in der Testversion." As built, `POST /api/password` answers 403 in every mode, and `reset-password` asks for the new password before it deletes anything.
+- **Test and development copies (build-plan §1.4):** a test copy (`KASSENSTURZ_TEST_INSTANCE=1`, Render or Docker) takes its first password from `KASSENSTURZ_INITIAL_PASSWORD` if set (the owner's running Render copy depends on it); otherwise it sets the public demo password `kassensturz-demo`, which `/api/auth/state` then reports as `demo_password` so the login page can show it. `POST /api/auth/setup` is 403 there too. A dev copy takes `KASSENSTURZ_INITIAL_PASSWORD` as given or lets the browser set a password. Neither applies the policy above: they hold only demo data (§3.20). Mac mode ignores and unsets `KASSENSTURZ_INITIAL_PASSWORD`. The owner rule stays: never the real password on a test copy (§1.4 rule 6).
 - **Face ID:** iCloud Keychain password autofill; hidden `username` field with the fixed value `kassensturz` and `autocomplete="username"`, password with `autocomplete="current-password"`.
 - **Passkeys (WebAuthn): SHOULD, next after the MUSTs** (was [P2]). RP ID = the exact pinned host, so a lookalike on another `*.tailX.ts.net` host cannot use it, unlike password autofill, which may match the whole tailnet domain (V22). Use `py_webauthn`, pinned in `uv.lock`.
 - **Throttle:** per pinned device (the `X-Forwarded-For` address must belong to one, so it cannot be rotated) and a global cap of 60 failures per 15 minutes. Check `Content-Length` before reading and cap the stream at 4 KB. SHOULD: after 10 failures within 15 minutes, a generic push "Ungewöhnlich viele Fehlversuche bei der Anmeldung".
-- `/api/auth/state` returns only `setup`, `logged_in`, `locked`, `blocked` (reason code or null) and `test_instance`.
+- `/api/auth/state` returns only `setup`, `logged_in`, `locked`, `blocked` (reason code or null), `test_instance` and `demo_password` (null except on a test copy with the public demo password). Onboarding flags live in `GET /api/onboarding`, behind the login.
 
 ### 3.7 Sessions, idle lock, step-up, cookies
 
@@ -355,7 +359,8 @@ MUST:
   - **Format:** a JSON header (`format`, `version`, `created`, `key_id`, an ephemeral X25519 public key, scrypt parameters and salt, the password-wrapped backup private key, a 96-bit nonce), followed by AES-256-GCM ciphertext under a key derived with HKDF-SHA256 from the X25519 shared secret. The plaintext is a consistent in-memory copy (SQLite backup API into `:memory:`, `Connection.serialize()`), so no plaintext touches the disk. Only `cryptography`.
   - **Excluded:** `sessions`, `push_subscriptions`, `pushed_keys`, `security_migration`, the vault record, every `connections.vault_blob` (EB private key and session) and the VAPID key. After a restore the owner runs `kassensturz bank --neuer-schluessel` and gives a new consent.
   - **Password change (`kassensturz passwort`):** generate a new backup key pair, decrypt every retained `.kbak` with the old private key and re-encrypt it to the new one (atomic replace), then write a fresh backup. On `reset-password` the old password is unknown: old files stay under it, and `kassensturz check` lists them as "mit altem Passwort". Copies already in Time Machine or iCloud keep the old password (residual risk).
-  - **Restore only in the Terminal:** `kassensturz wiederherstellen <datei>` asks for the password valid when the backup was made, verifies, stops the agent, replaces the DB atomically, starts it.
+  - **Restore only in the Terminal:** `kassensturz wiederherstellen <datei>` asks for the password valid when the backup was made, verifies, stops the agent, replaces the DB atomically, starts it. As built it first writes an encrypted backup of the current state, needs a typed `ja`, keeps the current password, device pins and lock state, and ends every session.
+  - As built, the plaintext also lacks `auth`, `auto_unlock`, `remote_lock`, `emergency`, `emergency_log`, the wallet token (hash) and `tailnet` (the pins); see `EXCLUDED_SETTINGS` in `kassensturz/backup.py`. The daily backup also runs while the server is in blocked mode (it holds no secret and needs none), except while the migration is pending (§8).
 - The UI row "Komplette Sicherung" becomes: "Sicherungen legt der Mac jeden Tag verschlüsselt an. Letzte: <Datum>."
 
 ### 3.14 Logging
@@ -380,13 +385,17 @@ MUST:
 
 ### 3.17 Dependencies, install, updates, no self-update
 
-- **The program folder is a git checkout** made by the installer at a signed tag (`~/Kassensturz-Programm`). Never unzip over it; `update-mac.command` refuses a folder without `.git`.
-- **uv** comes from a pinned release tarball whose sha256 is written into `install-mac.command`; nothing is piped from the internet into `sh`.
-- **No build step:** `uv sync --locked --no-dev --no-install-project --python 3.12`. `--locked` fails if `uv.lock` does not match; `--no-install-project` means no build backend (hatchling, which `uv.lock` does not pin) is ever fetched or run. The server starts as `.venv/bin/python -E -s -m kassensturz serve` with the program folder as working directory. The Terminal command `kassensturz` is a generated wrapper in `~/.local/bin` (the installer adds that folder to `PATH` in `~/.zprofile`) that runs the same interpreter the same way.
-- **Signed, newer tags only (MUST):** tags are signed with the owner's release SSH key (not stored on GitHub, not in the repo). Its public half is written at install into `~/.config/kassensturz/allowed_signers` (outside the repo and the data dir). `update-mac.command` runs `git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=… verify-tag <tag>` and refuses unsigned tags and tags not newer than the installed one.
-- **The installed version checks the new one before any new code runs (MUST):** after fetching, `update-mac.command` copies the **installed** guard-rail scanner and `tests/test_security_model.py` to a temp folder and runs them against an exported copy of the new tree (`git archive`, nothing from it imported or executed): forbidden imports and tokens, new outbound hosts, any change to `[build-system]`, the setup scripts or the sandbox profile, new or changed packages in `uv.lock`. It prints the summary and requires the owner to type `ja`. Only then: checkout, `uv sync`, restart, `kassensturz check`. The script body is wrapped in `main() { … }; main "$@"; exit` so a half-downloaded file never runs.
+- **The program folder is a git checkout** made by the installer at the newest version tag `vX.Y.Z` of `https://github.com/marcosthn01/kassensturz` (`~/Kassensturz-Programm`). Never unzip over it; `update-mac.command` refuses a folder that is neither a git checkout nor a recorded archive install. Without Apple's developer tools the installer offers a **verified archive** instead: the tag list comes from GitHub's API, the tarball from `codeload.github.com`, the commit id embedded in the archive must equal the tag's commit, unpacking refuses absolute paths, `..`, special files and links out of the tree, and a hash list of every installed file (`~/.config/kassensturz/programm-dateien.json`) later stands in for `git status`. An archive install needs a public repository.
+- **uv** comes from a pinned release tarball (uv 0.11.32) whose sha256 is written into `install-mac.command`; Python 3.12 comes from uv (`UV_PYTHON_PREFERENCE=only-managed`). Nothing is piped from the internet into `sh`. All script bodies are wrapped in functions and started by the last line, so a half-downloaded file does nothing.
+- **No build step:** `uv sync --locked --no-dev --no-install-project --python 3.12`. `--locked` fails if `uv.lock` does not match; `--no-install-project` means no build backend (hatchling, which `uv.lock` does not pin) is ever fetched or run. The server starts as `.venv/bin/python -E -s -m kassensturz serve` with the program folder as working directory. The Terminal command `kassensturz` is a generated wrapper in `~/.local/bin` (setup adds that folder to `PATH` in `~/.zprofile`). As built it runs the same interpreter with `-I -c` and puts only the program folder on the import path, so the owner's current folder is never imported and relative paths (`kassensturz export datei.csv`) still work.
+- **No release signing (build-plan §1.1).** The owner has no signing key and must not have to manage one; the earlier "signed tags only" rule and `allowed_signers` are dropped. What protects instead (MUST):
+  - Only newer tags: `kassensturz update` (started by `update-mac.command`) refuses a target that is not newer than the installed tag, a program folder that was changed (`git status --porcelain`, or the archive hash list), a folder that is neither a git checkout nor a recorded archive install, and a tag it already knows that was moved on GitHub (the fetch refspec has no `+`, so git refuses to clobber it).
+  - Fetching: tags only (`git fetch --no-tags <url> refs/tags/*:refs/tags/*`) over HTTPS; the new version is cloned from the local repository into `~/.Kassensturz-Programm-neu` and must sit exactly on the tag's commit.
+  - **The installed version checks the new one before any new code runs:** the installed `kassensturz/update_scan.py` scans the staged tree as text (nothing from it is imported or executed): forbidden imports, tokens and packages, prompt UI in the web app, bytecode, native libraries, `.pth`/`sitecustomize`, a bundled `.venv`, `uv.toml`, submodules, links out of the tree, special files, invisible Bidi characters, non-UTF-8 or unparsable Python, foreign package sources, missing hashes in `uv.lock`, a direct `websockets` dependency (all refused); changed setup scripts or sandbox profile, `[build-system]` or `[tool.uv]` changes, new or changed packages, new outbound hosts and new network or code-execution imports (shown for the owner's decision). It then runs the **installed** copy of `tests/test_security_model.py` against the new tree through its `violations(root)` function with a stand-in for pytest (the real installation has no dev dependencies).
+  - It prints the German summary and the residual-risk sentence and requires the owner to type exactly `ja`. Only then: stop the agent, swap folders (the old version is kept in `~/.Kassensturz-Programm-vorher`), `uv sync`, restart, `kassensturz check`. If the packages fail to install it restores the old version; if the start or the check fails it offers to go back. `kassensturz update --zurueck` swaps back at any time; if the installed version no longer starts, `update-mac.command` lets the kept version do the rollback with its own, earlier checked code.
+  - **Residual risk (owner wording):** „Wer dein GitHub-Konto übernimmt, könnte ein schädliches Update vorbereiten. Aktiv wird es erst, wenn du am Mac ja tippst, und die Prüfung meldet verbotene Änderungen." The scan cannot recognise every harmful change; the sandbox (§3.22) and the outbound allowlist (§3.16) limit what an approved bad version can do. The **first install** has no installed version to check it: the installer runs the downloaded tree's own scanner (`update_scan.py --nur-verboten`, isolated with `python -I`), so at install time the owner trusts GitHub as it is.
 - **No self-update (MUST):** `docker-entrypoint.py` refuses to update when `KASSENSTURZ_MODE=mac` or the DB holds a non-demo account; mac mode ignores `KASSENSTURZ_AUTO_UPDATE`.
-- **Old copies (MUST, installer):** it searches `~` (depth ≤ 4, excluding `~/Kassensturz-Programm`, `~/Library` and the Trash) for folders with a `pyproject.toml` named `kassensturz`, and for old LaunchAgents, login items and Docker containers named kassensturz, lists them, and moves them to the Trash after confirmation. `kassensturz check` (Terminal) repeats the search and warns.
+- **Old copies (MUST, installer):** it searches `~` (depth ≤ 4, excluding `~/Kassensturz-Programm`, `~/Library` and the Trash) for folders with a `pyproject.toml` named `kassensturz`, and for old LaunchAgents, login items and Docker containers named kassensturz, lists them, and moves them to the Trash after confirmation. `kassensturz check` (Terminal) repeats the search and warns. As built this runs inside `kassensturz setup` (which first stops its own agent and offers to stop old servers on 8484, 8585 and 48484), and also as `kassensturz alte-kopien`. A git checkout without the setup code (an old manual clone at `~/Kassensturz-Programm`) counts as an old copy.
 - The self-check compares installed package versions with `uv.lock` and warns on a difference.
 
 ### 3.18 Emergency lock and revocation
@@ -401,7 +410,9 @@ MUST:
 
 The response lists every step's result. If step 1 failed, the phone shows "Bankfreigabe konnte nicht beendet werden" with two ways to finish: enter the password (`POST /api/emergency/bank`, the only data endpoint answered during the remote lock: it unwraps the key, sends the DELETE and drops the key again), or delete the application in the EB Control Panel. `kassensturz notfall` asks for the password when the vault is locked. `kassensturz check` keeps showing an unfinished step 1.
 
-`kassensturz entsperren` (Terminal, asks for the password): clears `remote_lock`, rotates the vault key, writes the keychain item again if auto-unlock is on. The EB consent must be given again.
+As built (`kassensturz/emergency.py`) the lock takes effect first: `remote_lock` is set and every session ends before the bank step starts, which then uses a copy of the vault key taken beforehand, in its own thread only. The response reports `bank`, `sessions`, `push`, `wallet`, `vault`, `keychain` and `remote_lock` separately. `GET /api/emergency` shows the last lock and its history.
+
+`kassensturz entsperren` (Terminal, asks for the password): clears `remote_lock`, rotates the vault key, writes the keychain item again if auto-unlock is on. It first offers to finish an open bank step. The EB consent must be given again.
 
 **Logout everywhere** = steps 2 and 3 (checkbox, default on).
 
@@ -412,7 +423,7 @@ External kill switches (documented in §1.5): Tailscale admin console, EB Contro
 | Situation | Behaviour |
 |---|---|
 | FileVault off | Blocked mode: no data, no sync. |
-| Sandbox not active (canary readable) | Blocked mode. |
+| Sandbox not active (canary readable) | Blocked mode, unless the owner accepted running without it in `kassensturz setup` (build-plan §1.3): then the agent starts without `sandbox-exec` and the check is `warn`. |
 | Migration not yet run | Blocked mode `migration` until `kassensturz setup`. |
 | A listener on our port that is not our PID, or a non-loopback listener | Startup refuses (exit 2); self-check blocks if detected later. |
 | Serve state: Funnel, any TCP handler, any other handler on our host, or unreadable | Blocked mode until it is gone. |
@@ -430,7 +441,8 @@ External kill switches (documented in §1.5): Tailscale admin console, EB Contro
 `Config.mode` ∈ `mac` | `dev` | `test-instance`.
 - `mac`: everything in this document. `load_config()` picks `mac` when `sys.platform == "darwin"` and no test-instance flag is set; the plist also sets `KASSENSTURZ_MODE=mac`.
 - `dev`: tests and development; loopback only; `/api/auth/setup` works; no keychain; no FileVault gate. `Config(...)` constructed in tests defaults to `dev`.
-- `test-instance` (Render demo, Docker): the only mode that may bind a non-loopback address. **It refuses to start (exit 2)** when the DB holds any non-demo account or connection, when `sys.platform == "darwin"` and the data dir is `~/Kassensturz-Daten`, or when the port is the mac port. It disables CSV import, manual accounts with an IBAN and the wallet hook, so real data cannot land there by mistake. It uses a fixed demo password printed on its login page; `KASSENSTURZ_INITIAL_PASSWORD` is removed from `render.yaml`, the README and `config.prepare_hosted`. `docker-compose.yml` is demo-only, publishes `127.0.0.1:8585:8484` and sets `KASSENSTURZ_AUTO_UPDATE=0`. **The guarantees in this document do not apply to it.**
+- `test-instance` (Render demo, Docker): the only mode that may bind a non-loopback address. **It refuses to start (exit 2)** when the DB holds any non-demo account or connection, when `sys.platform == "darwin"` and the data dir is `~/Kassensturz-Daten`, or when the port is the mac port. It disables CSV import, manual accounts with an IBAN and the wallet link and hook, so real data cannot land there by mistake. It loads the demo household. **Password (build-plan §1.4, replaces the earlier "no initial password" rule):** it keeps honouring `KASSENSTURZ_INITIAL_PASSWORD`, because the owner's running Render copy depends on it; `render.yaml` keeps the variable but marks it optional, and the README tells the owner to leave it empty or use a throw-away password, never the real one. Without it the copy sets the public demo password `kassensturz-demo` and shows it on the login page (§3.6). Only a test copy updates itself from GitHub at start (`docker-entrypoint.py`, never in mac mode and never on real or unreadable data). `docker-compose.yml` is demo-only, publishes `127.0.0.1:8585:8484` and sets `KASSENSTURZ_AUTO_UPDATE=0`. **The guarantees in this document do not apply to it.**
+- As built: `KASSENSTURZ_MODE` wins when set; otherwise `KASSENSTURZ_TEST_INSTANCE=1` picks `test-instance`, and macOS picks `mac`. A developer on a Mac therefore sets `KASSENSTURZ_MODE=dev` (and a separate `KASSENSTURZ_DATA`). The default port is 48484 in mac mode and 8484 elsewhere; `demo` refuses in mac mode and on a database with real accounts.
 
 ### 3.21 Conflicts with `docs/design-spec.md` (this document wins)
 
@@ -456,6 +468,10 @@ The LaunchAgent starts the server as `/usr/bin/sandbox-exec -f ~/Kassensturz-Pro
 - network: listening on our socket or loopback port; outbound TCP to remote port 443 only.
 
 A compromised dependency inside Kassensturz then cannot read browser cookie stores (a logged-in broker or PayPal session), SSH keys, GitHub tokens or old downloads, and cannot talk to anything but HTTPS. The self-check `sandbox` tries to read a canary file the installer created at `~/.kassensturz-canary` (outside the allowed paths) and must get a permission error; otherwise blocked mode. `sandbox-exec` is deprecated but present (*unsure*, V18). It protects against a compromised Kassensturz process, not against malware already on the Mac (the plist and profile are user-writable, T6). Checks that need the whole home folder (old copies) run only in `kassensturz check` in the Terminal.
+
+**Fallback (build-plan §1.3, replaces "stop before real data" in V18).** Before it writes the LaunchAgent, `kassensturz setup` starts Python under the profile exactly as the agent would and requires: canary and `~/.ssh` denied, the data folder writable, the imports working, and `fdesetup`, `tailscale` and `security` runnable. If that fails or `sandbox-exec` is missing, setup prints the reason and what the sandbox protects, and asks once „Ohne Sandbox weitermachen?" (default no; no stops the setup). A yes is stored with its date and reason in `~/.config/kassensturz/setup.json` (`sandbox.owner_accepted_without`), a folder the sandboxed server can read but not change; later runs of setup do not ask again. The agent then starts the interpreter directly, and the `sandbox` check reports `warn` (yellow) with the decision instead of `fail`. A plist that drops `sandbox-exec` without that stored decision stays `fail`. Residual risk without the sandbox: T24 applies in full; owner rule: no permanently logged-in broker or PayPal web sessions on this Mac (§1.3).
+
+**As built (`macos/kassensturz.sb`, S1):** every path is a `-D` parameter from the LaunchAgent (`PROGRAM`, `DATA`, `BACKUPS`, `CONFIG`, `KEYCHAINS`, `SOCKET`, `PYTHON`, `PYTHON_PREFIX`, `VENV_PYTHON`, `TAILSCALE`, `TAILSCALE_ROOT`); a missing parameter makes the profile invalid, so the server does not start, and setup refuses any parameter that would cover the whole home folder. Differences from the list above: `/bin/ps` may also run (process list for the `local_users` check); outbound connections to localhost are allowed (Tailscale's local API); `~/Library/Keychains` is readable and writable (for `/usr/bin/security`, including deleting the vault item in the Notfall-Sperre); `TMPDIR` points to `~/Kassensturz-Daten/tmp` so uploads work inside the sandbox.
 
 ### 3.23 Data minimisation and third-party text (MUST)
 
@@ -484,12 +500,15 @@ Ziel: so wenige Klicks wie möglich. Das Installationsprogramm prüft jeden Punk
 6. **Time Machine verschlüsselt:** Ist deine Backup-Platte nicht verschlüsselt, in den Time-Machine-Einstellungen die Platte entfernen und mit „Backup verschlüsseln" neu hinzufügen.
 7. **Kein Docker und keine virtuellen Maschinen** auf diesem Mac, solange die Selbstprüfung davor warnt.
 8. **Tailscale installieren:** die Standalone-Version von tailscale.com/download (nicht zusätzlich die App-Store-Version). Mit einem Konto mit Zwei-Faktor-Schutz anmelden.
-9. **Kassensturz installieren:** `install-mac.command` doppelklicken (beim ersten Mal: Rechtsklick → Öffnen). Es holt Kassensturz selbst nach `~/Kassensturz-Programm`, prüft die Signatur, findet alte Kassensturz-Ordner und legt sie nach deiner Bestätigung in den Papierkorb. Es fragt nach:
+9. **Kassensturz installieren:** Im Terminal `bash ` tippen, `install-mac.command` hineinziehen, Enter. (Ein Doppelklick klappt bei einer heruntergeladenen Datei oft nicht.) Es holt die neueste freigegebene Version selbst von GitHub nach `~/Kassensturz-Programm`, prüft sie, bevor etwas davon läuft, findet alte Kassensturz-Ordner und legt sie nach deiner Bestätigung in den Papierkorb. Es fragt nach:
+   - welche Tailscale-Geräte Kassensturz benutzen dürfen (normalerweise nur dein iPhone),
    - deinem bisherigen Kassensturz-Passwort (falls es schon Daten gibt) und zeigt dir danach deine persönliche Umstiegs-Liste (§4.8),
    - deinem **neuen** Kassensturz-Passwort (zweimal, mindestens 12 Zeichen, anders als das alte),
-   - welche Tailscale-Geräte Kassensturz benutzen dürfen (normalerweise nur dein iPhone),
    - ob Kassensturz nach einem Neustart automatisch weiter abrufen soll (empfohlen: ja),
-   - ob es die lokalen Time-Machine-Schnappschüsse löschen soll (empfohlen: ja; braucht einmal dein Mac-Passwort).
+   - ob es die lokalen Time-Machine-Schnappschüsse löschen soll (empfohlen: ja; braucht einmal dein Mac-Passwort),
+   - nur wenn die Sandbox auf deinem Mac nicht klappt: ob es ohne weitergehen soll (§1.3).
+
+   Jeder Klick mit dem erwarteten Ergebnis steht in `docs/mac-einrichtung.md`.
 10. **Optional:** LuLu (objective-see.org) und Kassensturz (Python) nur zu `api.enablebanking.com` und `web.push.apple.com` hinauslassen.
 
 ### 4.2 Einmalig in der Tailscale-Verwaltung (login.tailscale.com)
@@ -508,7 +527,7 @@ Ziel: so wenige Klicks wie möglich. Das Installationsprogramm prüft jeden Punk
    ```
    Es gibt **keinen** Eintrag mit `"funnel"`.
 4. **Device approval: an.** Mac und iPhone einmal bestätigen.
-5. **Tailnet Lock: Pflicht.** Das Installationsprogramm führt dich durch (Anleitung tailscale.com/kb/1226). Die „Disablement Secrets" ausdrucken oder im Passwort-Manager ablegen, **nicht** auf dem Mac. Ohne Tailnet Lock zeigt Kassensturz keine Daten (es sei denn, die Prüfung V13 zeigt, dass es im kostenlosen Plan nicht geht).
+5. **Tailnet Lock: Pflicht.** Am besten vor der Installation (Schritt 5 in `docs/mac-einrichtung.md`); sonst erklärt es dir die Einrichtung (Anleitung tailscale.com/kb/1226). Die „Disablement Secrets" ausdrucken oder im Passwort-Manager ablegen, **nicht** auf dem Mac. Ohne Tailnet Lock zeigt Kassensturz keine Daten (es sei denn, die Prüfung V13 zeigt, dass es im kostenlosen Plan nicht geht).
 6. **Key expiry** an lassen. Kassensturz erinnert dich 14 Tage vorher.
 7. Den Mac mit **niemandem teilen** und auf seiner Adresse **nichts anderes** mit `tailscale serve` oder `funnel` freigeben.
 8. **Optional:** einen kostenlosen Zertifikats-Wächter (z. B. crt.sh-Benachrichtigung oder Cert Spotter) für den Namen deines Macs einrichten. Meldet er ein neues Zertifikat, das du nicht erwartest: Notfall-Sperre.
@@ -519,8 +538,10 @@ Ziel: so wenige Klicks wie möglich. Das Installationsprogramm prüft jeden Punk
 2. Auf enablebanking.com ein kostenloses Konto anlegen → Control Panel → **neue Application, Umgebung PRODUCTION** (nie Sandbox), neutraler Name. Das Zertifikat hochladen. Redirect-URL genau eintragen: `https://<dein-mac>.<dein-tailnet>.ts.net/api/eb/callback`.
 3. Prüfen, dass die Application **nur Kontoinformationen** (AIS) kann, keine Zahlungen (PIS). Falls es einen Schalter dafür gibt: Zahlungen aus.
 4. **„Activate by linking accounts":** das DKB-Girokonto verknüpfen, ebenso das Gemeinschaftskonto, wenn es angeboten wird. Schau dir dabei genau an, was die DKB-App anzeigt: Zugriff auf Kontoinformationen, **kein Betrag** – so sieht es bei Kassensturz immer aus.
-5. Zurück im Terminal: die App-ID eingeben. `kassensturz bank` macht einen Test-Abruf.
-6. In Kassensturz auf dem iPhone: Konten → DKB → „Bei der Bank freigeben" → in der DKB-App bestätigen (nur Kontoinformationen, kein Betrag).
+5. Zurück im Terminal: die App-ID eingeben. `kassensturz bank` macht einen Test-Abruf. (Später weitermachen geht auch: `kassensturz bank` fragt dann nur noch nach der App-ID.)
+6. In Kassensturz auf dem iPhone: Konten → Bankverbindungen → DKB → „Bei der Bank freigeben" → in der DKB-App bestätigen (nur Kontoinformationen, kein Betrag).
+
+Nimmt Enable Banking kein hochgeladenes Zertifikat an (V16): den Schlüssel dort im Browser erzeugen lassen, die `.pem`-Datei **am Mac** herunterladen, sofort nach `~/Kassensturz-Daten/import/` verschieben und `kassensturz bank --neuer-schluessel` aufrufen. Kassensturz übernimmt den Schlüssel, überschreibt die Datei und löscht sie.
 
 ### 4.4 Einmalig am iPhone
 
@@ -535,19 +556,32 @@ Ziel: so wenige Klicks wie möglich. Das Installationsprogramm prüft jeden Punk
 
 ### 4.5 What `install-mac.command` and `kassensturz setup` do (technical)
 
-1. Script body wrapped in `main`. Check macOS, then `fdesetup status` (stop with instructions if FileVault is off).
-2. Find the Tailscale CLI (`/Applications/Tailscale.app/Contents/MacOS/Tailscale`, else `tailscale` on `PATH`); `tailscale status --json`: running, MagicDNS on, HTTPS certificate domain present.
-3. Stop and unload any old Kassensturz LaunchAgent and server; search for old copies and move them to the Trash after confirmation (§3.17).
-4. Download the pinned uv release tarball, verify its embedded sha256, install it to `~/.local/bin`.
-5. `git clone` the repository into `~/Kassensturz-Programm`; write `~/.config/kassensturz/allowed_signers` (release public key embedded in the installer); `git verify-tag` the newest tag and check it out; refuse otherwise.
-6. `uv sync --locked --no-dev --no-install-project --python 3.12`; write the `kassensturz` wrapper (§3.17).
-7. `kassensturz setup`: pin host, owner login, self IPs; list the owner's nodes and pin the chosen devices (§3.5); run the migration with the old password if an old DB exists (§3.2) and print the to-do list; ask for the new password (policy §3.6, differs from the old one, warn about reuse with the test copy); create the vault and the backup key pair; ask about auto-unlock and write the keychain item (§3.10).
-8. `tmutil addexclusion ~/Kassensturz-Daten`; create `~/Kassensturz-Daten/run` (0700), `~/Kassensturz-Daten/import` (0700), `~/Kassensturz-Sicherungen` (0700) and the sandbox canary `~/.kassensturz-canary`. Offer `sudo tmutil deletelocalsnapshots /` (V21) and explain that pre-migration Time Machine backups should be deleted, or all old credentials changed first.
-9. Check whether the Time Machine destination is encrypted (V21); warn if not.
-10. V15 decides the transport: `tailscale serve --bg --https=443 unix:<socket>` if supported, else `tailscale serve --bg --https=443 http://127.0.0.1:48484`. Verify with `tailscale serve status --json` exactly as the serve check in §3.5.
-11. Tailnet Lock: `tailscale lock status`; if off, guide through enabling it (MUST unless V13 shows it is unavailable).
-12. Write and load the LaunchAgent (§4.6) with `launchctl bootstrap gui/$(id -u) …`; wait for `/api/health`.
-13. Run `kassensturz check` and print the result in plain German; print the URL for the iPhone.
+As built (S1, amended for build-plan §1.1 and §1.3). `install-mac.command`:
+
+1. Script body in functions, started by the last line. Refuse a non-Mac, root and macOS older than 12. `fdesetup status` must contain `FileVault is On.`; the Tailscale app or CLI must exist.
+2. Download the pinned uv release tarball over HTTPS only (`curl --proto =https --proto-redir =https`), verify the sha256 written in the script, install it to `~/.local/bin`; install Python 3.12 through uv.
+3. With Apple's developer tools: `git clone` into a staging folder (hooks, fsmonitor, `ext::` and submodules off), check out the newest `vX.Y.Z` tag (or `KASSENSTURZ_VERSION`). Without them: offer to install the tools, or the verified archive (§3.17). Stop with "Es gibt noch keine freigegebene Version" if no tag exists.
+4. Scan the staged tree with its own `update_scan.py --nur-verboten` under `python -I` from an empty folder (§3.17, first-install residual risk); move it to `~/Kassensturz-Programm`.
+5. `uv sync --locked --no-dev --no-install-project --python 3.12`, then `python -E -s -m kassensturz.cli_setup setup` with the source, tag, commit (and archive sha256).
+
+`kassensturz setup` (`kassensturz/setup_mac.py`, idempotent; run it again whenever something changed):
+
+1. Preflight: macOS, not root, no stray `KASSENSTURZ_DATA`, FileVault exactly "On", data and backup folders not inside iCloud Drive, `~/Library/CloudStorage`, Dropbox, Google Drive or OneDrive.
+2. `tailscale status --json`: running, MagicDNS, HTTPS certificate domain; warn if the Mac's name gives away the owner or the purpose; mention other people's or shared nodes.
+3. Print the owner's Mac-settings checklist (§4.1, `[ok]` / `[ändern]` / `[?]`).
+4. Old copies (§3.17): stop our own agent, offer to stop old servers on 8484, 8585 and 48484, old LaunchAgents, Docker containers; list login items; search the home folder and move finds to the Trash after confirmation.
+5. Create `~/Kassensturz-Daten` with `run`, `import`, `logs`, `tmp`, `~/Kassensturz-Sicherungen` and `~/.config/kassensturz` (all 0700) and the canary `~/.kassensturz-canary`.
+6. Pin host, owner login, self IPs and the chosen devices (§3.5; default: the owner's iPhones; choosing the Mac shows the browser-extension warning and asks again).
+7. `security_migration.run_interactive` (§3.2): old password if a database exists, the switch, the to-do list, the new password twice (policy §3.6, different from the old one, warning about the test copy). If that module is missing, setup stops (fail closed). Then `backup.setup_interactive` (backup key pair, first backup, with the password just typed) and `keychain.setup_interactive` (auto-unlock question, keychain item, §3.10).
+8. Write the `kassensturz` wrapper and the `PATH` block in `~/.zprofile` (§3.17).
+9. `tmutil addexclusion ~/Kassensturz-Daten` and verify it; with an old database offer `sudo tmutil deletelocalsnapshots /` once (V21) and explain that pre-migration Time Machine backups should be deleted, or all old credentials changed first; report whether the Time Machine destination is encrypted.
+10. Sandbox test and decision (§3.22, fallback per build-plan §1.3).
+11. `tailscale serve`: socket first (`--bg --https=443 unix:<socket>`), else `http://127.0.0.1:48484` (`kassensturz setup --tcp` forces it); anything else published on the Mac must be reset first, only after the owner's yes; verified with `tailscale serve status --json` exactly as the serve check in §3.5.
+12. Tailnet Lock: `tailscale lock status`; if off, print the steps and the Mac's key. Setup continues; the self-check blocks until it is on (warn only once setup writes `tailnet.tailnet_lock_optional` for V13, not done yet).
+13. Write the LaunchAgent (§4.6) with `plistlib`, `launchctl bootstrap gui/$(id -u) …`, wait up to 45 s for `/api/health`. In socket mode probe `https://<host>/api/health` through Tailscale; a 502 or 504 switches to the TCP fallback by itself (V15).
+14. Run `kassensturz check`, print the notes and the URL for the iPhone.
+
+Updates and removal: §3.17 and `kassensturz deinstallieren` (agent, our serve handler only, keychain item, wrapper, `~/.zprofile` block and canary go; the program goes to the Trash; data and backups only after typing „löschen" for each).
 
 `start.command` becomes a thin helper: if the agent is installed, `launchctl kickstart -k gui/$(id -u)/de.kassensturz.server` and print the URL; otherwise start `install-mac.command`. `uninstall-mac.command` unloads the agent, removes our serve handler, deletes the keychain item and keeps the data unless the owner types "löschen".
 
@@ -558,8 +592,8 @@ Ziel: so wenige Klicks wie möglich. Das Installationsprogramm prüft jeden Punk
 | Key | Value |
 |---|---|
 | `Label` | `de.kassensturz.server` |
-| `ProgramArguments` | `[/usr/bin/sandbox-exec, -f, <program>/macos/kassensturz.sb, <program>/.venv/bin/python, -E, -s, -m, kassensturz, serve]` |
-| `EnvironmentVariables` | `KASSENSTURZ_MODE=mac`, `KASSENSTURZ_DATA=~/Kassensturz-Daten` (expanded), `PATH=/usr/bin:/bin:/usr/sbin:/sbin` |
+| `ProgramArguments` | `[/usr/bin/sandbox-exec, -D, PROGRAM=…, … (the eleven path parameters of §3.22), -f, <program>/macos/kassensturz.sb, <program>/.venv/bin/python, -E, -s, -m, kassensturz, serve]`; only if the owner accepted running without the sandbox: everything before `<program>/.venv/bin/python` is dropped |
+| `EnvironmentVariables` | `KASSENSTURZ_MODE=mac`, `KASSENSTURZ_DATA=~/Kassensturz-Daten` (expanded), `KASSENSTURZ_TRANSPORT=socket\|tcp`, `KASSENSTURZ_SOCKET=<socket>` (socket mode) or `KASSENSTURZ_PORT=48484` (tcp mode), `KASSENSTURZ_TAILSCALE=<CLI path>`, `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, `TMPDIR=~/Kassensturz-Daten/tmp` |
 | `WorkingDirectory` | `~/Kassensturz-Programm` |
 | `RunAtLoad` | true |
 | `KeepAlive` | `{SuccessfulExit: false}`; blocked mode keeps the process alive |
@@ -578,7 +612,7 @@ Test (MUST): the generated plist starts with `/usr/bin/sandbox-exec`, contains n
 | id | Check | How | Effect |
 |---|---|---|---|
 | `mode` | Running mode is `mac` | `Config.mode` | block |
-| `sandbox` | Canary outside the profile is unreadable | open `~/.kassensturz-canary` → must fail with EPERM | block |
+| `sandbox` | Canary outside the profile is unreadable | open `~/.kassensturz-canary` → must fail with EPERM; the Terminal also reads the plist | block; warn when the owner accepted running without it (§3.22) |
 | `filevault` | FileVault on | `/usr/bin/fdesetup status` | block |
 | `bind` | Socket mode: our socket, directory 0700, no TCP listener of ours. Fallback: the only listener on 48484 is our PID, on loopback | `os.stat`, `/usr/sbin/lsof -nP -a -iTCP:48484 -sTCP:LISTEN` | block |
 | `tailscale` | Running, pinned owner, host unchanged | `tailscale status --json` | block |
@@ -590,7 +624,7 @@ Test (MUST): the generated plist starts with `/usr/bin/sandbox-exec`, contains n
 | `local_users` | No other user accounts (UniqueID ≥ 501), guest off, no Docker or VM software running | `dscl . -list /Users UniqueID`, `defaults read /Library/Preferences/com.apple.loginwindow GuestEnabled`, process list | warn |
 | `connectors` | Only `enablebanking`; no `secrets` column | DB | block |
 | `eb_consent` | Consent valid, more than 14 days left | DB | warn |
-| `eb_app` | Production, expected redirect URL, no payment capability | `GET /application` (V17) | block / unknown |
+| `eb_app` | Production, expected redirect URL, no payment capability | `GET /application` (V17), at most every 6 hours | block; `unknown` does not block |
 | `vault` | No `.vaultkey`; auto-unlock status (info) | filesystem, keychain presence | block if the file exists |
 | `files` | Permissions | `os.stat` | warn (and repair) |
 | `timemachine` | Data dir excluded; TM destination encrypted | `tmutil isexcluded`, V21 | warn |
@@ -603,6 +637,8 @@ Test (MUST): the generated plist starts with `/usr/bin/sandbox-exec`, contains n
 | `old_copies` | No other Kassensturz folder or LaunchAgent (Terminal only, outside the sandbox) | file search | warn |
 
 Blocked mode: the server keeps running, refuses every data endpoint and the scheduler with 503 `{"blocked": "<id>"}` (gate conditions 1–6 apply first), and answers `/api/auth/state` with the reason; the phone shows a full-screen explanation and the fix.
+
+As built (B4): an `unknown` result blocks like a fail, except for `eb_app`. Reasons are reported in the order `migration`, `remote_lock` (423), the self-check ids, `serve_unverified`, `password_change`. In blocked mode syncs and pushes stop, but the encrypted daily backup still runs (it needs no secret), except while the migration is pending. A block sends a content-free `security_check` push at most once a day per reason; `red` results at most weekly. Outside mac mode nothing blocks and `mode` is `warn`. `kassensturz check` adds the Terminal-only checks (old copies, the LaunchAgent's sandbox, Docker or VM processes) and reads the server's last report from `~/Kassensturz-Daten/run/selfcheck.json` (0600); right after a start it may say the server has not checked itself yet.
 
 ### 4.8 Umstieg von der jetzigen Installation (einmalig, für dich)
 
@@ -617,13 +653,17 @@ Blocked mode: the server keeps running, refuses every data endpoint and the sche
 7. **Kassensturz einmal auf dem iPhone öffnen** (die neue Version entfernt dabei die alte Mitteilungs-Anmeldung) und Mitteilungen neu einschalten; den **Apple-Pay-Kurzbefehl** mit dem neuen Link versehen.
 8. **Enable Banking** neu einrichten wie in §4.3.
 
-Abhaken geht nur am Mac: `kassensturz umstieg erledigt`. Bis dahin ist `kassensturz check` rot, die App zeigt ein Banner und du bekommst einmal pro Woche eine Erinnerung.
+Die Liste zeigen: `kassensturz umstieg`. Abhaken geht nur am Mac: `kassensturz umstieg erledigt`. Bis dahin ist `kassensturz check` rot, die App zeigt ein Banner und du bekommst einmal pro Woche eine Erinnerung.
 
 ### 4.9 Updates (für dich)
 
-`update-mac.command` doppelklicken. Es holt die neueste Version, prüft ihre Signatur, lässt die **installierte** Version die neue prüfen und zeigt dir, was sich ändert. Erst wenn du `ja` tippst, installiert es, startet Kassensturz neu und macht die Selbstprüfung. Ältere oder unsignierte Versionen lehnt es ab. Nie: fremde Skripte oder .command-Dateien ausführen, eine ZIP-Datei über den Programmordner entpacken, `KASSENSTURZ_AUTO_UPDATE` setzen oder das Docker-Image auf dem Mac nutzen.
+`update-mac.command` im Ordner `~/Kassensturz-Programm` öffnen (oder im Terminal `kassensturz update`). Es holt die neueste Version über HTTPS von GitHub, lässt die **installierte** Version die neue prüfen und zeigt dir, was sich ändert. Erst wenn du genau `ja` tippst, installiert es, startet Kassensturz neu und macht die Selbstprüfung. Ältere Versionen und nachträglich veränderte Versionen lehnt es ab, ebenso einen Programmordner, an dem jemand etwas geändert hat. Die bisherige Version bleibt aufbewahrt: Zurück geht es mit `kassensturz update --zurueck`, und startet die neue Version nicht, bietet `update-mac.command` das selbst an.
 
-*For engineers:* a release is a tag signed with the owner's release SSH key (§3.17). Unsigned tags are never installed.
+Wer dein GitHub-Konto übernimmt, könnte ein schädliches Update vorbereiten. Aktiv wird es erst, wenn du am Mac ja tippst, und die Prüfung meldet verbotene Änderungen. Tippe `ja` also nur bei einem Update, das du erwartest.
+
+Nie: fremde Skripte oder .command-Dateien ausführen, eine ZIP-Datei über den Programmordner entpacken, `KASSENSTURZ_AUTO_UPDATE` setzen oder das Docker-Image auf dem Mac nutzen.
+
+*For engineers:* a release is a `vX.Y.Z` tag on `github.com/marcosthn01/kassensturz`, not signed (build-plan §1.1). Never move or delete a published tag: installations that know it refuse the update. A release that needs a newer uv than the installed one fails `uv sync` and is rolled back; the owner then needs the new `install-mac.command`.
 
 ---
 
@@ -631,7 +671,7 @@ Abhaken geht nur am Mac: `kassensturz umstieg erledigt`. Bis dahin ist `kassenst
 
 Areas: **backend** = `kassensturz/**/*.py` + `tests/`; **web-shared** = `web/app.js`, `web/lib/*`, `web/sw.js`, `web/styles.css`; **web-page** = `web/pages/*`; **setup** = scripts, sandbox profile, installer; **docs**.
 
-Order: remove-money-connectors → migrate-removed-connections → network-gate → auth-sessions → vault-keychain-rotation → sandbox-profile, then the rest in parallel. Web items depend on the API shapes of their backend counterparts. Nothing goes live with real data before `device-verification` has resolved V13, V15, V16, V17 and V18.
+Order: remove-money-connectors → migrate-removed-connections → network-gate → auth-sessions → vault-keychain-rotation → sandbox-profile, then the rest in parallel. Web items depend on the API shapes of their backend counterparts. Nothing goes live with real data before `device-verification` has resolved V13, V15, V16, V17 and V18 (for V18, the owner's recorded decision to run without the sandbox counts as resolved, build-plan §1.3). Status on 2026-12-01: the backend and setup items are built and tested on Linux with recorded macOS outputs (§8); the web items are in progress.
 
 | Key | Pri | Area | Title | Files | Acceptance |
 |---|---|---|---|---|---|
@@ -652,7 +692,7 @@ Order: remove-money-connectors → migrate-removed-connections → network-gate 
 | `outbound-allowlist` | must | backend | Single HTTP helper with host and EB path checks; input caps | `kassensturz/net.py`, `kassensturz/connectors/enablebanking.py`, `kassensturz/push.py`, `kassensturz/api/app.py`, `tests/test_net.py` | Non-listed host raises; EB `/payments` through `net.py` raises |
 | `wallet-hardening` | must | backend | Token hash, shown once, rate limit, iCloud file off | `kassensturz/api/app.py`, `kassensturz/connectors/wallet.py`, `kassensturz/sync.py`, `tests/test_api.py`, `tests/test_connectors.py` | As before |
 | `data-minimisation` | must | backend | Field allowlists, masked IBANs, fixed Hinweis titles with `subject`, new-creditor and mini-transfer Hinweise | `kassensturz/api/app.py`, `kassensturz/engine/insights.py`, `kassensturz/engine/format.py`, `tests/test_api.py`, `tests/test_engine.py` | No full IBAN in any API response; no title contains a counterparty name |
-| `modes-no-self-update` | must | backend | Modes; test-instance refusals; demo port 8585; no Render initial password | `kassensturz/config.py`, `docker-entrypoint.py`, `Dockerfile`, `docker-compose.yml`, `render.yaml`, `tests/test_hosted.py` | Test-instance with a real account or on darwin's default dir exits 2; compose `127.0.0.1:8585:8484` |
+| `modes-no-self-update` | must | backend | Modes; test-instance refusals; demo port 8585; Render initial password optional, demo password otherwise (build-plan §1.4) | `kassensturz/config.py`, `docker-entrypoint.py`, `Dockerfile`, `docker-compose.yml`, `render.yaml`, `tests/test_hosted.py` | Test-instance with a real account or on darwin's default dir exits 2; compose `127.0.0.1:8585:8484` |
 | `tr-csv-holdings` | should | backend | Holdings from the TR Transaktionsexport | `kassensturz/connectors/csv_import.py`, `kassensturz/engine/wealth.py`, `tests/test_connectors.py` | Correct quantities; re-import adds nothing |
 | `login-lock-ui` | must | web-shared | Face ID autofill, client-side idle wipe, activity header, step-up retry, blocked screens | `kassensturz/web/app.js`, `kassensturz/web/lib/api.js` | View DOM empty after 5 min without input; polling never sends the activity header |
 | `remove-prompt-ui` | must | web-shared | Delete the job prompt renderer | `kassensturz/web/lib/jobs.js` | `test_no_prompt_ui` passes |
@@ -669,8 +709,8 @@ Order: remove-money-connectors → migrate-removed-connections → network-gate 
 | `installer` | must | setup | §4.5 end to end | `install-mac.command`, `kassensturz/setup_mac.py`, `kassensturz/__main__.py`, `tests/test_setup_mac.py` | Mocked tests; on the real Mac `kassensturz check` green |
 | `sandbox-profile` | must | setup | `kassensturz.sb`, plist start, canary | `macos/kassensturz.sb`, `kassensturz/setup_mac.py`, `kassensturz/selfcheck.py`, `tests/test_setup_mac.py` | V18 on the Mac; canary unreadable inside |
 | `start-command` | must | setup | No WLAN mode | `start.command`, `start.bat` | No `0.0.0.0`, `.netzwerk`, `.dkb-web` |
-| `update-uninstall` | must | setup | Signed newer tags, installed-copy scan, `ja`, uninstall | `update-mac.command`, `uninstall-mac.command`, `kassensturz/update_scan.py`, `tests/test_update_scan.py` | Refuses unsigned, older and dirty; a new tree with `import fints` is refused before any code from it runs |
-| `readme-security` | must | docs | README for Weg 1; Render/Docker demo-only without an initial password | `README.md` | No instruction stores a bank PIN, a mail password, a LAN bind or a real password on Render |
+| `update-uninstall` | must | setup | Newer tags over HTTPS (no signing, build-plan §1.1), installed-copy scan, `ja`, rollback copy, uninstall | `update-mac.command`, `uninstall-mac.command`, `kassensturz/update_scan.py`, `tests/test_update_scan.py` | Refuses older, moved and dirty; a new tree with `import fints` is refused before any code from it runs; `update --zurueck` restores the kept version |
+| `readme-security` | must | docs | README for Weg 1 plus the owner's step-by-step guide; Render/Docker demo-only, never the real password there | `README.md`, `docs/mac-einrichtung.md` | No instruction stores a bank PIN, a mail password, a LAN bind or a real password on Render (done 2026-12-01) |
 | `device-verification` | must | docs | Run §6 on the real Mac and iPhone | `docs/security-model.md` | Every row has a result and, where needed, a follow-up |
 
 ---
@@ -698,11 +738,21 @@ These assumptions shape the implementation but could not be tested here. The res
 | V15 | `tailscale serve` (Standalone, its tailscaled/system extension) can proxy HTTPS to a Unix socket in a 0700 folder in the owner's home | §3.5 transport | TCP fallback on 48484 with the PID check; T19 residual stays |
 | V16 | The EB Control Panel accepts an uploaded certificate for a locally generated key | §3.3 | `.pem` download on the Mac into `~/Kassensturz-Daten/import/` only |
 | V17 | The restricted personal EB application cannot initiate payments (or PIS can be switched off), and the DKB app's AIS consent screen shows no amount or payee; record its exact wording | §3.4, rule 1 | `eb_app` warn; residual risk T14 as written; rule 1 wording adjusted to the real screen |
-| V18 | `sandbox-exec` with the profile runs Python, uvicorn on the socket, the named CLIs (incl. Tailscale IPC and securityd), and denies the canary, `~/.ssh` and browser profiles | §3.22 | **Stop before real data** and decide: a dedicated standard macOS user for the server (separate design), or accept T24 as a residual risk with the owner rule "no logged-in broker or PayPal web sessions on this Mac" |
+| V18 | `sandbox-exec` with the profile runs Python, uvicorn on the socket, the named CLIs (incl. Tailscale IPC and securityd), and denies the canary, `~/.ssh` and browser profiles | §3.22 | Decided by build-plan §1.3: `kassensturz setup` explains it and asks the owner once; with his yes Kassensturz runs without the sandbox, T24 applies as a residual risk with the owner rule "no logged-in broker or PayPal web sessions on this Mac", and the self-check shows it in yellow. A dedicated macOS user for the server stays a possible later design. |
 | V19 | A Safari "Zum Dock hinzufügen" web app runs without extensions and with its own cookies | Mac access, if enabled | Keep the Mac off the device list |
 | V20 | Where the TR app lets the owner sign out other devices and web sessions | §4.8 to-do | Tell the owner to ask TR support |
 | V21 | `tmutil deletelocalsnapshots /` works; the TM destination's encryption is detectable (`tmutil destinationinfo`, `diskutil`) | §4.5, `timemachine` | Manual instruction; check shows `unknown` |
 | V22 | iCloud Keychain offers the saved password on other hosts of the same `*.tailX.ts.net` | T7, passkey priority | If not, passkeys can stay SHOULD at lower priority |
+
+**Status 2026-12-01:** every row is still open; nothing has run on a real Mac or iPhone. What the code already prepares:
+- V1, V13: the gate and the `tailnet_lock` check read the optional pins `tailnet.self_identity_optional` and `tailnet.tailnet_lock_optional`. `kassensturz setup` does not write them yet, so the strict behaviour holds (block) until the setup lane adds the switch.
+- V2, V10, V21: every macOS and Tailscale output goes through `kassensturz/macos.py`; unknown or garbled output becomes `unknown` with a German explanation, never `ok`. All parsers are tested only with recorded outputs.
+- V3, V15: setup tries the socket first and switches to `127.0.0.1:48484` by itself when Tailscale answers 502 or 504 through the socket; a socket path longer than macOS's 104 bytes is refused with the advice `kassensturz setup --tcp`.
+- V6: one constant (`MAC_SAMESITE` in `kassensturz/api/app.py`) switches the cookie to `Lax`.
+- V9: `kassensturz/keychain.py` writes with `security -i` (key on stdin) and reads with `find-generic-password -w`; tested with recorded outputs only.
+- V16: the `import/` fallback in `kassensturz bank` is built (§3.3).
+- V17: `eb_app` expects `environment`, `redirect_urls` and `services` in `GET /application`; a missing `services` gives `unknown`, which does not block.
+- V18: the fallback of build-plan §1.3 is built (§3.22).
 
 ---
 
@@ -718,7 +768,7 @@ Two red-team passes attacked the first version of this plan. Attacks the plan al
 | R4 | Old VAPID key plus never-unsubscribed iPhone subscription puts any text on the lock screen | `sw.js` shows only its own texts; stale subscriptions removed on app start (§3.11) |
 | R5 | Port squatting (demo container, other users) and TCP-mode serve handlers forging headers | Unix socket preferred; dedicated port and PID check; serve check every 60 s, block on any TCP or extra handler, fail closed when stale (§3.5) |
 | R6 | Server-driven TAN and "confirm in your bank app" UI survived | Prompt machinery deleted; tests forbid it (§3.2) |
-| R7 | Malicious update: no trust anchor, tests from the new tree, build backend runs | Git checkout, signed newer tags, installed-copy scan before any new code, `--no-install-project`, hashed uv tarball (§3.17) |
+| R7 | Malicious update: no trust anchor, tests from the new tree, build backend runs | Git checkout, newer tags only, moved tags refused, installed-copy scan before any new code, the owner's typed `ja`, `--no-install-project`, hashed uv tarball (§3.17). Release signing was dropped by build-plan §1.1; the trust anchor is the owner's GitHub account plus his `ja` (residual risk in §1.3). |
 | R8 | Code inside Kassensturz reading the owner's browser sessions and SSH keys | Process sandbox (§3.22) |
 | R9 | Tailscale control plane MITM without Tailnet Lock | Tailnet Lock MUST and blocking; CT watch as owner option (§4.2) |
 | R10 | Leaked IBAN and names → direct-debit fraud | Masked IBANs, no address, new-creditor Hinweis (§3.23) |
@@ -733,7 +783,7 @@ Two red-team passes attacked the first version of this plan. Attacks the plan al
 | R19 | Notfall-Sperre cannot revoke EB with a locked vault but reports success | Per-step results, password path to finish (§3.18) |
 | R20 | EB `.pem` lingering in Downloads, iCloud, TM | Key generated in the Terminal (§3.3) |
 | R21 | Old backups readable with a leaked old password | Re-encrypt retained backups on password change (§3.13) |
-| R22 | Password reuse with the public Render copy | No initial password on Render; demo password; setup warning (§3.20) |
+| R22 | Password reuse with the public Render copy | Public demo password by default; `KASSENSTURZ_INITIAL_PASSWORD` stays optional on Render (build-plan §1.4) with the README telling the owner to leave it empty or use a throw-away password; setup warning; the test copy refuses real data (§3.20) |
 | R23 | Test-instance flag reopening a LAN bind on real data | Test-instance refuses real data and the Mac's data dir (§3.20) |
 | R24 | Redaction filter on the root logger misses child loggers, uvicorn, stderr | Filter on every handler; uvicorn and excepthooks routed (§3.14) |
 | R25 | Stale screen and polling defeat the idle lock | Client-side input timer; `seen` only on user activity (§3.7) |
@@ -741,3 +791,38 @@ Two red-team passes attacked the first version of this plan. Attacks the plan al
 | R27 | Persistence through a newly added push device | Step-up and notice for new devices (§3.11) |
 
 Not adopted, with reason: a Chrome extension policy profile (Mac access is off by default instead); a per-TCP-peer throttle bucket (device pinning makes the client address meaningful); CT monitoring inside Kassensturz (it would be a new outbound host; the owner can use an external watcher).
+
+---
+
+## 8. As built: where the implementation differs from this plan (2026-12-01)
+
+The lanes of `docs/build-plan.md` §2 built §5 on Linux; every macOS and Tailscale call is tested against recorded outputs only (§6). Where they had to deviate, or where the build plan overrode this document, the sections above are amended in place; this table lists every difference in one place. `docs/api-contract.md` documents the resulting API.
+
+| Area | As built | Consequence |
+|---|---|---|
+| Lead decisions | No release signing (§3.17), sandbox fallback with the owner's stored yes (§3.22), test copies keep `KASSENSTURZ_INITIAL_PASSWORD` or show the demo password `kassensturz-demo` (§3.6, §3.20) | Residual risks in §1.3 |
+| Database | Migration 4 adds `connections.vault_blob` (encrypted `{secrets, state}`) and `connections.consent_until` (plain text, so the expiry Hinweis works with a locked vault) and drops both `secrets` and `state`. The redesign's columns (design-spec §7.1 "migration 4") are migration 5. A database that still holds old credentials stays at version 3 until `kassensturz setup`. `PRAGMA secure_delete=ON` on every connection. | Old code cannot write either column |
+| Jobs | No prompt, no `waiting`, no answer endpoint. `job.error` is always a fixed German sentence; tracebacks go only to the redacted log. `error_kind` is looked up from that fixed text (`ERROR_KINDS` in `kassensturz/api/app.py`). An Enable Banking 401 during a sync means the consent ended (`consent`), not `credentials`. | New fixed error texts must be added to `ERROR_KINDS` |
+| Enable Banking | `kassensturz bank` resumes an unfinished setup at the application id; `--neuer-schluessel` first tries to end the old consents (§3.3). Revoke is its own endpoint; a renewal ends the previous session; a running sync merges only its own state keys, so it cannot undo a revoke or a new consent made meanwhile. | — |
+| API edges | Unknown `/api` paths and methods answer a JSON 404. Body caps are also 4 KB on `/api/emergency*`; over a cap the answer is 413. `POST /api/password` is 403 in every mode; `POST /api/auth/setup` is 403 in mac mode and on a test copy. Server errors answer a fixed German 500 text. | — |
+| Auth | `/api/auth/state` also carries `demo_password` (§3.6). A new login ends the browser's previous session and counts as step-up for 120 s. Refused (throttled) logins count towards the `failed_logins` push. | — |
+| Push | Every device is bound to the session that added it and disappears with it, so after the 30-day full login the owner switches Mitteilungen on again. The VAPID key moves into the vault on the first unlock; nothing is pushed while the vault is locked. The start-failure push needs the keychain key and goes out at most hourly. | One extra tap every 30 days |
+| Notfall-Sperre | The lock takes effect before the bank step (§3.18). | No window in which a session survives the lock |
+| Network gate | A bare local connection gets only `GET /api/health`. `X-Forwarded-For` must hold exactly one address of a pinned device; underscore variants of forwarding or Tailscale headers are refused; the pins are read per request, so `kassensturz geraete entfernen` acts at once. A socket path of 104 bytes or more is refused with the advice `kassensturz setup --tcp`; a socket that answers means a second server and is refused; a stale one is replaced. | — |
+| Backups | Run in blocked mode too (not during the migration); exclude more settings than §3.13 listed; a restore first backs up the current state and keeps the current password, pins and lock state (§3.13). | A blocked Mac still has a fresh backup |
+| Apple Pay | `GET /api/wallet` holds no link and changes nothing; the link is shown once in the answer of `POST /api/wallet/token` (step-up). An old plain token is hashed at start, so an existing Shortcut keeps working until „Link erneuern". Only `<data>/applepay.txt` is read as a file, never through a link. | — |
+| Data minimisation | Receipts no longer carry the sender address; `data_dir` is sent home-relative; `wallet_file` is gone. | — |
+| Install, update, wrapper | As in §3.17 and §4.5: verified archive without git, rollback copy, `-I -c` wrapper. | — |
+| Sandbox profile | `/bin/ps`, outbound localhost, `~/Library/Keychains` read and write, `TMPDIR` in the data folder (§3.22). | Slightly wider than §3.22's list |
+| Logging | Only `kassensturz serve` installs the redacting handlers. Other Terminal commands that log a warning print it unredacted to the owner's own Terminal. | Residual; nothing leaves the Mac |
+| Self-check | §4.7 amended (unknown blocks except `eb_app`, backup during blocks, Terminal-only checks, report file). | — |
+| Modes | On macOS the default mode is `mac`; development there needs `KASSENSTURZ_MODE=dev`. Dev mode does **not** refuse the real data folder; the README tells developers to set their own `KASSENSTURZ_DATA`. | Open item below |
+
+**Not built yet, or open before real data:**
+- Web lane: the prompt renderer in `kassensturz/web/lib/jobs.js` still exists (a strict xfail in `tests/test_security_model.py` turns red once it is gone, so the exemption cannot be forgotten); the client-side idle wipe, the activity header, the `sw.js` text table, foreign service-worker cleanup and the logout wipe are F2's items. Until F2 lands, the current app gets locked after 5 minutes by the server.
+- The Yahoo receipts fetcher (build-plan §4, package M1). Until then no mail is read (§3.1).
+- Passkeys (SHOULD, §3.6).
+- `kassensturz setup` cannot yet record V1 or V13 results (`tailnet.self_identity_optional`, `tailnet.tailnet_lock_optional`); without Tailnet Lock the installation stays blocked.
+- Dev mode on the Mac's real data folder is not refused (see Modes).
+- Release blockers for the lead: `.gitignore`'s `data/` rule also matches `kassensturz/data/`, so `common-passwords.txt` would be left out of the repository and every new password would be refused (fail closed). There must be at least one `vX.Y.Z` tag before the owner runs the installer. If the repository is private, git asks the owner for a GitHub token (`docs/mac-einrichtung.md` explains it) and the archive install cannot work.
+- Every row of §6.

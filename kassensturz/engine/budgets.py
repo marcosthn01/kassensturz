@@ -25,7 +25,8 @@ def _spent(classifier: Classifier, txs: list[dict], ids: set[int]) -> int:
 
 
 def budget_status(db: Database, today: Optional[date] = None, period: Optional[Period] = None) -> list[dict]:
-    """Every budget for one period. For a past period pass `today = min(today, period.end)`."""
+    """Every budget for one period. `today` is the real date: for a past period the days left are
+    clamped to 0 here (so `projected == spent` and `per_day == 0`)."""
     today = today or date.today()
     period = period or current_period(db, today)
     classifier = Classifier(db)

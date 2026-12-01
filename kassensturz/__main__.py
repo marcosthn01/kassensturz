@@ -1,72 +1,135 @@
-"""Command line: start the app, set up the bank access, follow the switch to read-only, maintenance."""
+"""Command line: start the app, set up the Mac, the bank access and the backups, maintenance.
+
+Every command and every help text is German. `python -m kassensturz --help` lists them all.
+"""
 
 from __future__ import annotations
 
 import argparse
+import logging
+import os
+import socket
+import stat
 import sys
 import webbrowser
+from pathlib import Path
+from typing import Any, Optional
 
-from .config import load_config
+from .config import ConfigError, load_config
+
+log = logging.getLogger("kassensturz")
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="kassensturz", description="Privates Haushaltsbuch")
-    sub = parser.add_subparsers(dest="command")
-    serve = sub.add_parser("serve", help="App starten (Standard)")
-    serve.add_argument("--host", help="Adresse, z. B. 0.0.0.0 für Zugriff vom Handy im WLAN")
-    serve.add_argument("--port", type=int)
-    serve.add_argument("--open", action="store_true", help="Browser öffnen")
-    serve.add_argument("--cert", help="TLS-Zertifikat (PEM) für https")
-    serve.add_argument("--key", help="Privater Schlüssel (PEM) zum Zertifikat")
+# -- German command line ----------------------------------------------------------------------------
+
+
+class _Formatter(argparse.HelpFormatter):
+    def add_usage(self, usage, actions, groups, prefix=None):
+        return super().add_usage(usage, actions, groups, prefix="Aufruf: " if prefix is None else prefix)
+
+
+class GermanParser(argparse.ArgumentParser):
+    """argparse with German headings, a German -h and German errors (no English UI words)."""
+
+    def __init__(self, *args: Any, **kwargs: Any):
+        kwargs.setdefault("formatter_class", _Formatter)
+        kwargs["add_help"] = False
+        super().__init__(*args, **kwargs)
+        self._positionals.title = "Angaben"
+        self._optionals.title = "Optionen"
+        self.add_argument("-h", "--help", "--hilfe", action="help", default=argparse.SUPPRESS,
+                          help="Diese Hilfe zeigen")
+
+    def error(self, message: str):  # noqa: D401 - argparse API
+        self.print_usage(sys.stderr)
+        self.exit(2, "kassensturz: Das habe ich nicht verstanden (unbekannter Befehl oder falsche Angabe). "
+                     "Hilfe: kassensturz --help\n")
+
+
+def build_parser() -> GermanParser:
+    parser = GermanParser(prog="kassensturz", description="Kassensturz – dein privates Haushaltsbuch, nur lesend.")
+    sub = parser.add_subparsers(dest="command", title="Befehle", metavar="<befehl>")
+    serve = sub.add_parser("serve", help="App starten (Standard, wenn du keinen Befehl angibst)")
+    serve.add_argument("--host", help="Adresse (nur die Testversion darf eine Netzwerk-Adresse nutzen)")
+    serve.add_argument("--port", type=int, help="Anschluss (Port)")
+    serve.add_argument("--open", action="store_true", help="Browser öffnen (nur in der Entwicklung)")
+    sub.add_parser("check", help="Selbstprüfung des Macs: zeigt, was in Ordnung ist und was du tun musst")
+    export = sub.add_parser("export", help="Alle Umsätze als CSV-Datei speichern (nur hier am Mac; unverschlüsselt)")
+    export.add_argument("datei", nargs="?", help="Zieldatei, z. B. ~/Downloads/kassensturz.csv")
+    export.add_argument("--jahr", type=int, help="Nur ein Jahr, z. B. --jahr 2026")
+    sub.add_parser("sicherung", help="Jetzt eine verschlüsselte Sicherung schreiben")
+    restore = sub.add_parser("wiederherstellen", help="Eine verschlüsselte Sicherung zurückspielen (ersetzt die jetzigen Daten)")
+    restore.add_argument("datei", help="Die Sicherungsdatei (.kbak)")
     bank = sub.add_parser("bank", help="Bankzugang (Enable Banking, nur lesen) am Mac einrichten")
     bank.add_argument("--weitere", action="store_true", help="Weitere DKB-Verbindung mit demselben Schlüssel")
     bank.add_argument("--neuer-schluessel", dest="neuer_schluessel", action="store_true",
                       help="Neues Schlüsselpaar erzeugen (nach einer Wiederherstellung oder zum Wechseln)")
     umstieg = sub.add_parser("umstieg", help="Umstiegs-Liste zeigen; „erledigt“ hakt Punkte ab")
     umstieg.add_argument("aktion", nargs="?", choices=["erledigt"], help="Punkte der Liste abhaken")
-    sub.add_parser("demo", help="Beispieldaten laden")
+    sub.add_parser("demo", help="Beispieldaten laden (nur ohne echte Konten)")
     sub.add_parser("reset-password", help="Passwort zurücksetzen (der gespeicherte Bankzugang wird gelöscht)")
     sub.add_parser("refresh", help="Alles neu auswerten")
+    from . import cli_auth
+
+    cli_auth.register(sub)
+    try:
+        from . import cli_setup
+    except ImportError:  # the setup lane's commands are optional in a stripped copy
+        cli_setup = None
+    if cli_setup is not None:
+        cli_setup.register(sub)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
-    config = load_config()
+    try:
+        from . import cli_setup
+
+        code = cli_setup.dispatch(args)
+    except ImportError:
+        code = None
+    if code is not None:
+        return code
+    try:
+        config = load_config()
+    except ConfigError as exc:
+        print(str(exc))
+        return 2
     command = args.command or "serve"
 
     if command == "serve":
-        import os
-
-        import uvicorn
-
-        os.umask(0o077)  # new files (database, backups) are readable only by you
-
-        from .api.app import create_app
-
-        from .config import prepare_hosted
-
-        for line in prepare_hosted(config):
-            print(line)
-        host = getattr(args, "host", None) or config.host
-        port = getattr(args, "port", None) or config.port
-        config.host, config.port = host, port
-        tls = bool(getattr(args, "cert", None) and getattr(args, "key", None))
-        url = f"{'https' if tls else 'http'}://{'localhost' if host in ('127.0.0.1', '0.0.0.0') else host}:{port}"
-        print(f"Kassensturz läuft: {url}   (Beenden mit Strg+C)")
-        if getattr(args, "open", False):
-            webbrowser.open(url)
-        behind_proxy = config.trusted_proxies != "127.0.0.1"  # HTTPS ends at the hosting service's proxy
-        if host not in ("127.0.0.1", "localhost") and not tls and not behind_proxy:
-            print("Hinweis: Im WLAN läuft die Verbindung unverschlüsselt. Nur im eigenen Heimnetz nutzen, unterwegs Tailscale.")
-        options = {"ssl_certfile": args.cert, "ssl_keyfile": args.key} if tls else {}
-        uvicorn.run(create_app(config), host=host, port=port, log_level="warning", proxy_headers=True,
-                    forwarded_allow_ips=config.trusted_proxies, **options)
-        return 0
-
-    import os
+        return serve(config, host=getattr(args, "host", None), port=getattr(args, "port", None),
+                     open_browser=bool(getattr(args, "open", False)))
 
     os.umask(0o077)
+    from . import cli_auth
+
+    if command in ("passwort", "auto-entsperren", "notfall", "entsperren", "reset-password"):
+        return cli_auth.run(command, args, config)
     if command == "bank":
         from .cli_bank import run
 
         return run(config, weitere=args.weitere, neuer_schluessel=args.neuer_schluessel)
+    if command == "check":
+        from . import selfcheck
+
+        return selfcheck.terminal(config)
+    if command == "export":
+        from . import export
+
+        return export.command(config, args.datei, args.jahr)
+    if command == "sicherung":
+        import getpass
+
+        from . import backup
+
+        return backup.command_backup(config, ask=getpass.getpass)
+    if command == "wiederherstellen":
+        from . import backup
+
+        return backup.command_restore(config, args.datei)
 
     from . import security_migration
     from .db import Database
@@ -93,6 +156,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     seed_categories(db)
     if command == "demo":
+        if mac_mode or db.scalar("SELECT 1 FROM accounts WHERE demo=0 LIMIT 1"):
+            print("Beispieldaten gibt es nur in einer Testversion ohne echte Konten.")
+            return 2
         from .demo import load_demo
 
         print(load_demo(db))
@@ -100,25 +166,224 @@ def main(argv: list[str] | None = None) -> int:
         from .engine.pipeline import refresh
 
         print(refresh(db, full=True))
-    elif command == "reset-password":
-        answer = input("Passwort zurücksetzen? Der gespeicherte Bankzugang wird gelöscht. (ja/nein) ")
-        if answer.strip().lower() != "ja":
-            return 1
-        reset_credentials(db, config.data_dir)
-        print("Erledigt. Danach legst du ein neues Passwort fest; den Bankzugang richtest du mit „kassensturz bank“ neu ein.")
     return 0
 
 
-def reset_credentials(db, data_dir) -> None:
-    """Forget the password and everything only it could open: the vault and every session."""
+# -- serve -------------------------------------------------------------------------------------------
+
+
+class StartError(Exception):
+    """The server must not start (exit 2). The message is German."""
+
+
+def bind_listener(config) -> socket.socket:
+    """Mac mode: our own listening socket, before any request can arrive (security-model §3.5).
+
+    - ``socket``: ``<data>/run/ks.sock`` in a 0700 folder, the socket 0600. A stale socket file is
+      replaced; a socket somebody answers on means another server runs → refuse.
+    - ``tcp``: exactly ``127.0.0.1:<port>``. A taken port, or another process listening on it, → refuse.
+    """
+    from . import macos, tailnet
+
+    if config.transport == "socket":
+        path = Path(tailnet.socket_bind_path(config.socket_file))
+        if len(os.fsencode(path)) >= 104:  # sun_path holds 104 bytes on macOS (108 on Linux)
+            raise StartError(f"Der Pfad der Datei-Verbindung ist zu lang ({path}). Kassensturz startet nicht. "
+                             "Am Mac: kassensturz setup --tcp")
+        folder = path.parent
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = os.lstat(folder)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or \
+                (hasattr(os, "getuid") and info.st_uid != os.getuid()):
+            raise StartError(f"Der Ordner {folder} ist kein eigener, normaler Ordner. Kassensturz startet nicht.")
+        os.chmod(folder, 0o700)
+        if os.path.lexists(path):
+            if not stat.S_ISSOCK(os.lstat(path).st_mode):
+                raise StartError(f"An der Stelle {path} liegt etwas anderes als die Datei-Verbindung von Kassensturz.")
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            probe.settimeout(1.0)
+            try:
+                probe.connect(str(path))
+                raise StartError("Kassensturz läuft schon (die Datei-Verbindung antwortet). Kein zweiter Start.")
+            except OSError:
+                os.unlink(path)  # nobody answers: left over from the last run
+            finally:
+                probe.close()
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old = os.umask(0o177)
+        try:
+            sock.bind(str(path))
+        finally:
+            os.umask(old)
+        os.chmod(path, 0o600)
+        sock.listen(128)
+        return sock
+    port = int(config.port)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # a restart right after a stop
+    try:
+        sock.bind(("127.0.0.1", port))
+    except OSError:
+        sock.close()
+        raise StartError(f"Der Anschluss {port} ist belegt. Läuft noch ein altes Kassensturz oder ein anderes Programm "
+                         "darauf? Kassensturz startet nicht.") from None
+    sock.listen(128)
+    if sys.platform == "darwin":
+        listeners = macos.Tools(tailscale=config.tailscale).listeners(port)
+        if listeners and any(item.pid != os.getpid() for item in listeners):
+            sock.close()
+            raise StartError(f"Ein anderes Programm hört ebenfalls auf dem Anschluss {port}. Kassensturz startet nicht.")
+    return sock
+
+
+def notify_start_failure(config) -> None:
+    """SHOULD (security-model §3.5): a content-free push „Kassensturz konnte nicht starten“, if the vault key
+    is in the keychain. At most once an hour."""
+    import time
+
+    try:
+        from . import keychain as keychain_module, push
+        from .db import Database
+        from .security import Security
+
+        db = Database(config.db_path)
+        try:
+            last = db.get_setting("start_failure_push_at")
+            if isinstance(last, (int, float)) and time.time() - last < 3600:
+                return
+            security = Security(db, keychain=keychain_module.default(config))
+            if security.try_auto_unlock(force=True) and push.send(db, "start_failure", push.SECURITY_PAGE, vault=security):
+                db.set_setting("start_failure_push_at", time.time())
+        finally:
+            db.close()
+    except Exception:  # noqa: BLE001 - the start failed already; the log says why
+        log.exception("Mitteilung „Kassensturz konnte nicht starten“ nicht gesendet")
+
+
+def serve(config, *, host: Optional[str] = None, port: Optional[int] = None, open_browser: bool = False) -> int:
+    import uvicorn
+
+    from . import logsetup
+    from .config import host_refusal, prepare_hosted, test_instance_refusal
+    from .security import AuthError
+
+    os.umask(0o077)  # new files (database, backups, socket) are readable only by you
+    if port is not None:
+        config.port = int(port)
+    host = host or config.host
+    refusal = host_refusal(config, host)
+    if refusal:
+        print(refusal)
+        return 2
+    config.host = host
+    # Redaction on every handler before anything logs (security-model §3.14).
+    logsetup.setup(config.data_dir)
+    if config.mode == "test-instance":
+        from .db import Database
+
+        config.data_dir.mkdir(parents=True, exist_ok=True)
+        db = Database(config.db_path)
+        try:
+            refusal = test_instance_refusal(config, db)
+        finally:
+            db.close()
+        if refusal:
+            print(refusal)
+            log.error("Die Testversion startet nicht: %s", refusal)
+            return 2
+    for line in prepare_password(config):
+        print(line)
+    try:
+        lines = prepare_hosted(config)
+    except AuthError as exc:
+        print(f"KASSENSTURZ_INITIAL_PASSWORD: {exc}")
+        return 2
+    for line in lines:
+        print(line)
+    from .api.app import create_app
+
+    if config.mode == "mac":
+        try:
+            sock = bind_listener(config)
+        except (StartError, OSError) as exc:
+            text = str(exc) if isinstance(exc, StartError) else "Kassensturz konnte seine Verbindung nicht öffnen."
+            print(text)
+            log.error("Start verweigert: %s", text)
+            notify_start_failure(config)
+            return 2
+        where = "über die Datei-Verbindung" if config.transport == "socket" else f"auf 127.0.0.1:{config.port}"
+        print(f"Kassensturz läuft {where}; erreichbar über Tailscale auf deinen freigegebenen Geräten.")
+        # proxy_headers=False: netgate.py reads the headers of `tailscale serve` itself (§3.5).
+        server = uvicorn.Server(uvicorn.Config(create_app(config), log_level="warning", proxy_headers=False,
+                                               log_config=None, access_log=False))
+        try:
+            server.run(sockets=[sock])
+        finally:
+            sock.close()
+            if config.transport == "socket":
+                from . import tailnet
+
+                path = tailnet.socket_bind_path(config.socket_file)
+                try:
+                    if stat.S_ISSOCK(os.lstat(path).st_mode):
+                        os.unlink(path)  # a clean stop leaves nothing behind
+                except OSError:
+                    pass
+        return 0
+    url = f"http://{'localhost' if host in ('127.0.0.1', '0.0.0.0') else host}:{config.port}"
+    print(f"Kassensturz läuft: {url}   (Beenden mit Strg+C)")
+    if open_browser and config.mode == "dev":
+        webbrowser.open(url)
+    # A test copy sits behind its hosting service's proxy (HTTPS ends there); a dev copy trusts no header.
+    behind_proxy = config.mode == "test-instance"
+    # log_config=None: uvicorn's loggers propagate into the redacting handlers; no access log.
+    uvicorn.run(create_app(config), host=host, port=config.port, log_level="warning", proxy_headers=behind_proxy,
+                forwarded_allow_ips=config.trusted_proxies if behind_proxy else None, log_config=None, access_log=False)
+    return 0
+
+
+def prepare_password(config) -> list[str]:
+    """The first password from the environment, before the server starts.
+
+    - Mac mode: never. The password is set only in the Terminal (security-model §3.6), so
+      KASSENSTURZ_INITIAL_PASSWORD is ignored there.
+    - A test copy on the internet never waits for "whoever comes first" (build-plan §1.4):
+      KASSENSTURZ_INITIAL_PASSWORD, else the public demo password shown on its login page.
+    - A development copy takes KASSENSTURZ_INITIAL_PASSWORD as it is (demo servers, screenshots).
+    The policy is for the real installation; these copies hold no real data."""
+    import os
+
+    if getattr(config, "mode", None) == "mac":
+        if os.environ.pop("KASSENSTURZ_INITIAL_PASSWORD", None):
+            return ["KASSENSTURZ_INITIAL_PASSWORD wird auf dem Mac nicht beachtet. Passwort: kassensturz passwort"]
+        return []
+    if not config.test_instance and not os.environ.get("KASSENSTURZ_INITIAL_PASSWORD"):
+        return []
+    from .db import Database
+    from .security import Security, test_instance_password
+
+    config.data_dir.mkdir(parents=True, exist_ok=True)
+    db = Database(config.db_path)
+    try:
+        security = Security(db)
+        if security.is_set_up():
+            return []
+        password, demo = test_instance_password()
+        security.set_password(password, policy=False, demo=demo and config.test_instance)
+        return ["Demo-Passwort gesetzt (steht auf der Anmeldeseite)" if demo and config.test_instance
+                else "Passwort aus KASSENSTURZ_INITIAL_PASSWORD gesetzt"]
+    finally:
+        db.close()
+
+
+def reset_credentials(db, data_dir, security=None) -> None:
+    """Forget the password and everything only it could open: the vault (bank keys and consents, the push
+    key), every session and push device, the keychain item."""
     from pathlib import Path
 
-    with db.transaction():
-        db.execute("DELETE FROM settings WHERE key IN ('auth', 'vault', 'sessions', 'auto_unlock')")
-        if "vault_blob" in db.columns("connections"):
-            db.execute("UPDATE connections SET vault_blob=NULL, consent_until=NULL, status='new' WHERE type<>'demo'")
-        if "secrets" in db.columns("connections"):
-            db.execute("UPDATE connections SET secrets=NULL, state=NULL, status='new'")
+    from .security import Security
+
+    (security or Security(db)).reset()
     keyfile = Path(data_dir) / ".vaultkey"
     if keyfile.is_file() or keyfile.is_symlink():
         keyfile.unlink()

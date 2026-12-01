@@ -252,8 +252,10 @@ def load_demo(db: Database, today: Optional[date] = None) -> dict:
     builder.build()
     now = utcnow()
     connection_id = db.execute(
-        "INSERT INTO connections(type, name, config, status, auto_sync, created_at) VALUES('demo', 'Beispieldaten', '{}', 'ok', 0, ?)",
-        (now,),
+        # last_sync_at: the sample accounts read as "aktuell" (Konten strips, Übersicht › Konten).
+        "INSERT INTO connections(type, name, config, status, auto_sync, created_at, last_sync_at) "
+        "VALUES('demo', 'Beispieldaten', '{}', 'ok', 0, ?, ?)",
+        (now, now),
     ).lastrowid
     accounts = {
         "giro": ensure_account(db, connection_id=connection_id, external_id="giro", name="DKB Girokonto", institution="DKB",

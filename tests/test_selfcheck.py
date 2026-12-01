@@ -1,0 +1,490 @@
+"""Self-check (security-model §4.7): fixture outputs → each block case gives exit 2 and 503; garbled
+output is `unknown`, never `ok`."""
+
+from __future__ import annotations
+
+import json
+import os
+import plistlib
+import stat
+import time
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from kassensturz import macos, selfcheck
+from kassensturz.api.app import create_app
+from kassensturz.config import Config
+from kassensturz.db import Database
+from kassensturz.macos import reply
+
+from .auth_helpers import fast_scrypt
+from .gate_helpers import HOST, IPAD, IPHONE, gate_client, pins
+from .mac_fixtures import TS, lsof_line, node, perfect_mac, serve_json, status_json, tools
+
+H = {"X-Kassensturz": "1"}
+
+
+class Clock:
+    def __init__(self):
+        self.now = 5000.0
+
+    def __call__(self):
+        return self.now
+
+
+@pytest.fixture
+def mac(tmp_path, monkeypatch):
+    """A correctly set-up Mac: data folder, pins, migration done; tools answer like `perfect_mac()`."""
+    fast_scrypt(monkeypatch)
+    monkeypatch.setitem(selfcheck.CHECKS, "packages", lambda env: selfcheck._r("packages", "ok", "fest"))
+    home = tmp_path
+    data = home / "Kassensturz-Daten"
+    data.mkdir(mode=0o700)
+    backups = home / "Kassensturz-Sicherungen"
+    config = Config(data_dir=data, mode="mac", port=48484, backup_dir=backups)
+    db = Database(":memory:")
+    db.set_setting("security_migration", {"completed": True, "todos": []})
+    db.set_setting("tailnet", pins(transport="tcp", serve_target="http://127.0.0.1:48484", port=48484,
+                                   self_stable_id="nMAC1CNTRL"))
+
+    class Mac:
+        pass
+
+    m = Mac()
+    m.config, m.db, m.home, m.responses, m.clock, m.canary = config, db, home, perfect_mac(), Clock(), "denied"
+
+    def service(**kwargs):
+        return selfcheck.SelfCheckService(config, db, tools=tools(m.responses), home=home, clock=m.clock,
+                                          canary=lambda _p: m.canary, me="max", **kwargs)
+
+    m.service = service
+    yield m
+    db.close()
+
+
+def statuses(results) -> dict:
+    return {r.id: r.status for r in results}
+
+
+def test_a_correct_mac_blocks_nothing(mac):
+    service = mac.service()
+    results = service.run_full()
+    found = statuses(results)
+    for check_id in ("mode", "sandbox", "filevault", "bind", "tailscale", "devices", "serve", "peers", "tailnet_lock",
+                     "node_key", "local_users", "connectors", "eb_consent", "eb_app", "vault", "files", "timemachine",
+                     "macos", "packages", "push", "emergency", "migration"):
+        assert found[check_id] == "ok", (check_id, next(r.detail for r in results if r.id == check_id))
+    assert found["backup"] == "warn"  # not set up yet
+    assert service.blocked() is None
+    assert "old_copies" not in found  # Terminal only (outside the sandbox)
+    report = json.loads((mac.config.data_dir / "run" / "selfcheck.json").read_text())
+    assert report["pid"] == os.getpid() and {r["id"] for r in report["results"]} == set(found)
+    assert stat.S_IMODE(os.stat(mac.config.data_dir / "run" / "selfcheck.json").st_mode) == 0o600
+
+
+BLOCK_CASES = {
+    "filevault_off": ("filevault", {(macos.FDESETUP, "status"): "FileVault is Off.\n"}),
+    "filevault_garbled": ("filevault", {(macos.FDESETUP, "status"): "Something new in macOS 27\n"}),
+    "filevault_missing": ("filevault", {(macos.FDESETUP, "status"): reply(returncode=None, error="missing")}),
+    "serve_dev_path": ("serve", {(TS, "serve", "status", "--json"): json.dumps({
+        "TCP": {"443": {"HTTPS": True}}, "Web": {f"{HOST}:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:48484"},
+                                                                              "/dev": {"Proxy": "http://127.0.0.1:3000"}}}}})}),
+    "serve_tcp_handler": ("serve", {(TS, "serve", "status", "--json"): serve_json(
+        TCP={"443": {"HTTPS": True}, "2222": {"TCPForward": "127.0.0.1:22"}})}),
+    "serve_funnel": ("serve", {(TS, "serve", "status", "--json"): serve_json(AllowFunnel={f"{HOST}:443": True})}),
+    "serve_other_port": ("serve", {(TS, "serve", "status", "--json"): json.dumps({
+        "TCP": {"443": {"HTTPS": True}, "8443": {"HTTPS": True}},
+        "Web": {f"{HOST}:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:48484"}}},
+                f"{HOST}:8443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:9000"}}}}})}),
+    "serve_unreadable": ("serve", {(TS, "serve", "status", "--json"): "<html>garbage</html>"}),
+    "serve_wrong_target": ("serve", {(TS, "serve", "status", "--json"): serve_json("http://127.0.0.1:8484")}),
+    "tailscale_stopped": ("tailscale", {(TS, "status", "--json"): json.dumps({"BackendState": "Stopped"})}),
+    "tailscale_garbled": ("tailscale", {(TS, "status", "--json"): "{nicht json"}),
+    "tailscale_other_account": ("tailscale", {(TS, "status", "--json"): status_json(
+        User={"1": {"ID": 1, "LoginName": "fremd@example.com"}})}),
+    "device_moved": ("devices", {(TS, "status", "--json"): status_json(peers={
+        "a": node(IPHONE, "iphone-von-max", TailscaleIPs=["100.101.102.150"]), "b": node(IPAD, "ipad")})}),
+    "device_ip_taken": ("devices", {(TS, "status", "--json"): status_json(peers={
+        "a": node(IPHONE, "iphone-von-max", TailscaleIPs=["fd7a:115c:a1e0::1"]), "b": node(IPAD, "ipad"),
+        "c": node({"stable_id": "nNEU", "ips": ["100.101.102.103"]}, "neu", UserID=2)})}),
+    "device_gone": ("devices", {(TS, "status", "--json"): status_json(peers={"b": node(IPAD, "ipad")})}),
+    "device_now_foreign": ("devices", {(TS, "status", "--json"): status_json(peers={
+        "a": node(IPHONE, "iphone-von-max", UserID=2), "b": node(IPAD, "ipad")})}),
+    "lock_off": ("tailnet_lock", {(TS, "lock", "status", "--json"): json.dumps({"Enabled": False})}),
+    "lock_garbled": ("tailnet_lock", {(TS, "lock", "status", "--json"): reply("", 1),
+                                      (TS, "lock", "status"): "Tailnet-Schloss vielleicht\n"}),
+    "port_squatter": ("bind", {(macos.LSOF, "-nP", "-a"): lsof_line(os.getpid()) + lsof_line(31337, "*:48484", "nc")}),
+    "port_unknown": ("bind", {(macos.LSOF, "-nP", "-a"): reply("", 1, error="missing")}),
+    "listening_wide": ("bind", {(macos.LSOF, "-nP", "-a"): lsof_line(os.getpid(), "*:48484")}),
+}
+
+
+@pytest.mark.parametrize("case", sorted(BLOCK_CASES))
+def test_each_block_case_gives_503_and_exit_2(mac, case):
+    check_id, changes = BLOCK_CASES[case]
+    mac.responses.update(changes)
+    service = mac.service()
+    results = service.run_full()
+    result = next(r for r in results if r.id == check_id)
+    assert result.status in ("fail", "unknown") and result.blocks, (case, result)
+    assert result.detail and result.fix
+    assert service.blocked() == check_id or (service.blocked() in selfcheck.SPEC and SPEC_ORDER(service.blocked()) < SPEC_ORDER(check_id))
+    app = create_app(mac.config, db=mac.db, scheduler=False, checks=service)
+    with gate_client(app) as c:
+        response = c.get("/api/overview")
+        assert response.status_code == 503 and response.json()["blocked"] == service.blocked()
+        assert response.json()["detail"]
+        assert c.get("/api/auth/state").json()["blocked"] == service.blocked()
+        assert c.get("/api/auth/state").json()["logged_in"] is False
+    assert selfcheck.exit_code(results) == 2
+
+
+def SPEC_ORDER(check_id: str) -> int:
+    return [s.id for s in selfcheck.SPECS].index(check_id)
+
+
+def test_garbled_output_is_unknown_never_ok(mac):
+    garbage = reply("§§§ unerwartete Ausgabe §§§\n")
+    mac.responses.clear()
+    mac.responses.update({prefix: garbage for prefix in perfect_mac()})
+    results = selfcheck.run(mac.service().env(), selfcheck.ids_for("mac", terminal=False))
+    for result in results:
+        if result.spec.system and result.id not in ("sandbox", "files"):  # these read files, not tool output
+            assert result.status != "ok", (result.id, result.detail)
+    service = mac.service()
+    service.run_full()
+    assert service.blocked() is not None
+
+
+def test_missing_tools_are_unknown_and_block(mac):
+    mac.responses.clear()  # every tool "missing"
+    service = mac.service()
+    found = statuses(service.run_full())
+    assert found["filevault"] == "unknown" and found["serve"] in ("unknown", "fail") and found["tailscale"] != "ok"
+    assert service.blocked() == "filevault"
+
+
+def test_the_sandbox(mac, monkeypatch):
+    mac.canary = "readable"
+    service = mac.service()
+    service.run_full()
+    assert service.blocked() == "sandbox"
+    mac.canary = "missing"
+    service.run_full()
+    assert service.results["sandbox"].status == "unknown" and service.blocked() == "sandbox"
+    # The owner decided at setup to run without it (build-plan §1.3): yellow, not red.
+    monkeypatch.setattr("kassensturz.setup_mac.sandbox_waiver",
+                        lambda home=None: {"since": "2026-12-01T10:00:00+00:00", "reason": "V18"})
+    mac.canary = "readable"
+    service.run_full()
+    assert service.results["sandbox"].status == "warn" and service.blocked() is None
+
+
+def test_tailnet_lock_unavailable_on_the_plan_is_a_warning(mac):
+    mac.responses[(TS, "lock", "status", "--json")] = json.dumps({"Enabled": False})
+    mac.db.set_setting("tailnet", {**mac.db.get_setting("tailnet"), "tailnet_lock_optional": True})
+    service = mac.service()
+    service.run_full()
+    assert service.results["tailnet_lock"].status == "warn" and service.blocked() is None
+
+
+def test_a_new_device_of_the_owner_is_a_warning(mac):
+    peers = {"a": node(IPHONE, "iphone-von-max"), "b": node(IPAD, "ipad"),
+             "c": node({"stable_id": "nNEWMAC", "ips": ["100.101.102.150"]}, "work-laptop", OS="macOS")}
+    mac.responses[(TS, "status", "--json")] = status_json(peers=peers)
+    service = mac.service()
+    service.run_full()
+    result = service.results["devices"]
+    assert result.status == "warn" and "work-laptop" in result.detail and service.blocked() is None
+
+
+def test_foreign_peers_and_an_expiring_key_warn(mac):
+    peers = {"a": node(IPHONE, "iphone-von-max"), "b": node(IPAD, "ipad"),
+             "c": node({"stable_id": "nFREMD", "ips": ["100.101.102.170"]}, "nachbar", UserID=2)}
+    soon = {**json.loads(status_json())["Self"], "KeyExpiry": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3 * 86400))}
+    mac.responses[(TS, "status", "--json")] = status_json(peers=peers, self_node=soon)
+    service = mac.service()
+    service.run_full()
+    assert service.results["peers"].status == "warn" and "nachbar" in service.results["peers"].detail
+    assert service.results["node_key"].status == "warn"
+    assert service.blocked() is None
+
+
+def test_a_vaultkey_file_blocks(mac):
+    (mac.config.data_dir / ".vaultkey").write_text("alt")
+    service = mac.service()
+    service.run_full()
+    assert service.blocked() == "vault"
+
+
+def test_an_old_schema_blocks_connectors(mac, tmp_path):
+    from .test_migration import make_old_database
+
+    old_dir = tmp_path / "alt"
+    old_dir.mkdir()
+    make_old_database(old_dir)
+    db = Database(old_dir / "kassensturz.sqlite")
+    env = selfcheck.Env(config=mac.config, db=db, tools=tools(mac.responses), home=mac.home)
+    assert selfcheck.check_connectors(env).status == "fail"
+    assert selfcheck.check_migration(env).status == "fail"
+    db.close()
+
+
+def test_red_results_show_and_push_weekly_but_never_block(mac):
+    mac.db.set_setting("security_migration", {"completed": True, "todos": [
+        {"id": "tr", "text": "Trade Republic: alle Sitzungen abmelden", "urgent": True, "done": False}]})
+    sent = []
+    service = mac.service(push_send=lambda kind: sent.append(kind) or 1)
+    service.run_full()
+    assert service.results["migration"].status == "fail" and service.results["migration"].red
+    assert service.blocked() is None
+    assert sent == ["security_check"]
+    service.run_full()
+    assert sent == ["security_check"]  # at most once a week
+    record = mac.db.get_setting("security_check_push")
+    record["red_at"] -= 8 * 86400
+    mac.db.set_setting("security_check_push", record)
+    service.run_full()
+    assert sent == ["security_check", "security_check"]
+    app = create_app(mac.config, db=mac.db, scheduler=False, checks=service)
+    from kassensturz.security import Security
+
+    Security(mac.db).set_password("ein-ganz-neues-passwort")
+    with gate_client(app) as c:
+        c.post("/api/auth/login", json={"password": "ein-ganz-neues-passwort"}, headers=H)
+        red = c.get("/api/overview").json()["security"]["red"]
+        assert [r["id"] for r in red] == ["migration"] and "umstieg erledigt" in red[0]["fix"]
+        status = c.get("/api/security/status").json()
+        assert status["red"] == 1 and status["mode"] == "mac" and set(status) == {"mode", "checks", "red", "warnings"}
+        assert all(set(item) == {"id", "status", "title", "detail", "fix", "effect"} for item in status["checks"])
+        assert [item["id"] for item in status["checks"]] == [s.id for s in selfcheck.SPECS if not s.terminal_only]
+
+
+def test_a_block_pushes_at_most_once_a_day(mac):
+    mac.responses[(macos.FDESETUP, "status")] = "FileVault is Off.\n"
+    sent = []
+    service = mac.service(push_send=lambda kind: sent.append(kind) or 1)
+    service.run_full()
+    service.run_full()
+    assert sent == ["security_check"]
+
+
+def test_an_unfinished_notfall_sperre_is_red(mac):
+    mac.db.execute("INSERT INTO connections(id, type, name, config, status, created_at, consent_until) "
+                   "VALUES(1, 'enablebanking', 'DKB', '{}', 'ok', '2026-01-01', '2027-03-01T00:00:00+00:00')")
+    mac.db.set_setting("remote_lock", {"since": "2026-12-01T10:00:00Z", "by": "app"})
+    mac.db.set_setting("emergency", {"since": "2026-12-01T10:00:00Z", "by": "app", "steps": {"bank": "not_revoked"},
+                                     "bank_pending": [1]})
+    env = mac.service().env()
+    result = selfcheck.check_emergency(env)
+    assert result.status == "fail" and result.red and not result.blocks
+    # Lifted in the Terminal without ending the consent: still red, until the consent is gone.
+    mac.db.execute("DELETE FROM settings WHERE key='remote_lock'")
+    assert selfcheck.check_emergency(env).status == "fail"
+    mac.db.execute("UPDATE connections SET consent_until=NULL")  # „Freigabe beenden“ in the app
+    assert selfcheck.check_emergency(env).status == "ok"
+
+
+def test_permissions_are_repaired(mac):
+    db_file = mac.config.data_dir / "kassensturz.sqlite"
+    db_file.write_bytes(b"x")
+    os.chmod(db_file, 0o644)
+    os.chmod(mac.config.data_dir, 0o755)
+    result = selfcheck.check_files(mac.service().env())
+    assert result.status == "warn" and "korrigiert" in result.detail
+    assert stat.S_IMODE(os.stat(db_file).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(mac.config.data_dir).st_mode) == 0o700
+    assert selfcheck.check_files(mac.service().env()).status == "ok"
+
+
+def test_the_socket_transport_bind_check(mac, tmp_path):
+    from kassensturz import __main__ as cli
+
+    config = Config(data_dir=mac.config.data_dir, mode="mac", transport="socket", backup_dir=mac.config.backups)
+    mac.db.set_setting("tailnet", {**mac.db.get_setting("tailnet"), "transport": "socket"})
+    env = selfcheck.Env(config=config, db=mac.db, tools=tools(mac.responses), home=mac.home, server_pid=os.getpid())
+    assert selfcheck.check_bind(env).status == "fail"  # no socket yet
+    sock = cli.bind_listener(config)
+    try:
+        assert selfcheck.check_bind(env).status == "ok"
+        os.chmod(config.socket_file, 0o666)
+        assert selfcheck.check_bind(env).status == "fail"
+        os.chmod(config.socket_file, 0o600)
+        mac.responses[(macos.LSOF, "-nP", "-iTCP")] = lsof_line(os.getpid(), "*:8484")
+        env = selfcheck.Env(config=config, db=mac.db, tools=tools(mac.responses), home=mac.home, server_pid=os.getpid())
+        assert selfcheck.check_bind(env).status == "fail"  # a TCP listener of ours as well
+    finally:
+        sock.close()
+    # The running service and the setup disagree about the transport.
+    mac.db.set_setting("tailnet", {**mac.db.get_setting("tailnet"), "transport": "tcp"})
+    assert selfcheck.check_bind(env).status == "fail"
+
+
+def test_the_application_judgement():
+    redirect = f"https://{HOST}/api/eb/callback"
+    good = {"environment": "PRODUCTION", "redirect_urls": [redirect], "services": ["AIS"]}
+    assert selfcheck.judge_application(good, redirect)[0] == "ok"
+    assert selfcheck.judge_application({**good, "environment": "SANDBOX"}, redirect)[0] == "fail"
+    assert selfcheck.judge_application({**good, "services": ["AIS", "PIS"]}, redirect)[0] == "fail"
+    assert selfcheck.judge_application({**good, "redirect_urls": ["https://evil.example/cb"]}, redirect)[0] == "fail"
+    assert selfcheck.judge_application({k: v for k, v in good.items() if k != "services"}, redirect)[0] == "unknown"
+    assert selfcheck.judge_application("kaputt", redirect)[0] == "unknown"
+
+
+def test_the_application_check_blocks_a_payment_capable_app(mac):
+    mac.db.execute("INSERT INTO connections(type, name, config, status, created_at) VALUES('enablebanking', 'DKB', '{}', 'ok', '2026-01-01')")
+
+    class Vault:
+        unlocked = True
+
+    class Sync:
+        calls = 0
+
+        def application_info(self, _connection_id):
+            Sync.calls += 1
+            return {"environment": "PRODUCTION", "redirect_urls": [f"https://{HOST}/api/eb/callback"], "services": ["AIS", "PIS"]}
+
+    service = mac.service(security=Vault(), sync=Sync())
+    service.run_full()
+    assert service.results["eb_app"].status == "fail" and service.blocked() == "eb_app"
+    service.run_full()
+    assert Sync.calls == 1  # Enable Banking is asked at most every 6 hours
+    # Without the vault the check cannot run: unknown, which does not block.
+    locked = mac.service()
+    locked.run_full()
+    assert locked.results["eb_app"].status == "unknown" and locked.blocked() is None
+
+
+def test_the_backup_check(mac):
+    from kassensturz import backup
+
+    env = mac.service().env()
+    assert selfcheck.check_backup(env).status == "warn"
+    from kassensturz.security import Security
+
+    Security(mac.db).set_password("ein-ganz-neues-passwort")
+    assert backup.setup_interactive(mac.db, mac.config.data_dir, password="ein-ganz-neues-passwort", say=lambda _t: None) == 0
+    assert selfcheck.check_backup(env).status == "ok"
+    old = backup.new_key_pair("altes-passwort-123")
+    (mac.config.backups / "kassensturz-2026-01-01.kbak").write_bytes(backup.encrypt(b"alt", old))
+    result = selfcheck.check_backup(env)
+    assert result.status == "warn" and "altem Passwort" in result.detail
+
+
+def test_outside_mac_mode_nothing_blocks_and_only_database_checks_run(tmp_path):
+    db = Database(":memory:")
+    app = create_app(Config(data_dir=tmp_path), db=db, scheduler=False)
+    assert app.state.ks.checks.blocked() is None
+    with TestClient(app) as c:
+        c.post("/api/auth/setup", json={"password": "lang-genug-1"}, headers=H)
+        status = c.get("/api/security/status").json()
+        ids = [item["id"] for item in status["checks"]]
+        assert "filevault" not in ids and "serve" not in ids and "migration" in ids and "mode" in ids
+        assert next(i for i in status["checks"] if i["id"] == "mode")["status"] == "warn"
+        assert c.get("/api/overview").json()["security"] == {"red": []}
+    db.close()
+
+
+# -- `kassensturz check` in the Terminal -------------------------------------------------------------
+
+
+def terminal_setup(mac, agent_pid=4242):
+    mac.responses.update(perfect_mac(pid=agent_pid, agent_pid=agent_pid))
+    agents = mac.home / "Library" / "LaunchAgents"
+    agents.mkdir(parents=True)
+    (agents / "de.kassensturz.server.plist").write_bytes(plistlib.dumps({
+        "Label": "de.kassensturz.server", "ProgramArguments": [macos.SANDBOX_EXEC, "-f", "/x/kassensturz.sb", "/x/python"]}))
+    run_dir = mac.config.data_dir / "run"
+    run_dir.mkdir(mode=0o700)
+    (run_dir / "selfcheck.json").write_text(json.dumps({"pid": agent_pid, "at": time.time(), "results": [
+        {"id": "sandbox", "status": "ok", "detail": "Die Sandbox ist aktiv.", "fix": ""}]}))
+
+
+def test_kassensturz_check_in_the_terminal(mac, monkeypatch):
+    terminal_setup(mac)
+    lines = []
+    code = selfcheck.terminal(mac.config, say=lines.append, tools=tools(mac.responses), home=mac.home, db=mac.db, me="max")
+    text = "\n".join(lines)
+    assert code == 1, text  # backups not set up yet: a warning
+    assert "✓ Sandbox" in text and "Alte Kassensturz-Kopien" in text and "✗" not in text
+    # Each block case gives exit 2 in the Terminal as well.
+    mac.responses[(macos.FDESETUP, "status")] = "FileVault is Off.\n"
+    lines.clear()
+    assert selfcheck.terminal(mac.config, say=lines.append, tools=tools(mac.responses), home=mac.home, db=mac.db,
+                              me="max") == 2
+    assert any("✗ FileVault" in line for line in lines)
+
+
+def test_the_terminal_sees_a_server_without_sandbox_or_without_report(mac):
+    terminal_setup(mac)
+    plist = mac.home / "Library" / "LaunchAgents" / "de.kassensturz.server.plist"
+    plist.write_bytes(plistlib.dumps({"ProgramArguments": ["/x/python", "-m", "kassensturz", "serve"]}))
+    lines = []
+    assert selfcheck.terminal(mac.config, say=lines.append, tools=tools(mac.responses), home=mac.home, db=mac.db) == 2
+    terminal_setup_report_stale = mac.config.data_dir / "run" / "selfcheck.json"
+    plist.write_bytes(plistlib.dumps({"ProgramArguments": [macos.SANDBOX_EXEC, "-f", "x", "/x/python"]}))
+    terminal_setup_report_stale.write_text(json.dumps({"pid": 1, "at": time.time(), "results": []}))  # another PID
+    env = selfcheck.Env(config=mac.config, db=mac.db, tools=tools(mac.responses), home=mac.home, terminal=True,
+                        server_pid=4242, report=selfcheck.read_report(mac.config.data_dir))
+    assert selfcheck.check_sandbox(env).status == "unknown"
+
+
+def test_kassensturz_check_outside_the_mac(tmp_path):
+    lines = []
+    assert selfcheck.terminal(Config(data_dir=tmp_path), say=lines.append) == 2
+    assert "Mac" in lines[0]
+
+
+def test_old_copies_are_found_in_the_terminal(mac):
+    old = mac.home / "Downloads" / "kassensturz-main"
+    old.mkdir(parents=True)
+    (old / "pyproject.toml").write_text('[project]\nname = "kassensturz"\n')
+    env = selfcheck.Env(config=mac.config, db=mac.db, tools=tools(mac.responses), home=mac.home, terminal=True)
+    result = selfcheck.check_old_copies(env)
+    assert result.status == "warn" and "~/Downloads/kassensturz-main" in result.detail
+
+
+def test_every_check_has_a_german_title_and_a_function():
+    assert set(selfcheck.CHECKS) == set(selfcheck.SPEC)
+    assert {s.effect for s in selfcheck.SPECS} == {"block", "red", "warn"}
+    assert [s.id for s in selfcheck.SPECS if s.effect == "red"] == ["emergency", "migration"]
+
+
+def test_the_packages_check_compares_with_the_lockfile(tmp_path):
+    import importlib.metadata
+
+    name, version = "fastapi", importlib.metadata.version("fastapi")
+    lock = tmp_path / "uv.lock"
+    lock.write_text(f'version = 1\n[[package]]\nname = "{name}"\nversion = "{version}"\n')
+    env = selfcheck.Env(config=Config(data_dir=tmp_path), db=None, tools=None, home=tmp_path)
+    assert selfcheck.check_packages(env, lock).status == "ok"
+    lock.write_text(f'version = 1\n[[package]]\nname = "{name}"\nversion = "0.0.1"\n')
+    result = selfcheck.check_packages(env, lock)
+    assert result.status == "warn" and "fastapi" in result.detail
+    assert selfcheck.check_packages(env, tmp_path / "fehlt.lock").status == "unknown"
+
+
+def test_a_crashing_check_is_unknown(mac, monkeypatch):
+    def boom(_env):
+        raise RuntimeError("kaputt")
+
+    monkeypatch.setitem(selfcheck.CHECKS, "filevault", boom)
+    service = mac.service()
+    service.run_full()
+    assert service.results["filevault"].status == "unknown" and service.blocked() == "filevault"
+
+
+def test_the_report_file_never_follows_a_link(mac, tmp_path):
+    target = tmp_path / "anderswo.json"
+    target.write_text("{}")
+    run_dir = mac.config.data_dir / "run"
+    run_dir.mkdir(mode=0o700)
+    (run_dir / "selfcheck.json").symlink_to(target)
+    assert selfcheck.read_report(mac.config.data_dir) is None
+
+
+def test_paths_are_absolute_tools():
+    for name in ("FDESETUP", "LSOF", "TMUTIL", "DSCL", "PS", "LAUNCHCTL"):
+        assert Path(getattr(macos, name)).is_absolute()

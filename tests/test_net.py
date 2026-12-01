@@ -150,7 +150,7 @@ def test_the_route_list_is_read_only():
     assert not net.eb_route_allowed("GET", None)
 
 
-def test_web_push_goes_through_the_guarded_session(wire, db):
+def test_web_push_goes_through_the_guarded_session(wire, db, monkeypatch):
     """How push.py must send (lane B3): pywebpush with requests_session=net.session()."""
     import base64
     import os
@@ -161,12 +161,15 @@ def test_web_push_goes_through_the_guarded_session(wire, db):
 
     from kassensturz import push
 
+    from .auth_helpers import owner
+
+    vault, _session = owner(db, monkeypatch)  # the VAPID private key lives in the vault (lane B3)
     sent, _ = wire
     device = ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
         serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
     keys = {"p256dh": base64.urlsafe_b64encode(device).rstrip(b"=").decode(),
             "auth": base64.urlsafe_b64encode(os.urandom(16)).rstrip(b"=").decode()}
-    options = {"data": '{"kind": "insight"}', "vapid_private_key": push.keys(db)["private"],
+    options = {"data": '{"kind": "insight"}', "vapid_private_key": push.keys(db, vault)["private"],
                "vapid_claims": {"sub": "mailto:kassensturz@users.noreply.github.com"}, "timeout": 5}
     webpush({"endpoint": "https://web.push.apple.com/QGF1aB2c", "keys": keys}, requests_session=net.session(), **options)
     assert [s["url"] for s in sent] == ["https://web.push.apple.com/QGF1aB2c"]

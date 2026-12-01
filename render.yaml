@@ -1,7 +1,8 @@
 # Testversion im Internet, ein Klick: https://render.com/deploy?repo=https://github.com/marcosthn01/kassensturz
-# Läuft mit Beispieldaten, Bank-Verbindungen sind aus, nach ~15 Minuten ohne Nutzung wird alles zurückgesetzt.
+# Nur mit Beispieldaten: Bankzugang, Kontoauszüge (CSV), Konten mit IBAN und der Apple-Pay-Link sind aus, und sie
+# startet nicht, sobald die Datenbank echte Konten enthält. Nach ~15 Minuten ohne Nutzung wird alles zurückgesetzt.
 # Bei jedem Start lädt sie die neueste Version von GitHub (docker-entrypoint.py): kein erneutes Deployen nötig.
-# Für deine echten Konten startest du Kassensturz auf deinem Rechner (start.command).
+# Für deine echten Konten richtest du Kassensturz auf deinem Mac ein (install-mac.command).
 services:
   - type: web
     name: kassensturz-test
@@ -14,7 +15,8 @@ services:
         value: "1"
       - key: KASSENSTURZ_DEMO
         value: "1"
-      # Render fragt beim Anlegen danach: das Passwort, mit dem du dich in der Testversion anmeldest.
+      # Freiwillig: ein eigenes Passwort für die Testversion. Leer lassen → das öffentliche Demo-Passwort
+      # „kassensturz-demo“ steht auf der Anmeldeseite. Nie dein echtes Kassensturz-Passwort verwenden.
       - key: KASSENSTURZ_INITIAL_PASSWORD
         sync: false
       - key: KASSENSTURZ_TRUSTED_PROXIES
