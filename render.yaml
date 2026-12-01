@@ -1,5 +1,6 @@
 # Testversion im Internet, ein Klick: https://render.com/deploy?repo=https://github.com/marcosthn01/kassensturz
 # Läuft mit Beispieldaten, Bank-Verbindungen sind aus, nach ~15 Minuten ohne Nutzung wird alles zurückgesetzt.
+# Bei jedem Start lädt sie die neueste Version von GitHub (docker-entrypoint.py): kein erneutes Deployen nötig.
 # Für deine echten Konten startest du Kassensturz auf deinem Rechner (start.command).
 services:
   - type: web

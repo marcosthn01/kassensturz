@@ -99,3 +99,54 @@ def test_password_hashes_run_one_at_a_time(monkeypatch):
     for th in threads:
         th.join()
     assert peak == 1
+
+
+def _entrypoint():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent.parent / "docker-entrypoint.py"
+    spec = importlib.util.spec_from_file_location("docker_entrypoint", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_only_a_test_copy_updates_itself(monkeypatch):
+    entry = _entrypoint()
+    monkeypatch.delenv("KASSENSTURZ_AUTO_UPDATE", raising=False)
+    monkeypatch.delenv("KASSENSTURZ_TEST_INSTANCE", raising=False)
+    assert entry.wanted() is False  # NAS, Raspberry Pi: never
+    monkeypatch.setenv("KASSENSTURZ_TEST_INSTANCE", "1")
+    assert entry.wanted() is True
+    monkeypatch.setenv("KASSENSTURZ_AUTO_UPDATE", "0")
+    assert entry.wanted() is False
+
+
+def test_update_archive_is_unpacked_safely(monkeypatch, tmp_path):
+    import io
+    import tarfile
+
+    entry = _entrypoint()
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        for name, text in [("kassensturz-main/pyproject.toml", "[project]\ndependencies = []\n"),
+                           ("kassensturz-main/kassensturz/__main__.py", "")]:
+            data = text.encode()
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    payload = buffer.getvalue()
+
+    class Response(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(entry, "TARGET", tmp_path / "latest")
+    monkeypatch.setattr(entry.urllib.request, "urlopen", lambda *a, **k: Response(payload))
+    root = entry.fetch("https://example.invalid/main.tar.gz")
+    assert root == tmp_path / "latest" / "kassensturz-main"
+    assert entry.dependencies(root) == []

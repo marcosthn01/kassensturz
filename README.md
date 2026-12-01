@@ -183,7 +183,8 @@ die Adresse (`https://kassensturz-test….onrender.com`) beim Dienst *kassenstur
 - startet mit dem Beispiel-Haushalt, Anmeldung mit dem Passwort von eben,
 - Bank-, Trade-Republic- und E-Mail-Verbindungen sind dort aus (`KASSENSTURZ_TEST_INSTANCE=1`),
 - nach etwa 15 Minuten ohne Nutzung schläft der Dienst ein, beim nächsten Aufruf startet er neu
-  (dauert rund eine Minute) und alles ist wieder auf dem Stand der Beispieldaten.
+  (dauert rund eine Minute) und alles ist wieder auf dem Stand der Beispieldaten,
+- bei jedem Start holt er sich die neueste Version von GitHub: Neues ist ohne erneutes Deployen da.
 
 Deine echten Konten gehören nur auf deinen eigenen Rechner.
 
