@@ -18,6 +18,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import types
 from pathlib import Path
 
@@ -1260,11 +1261,118 @@ def test_foreign_serve_ignores_only_our_handler(mac):
     assert setup_mac.without_ours(ours(setup_mac.TCP_TARGET), HOST, [setup_mac.TCP_TARGET]) == {}
 
 
+LOCK_OFF = json.dumps({"Enabled": False, "PublicKey": "tlpub:99"})
+
+
 def test_tailnet_lock_guidance(mac):
-    responses = mac_responses(mac.serve, {(TS, "lock", "status", "--json"): json.dumps({"Enabled": False, "PublicKey": "tlpub:99"})})
-    ui = ScriptedUI({})
-    setup_mac.tailnet_lock(mac(ui=ui, responses=responses))
+    responses = mac_responses(mac.serve, {(TS, "lock", "status", "--json"): LOCK_OFF})
+    ui = ScriptedUI({"Ohne Tailnet Lock": "nein"})
+    state: dict = {}
+    setup_mac.tailnet_lock(mac(ui=ui, responses=responses), state)
     assert "tailscale.com/kb/1226" in ui.text and "tlpub:99" in ui.text and "Disablement Secrets" in ui.text
+    assert "Tailnet Lock sorgt dafür" in ui.text  # what it protects, in plain German
+    assert "owner_accepted_without" not in state["tailnet_lock"]
+    assert "zeigt keine Daten" in ui.text and "kassensturz setup" in ui.text  # the way out
+
+
+def test_tailnet_lock_waiver_is_asked_once_and_stored(mac):
+    """V13 like the sandbox fallback (build plan §1.3): explained, asked once, stored in setup.json, yellow later."""
+    responses = mac_responses(mac.serve, {(TS, "lock", "status", "--json"): LOCK_OFF})
+    ui = ScriptedUI({"Ohne Tailnet Lock": "ja"})
+    state: dict = {}
+    setup_mac.tailnet_lock(mac(ui=ui, responses=responses), state)
+    assert state["tailnet_lock"]["owner_accepted_without"]
+    assert len(ui.asked) == 1 and "Ohne Tailnet Lock weitermachen?" in ui.asked[0]
+    setup_mac.save_state(mac.paths, state)
+    waiver = setup_mac.tailnet_lock_waiver(mac.home)
+    assert waiver and waiver["since"] == state["tailnet_lock"]["owner_accepted_without"]
+    assert stat.S_IMODE(mac.paths.state_file.stat().st_mode) == 0o600
+    # A second run does not ask again.
+    again = ScriptedUI({})
+    setup_mac.tailnet_lock(mac(ui=again, responses=responses), state)
+    assert not again.asked and "entschieden, ohne Tailnet Lock" in again.text
+    assert state["tailnet_lock"]["owner_accepted_without"] == waiver["since"]
+    # Unreadable output can be accepted as well (no way out otherwise).
+    garbled = mac_responses(mac.serve, {(TS, "lock", "status", "--json"): "§§§", (TS, "lock", "status"): "§§§"})
+    fresh: dict = {}
+    setup_mac.tailnet_lock(mac(ui=ScriptedUI({"Ohne Tailnet Lock": "ja"}), responses=garbled), fresh)
+    assert fresh["tailnet_lock"]["owner_accepted_without"]
+
+
+def test_tailnet_lock_on_ends_an_earlier_waiver(mac):
+    state = {"tailnet_lock": {"owner_accepted_without": "2026-11-01T10:00:00+00:00"}}
+    ui = ScriptedUI({})
+    setup_mac.tailnet_lock(mac(ui=ui), state)  # mac_responses: Tailnet Lock on, Mac signed
+    assert "owner_accepted_without" not in state["tailnet_lock"] and state["tailnet_lock"]["on_since"]
+    assert not ui.asked and "erledigt" in ui.text
+    setup_mac.save_state(mac.paths, state)
+    assert setup_mac.tailnet_lock_waiver(mac.home) is None
+
+
+def test_a_locked_out_mac_gets_the_signature_steps_not_a_waiver(mac):
+    responses = mac_responses(mac.serve, {(TS, "lock", "status", "--json"): json.dumps(
+        {"Enabled": True, "NodeKeySigned": False, "PublicKey": "tlpub:77"})})
+    ui = ScriptedUI({})
+    state: dict = {}
+    setup_mac.tailnet_lock(mac(ui=ui, responses=responses), state)
+    assert not ui.asked and "tailscale lock sign" in ui.text and "vertraut" in ui.text
+    assert "tailnet_lock" not in state
+
+
+def test_tailnet_lock_waiver_ignores_odd_values(mac):
+    for value in ({"owner_accepted_without": True}, {"owner_accepted_without": ""}, "ja", None, {}):
+        setup_mac.save_state(mac.paths, {"tailnet_lock": value})
+        assert setup_mac.tailnet_lock_waiver(mac.home) is None, value
+    setup_mac.save_state(mac.paths, {"sandbox": {"active": False, "owner_accepted_without": 1}})
+    assert setup_mac.sandbox_waiver(mac.home) is None
+
+
+def _write_report(paths, pid, at=None):
+    paths.run_dir.mkdir(parents=True, exist_ok=True)
+    (paths.run_dir / "selfcheck.json").write_text(json.dumps({"pid": pid, "at": at or time.time(), "results": []}))
+
+
+def test_setup_waits_for_the_servers_first_report(mac):
+    """Before the server's first report `kassensturz check` could only say „noch nicht geprüft“: setup waits for
+    it (bounded) and returns as soon as the agent's own report is there."""
+    ctx = mac(ui=ScriptedUI({}))
+    sleeps: list = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 3:
+            _write_report(mac.paths, 42)  # LAUNCHCTL print → pid 42 (after the first answer)
+
+    ctx.sleep = sleep
+    _write_report(mac.paths, 7)  # the previous server's report does not count
+    assert setup_mac.wait_for_first_report(ctx) is True
+    assert len(sleeps) == 3 and "prüft sich jetzt selbst" in ctx.ui.text
+
+
+def test_waiting_for_the_first_report_is_bounded(mac):
+    now = [0.0]
+    ctx = mac(ui=ScriptedUI({}), clock=lambda: now[0])
+    ctx.sleep = lambda s: now.__setitem__(0, now[0] + s)
+    assert setup_mac.wait_for_first_report(ctx) is False
+    assert 58 <= now[0] <= 62 and "läuft noch" in ctx.ui.text
+    frozen = mac(ui=ScriptedUI({}), clock=lambda: 0.0)  # even a clock that never moves ends
+    assert setup_mac.wait_for_first_report(frozen) is False
+
+
+def test_setup_ends_finished_while_the_first_check_is_pending(mac):
+    """The check right after the start exits 1 (pending), which is a finished setup (exit 0)."""
+    ui = ScriptedUI(SETUP_ANSWERS, secrets=["p" * 14] * 2)
+    responses = mac_responses(mac.serve, {("/opt/check",): reply(returncode=1)})
+    assert setup_mac.run_setup(mac(ui=ui, responses=responses), migration=fake_migration([]), account_steps=()) == 0
+    assert "prüft sich jetzt selbst" in ui.text
+
+
+def test_setup_without_tailnet_lock_stores_the_decision_and_finishes(mac):
+    responses = mac_responses(mac.serve, {(TS, "lock", "status", "--json"): LOCK_OFF})
+    ui = ScriptedUI({**SETUP_ANSWERS, "Ohne Tailnet Lock": "ja"}, secrets=["p" * 14] * 2)
+    assert setup_mac.run_setup(mac(ui=ui, responses=responses), migration=fake_migration([]), account_steps=()) == 0
+    assert setup_mac.tailnet_lock_waiver(mac.home)
+    assert setup_mac.read_pins(mac()).get("tailnet_lock_optional") is None  # not a database pin
 
 
 # =================================================================================================

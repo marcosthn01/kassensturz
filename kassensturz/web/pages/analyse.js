@@ -1,707 +1,999 @@
-// Analyse: Monatsbilanz, 12-Monats-Verlauf, Fixkosten vs. variabel, Ausgaben nach Bereichen und Einnahmen.
-// Sub-route #/analyse/kategorie/:id shows one category or group: monthly columns, average, top merchants,
-// recent bookings and a budget sheet. Month and account scope live in the URL (?month=YYYY-MM&accounts=).
+// Ausgaben `#/ausgaben` and Kategorie `#/ausgaben/kategorie/:id` (design-spec §5.6, §5.7):
+// „Wofür geht mein Geld drauf?"
+//
+// Same periods everywhere (§1.1 rule 6): the Gehaltsmonat (or calendar month) comes from the server
+// (api-contract §2.1, §3.5); the page only keeps the offset `p` (≤ 0) and the account scope
+// `accounts` in the URL. Changing either one updates the content in place (the old content stays
+// `.is-stale` while loading), so focus and scroll position stay where they were.
+//
+// Read-only: nothing here moves money. The only links out are to other pages of the app.
+// Third-party text (merchant names) is only ever shown as a row title, escaped by html``.
+// Helpers shared with the Rückblick (rueckblick.js, same package) are exported at the top.
 
-import { api, qs } from "../lib/api.js";
-import { columnChart, GROUP_COLORS, legend, meter, OTHER_COLOR, segmentedBar, seriesColor, tableView } from "../lib/charts.js";
-import { $, avatar, busy, emptyState, formData, html, icon, mount, on, sheet, showError, skeleton, toast } from "../lib/dom.js";
-import { centsToInput, currentMonth, dateShort, eur, isoDate, monthLabel, parseEuro, parseISO, pct, shiftMonth } from "../lib/format.js";
-import { accounts, categories, openTransaction, txRow } from "../lib/shared.js";
+import { api, ApiError, qs } from "../lib/api.js";
+import { columnChart, meter, rankBar, tableView } from "../lib/charts.js";
+import {
+  avatar, busy, CHEVRON, disclosure, emptyState, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section, showError,
+  skeleton, tag, toast,
+} from "../lib/dom.js";
+import { dateShortDE, eur, eurWhole, isoDate, MONTHS, pct, pctWords, periodLabel, timeHM, todayISO } from "../lib/format.js";
+import { accountMenu, accounts, categories, openTransaction, txRow } from "../lib/shared.js";
 
-export const css = true;
+export const css = "analyse";
+export const shell = 2;
 
-const SCOPES = [["", "Alle"], ["shared", "Gemeinsam"], ["private", "Privat"]];
-const SCOPE_TEXT = { "": "Alle Konten", shared: "Nur Gemeinschaftskonten", private: "Nur private Konten" };
-const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
-const INCOME_COLOR = seriesColor(0);
-const EXPENSE_COLOR = seriesColor(1);
-const FIXED_COLOR = seriesColor(6);
-const VARIABLE_COLOR = seriesColor(2);
-const BOOKINGS_VISIBLE = 8;
+// ---------------------------------------------------------------------------- shared helpers (also rueckblick.js)
 
-// ---------------------------------------------------------------------------- helpers
+export const MONTH_RE = /^(\d{4})-(0[1-9]|1[0-2])$/;
+const ISO_RE = /^\d{4}-\d{2}-\d{2}$/;
+export const isCents = (value) => typeof value === "number" && Number.isFinite(value);
+export const list = (value) => (Array.isArray(value) ? value : []);
+export const idOk = (value) => /^\d{1,9}$/.test(String(value ?? ""));
+const clamp01 = (value) => Math.max(0, Math.min(1, isCents(value) ? value : 0));
+const count = (n) => Number(n).toLocaleString("de-DE");
+export const plural = (n, one, many) => `${count(n)} ${n === 1 ? one : many}`;
+/** „487" – whole euros without the sign, for „487 von 650 €". */
+export const wholeNumber = (cents) => eurWhole(cents).replace(/\s?€$/, "");
 
-function validMonth(value) {
-  const now = currentMonth();
-  if (!value || !MONTH_RE.test(value)) return now;
-  return value > now ? now : value;
+/** „Gehaltsmonat" in salary mode, „Monat" otherwise (vocabulary §1.4). */
+export function periodWords(mode) {
+  const salary = mode === "salary";
+  return { one: salary ? "Gehaltsmonat" : "Monat", many: salary ? "Gehaltsmonate" : "Monate" };
 }
 
-const validScope = (value) => (value === "shared" || value === "private" ? value : "");
-
-/** End of the 12-month window that shows `month`. It stays at the current month while possible,
- *  so clicking through the columns does not shift the chart. */
-function windowEnd(month) {
-  const now = currentMonth();
-  const end = shiftMonth(month, 11);
-  return end < now ? end : now;
+/** „November" for 2026-11; the year only when it is not this year („Dezember 2025"). */
+export function monthName(labelMonth, { year = true } = {}) {
+  const match = MONTH_RE.exec(String(labelMonth || ""));
+  if (!match) return "";
+  const name = MONTHS[Number(match[2]) - 1];
+  return year && Number(match[1]) !== new Date().getFullYear() ? `${name} ${match[1]}` : name;
 }
 
-function monthRange(month) {
-  const [y, m] = month.split("-").map(Number);
-  return { start: `${month}-01`, end: isoDate(new Date(y, m, 0)) };
+function timesText(factor) {
+  const rounded = factor < 10 ? Math.round(factor * 10) / 10 : Math.round(factor);
+  if (rounded === 2) return "doppelt so viel wie üblich";
+  return `${rounded.toLocaleString("de-DE")}-mal so viel wie üblich`;
 }
 
-/** Query for links inside the analysis (month only when it is not the current one). */
-const linkQuery = (state) => qs({ month: state.month === currentMonth() ? "" : state.month, accounts: state.scope });
-const bookingsLink = (params) => `#/buchungen${qs(params)}`;
-const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
-
-function diffPct(value, base) {
-  if (!base || base <= 0) return null;
-  // A month with only a refund has a negative total: that is at most "100 % unter Ø".
-  return Math.round(((Math.max(0, value) - base) / base) * 100);
+/**
+ * Hero and tile delta against „üblich" (§5.6): within ±5 % „wie üblich", else „12 % weniger als
+ * üblich" / „12 % mehr als üblich"; from about twice as much on „doppelt so viel wie üblich" or
+ * „3,5-mal so viel wie üblich" (a plain „250 % mehr" is hard to read). null without a baseline.
+ */
+export function compareDelta(value, base, { higherIsGood = false } = {}) {
+  if (!isCents(value) || !isCents(base) || base <= 0) return null;
+  const ratio = value / base - 1;
+  if (Math.abs(ratio) <= 0.05) return { dir: "flat", good: null, text: "wie üblich" };
+  const up = ratio > 0;
+  return { dir: up ? "up" : "down", good: up === higherIsGood, text: up && ratio >= 0.95 ? timesText(value / base) : `${pctWords(ratio)} als üblich` };
 }
 
-/** "29 % über Ø" – colored only when the gap is clear; the words always carry the meaning. */
-function vsAverage(value, average, { higherIsGood = false, withAmount = false } = {}) {
-  const diff = diffPct(value, average);
-  if (diff === null) return "";
-  const amount = withAmount ? ` (${eur(average, { round: true })})` : "";
-  if (Math.abs(diff) < 3) return html`<span>wie im Ø${amount}</span>`;
-  const good = diff > 0 === higherIsGood;
-  const tone = Math.abs(diff) >= 10 ? (good ? "pos" : "neg") : "";
-  return html`<span class="${tone}">${pct(Math.abs(diff))} ${diff > 0 ? "über" : "unter"} Ø</span>${amount}`;
+/** Row meta against „üblich" in euros: „wie üblich", „79 € mehr als üblich", „12 € weniger als üblich". */
+export function amountVsTypical(total, typical) {
+  if (!isCents(total) || !isCents(typical)) return "";
+  const diff = total - typical;
+  if (Math.abs(diff) < Math.max(100, Math.abs(typical) * 0.05) || eurWhole(Math.abs(diff)) === "0 €") return "wie üblich";
+  return `${eurWhole(Math.abs(diff))} ${diff > 0 ? "mehr" : "weniger"} als üblich`;
 }
 
-/** Percentage text that never claims "0 %" for something that exists. */
-function share(part, whole) {
-  if (!whole || whole <= 0) return "–";
-  const value = (Math.max(0, part) / whole) * 100;
-  return value > 0 && value < 1 ? "unter 1 %" : pct(value);
+/** Stat tile (§4.15): label, whole-euro value, delta {text, dir, good}. */
+export function tile(label, value, delta) {
+  const tone = delta ? (delta.good === true ? "good" : delta.good === false ? "bad" : "") : "";
+  const glyph = delta?.dir === "up" ? icon("arrow-up", { size: 12 }) : delta?.dir === "down" ? icon("arrow-down", { size: 12 }) : "";
+  return html`<div class="tile"><div class="label">${label}</div><div class="value">${value}</div>${delta?.text ? html`<div class="delta ${tone}">${glyph}${delta.text}</div>` : ""}</div>`;
 }
 
-/** Month labels for columnChart. The chart always labels the last column; when the label before it would
- *  collide, blank that one (or the last one if the other is the selected month). */
-function chartLabels(element, months, selected) {
-  const labels = months.map((m) => monthLabel(m, true));
-  const n = labels.length;
-  const innerW = Math.max(260, element.clientWidth || 320) - 58;
-  const step = Math.ceil(n / Math.max(1, Math.floor(innerW / 44)));
-  const rest = (n - 1) % step;
-  if (rest !== 0 && rest * (innerW / n) < 40) {
-    const before = n - 1 - rest;
-    labels[before === selected ? n - 1 : before] = "";
-  }
-  return labels;
+/** Share of a whole in words for tables and tooltips: „83 %", „unter 1 %", „–". */
+export function shareText(part, whole) {
+  if (!isCents(part) || !isCents(whole) || whole <= 0 || part <= 0) return "–";
+  const value = (part / whole) * 100;
+  return value < 1 ? "unter 1 %" : pct(Math.round(value));
 }
 
-/** Workaround: ticks() in lib/charts.js may stop below the largest value, so the tallest columns reach above
- *  the plot (the SVG has overflow: visible). Reserve that much room above the chart so they never hit the
- *  legend or the card head. Mirrors ticks(min, max, 4) and the column chart's paddings (top 12, bottom 24). */
-function reserveHeadroom(element, values, height) {
-  const max = Math.max(0, ...values);
-  const min = Math.min(0, ...values);
-  const hi = max === min ? min + 100 : max;
-  const rough = (hi - min) / 4;
-  const power = Math.pow(10, Math.floor(Math.log10(Math.max(rough, 1e-9))));
-  const unit = rough / power;
-  const step = (unit <= 1 ? 1 : unit <= 2 ? 2 : unit <= 2.5 ? 2.5 : unit <= 5 ? 5 : 10) * power;
-  const bottom = Math.round(Math.floor(min / step) * step);
-  let top = bottom;
-  for (let v = Math.floor(min / step) * step; v <= hi + step * 0.5; v += step) top = Math.round(v);
-  const above = ((max - top) / (top - bottom || 1)) * (height - 36) - 12;
-  element.style.marginTop = above > 0 ? `${Math.ceil(above) + 14}px` : "";
-}
-
-function kpi(label, value, hint = "", tone = "") {
-  return html`<div class="kpi"><div class="label">${label}</div><div class="value num ${tone}">${value}</div>${hint ? html`<div class="hint">${hint}</div>` : ""}</div>`;
-}
-
-function toolbar(state, { firstMonth, hasShared }) {
-  const now = currentMonth();
-  const prev = shiftMonth(state.month, -1);
-  const next = shiftMonth(state.month, 1);
-  return html`<div class="an-toolbar">
-    <div class="an-monthnav" role="group" aria-label="Monat wählen">
-      <button type="button" class="btn ghost icon" data-an-month="${prev}" ${prev < firstMonth ? "disabled" : ""} aria-label="Vorheriger Monat">${icon("left")}</button>
-      <div class="an-monthlabel">
-        <b>${monthLabel(state.month)}</b>
-        ${state.month === now ? html`<span class="tiny faint">läuft noch</span>` : html`<button type="button" class="linklike tiny" data-an-month="${now}">zum aktuellen Monat</button>`}
-      </div>
-      <button type="button" class="btn ghost icon" data-an-month="${next}" ${next > now ? "disabled" : ""} aria-label="Nächster Monat">${icon("right")}</button>
-    </div>
-    ${hasShared ? html`<div class="segmented an-scope" role="group" aria-label="Welche Konten">${SCOPES.map(([value, label]) => html`<button type="button" class="${state.scope === value ? "active" : ""}" data-an-scope="${value}" aria-pressed="${state.scope === value}">${label}</button>`)}</div>` : ""}
+/** Error card with „Erneut versuchen" (data-retry). Only our own German texts reach the screen. */
+export function errorCard(title, error) {
+  const text = error instanceof ApiError && error.message ? error.message : "Bitte versuch es gleich noch einmal.";
+  return html`<div class="card an-error" role="alert">
+    <p class="an-error-title">${title}</p>
+    <p class="an-error-text">${text}</p>
+    <button type="button" class="btn small" data-retry>${icon("refresh", { size: 16 })}Erneut versuchen</button>
   </div>`;
 }
 
-/** Common wiring for month and scope controls; `select` reloads the page content. */
-function wireControls(root, state, reload) {
-  on(root, "click", "[data-an-month]", (_e, target) => {
-    if (target.disabled) return;
-    state.month = validMonth(target.dataset.anMonth);
-    reload();
+/** Offset from the URL: an integer ≤ 0 (the server answers 404 beyond the data). */
+function offsetFrom(value) {
+  const text = String(value ?? "");
+  if (!/^-?\d{1,3}$/.test(text)) return 0;
+  return Math.min(0, Number(text)) || 0;
+}
+
+/** Account scope from the URL: "", "shared", "private" or the id of a visible account. */
+function validScope(value, accountList) {
+  const text = String(value ?? "");
+  if (text === "shared" || text === "private") return accountList.some((a) => a.shared) ? text : "";
+  if (idOk(text)) return accountList.some((a) => String(a.id) === text) ? text : "";
+  return "";
+}
+
+function scopeLabel(scope, accountList) {
+  if (scope === "shared") return "Gemeinschaftskonto";
+  if (scope === "private") return "Privat";
+  if (scope) return accountList.find((a) => String(a.id) === scope)?.name || "Konto";
+  return "Alle Konten";
+}
+
+function scopeSentence(scope, accountList) {
+  if (scope === "shared") return "Nur Gemeinschaftskonto";
+  if (scope === "private") return "Nur private Konten";
+  if (scope) return `Nur ${accountList.find((a) => String(a.id) === scope)?.name || "ein Konto"}`;
+  return "";
+}
+
+const matches = (query) => Boolean(window.matchMedia?.(query).matches);
+const bookingsLink = (params) => `#/buchungen${qs(params)}`;
+
+function parseUtc(text) {
+  const value = String(text || "");
+  const date = new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(value) ? value : `${value}Z`);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+/** „Stand heute, 9:12" from the newest sync of the visible accounts (adaptive subtitle context). */
+function standText(accountList) {
+  let latest = null;
+  let latestText = "";
+  for (const a of accountList) {
+    const date = a.connection_last_sync_at ? parseUtc(a.connection_last_sync_at) : null;
+    if (date && (!latest || date > latest)) {
+      latest = date;
+      latestText = a.connection_last_sync_at;
+    }
+  }
+  if (!latest) return "";
+  const yesterday = new Date();
+  yesterday.setDate(yesterday.getDate() - 1);
+  const day = isoDate(latest);
+  const word = day === todayISO() ? "heute" : day === isoDate(yesterday) ? "gestern" : dateShortDE(day);
+  return `Stand ${word}, ${timeHM(latestText)}`;
+}
+
+/** Turn an avatar (html``) into a node, e.g. to put it in front of the large title. */
+function node(template) {
+  const box = document.createElement("div");
+  mount(box, template);
+  return box.firstElementChild;
+}
+
+// ---------------------------------------------------------------------------- period stepper (§5.6 filter row)
+
+function filterRow({ start, end, p, first, scope, accountList, menu }) {
+  return html`
+    <div class="stepper" role="group" aria-label="Zeitraum">
+      <button type="button" class="stepper-btn" data-step="-1" aria-label="Voriger Zeitraum" ${p <= first ? "disabled" : ""}>${icon("chevron-left", { size: 17, stroke: 2.4 })}</button>
+      <span class="stepper-label" data-an-period>${periodLabel(start, end)}</span>
+      <button type="button" class="stepper-btn" data-step="1" aria-label="Nächster Zeitraum" ${p >= 0 ? "disabled" : ""}>${icon("chevron-right", { size: 17, stroke: 2.4 })}</button>
+    </div>
+    ${menu ? html`<button type="button" class="menu-btn an-scope" data-scope aria-haspopup="menu" aria-expanded="false"><span data-scope-label>${scopeLabel(scope, accountList)}</span>${icon("chevron-down", { size: 12, stroke: 2.4 })}</button>` : ""}`;
+}
+
+/** Update the filter row in place: the focused button keeps its focus (and a new range is announced). */
+function syncFilter(root, { start, end, p, first, scope, accountList }) {
+  const box = root.querySelector("[data-an-filter]");
+  if (!box) return;
+  const label = box.querySelector("[data-an-period]");
+  if (label) label.textContent = periodLabel(start, end);
+  const prev = box.querySelector('[data-step="-1"]');
+  const next = box.querySelector('[data-step="1"]');
+  const focused = document.activeElement;
+  if (prev) prev.disabled = p <= first;
+  if (next) next.disabled = p >= 0;
+  if (focused === prev && prev.disabled && next && !next.disabled) next.focus({ preventScroll: true });
+  if (focused === next && next.disabled && prev && !prev.disabled) prev.focus({ preventScroll: true });
+  const scopeText = box.querySelector("[data-scope-label]");
+  if (scopeText) scopeText.textContent = scopeLabel(scope, accountList);
+  const live = root.querySelector("[data-an-live]");
+  if (live) live.textContent = `Zeitraum ${periodLabel(start, end)}`;
+}
+
+// ---------------------------------------------------------------------------- Ausgaben: blocks
+
+function reviewRow(c) {
+  const r = c.r;
+  let month = "";
+  if (!r.running) month = r.label_month;
+  else if ((Number(r.days_elapsed) || 0) <= 7 && Number(r.first_offset) <= c.p - 1 && r.previous && (r.previous.expenses || r.previous.income)) {
+    month = c.trend.find((t) => t.offset === c.p - 1)?.label_month || "";
+  }
+  if (!MONTH_RE.test(month)) return "";
+  return group([row({
+    lead: iconTile("calendar", { tint: true }),
+    title: `Dein ${monthName(month)} im Rückblick`,
+    meta: "Was rein- und rausging und was teurer wurde.",
+    href: `#/ausgaben/rueckblick/${month}`,
+  })], { cls: "an-review-row" });
+}
+
+function overviewHero(c) {
+  const r = c.r;
+  const n = Number(r.history_periods) || 0;
+  const label = r.running ? `Ausgegeben seit ${dateShortDE(r.start)}` : `Ausgegeben vom ${dateShortDE(r.start)} bis ${dateShortDE(r.end)}`;
+  let explain;
+  if (n < 2) explain = `Für einen Vergleich fehlt noch Verlauf – nach dem ersten vollen ${c.words.one} geht es los.`;
+  else if (r.running) explain = `Üblich = Schnitt der letzten ${n} ${c.words.many} bis zum gleichen Tag.`;
+  else explain = `Üblich = Schnitt der ${n} ${c.words.many} davor.`;
+  return hero({
+    label,
+    cents: isCents(r.expenses) ? r.expenses : 0,
+    size: "md",
+    delta: n >= 2 ? compareDelta(r.expenses, r.typical_spent) : null,
+    explain,
   });
-  on(root, "click", "[data-an-scope]", (_e, target) => {
-    const scope = validScope(target.dataset.anScope);
+}
+
+function overviewTiles(c) {
+  const r = c.r;
+  const n = Number(r.history_periods) || 0;
+  const income = isCents(r.income) ? r.income : 0;
+  const left = isCents(r.left) ? r.left : income - (isCents(r.expenses) ? r.expenses : 0);
+  const saved = isCents(r.saved) ? r.saved : 0;
+  let leftDelta = null;
+  if (left < 0) leftDelta = { dir: "up", good: false, text: "mehr ausgegeben als eingenommen" };
+  // „davon" only when the savings fit into what was left; otherwise they came from the balance.
+  else if (saved > 0) leftDelta = { text: saved <= left ? `davon ${eurWhole(saved)} gespart` : `${eurWhole(saved)} gespart` };
+  else leftDelta = { text: "Eingenommen minus ausgegeben" };
+  return html`<div class="tiles an-tiles">
+    ${tile("Eingenommen", eurWhole(income), n >= 2 ? compareDelta(income, r.typical_income, { higherIsGood: true }) : null)}
+    ${tile("Übrig", eurWhole(left), leftDelta)}
+  </div>`;
+}
+
+/** Hover/focus tooltip of a ranked bar (desktop): the share, then the baseline. */
+function rankTip(value, label) {
+  return html`<span class="chart-tip an-tip" aria-hidden="true"><span class="tip-value">${value}</span><span class="tip-label">${label}</span></span>`;
+}
+
+function rankRow(g, max, c) {
+  const r = c.r;
+  const total = g.total;
+  const refund = total < 0;
+  const href = idOk(g.id)
+    ? `#/ausgaben/kategorie/${Number(g.id)}${qs({ p: c.p || "", accounts: c.scope })}`
+    : bookingsLink({ kind: "uncategorized", start: r.start, end: r.end, account: c.scope });
+  const budget = g.budget && isCents(g.budget.available) && isCents(g.budget.left) ? g.budget : null;
+  let meta;
+  let endTag = "";
+  if (budget) {
+    meta = budget.left >= 0 ? `Budget: noch ${eurWhole(budget.left)} übrig` : `Budget: ${eurWhole(-budget.left)} drüber`;
+    if (budget.state === "over") endTag = tag("critical", "überschritten");
+    else if (budget.state === "warn") endTag = tag("warning", "wird knapp");
+  } else {
+    const parts = [plural(Number(g.count) || 0, "Buchung", "Buchungen")];
+    if (refund) parts.push("mehr erstattet als ausgegeben");
+    else if (c.history && isCents(g.typical)) parts.push(amountVsTypical(total, g.typical));
+    meta = parts.filter(Boolean).join(" · ");
+  }
+  const share = shareText(total, r.expenses);
+  const tipLabel = c.history && isCents(g.typical) ? `deiner Ausgaben · üblich ${eurWhole(g.typical)}` : "deiner Ausgaben";
+  return html`<a class="item an-rank" href="${href}">
+    ${avatar(g.key || "ohne", g.icon || "dots")}
+    <span class="body">
+      <span class="an-line"><span class="title">${g.name || "Ohne Kategorie"}</span><span class="amount ${refund ? "pos" : ""}">${refund ? eur(-total, { sign: true }) : eur(total)}</span></span>
+      ${rankBar(refund ? 0 : total / max)}
+      <span class="an-line an-sub"><span class="meta">${meta}</span>${endTag}</span>
+    </span>
+    ${CHEVRON}
+    ${refund ? "" : rankTip(share, tipLabel)}
+  </a>`;
+}
+
+function categoriesSection(c) {
+  const r = c.r;
+  const groups = list(r.groups).filter((g) => g && isCents(g.total) && g.total !== 0);
+  const expenses = isCents(r.expenses) ? r.expenses : 0;
+  if (!groups.length || expenses <= 0) {
+    return section({
+      title: "Nach Kategorien",
+      count: eurWhole(Math.max(0, expenses)),
+      body: group([row({ title: "In diesem Zeitraum gab es keine Ausgaben.", kind: "plain", cls: "an-quiet" })]),
+    });
+  }
+  const max = Math.max(1, ...groups.map((g) => g.total));
+  const rows = groups.map((g) => rankRow(g, max, c));
+  const top = groups.find((g) => g.total > 0);
+  const answer = top ? `Am meisten ging für ${top.name} raus: ${eurWhole(top.total)}, ${shareText(top.total, expenses)} deiner Ausgaben.` : "";
+  const table = tableView(
+    ["Kategorie", "Ausgegeben", "Üblich", "Anteil"],
+    groups.map((g) => [g.name || "Ohne Kategorie", eur(g.total), c.history && isCents(g.typical) ? eurWhole(g.typical) : "–", shareText(g.total, expenses)]),
+    [1, 2, 3],
+  );
+  return section({
+    title: "Nach Kategorien",
+    count: eurWhole(expenses),
+    cls: "an-cats",
+    body: html`${answer ? html`<p class="sr-only">${answer}</p>` : ""}
+      <div class="group an-ranked">${rows.slice(0, 6)}${rows.length > 6 ? disclosure({ title: `Alle ${groups.length} Kategorien`, body: rows.slice(6), id: "an-more", open: c.ui.allOpen }) : ""}</div>
+      ${table}`,
+  });
+}
+
+function budgetRiskRow(b, tick) {
+  const spent = isCents(b.spent) ? b.spent : 0;
+  const left = isCents(b.left) ? b.left : b.available - spent;
+  const over = b.state === "over";
+  const ratio = b.available > 0 ? Math.max(0, spent) / b.available : 1;
+  const leftText = left >= 0 ? `noch ${eurWhole(left)} übrig` : `${eurWhole(-left)} drüber`;
+  return html`<a class="item an-budget" href="#/ausgaben/budgets">
+    ${avatar(b.group_key, b.icon)}
+    <span class="body"><span class="an-line"><span class="title">${b.name || "Budget"}</span>${over ? tag("critical", "überschritten") : tag("warning", "wird knapp")}</span>
+      ${meter(ratio, over ? "over" : "warn", tick, { dense: true, valuetext: `${wholeNumber(spent)} von ${eurWhole(b.available)}, ${leftText}` })}
+      <span class="meta">${leftText} · ${wholeNumber(spent)} von ${eurWhole(b.available)}</span></span>
+    ${CHEVRON}</a>`;
+}
+
+function budgetsSection(c) {
+  const data = c.budgets;
+  if (!data || typeof data !== "object") return "";
+  const items = list(data.items).filter((b) => b && isCents(b.available) && isCents(b.spent));
+  const period = data.period || {};
+  const running = Boolean(period.running);
+  if (!items.length) {
+    if (!running) return "";
+    return section({
+      title: "Budgets",
+      body: group([row({
+        lead: iconTile("target"),
+        title: "Budget festlegen",
+        meta: "Grenzen pro Kategorie – mit Warnung, bevor es knapp wird.",
+        href: "#/ausgaben/budgets?new=1",
+        cls: "an-cta",
+      })]),
+    });
+  }
+  const n = items.length;
+  const over = items.filter((b) => b.state === "over");
+  const warn = items.filter((b) => b.state === "warn");
+  if (!running) {
+    const kept = n - over.length;
+    return section({
+      title: "Budgets",
+      link: { label: "Alle", href: "#/ausgaben/budgets" },
+      body: group([row({
+        lead: iconTile("target"),
+        title: `${count(kept)} von ${plural(n, "Budget", "Budgets")} eingehalten`,
+        end: over.length ? tag("critical", `${count(over.length)} überschritten`) : tag("good", "eingehalten"),
+        href: MONTH_RE.test(period.label_month || "") ? `#/ausgaben/rueckblick/${period.label_month}` : "#/ausgaben/budgets",
+      })]),
+    });
+  }
+  const leftTotal = items.reduce((sum, b) => sum + (isCents(b.left) ? b.left : b.available - b.spent), 0);
+  let state;
+  if (over.length) state = tag("critical", `${count(over.length)} überschritten`);
+  else if (warn.length) state = tag("warning", `${count(warn.length)} ${warn.length === 1 ? "wird" : "werden"} knapp`);
+  else state = tag("good", "im Plan");
+  const first = row({
+    lead: iconTile("target"),
+    title: leftTotal >= 0 ? `Noch ${eurWhole(leftTotal)} in ${plural(n, "Budget", "Budgets")}` : `${eurWhole(-leftTotal)} über deinen Budgets`,
+    end: state,
+    href: "#/ausgaben/budgets",
+    cls: "an-budget-sum",
+  });
+  const tick = period.days_total > 0 ? clamp01((Number(period.days_elapsed) || 0) / period.days_total) : null;
+  const risk = [...over, ...warn].slice(0, 2);
+  return section({
+    title: "Budgets",
+    link: { label: "Alle", href: "#/ausgaben/budgets" },
+    body: group([first, ...risk.map((b) => budgetRiskRow(b, tick))]),
+    foot: risk.length && tick !== null ? "Der Strich zeigt, wo du heute stehen dürftest." : "",
+  });
+}
+
+function trendSection(c) {
+  if (c.trend.length < 2) return "";
+  const w = c.words;
+  const table = tableView(
+    [w.one, "Rein", "Raus", "Übrig"],
+    c.trend.map((t) => [`${monthName(t.label_month)}${t.running ? " (läuft noch)" : ""}`, eurWhole(t.income), eurWhole(t.expenses), eurWhole(t.left)]),
+    [1, 2, 3],
+  );
+  return section({
+    title: "Verlauf",
+    body: html`<div class="card"><figure class="chart-card">
+      <figcaption><span class="chart-title">Ausgaben pro ${w.one}</span><span class="chart-sub">${count(c.trend.length)} ${w.many} · tippe einen an</span></figcaption>
+      <div class="chart an-chart" data-an-trend></div>
+      ${table}
+    </figure></div>`,
+  });
+}
+
+function splitSection(c) {
+  const r = c.r;
+  const expenses = isCents(r.expenses) ? r.expenses : 0;
+  if (expenses <= 0 || !isCents(r.fixed)) return "";
+  const variable = isCents(r.variable) ? r.variable : expenses - r.fixed;
+  const ratio = clamp01(r.fixed / expenses);
+  const percent = pct(Math.round(ratio * 100));
+  return section({
+    title: "Feste und flexible Kosten",
+    body: html`<div class="group an-split">
+      <div class="an-split-head">
+        <p class="an-sentence">${percent} deiner Ausgaben sind feste Kosten.</p>
+        ${meter(ratio, "neutral", null, { valuetext: `${percent} feste Kosten` })}
+      </div>
+      ${row({ title: "Feste Kosten (Verträge)", amount: eurWhole(r.fixed), href: "#/vertraege", kind: "setting" })}
+      ${row({ title: "Flexible Ausgaben", amount: eurWhole(variable), kind: "setting" })}
+    </div>`,
+    foot: "Feste Kosten sind Zahlungen aus deinen Verträgen.",
+  });
+}
+
+function incomesSection(c) {
+  const r = c.r;
+  const items = list(r.incomes).filter((i) => i && isCents(i.total) && i.total > 0).sort((a, b) => b.total - a.total).slice(0, 3);
+  if (!items.length) return "";
+  return section({
+    title: "Einnahmen",
+    count: eurWhole(isCents(r.income) ? r.income : 0),
+    body: group(items.map((i) => row({
+      lead: avatar("einnahmen", "income"),
+      title: i.name || "Einnahme",
+      amount: i.total,
+      href: idOk(i.id) ? bookingsLink({ category: Number(i.id), start: r.start, end: r.end, account: c.scope }) : undefined,
+    }))),
+  });
+}
+
+function merchantsSection(c) {
+  const r = c.r;
+  const items = list(r.merchants).filter((m) => m && isCents(m.total) && m.total > 0).slice(0, 5);
+  if (!items.length) return "";
+  return section({
+    title: "Häufigste Händler",
+    body: group(items.map((m) => row({
+      lead: avatar(m.group_key, m.icon),
+      title: m.name || "Unbekannt",
+      meta: plural(Number(m.count) || 0, "Buchung", "Buchungen"),
+      amount: eur(m.total),
+      href: m.key ? bookingsLink({ merchant: m.key, start: r.start, end: r.end, account: c.scope }) : undefined,
+    }))),
+  });
+}
+
+function overviewBody(c) {
+  return html`<div class="an-grid">
+    <div class="an-main">${reviewRow(c)}${overviewHero(c)}${overviewTiles(c)}${categoriesSection(c)}</div>
+    <div class="an-side">${budgetsSection(c)}${trendSection(c)}${splitSection(c)}${incomesSection(c)}${merchantsSection(c)}</div>
+  </div>`;
+}
+
+function trendAria(rows, selected, average, words, what) {
+  const sel = rows[selected];
+  const parts = [];
+  if (sel) parts.push(`${monthName(sel.label_month)} ${sel.running ? "bisher " : ""}${eurWhole(sel.value)}`);
+  if (isCents(average)) parts.push(`üblich ${eurWhole(average)}`);
+  const complete = rows.filter((t) => !t.running);
+  const top = complete.length ? complete.reduce((a, b) => (b.value > a.value ? b : a)) : null;
+  const tail = top && top !== sel ? ` Am meisten im ${monthName(top.label_month)}: ${eurWhole(top.value)}.` : "";
+  return `${what} pro ${words.one}: ${parts.join(", ")}.${tail}`;
+}
+
+/** Mean of the complete periods (not the running one); null with fewer than `min`. */
+function completeAverage(rows, min = 2) {
+  const done = rows.filter((t) => !t.running && isCents(t.value));
+  if (done.length < min) return null;
+  return Math.round(done.reduce((sum, t) => sum + t.value, 0) / done.length);
+}
+
+// ---------------------------------------------------------------------------- Ausgaben: page
+
+async function renderOverview(view, route, app) {
+  view.classList.add("wide", "an-page", "an-wide");
+  mount(view, skeleton("hero"));
+  const MONTH_QUERY = MONTH_RE.test(route.query?.month || "") ? route.query.month : "";
+  const state = { p: offsetFrom(route.query?.p), month: MONTH_QUERY, scope: String(route.query?.accounts || "") };
+  const ui = { allOpen: false, refocus: null, lastKey: 0 };
+  let shown = null;
+  let accountList = [];
+  let limits = { first: 0 };
+  let token = 0;
+  let alive = true;
+  let framed = false;
+  let slots = slotCount();
+
+  function slotCount() {
+    // 6 columns on the phone and in the 380 px side column (≥ 1200 px), 12 in the single
+    // 680 px column between 1000 and 1199 px: every slot stays ≥ 44 px wide (§4.13).
+    return matches("(min-width: 1000px)") && !matches("(min-width: 1200px)") ? 12 : 6;
+  }
+
+  async function fetchAll() {
+    accountList = list(await accounts()).filter((a) => a && !a.hidden);
+    if (!accountList.length) return { empty: true };
+    state.scope = validScope(state.scope, accountList);
+    const n = slots;
+    const periodRequest = api.get(`/api/analysis/period${qs(state.month ? { month: state.month, accounts: state.scope } : { offset: state.p || "", accounts: state.scope })}`);
+    let p = state.p;
+    if (state.month) p = offsetFrom((await periodRequest)?.offset);
+    const end = p > -n ? 0 : p;
+    const soft = (error) => {
+      if (error?.cancelled) throw error;
+      return null;
+    };
+    const [report, trend, budgets] = await Promise.all([
+      periodRequest,
+      api.get(`/api/analysis/trend${qs({ by: "period", months: n, end_offset: end || "", accounts: state.scope })}`).catch(soft),
+      api.get(`/api/budgets${qs({ offset: p || "" })}`).catch(soft),
+    ]);
+    return { report, trend, budgets };
+  }
+
+  function frame(r) {
+    const words = periodWords(r.mode);
+    const header = pageHeader({
+      title: "Ausgaben",
+      subtitle: { key: "ausgaben", explain: `Wofür dein Geld in diesem ${words.one} draufgeht.`, context: standText(accountList) },
+    });
+    mount(view, html`${header}
+      <div class="ausgaben-filter" data-an-filter>${filterRow({ start: r.start, end: r.end, p: state.p, first: limits.first, scope: state.scope, accountList, menu: accountList.length > 1 })}</div>
+      <p class="sr-only" aria-live="polite" data-an-live></p>
+      <div class="an-content" data-an-content></div>`);
+    framed = true;
+  }
+
+  function showEmpty() {
+    framed = false;
+    const test = Boolean(app.state?.test_instance);
+    mount(view, html`${pageHeader({ title: "Ausgaben", subtitle: { key: "ausgaben", explain: "Wofür dein Geld in diesem Monat draufgeht." } })}
+      <div class="an-empty">${emptyState({
+        icon: "chart",
+        title: "Noch keine Ausgaben",
+        text: "Sobald Buchungen da sind, siehst du hier, wofür dein Geld draufgeht.",
+        action: test ? { label: "Beispieldaten laden", action: "demo", primary: true } : { label: "Konto verbinden", href: "#/konten/verbinden", primary: true },
+      })}</div>`);
+  }
+
+  function showFailure(error) {
+    framed = false;
+    mount(view, html`${pageHeader({ title: "Ausgaben" })}${errorCard("Die Ausgaben konnten nicht geladen werden.", error)}`);
+  }
+
+  function paint({ report, trend, budgets }) {
+    const r = report && typeof report === "object" ? report : {};
+    if (!ISO_RE.test(r.start || "") || !ISO_RE.test(r.end || "")) throw new ApiError("Die Ausgaben konnten nicht gelesen werden.", 0, {});
+    state.p = offsetFrom(r.offset);
+    state.month = "";
+    limits = { first: Math.min(0, Number.isInteger(r.first_offset) ? r.first_offset : state.p) };
+    shown = { p: state.p, scope: state.scope };
+    app.setQuery({ p: state.p || "", accounts: state.scope });
+    const rows = list(trend).filter((t) => t && Number.isInteger(t.offset) && isCents(t.expenses) && MONTH_RE.test(t.label_month || ""))
+      .map((t) => ({ ...t, value: t.expenses, income: isCents(t.income) ? t.income : 0, left: isCents(t.left) ? t.left : (t.income || 0) - t.expenses }));
+    const c = {
+      r, p: state.p, scope: state.scope, words: periodWords(r.mode), history: (Number(r.history_periods) || 0) >= 2,
+      trend: rows, budgets, ui,
+    };
+    if (!framed) frame(r);
+    else syncFilter(view, { start: r.start, end: r.end, p: state.p, first: limits.first, scope: state.scope, accountList });
+    const content = view.querySelector("[data-an-content]");
+    mount(content, overviewBody(c));
+    drawTrend(content, c);
+  }
+
+  function drawTrend(content, c) {
+    const el = content.querySelector("[data-an-trend]");
+    if (!el) return;
+    const rows = c.trend;
+    const selected = rows.findIndex((t) => t.offset === c.p);
+    const average = completeAverage(rows);
+    columnChart(el, {
+      data: rows.map((t) => ({
+        label: t.label_short || monthName(t.label_month, { year: false }).slice(0, 3),
+        title: `${c.words.one} ${monthName(t.label_month)} · ${periodLabel(t.start, t.end)}`,
+        value: t.value,
+        rows: [{ name: "Rein", value: t.income }, { name: "Raus", value: t.expenses }, { name: "Übrig", value: t.left }],
+        running: Boolean(t.running),
+      })),
+      selected: selected >= 0 ? selected : null,
+      average: isCents(average) ? { value: average, label: `Ø ${eurWhole(average)}` } : null,
+      height: 160,
+      ariaLabel: trendAria(rows, selected, average, c.words, "Ausgaben"),
+      onSelect: (i) => {
+        const t = rows[i];
+        if (!t || t.offset === state.p) return;
+        ui.refocus = performance.now() - ui.lastKey < 800 ? t.offset : null;
+        state.p = t.offset;
+        load();
+      },
+    });
+    if (ui.refocus !== null) {
+      const index = rows.findIndex((t) => t.offset === ui.refocus);
+      ui.refocus = null;
+      el.querySelector(`.hit[data-i="${index}"]`)?.focus({ preventScroll: true });
+    }
+  }
+
+  async function load({ first = false } = {}) {
+    const my = ++token;
+    const content = view.querySelector("[data-an-content]");
+    content?.classList.add("is-stale");
+    let data;
+    try {
+      data = await fetchAll();
+      if (my !== token || !alive) return;
+      if (data.empty) return showEmpty();
+      paint(data);
+    } catch (error) {
+      if (my !== token || !alive) return;
+      content?.classList.remove("is-stale");
+      if (error?.cancelled) {
+        if (shown) Object.assign(state, shown);
+        return;
+      }
+      if (error instanceof ApiError && error.status === 404 && (state.p !== 0 || state.month)) {
+        if (state.month) toast("Für diesen Monat gibt es noch keine Daten.");
+        state.p = 0;
+        state.month = "";
+        return load({ first });
+      }
+      if (error instanceof ApiError && error.status === 404) return showEmpty();
+      if (first || !framed || !shown) return showFailure(error);
+      Object.assign(state, shown);
+      showError(error);
+    }
+  }
+
+  on(view, "click", "[data-step]", (_e, button) => {
+    if (button.disabled) return;
+    const next = state.p + (button.dataset.step === "1" ? 1 : -1);
+    if (next > 0 || next < limits.first) return;
+    state.p = next;
+    load();
+  });
+  on(view, "click", "[data-scope]", async (_e, button) => {
+    const value = await accountMenu(button, state.scope);
+    if (value === undefined || !alive) return;
+    const scope = validScope(value, accountList);
     if (scope === state.scope) return;
     state.scope = scope;
-    reload();
+    load();
   });
-}
-
-// ---------------------------------------------------------------------------- month view
-
-function emptyMonth(state, report, before) {
-  const text = before
-    ? `Deine Buchungen beginnen im ${monthLabel(report.first_month)}.`
-    : `In diesem Monat gibt es weder Einnahmen noch Ausgaben${state.scope ? " auf diesen Konten" : ""}.`;
-  const action = before
-    ? html`<button type="button" class="btn" data-an-month="${report.first_month}">Zum ${monthLabel(report.first_month)}</button>`
-    : state.scope ? html`<button type="button" class="btn" data-an-scope="">Alle Konten zeigen</button>` : "";
-  return html`<section class="card">${emptyState("chart", `Keine Buchungen im ${monthLabel(state.month)}`, text, action)}</section>`;
-}
-
-function summaryCard(state, r) {
-  const running = state.month === currentMonth();
-  const prev = r.previous;
-  const prevNet = prev ? prev.income - prev.expenses - prev.saved : null;
-  const compare = (value, average, previous, higherIsGood) => {
-    if (average) return vsAverage(value, average, { higherIsGood, withAmount: true });
-    if (previous !== null && previous !== undefined) return html`Vormonat ${eur(previous, { round: true })}`;
-    return "noch kein Vergleich";
-  };
-  return html`<section class="card an-summary">
-    <div class="card-head"><h2>${running ? "Bisher in diesem Monat" : "Monatsbilanz"}</h2>
-      ${r.history_months ? html`<span class="small faint">Ø = ${r.history_months === 1 ? "Vormonat" : `letzte ${r.history_months} Monate`}</span>` : ""}</div>
-    <div class="kpis">
-      ${kpi("Eingenommen", eur(r.income), compare(r.income, r.avg_income, prev?.income, true), "pos")}
-      ${kpi("Ausgegeben", eur(r.expenses), compare(r.expenses, r.avg_expenses, prev?.expenses, false))}
-      ${kpi("Gespart", eur(r.saved), r.savings_rate === null ? "keine Einnahmen" : `Sparquote ${pct(r.savings_rate, 1)}`, r.saved < 0 ? "neg" : "")}
-      ${kpi("Übrig", eur(r.net, { sign: true }), prevNet === null ? "nach Ausgaben und Sparen" : html`Vormonat ${eur(prevNet, { sign: true, round: true })}`, r.net > 0 ? "pos" : r.net < 0 ? "neg" : "")}
-    </div>
-  </section>`;
-}
-
-function trendCard(trend) {
-  const rows = trend.map((t) => [monthLabel(t.month, true), eur(t.income, { round: true }), eur(t.expenses, { round: true }), eur(t.net, { sign: true, round: true })]);
-  return html`<section class="card an-o1">
-    <div class="card-head"><h2>Verlauf</h2><span class="small faint">${monthLabel(trend[0].month, true)} – ${monthLabel(trend[trend.length - 1].month, true)}</span></div>
-    ${legend([{ name: "Einnahmen", color: INCOME_COLOR }, { name: "Ausgaben", color: EXPENSE_COLOR }])}
-    <div class="an-chart" data-an-trend></div>
-    <p class="tiny faint an-hint">Wähle einen Monat, um ihn anzusehen.</p>
-    <div class="an-table">${tableView(["Monat", "Einnahmen", "Ausgaben", "Übrig"], rows, [1, 2, 3])}</div>
-  </section>`;
-}
-
-function splitCard(r) {
-  if (r.expenses <= 0) return "";
-  const parts = [
-    { name: "Fixkosten", value: r.fixed, color: FIXED_COLOR },
-    { name: "Variable Ausgaben", value: r.variable, color: VARIABLE_COLOR },
-  ];
-  return html`<section class="card an-o2">
-    <div class="card-head"><h2>Fix und variabel</h2><a class="link" href="#/vertraege">Verträge</a></div>
-    <div class="an-split">
-      <div><span class="small muted">Fixkosten</span><b class="num">${eur(r.fixed)}</b><span class="tiny faint">in diesem Monat gebucht</span></div>
-      <div><span class="small muted">Variable Ausgaben</span><b class="num">${eur(r.variable)}</b><span class="tiny faint">Einkäufe, Essen, Freizeit</span></div>
-    </div>
-    ${segmentedBar(parts)}
-  </section>`;
-}
-
-function groupPanel(state, g) {
-  const range = monthRange(state.month);
-  const categoryLink = (id) => (id ? `#/analyse/kategorie/${id}${linkQuery(state)}` : bookingsLink({ kind: "uncategorized", ...range }));
-  const merchants = g.merchants.slice(0, 5);
-  return html`<div class="an-panel-cols">
-      <div>
-        <div class="an-mini-title">Kategorien</div>
-        ${g.categories.map((c) => html`<a class="an-subrow" href="${categoryLink(c.id)}"><span class="ellipsis">${c.name}${c.total < 0 ? html` <span class="tiny faint">mehr erstattet als ausgegeben</span>` : ""}</span><span class="num ${c.total < 0 ? "pos" : ""}">${c.total < 0 ? eur(-c.total, { sign: true }) : eur(c.total)}</span></a>`)}
-      </div>
-      <div>
-        <div class="an-mini-title">Top-Händler</div>
-        ${merchants.map((m) => m.name === "Unbekannt"
-          ? html`<div class="an-subrow"><span class="ellipsis">${m.name}</span><span class="num">${eur(m.total)}</span></div>`
-          : html`<a class="an-subrow" href="${bookingsLink({ q: m.name, account: state.scope, ...range })}"><span class="ellipsis">${m.name}</span><span class="num">${eur(m.total)}</span></a>`)}
-      </div>
-    </div>
-    <div class="an-panel-foot">
-      <span class="small muted">${g.average !== null ? html`Ø ${eur(g.average)} pro Monat` : ""}${g.average !== null && g.previous !== null ? " · " : ""}${g.previous !== null ? html`Vormonat ${eur(g.previous)}` : ""}</span>
-      ${g.id
-        ? html`<a class="btn small" href="#/analyse/kategorie/${g.id}${linkQuery(state)}">Verlauf und Details ${icon("right")}</a>`
-        : html`<a class="btn small" href="${categoryLink(null)}">Buchungen ansehen ${icon("right")}</a>`}
-    </div>`;
-}
-
-function groupRow(state, g, max, open) {
-  const width = Math.max(0, Math.min(100, (g.total / max) * 100));
-  const compare = vsAverage(g.total, g.average);
-  const extra = compare ? html` · ${compare}` : g.average === 0 ? " · in den Vormonaten nichts" : "";
-  return html`<div class="an-group">
-    <button type="button" class="item an-grow" data-an-group="${g.id}" aria-expanded="${open}">
-      ${avatar(g.key, g.icon)}
-      <span class="body">
-        <span class="an-line"><span class="title">${g.name}</span><span class="amount">${eur(g.total)}</span></span>
-        <span class="an-bar" aria-hidden="true"><span style="width:${width.toFixed(1)}%"></span></span>
-        <span class="meta">${plural(g.count, "Buchung", "Buchungen")}${extra}</span>
-      </span>
-      ${icon("down", "an-chev")}
-    </button>
-    <div class="an-panel" data-an-panel="${g.id}" ${open ? "" : "hidden"}>${groupPanel(state, g)}</div>
-  </div>`;
-}
-
-function groupsCard(state, r, openGroups) {
-  const groups = r.groups;
-  if (!groups.length) {
-    return html`<section class="card an-o3"><div class="card-head"><h2>Ausgaben nach Bereichen</h2></div>
-      ${emptyState("chart", "Keine Ausgaben", "In diesem Monat hast du auf diesen Konten nichts ausgegeben.")}</section>`;
-  }
-  const parts = [];
-  let rest = 0;
-  for (const g of groups) {
-    if (GROUP_COLORS[g.key]) parts.push({ name: g.name, value: g.total, color: GROUP_COLORS[g.key] });
-    else rest += g.total;
-  }
-  if (rest > 0) parts.push({ name: "Weitere", value: rest, color: OTHER_COLOR });
-  const max = Math.max(1, ...groups.map((g) => g.total));
-  return html`<section class="card tight an-o3">
-    <div class="card-head"><h2>Ausgaben nach Bereichen</h2><span class="num small muted">${eur(r.expenses)}</span></div>
-    <div class="an-segbar">${segmentedBar(parts)}</div>
-    <div class="an-groups">${groups.map((g) => groupRow(state, g, max, openGroups.has(g.id)))}</div>
-  </section>`;
-}
-
-function topMerchantsCard(state, r) {
-  const totals = new Map();
-  for (const g of r.groups) {
-    for (const m of g.merchants) {
-      if (m.name === "Unbekannt") continue;
-      const entry = totals.get(m.name) || { name: m.name, total: 0, key: g.key, icon: g.icon, best: 0 };
-      entry.total += m.total;
-      if (m.total > entry.best) Object.assign(entry, { key: g.key, icon: g.icon, best: m.total });
-      totals.set(m.name, entry);
-    }
-  }
-  const top = [...totals.values()].filter((m) => m.total > 0).sort((a, b) => b.total - a.total).slice(0, 6);
-  const range = monthRange(state.month);
-  return html`<section class="card tight an-o4">
-    <div class="card-head"><h2>Top-Händler</h2><span class="small faint">${monthLabel(state.month)}</span></div>
-    ${top.length
-      ? html`<div class="list">${top.map((m) => html`<a class="item" href="${bookingsLink({ q: m.name, account: state.scope, ...range })}">
-          ${avatar(m.key, m.icon, true)}
-          <span class="body"><span class="title">${m.name}</span><span class="meta">${share(m.total, r.expenses)} deiner Ausgaben</span></span>
-          <span class="end"><span class="amount">${eur(m.total)}</span></span></a>`)}</div>`
-      : html`<div class="an-empty-small">${icon("receipt")}<span>Keine Händler in diesem Monat.</span></div>`}
-  </section>`;
-}
-
-function incomesCard(state, r, keyById) {
-  const total = r.incomes.reduce((sum, i) => sum + Math.max(0, i.total), 0);
-  return html`<section class="card tight an-o5 an-incomes">
-    <div class="card-head"><h2>Einnahmen</h2><span class="num small muted">${eur(r.income)}</span></div>
-    ${r.incomes.length
-      ? html`<div class="list">${r.incomes.map((i) => {
-          const part = share(i.total, total);
-          const meta = keyById.get(i.id) === "partner" ? `${part} · Einzahlungen aufs Gemeinschaftskonto` : `${part} deiner Einnahmen`;
-          return html`<a class="item" href="#/analyse/kategorie/${i.id}${linkQuery(state)}">
-            ${avatar("einnahmen", "income", true)}
-            <span class="body"><span class="title">${i.name}</span><span class="meta">${meta}</span></span>
-            <span class="end"><span class="amount pos">${eur(i.total, { sign: true })}</span></span></a>`;
-        })}</div>`
-      : html`<div class="an-empty-small">${icon("income")}<span>Keine Einnahmen in diesem Monat${state.scope ? " auf diesen Konten" : ""}.</span></div>`}
-  </section>`;
-}
-
-async function renderMonth(view, route, app) {
-  const state = { month: validMonth(route.query.month), scope: validScope(route.query.accounts) };
-  mount(view, html`<div class="an-page">${skeleton(5)}</div>`);
-  const root = view.firstElementChild;
-  const openGroups = new Set();
-  const trendCache = new Map();
-  let token = 0;
-
-  const [accountList, groups] = await Promise.all([accounts(), categories().catch(() => [])]);
-  if (!root.isConnected) return null;
-  const keyById = new Map(groups.flatMap((g) => [[g.id, g.key], ...g.children.map((c) => [c.id, c.key])]));
-  const hasShared = accountList.some((a) => a.shared);
-  if (!hasShared) state.scope = "";
-
-  if (!accountList.length) {
-    mount(root, html`<div class="page-head"><div><h1>Analyse</h1></div></div>
-      <section class="card">${emptyState("chart", "Noch keine Daten", "Verbinde deine Konten oder importiere Umsätze. Dann siehst du hier, wofür dein Geld draufgeht.",
-        html`<a class="btn primary" href="#/mehr/verbindungen">${icon("bank")} Konten verbinden</a>`)}</section>`);
-    return null;
-  }
-
-  async function load() {
-    const my = ++token;
-    root.classList.add("an-loading");
-    const end = windowEnd(state.month);
-    const trendKey = `${end}|${state.scope}`;
-    const trendRequest = trendCache.get(trendKey) || api.get(`/api/analysis/trend${qs({ months: 12, end, accounts: state.scope })}`);
-    trendCache.set(trendKey, trendRequest);
-    let report;
-    let trend;
+  on(view, "click", "[data-retry]", (_e, button) => busy(button, () => load({ first: true })));
+  on(view, "click", "[data-action=demo]", (_e, button) => busy(button, async () => {
     try {
-      [report, trend] = await Promise.all([api.get(`/api/analysis/month${qs({ month: state.month, accounts: state.scope })}`), trendRequest]);
+      await api.post("/api/demo/load");
+      toast("Beispieldaten geladen.");
+      await app.refresh();
     } catch (error) {
-      trendCache.delete(trendKey);
-      throw error;
+      if (!error?.cancelled) showError(error);
     }
-    if (my !== token || !root.isConnected) return;
-    app.setQuery({ month: state.month === currentMonth() ? "" : state.month, accounts: state.scope });
-
-    const first = report.first_month;
-    const before = state.month < first;
-    const empty = !report.income && !report.expenses && !report.saved;
-    const shown = trend.filter((t) => t.month >= first);
-    const trendHasData = shown.some((t) => t.income || t.expenses);
-    root.classList.remove("an-loading");
-    mount(root, html`
-      <div class="page-head"><div><h1>Analyse</h1><div class="sub">${SCOPE_TEXT[state.scope]}${empty ? "" : ` · ${plural(report.count, "Ausgabe", "Ausgaben")}`}</div></div></div>
-      ${toolbar(state, { firstMonth: first, hasShared })}
-      ${empty ? emptyMonth(state, report, before) : summaryCard(state, report)}
-      <div class="an-grid">
-        <div class="an-col">
-          ${trendHasData ? trendCard(shown) : ""}
-          ${empty ? "" : groupsCard(state, report, openGroups)}
-        </div>
-        <div class="an-col">
-          ${empty ? "" : splitCard(report)}
-          ${empty ? "" : topMerchantsCard(state, report)}
-          ${empty ? "" : incomesCard(state, report, keyById)}
-        </div>
-      </div>`);
-
-    const chart = $("[data-an-trend]", root);
-    if (chart) {
-      const selected = shown.findIndex((t) => t.month === state.month);
-      const labels = chartLabels(chart, shown.map((t) => t.month), selected);
-      reserveHeadroom(chart, shown.flatMap((t) => [t.income, t.expenses]), 210);
-      columnChart(chart, {
-        data: shown.map((t, i) => ({
-          label: labels[i],
-          title: monthLabel(t.month),
-          values: { income: t.income, expenses: t.expenses },
-          extra: `Übrig ${eur(t.net, { sign: true })}`,
-        })),
-        series: [
-          { key: "income", name: "Einnahmen", color: INCOME_COLOR },
-          { key: "expenses", name: "Ausgaben", color: EXPENSE_COLOR },
-        ],
-        height: 210,
-        selected: selected >= 0 ? selected : null,
-        onSelect: (i) => {
-          if (shown[i].month === state.month) return;
-          state.month = shown[i].month;
-          reload();
-        },
-      });
-    }
-  }
-
-  const reload = () =>
-    load().catch((error) => {
-      root.classList.remove("an-loading");
-      showError(error);
-    });
-
-  wireControls(root, state, reload);
-  on(root, "click", "[data-an-group]", (_e, target) => {
-    const id = Number(target.dataset.anGroup);
-    const panel = root.querySelector(`[data-an-panel="${id}"]`);
-    const open = target.getAttribute("aria-expanded") !== "true";
-    target.setAttribute("aria-expanded", String(open));
-    if (panel) panel.hidden = !open;
-    if (open) openGroups.add(id);
-    else openGroups.delete(id);
+  }));
+  // Remember „Alle n Kategorien" across period changes. This runs before the document-level toggle
+  // in dom.js, so the new state is the opposite of the current attribute.
+  on(view, "click", '[aria-controls="an-more"]', (_e, button) => {
+    ui.allOpen = button.getAttribute("aria-expanded") !== "true";
   });
+  const onKey = () => {
+    ui.lastKey = performance.now();
+  };
+  view.addEventListener("keydown", onKey, true);
 
-  await load();
-  return null;
-}
-
-// ---------------------------------------------------------------------------- category view
-
-/** Suggested budget: the monthly average, rounded up to 5 € (small) or 10 € (larger amounts). */
-function suggestedBudget(average) {
-  if (!average || average <= 0) return "";
-  const euros = Math.ceil(average / 100);
-  return String(euros >= 100 ? Math.ceil(euros / 10) * 10 : Math.ceil(euros / 5) * 5);
-}
-
-function openBudgetSheet({ category, budget, average, periodMode, onSaved }) {
-  const per = periodMode === "salary" ? "Gehaltsmonat" : "Monat";
-  const s = sheet(budget ? "Budget ändern" : "Budget festlegen", html`
-    <form data-an-budget-form>
-      <p class="muted small">Wie viel willst du pro ${per} höchstens für <b>${category.name}</b> ausgeben?</p>
-      <label class="field"><span>Betrag pro ${per}</span>
-        <input class="input" name="amount" inputmode="decimal" autocomplete="off" placeholder="z. B. 300" value="${budget ? centsToInput(budget.amount) : suggestedBudget(average)}">
-        ${average > 0 ? html`<span class="help">Im Schnitt gibst du hier ${eur(average)} pro Monat aus${budget ? "" : " – der Vorschlag ist aufgerundet"}.</span>` : ""}
-      </label>
-      <label class="check"><input type="checkbox" name="rollover" ${budget?.rollover ? "checked" : ""}>
-        <span><b>Rest übertragen</b><br><span class="small muted">Was übrig bleibt, kommt im nächsten ${per} dazu. Bist du drüber, wird es dort abgezogen.</span></span></label>
-      <p class="small neg hidden" data-an-error></p>
-      <p class="small muted mt-2">Alle Budgets siehst du unter <a href="#/budgets">Budgets</a>.</p>
-      <div class="sheet-actions">
-        <button type="button" class="btn" data-close>Abbrechen</button>
-        <button class="btn primary">Speichern</button>
-      </div>
-    </form>`);
-  on(s.element, "click", "a[href]", () => s.close());
-  const form = $("[data-an-budget-form]", s.element);
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const data = formData(form);
-    const cents = parseEuro(data.amount);
-    const error = $("[data-an-error]", form);
-    if (!cents || cents <= 0) {
-      error.textContent = "Bitte einen Betrag über 0 € eingeben.";
-      error.classList.remove("hidden");
-      form.amount.focus();
-      return;
+  const media = ["(min-width: 1000px)", "(min-width: 1200px)"].map((q) => window.matchMedia?.(q)).filter(Boolean);
+  const onMedia = () => {
+    const next = slotCount();
+    if (next !== slots && alive && framed) {
+      slots = next;
+      load();
     }
-    error.classList.add("hidden");
-    await busy(event.submitter, async () => {
-      try {
-        await api.put(`/api/budgets/${category.id}`, { amount: centsToInput(cents), rollover: Boolean(data.rollover) });
-        toast(`Budget für ${category.name} gespeichert.`);
-        s.close();
-        onSaved();
-      } catch (e) {
-        showError(e);
-      }
-    });
+  };
+  media.forEach((m) => m.addEventListener?.("change", onMedia));
+
+  await load({ first: true });
+  return () => {
+    alive = false;
+    view.removeEventListener("keydown", onKey, true);
+    media.forEach((m) => m.removeEventListener?.("change", onMedia));
+  };
+}
+
+// ---------------------------------------------------------------------------- Kategorie (§5.7)
+
+function categoryHero(c) {
+  const { data, cat, period, words } = c;
+  const verb = c.income ? "Eingenommen" : "Ausgegeben";
+  const label = period.running ? `${verb} seit ${dateShortDE(period.start)}` : `${verb} vom ${dateShortDE(period.start)} bis ${dateShortDE(period.end)}`;
+  const typical = isCents(data.typical) ? data.typical : null;
+  let explain;
+  if (!isCents(c.average)) explain = `Für einen Vergleich fehlt noch Verlauf – nach dem ersten vollen ${words.one} geht es los.`;
+  else if (period.running && typical !== null) explain = `Üblich: ${eurWhole(c.average)} pro ${words.one}, bis zum gleichen Tag ${eurWhole(typical)}.`;
+  else explain = `Üblich: ${eurWhole(c.average)} pro ${words.one}.`;
+  return hero({
+    label,
+    cents: isCents(data.current_total) ? data.current_total : 0,
+    size: "md",
+    delta: typical !== null ? compareDelta(data.current_total, typical, { higherIsGood: c.income }) : null,
+    explain,
+    id: `an-cat-${cat.id}`,
   });
 }
 
-function categoryHead(state, d) {
-  const { category: cat, group, isGroup, childCount, budget, income } = d;
-  const subParts = isGroup
-    ? html`Bereich mit ${plural(childCount, "Kategorie", "Kategorien")}`
-    : group ? html`Kategorie in <a href="#/analyse/kategorie/${group.id}${linkQuery(state)}">${group.name}</a>` : "Kategorie";
-  return html`
-    <a class="an-back" href="#/analyse${linkQuery(state)}">${icon("left")} Analyse · ${monthLabel(state.month)}</a>
-    <div class="page-head an-cathead">
-      <div class="an-cattitle">${avatar(group?.key || cat.key, group?.icon || cat.icon)}
-        <div><h1>${cat.name}</h1><div class="sub">${subParts} · ${SCOPE_TEXT[state.scope]}</div></div></div>
-      <div class="actions">
-        ${income ? "" : html`<button type="button" class="btn" data-an-budget>${icon("target")} ${budget ? "Budget ändern" : "Budget festlegen"}</button>`}
-        <a class="btn" href="${bookingsLink({ category: cat.id, account: state.scope })}">${icon("list")} Alle Buchungen</a>
-      </div>
+function categoryBudget(c) {
+  const { data, cat, period, words } = c;
+  if (!period.running || c.income || cat.kind === "neutral") return "";
+  const b = data.budget;
+  if (b && isCents(b.available) && isCents(b.spent)) {
+    const left = isCents(b.left) ? b.left : b.available - b.spent;
+    const state = b.state === "over" ? "over" : b.state === "warn" ? "warn" : "ok";
+    const ratio = b.available > 0 ? Math.max(0, b.spent) / b.available : 1;
+    const leftText = left >= 0 ? `noch ${eurWhole(left)} übrig` : `${eurWhole(-left)} drüber`;
+    const tick = period.days_total > 0 ? clamp01((Number(period.days_elapsed) || 0) / period.days_total) : null;
+    const stateTag = state === "over" ? tag("critical", "überschritten") : state === "warn" ? tag("warning", "wird knapp") : "";
+    return html`<div class="an-cat-budget">
+      <div class="group"><a class="item no-lead an-budget" href="#/ausgaben/budgets?edit=${Number(cat.id)}">
+        <span class="body"><span class="an-line"><span class="title">Budget: ${leftText}</span>${stateTag}</span>
+          ${meter(ratio, state, tick, { dense: true, valuetext: `${wholeNumber(b.spent)} von ${eurWhole(b.available)}, ${leftText}` })}
+          <span class="meta">${wholeNumber(b.spent)} von ${eurWhole(b.available)} in diesem ${words.one}</span></span>
+        ${CHEVRON}</a></div>
+      ${tick !== null ? html`<p class="section-foot">Der Strich zeigt, wo du heute stehen dürftest.</p>` : ""}
     </div>`;
+  }
+  if (cat.parent_id !== null && cat.parent_id !== undefined) return "";
+  return html`<div class="an-cat-budget"><a class="btn" href="#/ausgaben/budgets?edit=${Number(cat.id)}">${icon("target")}Budget festlegen</a></div>`;
 }
 
-/** Budget status of the running budget period (salary month or calendar month, see Einstellungen). */
-function budgetBlock(budget, period) {
-  if (!budget) return "";
-  const start = parseISO(period.start).getTime();
-  const end = parseISO(period.end).getTime();
-  const elapsed = end > start ? Math.min(1, Math.max(0, (Date.now() - start) / (end - start))) : null;
-  const ratio = budget.available > 0 ? budget.spent / budget.available : 1;
-  const stateText = budget.left >= 0 ? `noch ${eur(budget.left)} übrig` : `${eur(-budget.left)} drüber`;
-  const tone = budget.state === "over" ? "neg" : budget.state === "warn" ? "an-warn" : "";
-  return html`<div class="an-budget">
-    <div class="row between wrap an-budget-head">
-      <span class="row" style="gap:8px"><b>Budget</b>${budget.rollover ? html`<span class="badge">mit Übertrag</span>` : ""}</span>
-      <span class="num small"><b>${eur(budget.spent)}</b> von ${eur(budget.available)}</span>
-    </div>
-    ${meter(ratio, budget.state, elapsed)}
-    <div class="small an-budget-foot">
-      <span><span class="${tone}">${stateText}${budget.state !== "over" && budget.projected > budget.available ? ` · bei deinem Tempo ${eur(budget.projected, { round: true })}` : ""}</span>
-        <span class="faint"> · ${period.mode === "salary" ? "Gehaltsmonat" : "Zeitraum"} ${dateShort(period.start)} – ${dateShort(period.end)}</span></span>
-      <button type="button" class="linklike small" data-an-budget>Ändern</button></div>
-  </div>`;
+function categoryTrend(c) {
+  if (c.series.length < 2) return "";
+  const w = c.words;
+  const table = tableView(
+    [w.one, c.income ? "Eingenommen" : "Ausgegeben"],
+    c.series.map((s) => [`${monthName(s.label_month)}${s.running ? " (läuft noch)" : ""}`, eur(s.value)]),
+    [1],
+  );
+  return section({
+    title: "Verlauf",
+    body: html`<div class="card"><figure class="chart-card">
+      <figcaption><span class="chart-title">${c.cat.name} pro ${w.one}</span><span class="chart-sub">${count(c.series.length)} ${w.many} · tippe einen an</span></figcaption>
+      <div class="chart an-chart" data-an-cat-trend></div>
+      ${table}
+    </figure></div>`,
+  });
 }
 
-function categoryKpis(state, d) {
-  const { monthTotal, monthBase, average, fullMonths, sum, series, budget, budgetPeriod, income } = d;
-  const running = state.month === currentMonth();
-  const monthName = monthLabel(state.month).split(" ")[0];
-  return html`<section class="card an-summary"><div class="kpis">
-    ${kpi(running ? `Bisher im ${monthName}` : `Im ${monthLabel(state.month)}`, eur(monthTotal), vsAverage(monthTotal, average, { higherIsGood: income }) || (average ? "" : "noch kein Vergleich"), income && monthTotal > 0 ? "pos" : "")}
-    ${kpi("Ø pro Monat", eur(average), fullMonths ? `aus ${plural(fullMonths, "vollen Monat", "vollen Monaten")}` : "noch kein voller Monat")}
-    ${kpi("Anteil", share(monthTotal, monthBase), `${income ? "deiner Einnahmen" : "deiner Ausgaben"} im ${monthName}`)}
-    ${kpi(`${monthLabel(series[0].month, true)} – ${monthLabel(series[series.length - 1].month, true)}`, eur(sum), `zusammen in ${plural(series.length, "Monat", "Monaten")}`)}
-  </div>
-  ${budgetPeriod ? budgetBlock(budget, budgetPeriod) : ""}</section>`;
+function subcategoriesSection(c) {
+  const subs = list(c.data.subcategories).filter((s) => s && idOk(s.id) && isCents(s.total) && s.total !== 0);
+  if (subs.length <= 1) return "";
+  const total = subs.reduce((sum, s) => sum + Math.max(0, s.total), 0);
+  const max = Math.max(1, ...subs.map((s) => s.total));
+  const verb = c.income ? "Eingenommen" : "Ausgegeben";
+  const rows = subs.map((s) => {
+    const refund = s.total < 0 && !c.income;
+    return html`<a class="item no-lead an-rank" href="${bookingsLink({ category: Number(s.id), start: c.period.start, end: c.period.end, account: c.scope })}">
+      <span class="body">
+        <span class="an-line"><span class="title">${s.name}</span><span class="amount ${c.income || refund ? "pos" : ""}">${refund ? eur(-s.total, { sign: true }) : eur(s.total, { sign: c.income })}</span></span>
+        ${rankBar(s.total > 0 ? s.total / max : 0)}
+      </span>
+      ${CHEVRON}
+      ${s.total > 0 ? rankTip(shareText(s.total, total), `von ${c.cat.name}`) : ""}
+    </a>`;
+  });
+  return section({
+    title: "Unterkategorien",
+    body: html`<div class="group an-ranked">${rows}</div>
+      ${tableView(["Unterkategorie", verb, "Anteil"], subs.map((s) => [s.name, eur(s.total), shareText(s.total, total)]), [1, 2])}`,
+  });
 }
 
-function categoryChartCard(d) {
-  const { series, average, income } = d;
-  return html`<section class="card an-o1">
-    <div class="card-head"><h2>${income ? "Eingänge" : "Ausgaben"} pro Monat</h2><span class="small faint">Ø ${eur(average, { round: true })}</span></div>
-    <div class="an-chart" data-an-catchart></div>
-    <p class="tiny faint an-hint">Wähle einen Monat, um ihn anzusehen.</p>
-    <div class="an-table">${tableView(["Monat", income ? "Eingänge" : "Ausgaben"], series.map((s) => [monthLabel(s.month), eur(s.total)]), [1])}</div>
-  </section>`;
+function categoryMerchants(c) {
+  const items = list(c.data.merchants).filter((m) => m && isCents(m.total) && m.total > 0).slice(0, 5);
+  if (!items.length) return "";
+  return section({
+    title: "Häufigste Händler",
+    body: group(items.map((m) => row({
+      title: m.name || "Unbekannt",
+      meta: plural(Number(m.count) || 0, "Buchung", "Buchungen"),
+      amount: c.income ? m.total : eur(m.total),
+      href: m.key ? bookingsLink({ merchant: m.key, start: c.period.start, end: c.period.end, account: c.scope }) : undefined,
+    }))),
+  });
 }
 
-function breakdownCard(state, d) {
-  const { parts, income } = d;
-  const max = Math.max(1, ...parts.map((p) => p.total));
-  return html`<section class="card tight an-o2">
-    <div class="card-head"><h2>Aufteilung im ${monthLabel(state.month)}</h2></div>
-    ${parts.length
-      ? html`<div class="list">${parts.map((p) => html`<a class="item" href="#/analyse/kategorie/${p.id}${linkQuery(state)}">
-          <span class="body"><span class="an-line"><span class="title">${p.name}</span><span class="amount ${income ? "pos" : ""}">${eur(p.total)}</span></span>
-            <span class="an-bar" aria-hidden="true"><span style="width:${Math.max(0, (p.total / max) * 100).toFixed(1)}%"></span></span></span>
-          ${icon("right")}</a>`)}</div>`
-      : html`<div class="an-empty-small">${icon("chart")}<span>Im ${monthLabel(state.month)} ${income ? "keine Eingänge" : "keine Ausgaben"} in diesem Bereich.</span></div>`}
-  </section>`;
+function categoryBookings(c) {
+  const items = list(c.data.bookings).filter((tx) => tx && idOk(tx.id) && isCents(tx.amount_cents)).slice(0, 5);
+  if (!items.length) return "";
+  const all = row({
+    title: `Alle Buchungen in ${c.cat.name}`,
+    href: bookingsLink({ category: Number(c.cat.id), start: c.period.start, end: c.period.end, account: c.scope }),
+    kind: "setting",
+    cls: "an-all",
+  });
+  return section({ title: "Letzte Buchungen", body: html`<div class="group">${items.map((tx) => txRow(tx, { showDate: true }))}${all}</div>` });
 }
 
-function merchantsCard(state, d) {
-  const { merchants, series, income, category } = d;
-  const top = merchants.slice(0, 8);
-  const max = Math.max(1, ...top.map((m) => m.total));
-  const range = { start: `${series[0].month}-01`, end: monthRange(series[series.length - 1].month).end };
-  return html`<section class="card tight an-o3">
-    <div class="card-head"><h2>${income ? "Von wem" : "Top-Händler"}</h2><span class="small faint">${monthLabel(series[0].month, true)} – ${monthLabel(series[series.length - 1].month, true)}</span></div>
-    ${top.length
-      ? html`<div class="list">${top.map((m) => {
-          const inner = html`<span class="body"><span class="an-line"><span class="title">${m.name}</span><span class="amount">${eur(m.total)}</span></span>
-            <span class="an-bar" aria-hidden="true"><span style="width:${Math.max(0, (m.total / max) * 100).toFixed(1)}%"></span></span></span>`;
-          return m.name === "Unbekannt"
-            ? html`<div class="item">${inner}</div>`
-            : html`<a class="item" href="${bookingsLink({ q: m.name, category: category.id, account: state.scope, ...range })}">${inner}${icon("right")}</a>`;
-        })}</div>`
-      : html`<div class="an-empty-small">${icon("receipt")}<span>Noch keine Buchungen in diesem Zeitraum.</span></div>`}
-  </section>`;
-}
-
-function bookingsCard(state, d) {
-  const { bookings, category } = d;
-  const all = bookingsLink({ category: category.id, account: state.scope });
-  return html`<section class="card tight an-o4">
-    <div class="card-head"><h2>Letzte Buchungen</h2><a class="link" href="${all}">Alle Buchungen</a></div>
-    ${bookings.length
-      ? html`<div class="list" data-an-txlist>${bookings.map((tx, i) => html`<div class="an-tx ${i >= BOOKINGS_VISIBLE ? "hidden" : ""}">${txRow(tx, { showDate: true })}</div>`)}</div>
-        ${bookings.length > BOOKINGS_VISIBLE ? html`<div class="an-more"><button type="button" class="btn small block" data-an-more>${plural(bookings.length - BOOKINGS_VISIBLE, "weitere Buchung", "weitere Buchungen")} anzeigen</button></div>` : ""}`
-      : emptyState("list", "Keine Buchungen", "In diesem Zeitraum gibt es hier keine Buchungen.")}
-  </section>`;
+function categoryBody(c) {
+  const empty = !(c.data.current_total) && !list(c.data.bookings).length;
+  const quiet = group([row({ title: `In diesem Zeitraum keine ${c.income ? "Einnahmen" : "Ausgaben"} in ${c.cat.name}.`, kind: "plain", cls: "an-quiet" })], { cls: "an-cat-empty" });
+  return html`${categoryHero(c)}${categoryBudget(c)}${empty ? quiet : ""}${categoryTrend(c)}
+    ${empty ? "" : html`${subcategoriesSection(c)}${categoryMerchants(c)}${categoryBookings(c)}`}`;
 }
 
 async function renderCategory(view, route, app) {
-  const id = Number(route.parts[2]);
-  const state = { month: validMonth(route.query.month), scope: validScope(route.query.accounts) };
-  mount(view, html`<div class="an-page">${skeleton(5)}</div>`);
-  const root = view.firstElementChild;
+  view.classList.add("an-page", "an-cat");
+  mount(view, skeleton("hero"));
+  const id = Number(route.params?.id);
+  const state = { p: offsetFrom(route.query?.p), scope: String(route.query?.accounts || "") };
+  const ui = { refocus: null, lastKey: 0 };
+  let shown = null;
+  let accountList = [];
+  let limits = { first: 0 };
   let token = 0;
-  let current = null;
+  let alive = true;
+  let framed = false;
+  const back = () => ({ label: "Ausgaben", href: `#/ausgaben${qs({ p: state.p || "", accounts: state.scope })}` });
 
-  const notFound = () =>
-    mount(root, html`<a class="an-back" href="#/analyse${linkQuery(state)}">${icon("left")} Analyse</a>
-      <section class="card mt-2">${emptyState("tag", "Kategorie nicht gefunden", "Diese Kategorie gibt es nicht mehr.", html`<a class="btn" href="#/analyse${linkQuery(state)}">Zur Analyse</a>`)}</section>`);
+  const slotCount = () => (matches("(min-width: 1000px)") ? 12 : 6);
+  let slots = slotCount();
+
+  async function fetchAll() {
+    const [accountData, groups] = await Promise.all([accounts(), categories().catch(() => [])]);
+    accountList = list(accountData).filter((a) => a && !a.hidden);
+    state.scope = validScope(state.scope, accountList);
+    const n = slots;
+    const end = state.p > -n ? 0 : state.p;
+    const get = (offset, months) => api.get(`/api/analysis/category/${id}${qs({ by: "period", months, offset: offset || "", accounts: state.scope })}`);
+    // The Verlauf keeps its window while you tap through it: the window ends at the running period
+    // as long as the chosen one is inside, otherwise at the chosen one.
+    const [data, windowData] = await Promise.all([get(state.p, end === state.p ? n : 1), end === state.p ? null : get(end, n)]);
+    return { data, series: list((windowData || data)?.series), groups: list(groups) };
+  }
+
+  function frameFor(cat, groups, period) {
+    const parent = cat.parent_id !== null && cat.parent_id !== undefined ? groups.find((g) => g && g.id === cat.parent_id) : null;
+    const main = parent || groups.find((g) => g && g.id === cat.id) || cat;
+    mount(view, html`${pageHeader({ title: cat.name || "Kategorie", subtitle: scopeSentence(state.scope, accountList) || undefined, back: back() })}
+      <div class="ausgaben-filter" data-an-filter>${filterRow({ start: period.start, end: period.end, p: state.p, first: limits.first, scope: state.scope, accountList, menu: false })}</div>
+      <p class="sr-only" aria-live="polite" data-an-live></p>
+      <div class="an-content" data-an-content></div>`);
+    const bar = view.querySelector(".titlebar");
+    if (bar) {
+      // pageHeader has no leading slot yet: the large avatar goes in front of the title (§5.7).
+      bar.prepend(node(avatar(main.key || cat.key || "", main.icon || cat.icon || "dots", { size: 56 })));
+      bar.classList.add("an-has-lead");
+    }
+    framed = true;
+  }
+
+  function showMessage({ title, text, iconName = "chart" }) {
+    framed = false;
+    mount(view, html`${pageHeader({ title: "Kategorie", back: back() })}
+      <div class="an-empty">${emptyState({ icon: iconName, title, text, action: { label: "Zu den Ausgaben", href: "#/ausgaben" } })}</div>`);
+  }
+
+  function showFailure(error) {
+    framed = false;
+    mount(view, html`${pageHeader({ title: "Kategorie", back: back() })}${errorCard("Diese Kategorie konnte nicht geladen werden.", error)}`);
+  }
+
+  function paint({ data, series, groups }) {
+    const d = data && typeof data === "object" ? data : {};
+    const cat = d.category && idOk(d.category.id) ? d.category : null;
+    const period = d.period && ISO_RE.test(d.period.start || "") && ISO_RE.test(d.period.end || "") ? d.period : null;
+    if (!cat || !period) throw new ApiError("Diese Kategorie konnte nicht gelesen werden.", 0, {});
+    state.p = offsetFrom(d.offset);
+    limits = { first: Math.min(0, Number.isInteger(d.first_offset) ? d.first_offset : state.p) };
+    shown = { p: state.p, scope: state.scope };
+    app.setQuery({ p: state.p || "", accounts: state.scope });
+    const rows = series.filter((s) => s && Number.isInteger(s.offset) && isCents(s.total) && MONTH_RE.test(s.label_month || ""))
+      .map((s) => ({ ...s, value: s.total }));
+    const c = {
+      data: d, cat, period, words: periodWords(period.mode), income: cat.kind === "income", series: rows, scope: state.scope, p: state.p,
+      average: completeAverage(rows, 1),
+    };
+    if (!framed) frameFor(cat, groups, period);
+    else syncFilter(view, { start: period.start, end: period.end, p: state.p, first: limits.first, scope: state.scope, accountList });
+    const content = view.querySelector("[data-an-content]");
+    mount(content, categoryBody(c));
+    drawCategoryTrend(content, c);
+  }
+
+  function drawCategoryTrend(content, c) {
+    const el = content.querySelector("[data-an-cat-trend]");
+    if (!el) return;
+    const rows = c.series;
+    const selected = rows.findIndex((s) => s.offset === c.p);
+    columnChart(el, {
+      data: rows.map((s) => ({
+        label: s.label_short || monthName(s.label_month, { year: false }).slice(0, 3),
+        title: `${c.words.one} ${monthName(s.label_month)} · ${periodLabel(s.start, s.end)}`,
+        value: s.value,
+        running: Boolean(s.running),
+      })),
+      selected: selected >= 0 ? selected : null,
+      average: isCents(c.average) ? { value: c.average, label: `Ø ${eurWhole(c.average)}` } : null,
+      height: 160,
+      ariaLabel: trendAria(rows, selected, c.average, c.words, c.cat.name),
+      onSelect: (i) => {
+        const s = rows[i];
+        if (!s || s.offset === state.p) return;
+        ui.refocus = performance.now() - ui.lastKey < 800 ? s.offset : null;
+        state.p = s.offset;
+        load();
+      },
+    });
+    if (ui.refocus !== null) {
+      const index = rows.findIndex((s) => s.offset === ui.refocus);
+      ui.refocus = null;
+      el.querySelector(`.hit[data-i="${index}"]`)?.focus({ preventScroll: true });
+    }
+  }
+
+  async function load({ first = false } = {}) {
+    const my = ++token;
+    const content = view.querySelector("[data-an-content]");
+    content?.classList.add("is-stale");
+    try {
+      const result = await fetchAll();
+      if (my !== token || !alive) return;
+      paint(result);
+    } catch (error) {
+      if (my !== token || !alive) return;
+      content?.classList.remove("is-stale");
+      if (error?.cancelled) {
+        if (shown) Object.assign(state, shown);
+        return;
+      }
+      if (error instanceof ApiError && error.status === 404) {
+        const known = list(await categories().catch(() => [])).some((g) => g && (g.id === id || list(g.children).some((ch) => ch && ch.id === id)));
+        if (my !== token || !alive) return;
+        if (!known) return showMessage({ title: "Kategorie nicht gefunden", text: "Diese Kategorie gibt es nicht mehr.", iconName: "tag" });
+        if (state.p !== 0) {
+          state.p = 0;
+          return load({ first });
+        }
+        return showMessage({ title: "Noch keine Ausgaben", text: "Sobald Buchungen da sind, siehst du hier, wofür dein Geld draufgeht." });
+      }
+      if (first || !framed || !shown) return showFailure(error);
+      Object.assign(state, shown);
+      showError(error);
+    }
+  }
+
+  on(view, "click", "[data-step]", (_e, button) => {
+    if (button.disabled) return;
+    const next = state.p + (button.dataset.step === "1" ? 1 : -1);
+    if (next > 0 || next < limits.first) return;
+    state.p = next;
+    load();
+  });
+  on(view, "click", "[data-retry]", (_e, button) => busy(button, () => load({ first: true })));
+  on(view, "click", "[data-tx]", (_e, button) => {
+    if (idOk(button.dataset.tx)) openTransaction(Number(button.dataset.tx), { onChange: () => alive && load() });
+  });
+  const onKey = () => {
+    ui.lastKey = performance.now();
+  };
+  view.addEventListener("keydown", onKey, true);
+  const media = window.matchMedia?.("(min-width: 1000px)");
+  const onMedia = () => {
+    const next = slotCount();
+    if (next !== slots && alive && framed) {
+      slots = next;
+      load();
+    }
+  };
+  media?.addEventListener?.("change", onMedia);
 
   if (!Number.isInteger(id) || id <= 0) {
-    notFound();
+    showMessage({ title: "Kategorie nicht gefunden", text: "Diese Kategorie gibt es nicht mehr.", iconName: "tag" });
     return null;
   }
-
-  async function load() {
-    const my = ++token;
-    root.classList.add("an-loading");
-    const end = windowEnd(state.month);
-    const [report, monthReport, groups, accountList, budgets] = await Promise.all([
-      api.get(`/api/analysis/category/${id}${qs({ months: 12, end, accounts: state.scope })}`),
-      api.get(`/api/analysis/month${qs({ month: state.month, accounts: state.scope })}`),
-      categories(),
-      accounts(),
-      api.get("/api/budgets").catch(() => null),
-    ]);
-    if (my !== token || !root.isConnected) return;
-    root.classList.remove("an-loading");
-    const hasShared = accountList.some((a) => a.shared);
-    if (!hasShared && state.scope) state.scope = "";
-    app.setQuery({ month: state.month === currentMonth() ? "" : state.month, accounts: state.scope });
-
-    const category = report.category;
-    if (!category) {
-      notFound();
-      return;
-    }
-    const isGroup = category.parent_id === null || category.parent_id === undefined;
-    const groupRow = groups.find((g) => g.id === (isGroup ? category.id : category.parent_id));
-    const income = category.kind === "income";
-    const first = monthReport.first_month;
-    const now = currentMonth();
-    const series = report.series.filter((s) => s.month >= first);
-    const shownSeries = series.length ? series : report.series.slice(-1);
-    const fullMonths = series.filter((s) => s.month < now);
-    const average = fullMonths.length ? Math.round(fullMonths.reduce((sum, s) => sum + s.total, 0) / fullMonths.length) : report.average;
-    const monthTotal = report.series.find((s) => s.month === state.month)?.total ?? 0;
-    const sum = shownSeries.reduce((total, s) => total + s.total, 0);
-    const byId = new Map(accountList.map((a) => [a.id, a]));
-    const bookings = report.bookings.map((tx) => ({ ...tx, account_name: byId.get(tx.account_id)?.name, account_shared: byId.get(tx.account_id)?.shared }));
-    const budget = budgets?.items?.find((b) => b.category_id === category.id) || null;
-    let parts = [];
-    if (isGroup) {
-      if (income) {
-        const childIds = new Set((groupRow?.children || []).map((c) => c.id));
-        parts = monthReport.incomes.filter((i) => childIds.has(i.id));
-      } else {
-        parts = (monthReport.groups.find((g) => g.id === category.id)?.categories || []).filter((c) => c.id);
-      }
-    }
-    const d = {
-      category, group: groupRow, isGroup, childCount: groupRow?.children?.length || 0, income, series: shownSeries, average,
-      fullMonths: fullMonths.length, monthTotal, sum, merchants: report.merchants, bookings, budget, parts,
-      budgetPeriod: budgets?.period || null, monthBase: income ? monthReport.income : monthReport.expenses,
-    };
-    current = { category, budget, average, periodMode: budgets?.period?.mode };
-    const hasAny = shownSeries.some((s) => s.total) || bookings.length;
-
-    mount(root, html`
-      ${categoryHead(state, d)}
-      ${toolbar(state, { firstMonth: first, hasShared })}
-      ${hasAny
-        ? html`${categoryKpis(state, d)}
-          <div class="an-grid">
-            <div class="an-col">${categoryChartCard(d)}${bookingsCard(state, d)}</div>
-            <div class="an-col">${isGroup ? breakdownCard(state, d) : ""}${merchantsCard(state, d)}</div>
-          </div>`
-        : html`<section class="card">${emptyState("chart", income ? "Keine Eingänge" : "Keine Ausgaben",
-            `Zwischen ${monthLabel(shownSeries[0].month)} und ${monthLabel(shownSeries[shownSeries.length - 1].month)} gibt es in ${category.name} keine Buchungen${state.scope ? " auf diesen Konten" : ""}.`,
-            state.scope ? html`<button type="button" class="btn" data-an-scope="">Alle Konten zeigen</button>` : "")}</section>`}`);
-
-    const chart = $("[data-an-catchart]", root);
-    if (chart) {
-      const selected = shownSeries.findIndex((s) => s.month === state.month);
-      const labels = chartLabels(chart, shownSeries.map((s) => s.month), selected);
-      reserveHeadroom(chart, shownSeries.map((s) => s.total), 200);
-      columnChart(chart, {
-        data: shownSeries.map((s, i) => ({ label: labels[i], title: monthLabel(s.month), values: { total: s.total } })),
-        series: [{ key: "total", name: income ? "Eingänge" : "Ausgaben", color: income ? INCOME_COLOR : GROUP_COLORS[groupRow?.key] || EXPENSE_COLOR }],
-        height: 200,
-        selected: selected >= 0 ? selected : null,
-        onSelect: (i) => {
-          if (shownSeries[i].month === state.month) return;
-          state.month = shownSeries[i].month;
-          reload();
-        },
-      });
-    }
-  }
-
-  const reload = () =>
-    load().catch((error) => {
-      root.classList.remove("an-loading");
-      showError(error);
-    });
-
-  wireControls(root, state, reload);
-  on(root, "click", "[data-an-budget]", () => {
-    if (!current) return;
-    openBudgetSheet({ ...current, onSaved: reload });
-  });
-  on(root, "click", "[data-an-more]", (_e, target) => {
-    root.querySelectorAll(".an-tx.hidden").forEach((row) => row.classList.remove("hidden"));
-    target.closest(".an-more")?.remove();
-  });
-  on(root, "click", "[data-tx]", (_e, target) => {
-    openTransaction(Number(target.dataset.tx), { onChange: reload });
-  });
-
-  await load();
-  return null;
+  await load({ first: true });
+  return () => {
+    alive = false;
+    view.removeEventListener("keydown", onKey, true);
+    media?.removeEventListener?.("change", onMedia);
+  };
 }
 
 // ---------------------------------------------------------------------------- entry
 
 export async function render(view, route, app) {
-  if (route.parts[1] === "kategorie") return renderCategory(view, route, app);
-  return renderMonth(view, route, app);
+  if (route.params?.id) return renderCategory(view, route, app);
+  return renderOverview(view, route, app);
 }

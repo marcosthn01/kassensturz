@@ -1,49 +1,94 @@
-.overview-grid { display: grid; gap: var(--gap); grid-template-columns: minmax(0, 1fr); }
+/* Übersicht, Prognose and Hinweise (design-spec §5.2–§5.4).
+   Tokens only, no hex colours, no px font sizes: this file only places the shared components. */
+
+/* ---------------- top of the Übersicht: security banner, error card ---------------- */
+.st-banners { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; }
+.st-banner .text + .text { margin-top: 4px; }
+.st-banner .st-fix { color: var(--ink); }
+.st-banner a.st-banner-link { margin-top: 10px; background: var(--surface); color: var(--tint); text-decoration: none; }
+.st-error { margin-top: 20px; }
+.st-error-actions { margin-top: 10px; }
+
+/* ---------------- two columns at >= 1000 px (§2.7: 7fr 5fr, gap 24) ---------------- */
 @media (min-width: 1000px) {
-  .overview-grid { grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); align-items: start; }
+  .st-grid { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 0 24px; align-items: start; }
+  .st-side > .section:first-child { margin-top: 20px; }
+  .st-side > .trust-line:first-child { margin-top: 20px; }
 }
-.hero { padding: 20px; }
-.insight { display: flex; gap: 12px; align-items: flex-start; padding: 12px; border-radius: 12px; background: var(--surface-2); }
-.insight .body { flex: 1; min-width: 0; }
-.insight .title { font-weight: 650; }
-.insight .text { font-size: 0.9rem; color: var(--ink-2); }
-.insight-icon { width: 32px; height: 32px; border-radius: 10px; display: grid; place-items: center; flex: none; background: var(--surface-3); color: var(--ink-2); }
-.insight-icon svg { width: 18px; height: 18px; }
-.insight.alert .insight-icon { background: var(--critical-soft); color: var(--critical); }
-.insight.warn .insight-icon { background: var(--warning-soft); color: #8a5d00; }
-.insight.good .insight-icon { background: var(--good-soft); color: var(--positive); }
-.insight.info .insight-icon { background: var(--info-soft); color: #1b5fb0; }
-.date-chip { width: 38px; flex: none; display: flex; flex-direction: column; align-items: center; line-height: 1.1; background: var(--surface-2); border-radius: 10px; padding: 5px 0; }
-.date-chip b { font-size: 0.98rem; }
-.date-chip span { font-size: 0.68rem; color: var(--ink-3); text-transform: uppercase; font-weight: 700; }
-.total-row td { border-top: 2px solid var(--line-strong); font-weight: 700; font-size: 0.95rem; color: var(--ink); }
-.total { padding: 12px 16px; border-top: 1px solid var(--line); background: var(--surface-2); }
-.link-card { display: block; color: inherit; text-decoration: none; }
-.link-card:hover { text-decoration: none; border-color: var(--line-strong); }
-.link-card .meter { margin-top: 10px; }
-.choice {
-  display: flex; flex-direction: column; gap: 6px; align-items: flex-start; text-align: left; padding: 16px; border-radius: 14px;
-  border: 1px solid var(--line-strong); background: var(--surface-2); color: var(--ink); cursor: pointer; text-decoration: none;
-}
-.choice:hover { border-color: var(--accent); text-decoration: none; }
-.choice svg { width: 26px; height: 26px; color: var(--accent-text); }
-.choice span { font-size: 0.86rem; color: var(--ink-2); }
 
-@media (prefers-color-scheme: dark) {
-  :root:where(:not([data-theme="light"])) .insight.info .insight-icon { color: #84b9f3; }
-  :root:where(:not([data-theme="light"])) .insight.warn .insight-icon { color: #f2c35b; }
-}
-:root[data-theme="dark"] .insight.info .insight-icon { color: #84b9f3; }
-:root[data-theme="dark"] .insight.warn .insight-icon { color: #f2c35b; }
+/* ---------------- Prognose card ---------------- */
+.st-forecast { margin-top: 12px; }
+.st-forecast .card-link .chev { width: 9px; height: 15px; flex: none; color: var(--glyph); }
+.st-chart { margin-top: 2px; }
+/* a single caption (no salary in the window) may use the whole line */
+.st-chart .chart-captions > span:only-child { max-width: none; }
 
-.st-chart-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 12px; }
-.st-chart-head h3 { hyphens: manual; }
-.st-kpis3 { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
-.st-kpis3 .kpi { padding: 8px; }
-.st-kpis3 .kpi .label { font-size: 0.74rem; }
-.st-kpis3 .kpi .value { font-size: 0.92rem; letter-spacing: -0.01em; }
-@media (min-width: 1000px) { .st-kpis3 .kpi .value { font-size: 1rem; } }
-.st-warn { display: flex; align-items: center; gap: 4px; color: #8a5d00; }
-.st-warn svg { width: 14px; height: 14px; flex: none; }
-@media (prefers-color-scheme: dark) { :root:where(:not([data-theme="light"])) .st-warn { color: #f2c35b; } }
-:root[data-theme="dark"] .st-warn { color: #f2c35b; }
+/* „Alle" is short: the shared .section-link has no minimum width (44 × 44 target) */
+.st-page .section-link, .st-prognose .section-link { min-width: 44px; justify-content: flex-end; }
+
+/* upcoming rows are 60 px (§5.2): the 44 px date tile plus 8 px above and below */
+.st-page .item.date-lead, .st-prognose .item.date-lead { padding-top: 8px; padding-bottom: 8px; }
+
+/* quiet one-line rows („Diese Woche wird nichts Festes abgebucht.") */
+.st-quiet .title { font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); white-space: normal; }
+
+/* ---------------- Hinweise (§4.21): the ✕ is a sibling of the row link, not inside it ---------------- */
+.hint-wrap { position: relative; }
+.hint-wrap > .item.hint { align-items: flex-start; padding-right: 52px; }
+.hint-wrap + .hint-wrap > .item::before {
+  content: ""; position: absolute; top: 0; right: 0; left: 60px;
+  border-top: 0.5px solid var(--separator);
+}
+.hint-wrap > .hint-x { position: absolute; top: 8px; right: 6px; margin: 0; z-index: 1; }
+.hint .body { gap: 2px; }
+.hint .subject { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hint-wrap.is-collapsing, .st-setup.is-collapsing {
+  overflow: hidden;
+  transition: height var(--dur-base) var(--ease-spring), opacity var(--dur-fast) var(--ease-standard);
+}
+.hint-body { margin: 0; font: var(--t-body); letter-spacing: var(--ls-body); color: var(--ink); }
+
+/* ---------------- Einrichten (§4.24) ---------------- */
+.st-setup .checklist .item.is-next > .btn.small { flex: none; }
+.st-setup .checklist .item .title { white-space: normal; }
+.st-setup .checklist .item > .chev { width: 9px; height: 15px; flex: none; color: var(--glyph); }
+.st-setup .section-head h2 .section-count { margin-left: 6px; font-weight: 400; }
+button.section-link { border: 0; background: none; padding: 0; cursor: pointer; }
+
+/* ---------------- Gehalt sheet ---------------- */
+.st-question { margin: 16px 4px 0; font: var(--t-headline); letter-spacing: var(--ls-headline); color: var(--ink); }
+.st-salary-list { margin-top: 8px; }
+.st-salary-list .group-head:first-child { margin-top: 12px; }
+
+/* ---------------- Budgets and Konten ---------------- */
+.st-budget-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.st-budget-head > .tag { flex: none; }
+.st-budget .body > .meta, .st-goal .body > .meta, .st-budget-sum .meta { white-space: normal; }
+.st-goal-new .title { color: var(--tint); }
+.st-goal-new .meta { white-space: normal; }
+/* rows inside „Alltagskonten" start where its title starts (16 + 29 tile + 12) */
+.st-accounts .disclosure-inner > .item { padding-left: 57px; }
+.st-accounts .disclosure-body .disclosure-inner > .item::before { left: 57px; }
+.st-accounts .disclosure-inner > .item .title { font: var(--t-body); letter-spacing: var(--ls-body); }
+
+/* ---------------- no accounts at all (§5.2 states) ---------------- */
+.st-empty .empty { padding-top: 48px; }
+.st-empty-actions { display: flex; flex-direction: column; align-items: stretch; gap: 8px; width: min(100%, 20rem); }
+
+/* ---------------- Prognose page (§5.3) ---------------- */
+.pg-range { margin-top: 16px; }
+@media (min-width: 700px) { .pg-range .segmented { max-width: 26rem; } }
+.pg-chart-card { margin-top: 12px; }
+.pg-sentence { margin: 0; font: var(--t-body); letter-spacing: var(--ls-body); color: var(--ink); }
+.calc .form-row { min-height: 48px; }
+.calc .form-row > .label { flex: 1 1 auto; min-width: 0; }
+.calc .form-row.total > .label, .calc .form-row.total > .amount { font: var(--t-headline); letter-spacing: var(--ls-headline); }
+@media (min-width: 1200px) {
+  .page.st-prognose { max-width: var(--content-max-wide); }
+  .pg-pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 24px; align-items: start; }
+}
+
+/* ---------------- Hinweise page (§5.4) ---------------- */
+.hn-list > .group-head:first-child { margin-top: 24px; }
+.pg-chart-card table.data td:first-child { white-space: nowrap; }
+.pg-chart-card table.data td:last-child { min-width: 9rem; }

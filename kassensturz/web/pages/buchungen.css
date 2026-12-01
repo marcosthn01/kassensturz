@@ -1,100 +1,135 @@
-/* Buchungen – page-specific rules only; colors via the shared tokens. */
+/* Buchungen (design-spec §5.5): page layout around the shared components. Tokens only. */
 
-.bk { max-width: 860px; }
-.bk .page-head { margin-bottom: 12px; }
-.bk-sub-skel { display: inline-block; width: 190px; height: 14px; min-height: 0; vertical-align: middle; border-radius: 6px; }
-
-/* ---------- filters ---------- */
-.bk-filters { display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; }
-.bk-search { flex: none; }
-.bk-search .input { -webkit-appearance: none; appearance: none; padding-right: 44px; min-height: 44px; }
-.bk-search .input::-webkit-search-cancel-button,
-.bk-search .input::-webkit-search-decoration { -webkit-appearance: none; display: none; }
-.bk-clear {
-  position: absolute; right: 4px; top: 50%; transform: translateY(-50%); width: 36px; height: 36px; display: grid; place-items: center;
-  border: 0; border-radius: 9px; background: transparent; color: var(--ink-3); cursor: pointer; padding: 0;
-}
-.bk-clear:hover { background: var(--surface-2); color: var(--ink); }
-.search .bk-clear svg { position: static; transform: none; width: 18px; height: 18px; }
-.bk-hint { margin: -4px 4px 0; font-size: 0.82rem; color: var(--ink-2); }
-
-.bk-kinds { margin: 0 -16px; padding: 0 16px 2px; scroll-padding: 0 16px; }
-@media (min-width: 1000px) { .bk-kinds { margin: 0; padding: 0 0 2px; flex-wrap: wrap; } }
-
-.bk-fchips { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.fchip {
-  position: relative; display: inline-flex; align-items: stretch; min-height: 34px; max-width: 100%; min-width: 0;
-  border: 1px solid var(--line-strong); border-radius: 10px; background: var(--surface); color: var(--ink-2);
-  font-size: 0.85rem; font-weight: 600; transition: border-color 0.15s, background 0.15s;
-}
-.fchip:hover { border-color: var(--ink-3); }
-.fchip:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
-.fchip-main {
-  position: relative; display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; min-width: 0; margin: 0;
-  background: none; border: 0; border-radius: 9px; color: inherit; font: inherit; cursor: pointer; text-align: left;
-}
-.fchip-main.static { cursor: default; }
-.fchip-main svg { width: 16px; height: 16px; flex: none; }
-.fchip-main .chev { width: 14px; height: 14px; color: var(--ink-3); margin-left: -1px; }
-.fchip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-/* the native select covers the whole chip (native picker on phones), the label shows the chosen value */
-.fchip-main select {
-  position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; font-size: 16px;
-  border: 0; margin: 0; -webkit-appearance: none; appearance: none;
-}
-.fchip.on { background: var(--accent-soft); color: var(--accent-text); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
-.fchip.on .fchip-main { padding-right: 4px; }
-.fchip.on .chev { display: none; }
-.fchip-x {
-  display: grid; place-items: center; width: 30px; flex: none; padding: 0; border: 0; background: none; color: inherit; cursor: pointer;
-  border-radius: 0 9px 9px 0;
-}
-.fchip-x:hover { background: color-mix(in srgb, var(--accent) 14%, transparent); }
-.fchip-x svg { width: 14px; height: 14px; }
-.bk-reset { margin-left: 4px; padding: 6px 2px; }
-/* three filter chips side by side on a phone: drop the leading icons of the unset ones */
-@media (max-width: 520px) {
-  .fchip:not(.on) .fchip-main > svg:first-child { display: none; }
+/* Single column, at most 760 px on the desktop (§2.7). */
+@media (min-width: 1000px) {
+  .page.bk-page { max-width: 760px; }
 }
 
-[data-bk-range]:empty { display: none; }
-.bk-range { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-.bk-range .field { margin: 0; }
-.bk-range .input { min-width: 0; }
-@media (min-width: 760px) { .bk-range { max-width: 440px; } }
-
-/* ---------- results ---------- */
-.bk-results { transition: opacity 0.15s; }
-.bk-results.is-loading { opacity: 0.55; pointer-events: none; }
-/* overflow: clip (not hidden) keeps the rounded corners but lets the day headers stick while scrolling */
-.card.tight.bk-list { overflow: clip; }
-.bk-list .list-day { position: sticky; top: 0; z-index: 1; }
-.bk-day + .bk-day > .list-day { border-top: 1px solid var(--line); }
-.bk-list .item .title .badge { padding: 1px 5px; margin-left: 2px; }
-.bk-list .item .end .meta:empty { display: none; }
-.bk-flash { animation: bk-flash 2.6s ease-out; }
-@keyframes bk-flash { 0%, 35% { background: var(--accent-soft); } }
-.bk-loadmore { display: flex; flex-direction: column; align-items: center; gap: 6px; margin: 16px 0 4px; }
-.bk-end { text-align: center; margin: 14px 0 4px; }
-.bk-empty-actions { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin-top: 6px; }
-
-/* ---------- manual booking sheet ---------- */
-.bk-dir { display: flex; width: 100%; margin-bottom: 14px; }
-.bk-dir button { flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 8px 12px; }
-.bk-dir button svg { width: 16px; height: 16px; }
-.bk-amount-wrap { position: relative; display: block; }
-.bk-amount .input { font-size: 1.6rem; font-weight: 700; min-height: 56px; padding-right: 40px; letter-spacing: -0.01em; }
-.bk-cur { position: absolute; right: 14px; top: 50%; transform: translateY(-50%); font-size: 1.2rem; font-weight: 650; color: var(--ink-3); pointer-events: none; }
-.bk-pair { gap: 0 12px; }
-.bk-acc-hint { margin: -6px 0 14px; }
-.bk-acc-hint:empty { display: none; }
-.bk-catpick { display: flex; gap: 6px; align-items: center; }
-.bk-catbtn {
-  flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; min-height: 46px; padding: 6px 10px; text-align: left;
-  border: 1px solid var(--line-strong); border-radius: 11px; background: var(--surface); color: var(--ink); font-weight: 600; cursor: pointer;
+/* ---------- search: sticky under the compact nav bar ---------- */
+.bk-search {
+  position: sticky; top: calc(var(--safe-top) + var(--navbar-h)); z-index: 15;
+  margin: 12px calc(-1 * var(--gutter)) 0; padding: 8px var(--gutter);
+  background: var(--bg);
 }
-.bk-catbtn:hover { border-color: var(--ink-3); }
-.bk-catbtn .body { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.25; }
-.bk-catbtn > svg.icon { color: var(--ink-3); width: 18px; height: 18px; }
-.bk-catbtn .ellipsis { flex: 1; }
-.input[aria-invalid="true"] { border-color: var(--critical); }
+@media (min-width: 1000px) {
+  .bk-search { top: 0; }
+}
+/* The whole 52 px band is the target (a label around the field focuses it); the clear button gets 44 px. */
+.bk-search-band { display: block; margin: -8px 0; padding: 8px 0; cursor: text; }
+.bk-search .search-clear::after { inset: -4px -4px; }
+
+/* ---------- chips: kind chips scroll, the filter chip stays in view ---------- */
+.bk-controls { margin-top: 2px; }
+.bk-chipbar { display: flex; align-items: center; gap: 4px; min-width: 0; }
+/* scroll-padding: the snap must keep the first chip at the gutter, not at the screen edge */
+.bk-chipbar > .chips { flex: 1 1 auto; min-width: 0; margin-right: 0; padding-right: 24px; scroll-padding-inline: var(--gutter) 28px; }
+.bk-filter-chip { flex: none; gap: 6px; }
+.bk-filter-chip svg { width: 16px; height: 16px; flex: none; }
+.bk-active { margin-top: 2px; min-width: 0; }
+.bk-active[hidden] { display: none; }
+.bk-active .chips { gap: 0 8px; }
+.bk-active .chip-x::after { inset: -5px -6px -5px -4px; } /* 44 px wide, into the gap between chips */
+.bk-active .chip.removable { max-width: 100%; min-width: 0; }
+.bk-active .chip-main { min-width: 44px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } /* short labels („Lidl") still 44 px */
+
+/* ---------- summary line and the Stichwort collection ---------- */
+.bk-status { margin-top: 4px; }
+.bk-summary {
+  margin: 4px 4px 0; font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+.bk-collection { display: flex; align-items: flex-start; gap: 12px; margin-top: 10px; }
+.bk-col-icon {
+  width: 40px; height: 40px; flex: none; border-radius: var(--r-sm); display: grid; place-items: center;
+  background: var(--fill); color: var(--ink-2);
+}
+.bk-col-body { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; }
+.bk-col-title { margin: 0; font: var(--t-headline); letter-spacing: var(--ls-headline); overflow-wrap: anywhere; }
+.bk-col-meta {
+  margin: 2px 0 0; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+.bk-col-btn { margin-top: 10px; }
+
+/* ---------- day groups: the head sticks under the search and leaves with its day ---------- */
+.bk-results { transition: opacity var(--dur-fast); }
+.bk-results.is-stale { opacity: 0.5; }
+.bk-day { margin-top: 6px; }
+.bk-day > .group-head {
+  position: sticky; top: calc(var(--safe-top) + var(--navbar-h) + 52px); z-index: 10;
+  margin: 0 calc(-1 * var(--gutter)); padding: 12px calc(var(--gutter) + 16px) 6px;
+  background: var(--bg);
+}
+@media (min-width: 1000px) {
+  .bk-day > .group-head { top: 52px; }
+}
+.item .end .bk-receipt { display: inline-flex; align-items: center; color: var(--ink-2); }
+.item .end .bk-receipt svg { width: 13px; height: 13px; margin: 0; }
+@media (prefers-reduced-motion: no-preference) {
+  .tx-row.bk-flash { animation: bk-flash 2.4s var(--ease-standard); }
+}
+@keyframes bk-flash { 0%, 45% { background: var(--tint-soft); } 100% { background: transparent; } }
+
+/* ---------- paging, end of the list ---------- */
+.bk-foot { margin-top: 16px; }
+.bk-foot:empty { display: none; }
+.bk-end { margin: 20px 0 0; text-align: center; font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--ink-2); }
+
+/* ---------- load error ---------- */
+.bk-error { margin-top: 12px; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.bk-error-title { display: flex; align-items: flex-start; gap: 8px; margin: 0; font: var(--t-headline); letter-spacing: var(--ls-headline); }
+.bk-error-title svg { flex: none; margin-top: 1px; color: var(--critical); }
+.bk-error-text { margin: 0; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); }
+
+/* ---------- no bookings at all ---------- */
+.bk-empty-page { margin-top: 16px; }
+.bk-empty-foot { margin: -28px 0 0; text-align: center; font: var(--t-subhead); letter-spacing: var(--ls-subhead); }
+.bk-empty-foot a { display: inline-flex; align-items: center; min-height: 44px; padding: 0 8px; color: var(--tint); text-decoration: none; }
+.bk-empty-foot a:active { opacity: 0.5; }
+
+/* ---------- the page's sheets: with large text the head buttons keep their width, the title shortens ---------- */
+.bk-sheet .sheet-head { grid-template-columns: minmax(max-content, 1fr) minmax(0, auto) minmax(max-content, 1fr); }
+.bk-sheet .sheet-title { min-width: 0; max-width: none; }
+
+/* ---------- filter sheet (§5.5.1) ---------- */
+.bk-filter [hidden], .bk-add [hidden] { display: none !important; }
+.bk-filter > [data-bk-extra]:empty + .group-head, .bk-filter > [data-bk-extra] > .group-head:first-child { margin-top: 4px; }
+.bk-opt { min-height: 48px; padding-top: 8px; padding-bottom: 8px; }
+.bk-opt .title { font: var(--t-body); letter-spacing: var(--ls-body); }
+.bk-opt .meta { font: var(--t-footnote); letter-spacing: var(--ls-footnote); }
+.bk-radio { position: absolute; width: 1px; height: 1px; margin: 0; opacity: 0; pointer-events: none; }
+.item.bk-opt > svg.icon.bk-check { flex: none; width: 20px; height: 20px; color: var(--tint); visibility: hidden; }
+.item.bk-opt:has(.bk-radio:checked) > svg.icon.bk-check { visibility: visible; }
+.bk-opt:has(.bk-radio:focus-visible) { outline: 3px solid var(--focus); outline-offset: -3px; }
+.bk-custom { margin-top: 12px; }
+.bk-pick { padding: 0; gap: 0; }
+.bk-pick-main {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; min-height: 52px; padding: 4px 16px;
+  border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer;
+  transition: background var(--dur-press);
+}
+.bk-pick-main:active { background: var(--fill-pressed); }
+.bk-pick-main:focus-visible { outline-offset: -3px; }
+.bk-pick-main .label, .bk-pick-static .label { flex: none; font: var(--t-body); letter-spacing: var(--ls-body); color: var(--ink); }
+.bk-pick-main .chev { width: 9px; height: 15px; flex: none; color: var(--glyph); }
+.bk-pick-static { flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; min-height: 52px; padding: 4px 0 4px 16px; }
+.bk-pick-clear {
+  position: relative; flex: none; width: 44px; height: 44px; margin-right: 4px; padding: 0; border: 0; border-radius: 50%;
+  background: none; color: var(--glyph); display: grid; place-items: center; cursor: pointer;
+}
+.bk-pick-clear svg { width: 20px; height: 20px; }
+.bk-pick-clear:active { opacity: 0.5; }
+@media (hover: hover) {
+  .bk-pick-main:hover { background: var(--fill-pressed); }
+}
+
+/* ---------- Stichwort choice ---------- */
+.bk-tag-list .item .end .amount { font: var(--t-subhead); font-weight: 500; letter-spacing: var(--ls-subhead); }
+
+/* ---------- new booking (§5.5.3) ---------- */
+.bk-add > .segmented { margin: 4px 0 0; }
+.bk-amount { margin: 16px 0 4px; }
+.bk-amount .amount-input { min-height: 64px; }
+.bk-amount-error { justify-content: center; margin: 0 16px 8px; }
+.bk-add .form-group { margin-top: 12px; }
+.bk-add .form-row input[type="date"] { -webkit-appearance: none; appearance: none; min-width: 0; }

@@ -1,0 +1,98 @@
+;; Kassensturz – macOS sandbox for the Yahoo receipts fetcher (docs/build-plan.md §4,
+;; docs/security-model.md §3.24).
+;;
+;; The LaunchAgent de.kassensturz.mail (macos/de.kassensturz.mail.plist, filled in by
+;; kassensturz/setup_mac.py) starts the fetcher every 30 minutes as
+;;   /usr/bin/sandbox-exec -D PROGRAM=… -D SPOOL=… -D KEYCHAINS=… -D PYTHON=… -D PYTHON_PREFIX=…
+;;       -D VENV_PYTHON=… -f <PROGRAM>/macos/kassensturz-mail.sb
+;;       <PROGRAM>/.venv/bin/python -I -B -c "<start code>" <PROGRAM> abholen
+;; `kassensturz yahoo einrichten` runs its read-only login test the same way. Every parameter is an
+;; absolute, resolved path; a missing parameter makes this profile invalid, so the fetcher does not
+;; start at all (fail closed).
+;;
+;; Deny by default. Allowed are only:
+;;   read          its own program files (the program folder with its .venv), the Python runtime,
+;;                 system libraries and certificates, and the login keychain files, which only
+;;                 /usr/bin/security reads to hand the fetcher its app password
+;;   read + write  the spool folder ~/Kassensturz-Daten/mail-spool and nothing else: not the
+;;                 Kassensturz database, not the vault, not the backups, not ~/.config
+;;   execute       Python itself and /usr/bin/security (reading the keychain item)
+;;   network       outbound TCP to port 993 (IMAP over TLS) and name resolution; no listening
+;;                 socket, no inbound connection, no other port (no mail can be sent: sending
+;;                 would need port 465 or 587)
+;;
+;; To verify on a real Mac (security-model §6 V23): this profile compiles; Python, TLS to
+;; imap.mail.yahoo.com:993 and /usr/bin/security find-generic-password work inside; the database,
+;; ~/.ssh and the canary are denied. If reading the keychain needs write access to KEYCHAINS on the
+;; real Mac, that is the one widening to make (like the server's profile, §3.22 as built).
+
+(version 1)
+(deny default)
+(import "system.sb")
+
+;; Path lookups need stat() on parent folders. This reveals names and sizes, never file contents.
+(allow file-read-metadata)
+
+;; Read only: own program, runtime, system files, the keychain files for /usr/bin/security.
+(allow file-read*
+    (subpath (param "PROGRAM"))
+    (subpath (param "PYTHON_PREFIX"))
+    (subpath (param "KEYCHAINS"))
+    (subpath "/System/Library")
+    (subpath "/System/Cryptexes")
+    (subpath "/System/Volumes/Preboot/Cryptexes")
+    (subpath "/usr/lib")
+    (subpath "/usr/share")
+    (subpath "/private/etc")
+    (subpath "/private/var/db/timezone")
+    (subpath "/private/var/db/mds")
+    (subpath "/Library/Keychains")
+    (literal "/usr/bin/security")
+    (literal "/dev/null")
+    (literal "/dev/random")
+    (literal "/dev/urandom"))
+
+;; Python loads native modules (ssl, _hashlib) from its runtime.
+(allow file-map-executable
+    (subpath (param "PROGRAM"))
+    (subpath (param "PYTHON_PREFIX"))
+    (subpath "/System/Library")
+    (subpath "/usr/lib"))
+
+;; Read and write: only the spool folder.
+(allow file-read* file-write*
+    (subpath (param "SPOOL")))
+(allow file-write-data
+    (literal "/dev/null"))
+
+;; Programs it may start: Python and /usr/bin/security. Nothing else, no shell.
+(allow process-fork)
+(allow process-exec
+    (literal (param "PYTHON"))
+    (literal (param "VENV_PYTHON"))
+    (literal "/usr/bin/security"))
+(allow process-info* (target self))
+(allow signal (target self))
+(allow sysctl-read)
+(allow system-socket)
+(allow user-preference-read)
+
+;; Network: outbound IMAP over TLS and name resolution only. No network-bind, no network-inbound.
+(allow network-outbound
+    (remote tcp "*:993")
+    (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
+
+;; System services for name resolution and for /usr/bin/security (exact list to confirm in V23).
+(allow mach-lookup
+    (global-name "com.apple.SecurityServer")
+    (global-name "com.apple.securityd.xpc")
+    (global-name "com.apple.system.opendirectoryd.libinfo")
+    (global-name "com.apple.system.opendirectoryd.membership")
+    (global-name "com.apple.dnssd.service")
+    (global-name "com.apple.system.notification_center")
+    (global-name "com.apple.logd")
+    (global-name "com.apple.system.logger")
+    (global-name "com.apple.cfprefsd.daemon")
+    (global-name "com.apple.cfprefsd.agent"))
+(allow ipc-posix-shm-read-data
+    (ipc-posix-name "apple.shm.notification_center"))

@@ -30,7 +30,7 @@ from typing import Any, Callable, Optional
 from cryptography.fernet import Fernet, InvalidToken
 
 from .db import KEPT_CONNECTION_TYPES, SECURITY_VERSION, Database
-from .security import AuthError, Security, password_problem
+from .security import AuthError, Security, VaultLocked, password_problem
 
 log = logging.getLogger("kassensturz.migration")
 
@@ -157,8 +157,8 @@ def _old_vault_key(db: Database, keyfile: Path, old_password: Optional[str]) -> 
         except AuthError as exc:
             raise MigrationError("Das bisherige Passwort stimmt nicht.") from exc
         try:
-            return security._unwrap_vault_key(old_password)
-        except (InvalidToken, KeyError, TypeError, ValueError) as exc:
+            return security.unwrap_vault_key(old_password)
+        except VaultLocked as exc:
             raise MigrationError("Der Tresor lässt sich mit diesem Passwort nicht öffnen.") from exc
     if keyfile.is_file() and not keyfile.is_symlink():
         try:

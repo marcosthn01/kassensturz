@@ -160,17 +160,36 @@ def host_refusal(config: Config, host: str) -> Optional[str]:
             "Vom iPhone erreichst du es über Tailscale (kassensturz setup). Den WLAN-Zugang gibt es nicht mehr.")
 
 
+def is_real_data_dir(data_dir: Path | str) -> bool:
+    """True when `data_dir` is the Mac installation's data folder (~/Kassensturz-Daten), also through a link,
+    or when its database file is a link into it. Unresolvable counts as yes (fail closed)."""
+    try:
+        real = default_data_dir().resolve()
+        folder = Path(data_dir).expanduser()
+        return folder.resolve() == real or (folder / "kassensturz.sqlite").resolve().parent == real
+    except (OSError, RuntimeError):
+        return True
+
+
+def dev_refusal(config: Config, platform: Optional[str] = None) -> Optional[str]:
+    """Why a development copy must not run here, or None (security-model §3.20, §8). On a Mac the development
+    mode has no network gate, no FileVault check and no keychain, so it never opens the real data folder."""
+    if config.mode != "dev" or (platform or sys.platform) != "darwin":
+        return None
+    if is_real_data_dir(config.data_dir):
+        return ("Der Entwicklungsmodus startet nicht mit deinem echten Datenordner (~/Kassensturz-Daten). Für die "
+                "Entwicklung einen eigenen Ordner angeben: KASSENSTURZ_DATA. Deine Konten öffnest du mit dem "
+                "eingerichteten Kassensturz am Mac.")
+    return None
+
+
 def test_instance_refusal(config: Config, db, platform: Optional[str] = None) -> Optional[str]:
     """Why a test copy must not start here, or None (security-model §3.20). A test copy never holds
     real data, never runs on the Mac's data folder and never takes the Mac's port."""
     if config.mode != "test-instance":
         return None
     if (platform or sys.platform) == "darwin":
-        try:
-            same = Path(config.data_dir).expanduser().resolve() == default_data_dir().resolve()
-        except OSError:
-            same = True
-        if same:
+        if is_real_data_dir(config.data_dir):
             return ("Die Testversion startet nicht mit deinem echten Datenordner (~/Kassensturz-Daten). "
                     "Deine Konten öffnest du mit dem eingerichteten Kassensturz am Mac.")
     if int(config.port) == MAC_PORT:

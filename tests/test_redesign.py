@@ -1466,3 +1466,22 @@ def test_a_manual_contract_round_trip(demo):
     assert (contract["name"], contract["amount_cents"], contract["manual"], contract["account_id"]) == ("Zeitung", -1990, 1, account)
     assert demo.delete(f"/api/contracts/{contract['id']}", headers=H).status_code == 200
     assert demo.get(f"/api/contracts/{contract['id']}").status_code == 404
+
+
+@pytest.mark.parametrize("value", [0, 1, 150000, 300000, -100000, "200000", 200000.0, 1000.0, None, True, False, [200000],
+                                   {"cents": 200000}, "2.000 €"])
+def test_the_saver_allowance_is_only_one_of_two_values(api, value):
+    """Sparer-Pauschbetrag (api-contract §3.16): exactly 100000 or 200000 as a JSON integer; nothing is stored else."""
+    response = api.patch("/api/settings", json={"saver_allowance_cents": value}, headers=H)
+    assert response.status_code == 400 and response.json()["detail"] == "Sparer-Pauschbetrag: bitte 1.000 € oder 2.000 € wählen."
+    assert ks_db(api).get_setting("saver_allowance_cents") is None
+    assert api.get("/api/settings").json()["saver_allowance_cents"] == 100000
+
+
+def test_the_saver_allowance_round_trip_and_a_bad_stored_value(api):
+    for value in (200000, 100000):
+        assert api.patch("/api/settings", json={"saver_allowance_cents": value}, headers=H).json() == {"ok": True}
+        assert api.get("/api/settings").json()["saver_allowance_cents"] == value
+    ks_db(api).set_setting("saver_allowance_cents", 123456)  # from an older version: the default is reported
+    assert api.get("/api/settings").json()["saver_allowance_cents"] == 100000
+    assert api.get("/api/wealth").json()["saver_allowance"] == 100000

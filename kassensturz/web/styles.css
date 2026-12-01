@@ -1477,9 +1477,78 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; }
 .auth .small.faint { margin: 0 16px 12px; }
 .auth > .spinner { width: 28px; height: 28px; }
 
-/* privacy cover (security-model §3.12, used by app.js on visibilitychange) */
-.privacy-cover { position: fixed; inset: 0; z-index: 100; background: var(--bg); display: grid; place-items: center; }
+/* privacy cover (security-model §3.12, used by app.js on visibilitychange): above everything */
+.privacy-cover { position: fixed; inset: 0; z-index: 2147483000; background: var(--bg); display: grid; place-items: center; }
 .privacy-cover .logo { width: 64px; height: 64px; border-radius: 14px; }
+
+/* ---------------- secure shell (F2): login, lock, blocked screens, password sheet ---------------- */
+.auth .brand h1 { font: inherit; letter-spacing: inherit; margin: 0; }
+.auth-card { display: flex; flex-direction: column; }
+.auth .auth-sub { font: var(--t-body); letter-spacing: var(--ls-body); color: var(--ink-2); text-align: center; margin: 0 8px 24px; }
+.auth .auth-note { margin: 0 0 20px; }
+.auth form { margin-top: 0; }
+.pw-row { padding-right: 4px; }
+.pw-row > label { min-width: auto; }
+.form-row.pw-row input[type="password"], .form-row.pw-row input[type="text"] { text-align: left; }
+.pw-eye {
+  position: relative; flex: none; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 50%;
+  background: none; color: var(--glyph); display: grid; place-items: center; cursor: pointer;
+}
+.pw-eye svg { width: 20px; height: 20px; }
+.pw-eye:active { background: var(--fill); }
+.auth-error { margin: 8px 16px 0; font: var(--t-subhead); letter-spacing: var(--ls-subhead); }
+.auth-error svg { width: 15px; height: 15px; margin-top: 3px; }
+.auth form .btn.primary.block { margin-top: 20px; }
+.auth-hint { margin: 8px 16px 0; font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--ink-2); }
+.auth-hint.ok { color: var(--good-text); }
+.auth-foot {
+  display: flex; align-items: flex-start; justify-content: center; gap: 8px; margin: 24px 8px 0;
+  font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--ink-2);
+}
+.auth-foot svg { flex: none; margin-top: 2px; color: var(--ink-3); }
+.demo-pass { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin-top: 10px; }
+.demo-pass span { font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink); }
+.demo-pass strong { font-family: var(--font-mono); font-weight: 600; white-space: nowrap; }
+.lock-badge {
+  align-self: center; display: inline-flex; align-items: center; gap: 6px; margin: 4px 0 12px; padding: 4px 12px;
+  border-radius: var(--r-pill); background: var(--fill); color: var(--ink-2);
+  font: var(--t-subhead); font-weight: 600; letter-spacing: var(--ls-subhead);
+}
+.lock-logout { align-self: center; margin-top: 12px; }
+
+.gate { text-align: center; }
+.gate-icon { width: 72px; height: 72px; margin: 0 auto 20px; border-radius: 50%; display: grid; place-items: center; background: var(--fill); color: var(--ink-2); }
+.gate-icon svg { width: 32px; height: 32px; }
+.gate-icon.warning { background: var(--warning-soft); color: var(--warning-text); }
+.gate-icon.critical { background: var(--critical-soft); color: var(--critical-text); }
+.gate-title { font: var(--t-title2); letter-spacing: var(--ls-title2); color: var(--ink); margin: 0 0 8px; overflow-wrap: anywhere; }
+.gate-text { font: var(--t-body); letter-spacing: var(--ls-body); color: var(--ink-2); margin: 0 4px 24px; overflow-wrap: anywhere; }
+.gate-fix { text-align: left; margin: 0 0 24px; padding: 14px 16px; border-radius: var(--r-lg); background: var(--surface); box-shadow: var(--card-ring); }
+.gate-fix-label { display: block; margin-bottom: 4px; font: var(--t-footnote); font-weight: 600; letter-spacing: var(--ls-footnote); color: var(--ink-2); }
+.gate-fix-text { display: block; font: var(--t-body); letter-spacing: var(--ls-body); color: var(--ink); overflow-wrap: anywhere; }
+.gate-cmd {
+  display: inline-block; max-width: 100%; margin-top: 10px; padding: 6px 10px; border-radius: var(--r-sm);
+  background: var(--fill); color: var(--ink); font: var(--t-subhead); font-family: var(--font-mono); letter-spacing: 0;
+  overflow-wrap: anywhere; user-select: all; -webkit-user-select: all;
+}
+.gate .btn.plain { align-self: center; margin-top: 8px; }
+.gate-note { margin: 12px 0 0; font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--ink-2); }
+.gate-steps { text-align: left; margin: 0 0 20px; }
+.gate-step { min-height: 48px; }
+.gate-step .title { white-space: normal; font: var(--t-body); letter-spacing: var(--ls-body); }
+.gate-step-icon { width: 26px; height: 26px; border-radius: 50%; flex: none; display: grid; place-items: center; color: var(--glyph-on-status); }
+.gate-step-icon.good { background: var(--good); }
+.gate-step-icon.bad { background: var(--critical); }
+.gate-steps + .gate-bank { margin-top: 24px; }
+.gate-bank { text-align: left; margin: 0 0 24px; }
+.gate-bank-text { font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink); margin: 0 4px 12px; }
+.gate-bank-result { font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--good-text); margin: 0 4px; }
+.gate-bank .btn.primary.block { margin-top: 16px; }
+
+.pw-sheet .sheet-lead-text { font: var(--t-body); letter-spacing: var(--ls-body); color: var(--ink-2); margin: 0 4px 16px; }
+@media (forced-colors: active) {
+  .gate-icon, .gate-fix, .lock-badge, .gate-step-icon { border: 1px solid CanvasText; }
+}
 
 /* ---------------- 4.30 legacy class mapping (pages not yet rebuilt) ---------------- */
 .page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; min-height: 52px; padding-top: 8px; margin: 0 0 16px; }

@@ -35,6 +35,7 @@ import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from stat import S_ISDIR
 from typing import Any, Callable, Optional, Sequence
 
 from . import macos, update_scan
@@ -53,6 +54,19 @@ UV_ENV = {"UV_PYTHON_PREFERENCE": "only-managed", "UV_NO_PROGRESS": "1"}
 MACOS_DIR = Path(__file__).resolve().parent.parent / "macos"
 PROFILE_NAME = "kassensturz.sb"
 PLIST_TEMPLATE = "de.kassensturz.server.plist"
+# The Yahoo receipts fetcher (build plan §4): its own LaunchAgent, sandbox profile and keychain item.
+MAIL_LABEL = "de.kassensturz.mail"
+MAIL_PROFILE_NAME = "kassensturz-mail.sb"
+MAIL_PLIST_TEMPLATE = "de.kassensturz.mail.plist"
+MAIL_SERVICE = "kassensturz-yahoo"
+MAIL_SPOOL_NAME = "mail-spool"
+MAIL_CONFIG_NAME = "yahoo.json"
+MAIL_PARAMS = ("PROGRAM", "SPOOL", "KEYCHAINS", "PYTHON", "PYTHON_PREFIX", "VENV_PYTHON")
+# How the LaunchAgent and the login test start the fetcher: isolated (-I), no bytecode files (-B), the
+# program folder as the only extra import path. kassensturz/ itself never imports kassensturz_mail.
+MAIL_START = ("import sys; sys.path.insert(0, sys.argv[1]); "
+              "from kassensturz_mail.__main__ import entry; sys.exit(entry(sys.argv[2:]))")
+MAIL_ADDRESS = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,24}\Z")
 WRAPPER_MARKER = "# kassensturz-wrapper (von kassensturz setup erzeugt)"
 ZPROFILE_BEGIN = "# >>> kassensturz >>>"
 ZPROFILE_END = "# <<< kassensturz <<<"
@@ -171,6 +185,22 @@ class Paths:
         return self.program / "macos" / PROFILE_NAME
 
     @property
+    def spool(self) -> Path:
+        return self.data / MAIL_SPOOL_NAME
+
+    @property
+    def mail_plist(self) -> Path:
+        return self.home / "Library" / "LaunchAgents" / f"{MAIL_LABEL}.plist"
+
+    @property
+    def mail_profile(self) -> Path:
+        return self.program / "macos" / MAIL_PROFILE_NAME
+
+    @property
+    def mail_config(self) -> Path:
+        return self.config / MAIL_CONFIG_NAME
+
+    @property
     def private_dirs(self) -> tuple:
         data = self.data
         return (data, self.run_dir, data / "import", data / "logs", data / "tmp", self.backups, self.config)
@@ -178,6 +208,13 @@ class Paths:
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def german_date(iso: Any) -> str:
+    """'2026-12-01T10:00:00+00:00' → '01.12.2026' (unreadable values as they are, at most 10 characters)."""
+    text = str(iso or "")[:10]
+    match = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", text)
+    return f"{match.group(3)}.{match.group(2)}.{match.group(1)}" if match else text
 
 
 def load_state(paths: Paths) -> dict:
@@ -221,8 +258,25 @@ def sandbox_waiver(home: Optional[Path] = None) -> Optional[dict]:
     """
     state = load_state(Paths(home or Path.home()))
     sandbox = state.get("sandbox") if isinstance(state.get("sandbox"), dict) else {}
-    if sandbox.get("active") is False and sandbox.get("owner_accepted_without"):
-        return {"since": sandbox["owner_accepted_without"], "reason": sandbox.get("reason", "")}
+    since = sandbox.get("owner_accepted_without")
+    if sandbox.get("active") is False and isinstance(since, str) and since:
+        return {"since": since, "reason": str(sandbox.get("reason") or "")}
+    return None
+
+
+def tailnet_lock_waiver(home: Optional[Path] = None) -> Optional[dict]:
+    """For the self-check: the owner's stored decision to run without Tailnet Lock (security model §6 V13;
+    the same pattern as the sandbox fallback of build plan §1.3).
+
+    Returns ``{"since": iso, "reason": text}`` when the owner accepted it in `kassensturz setup`, else None.
+    Like the sandbox decision it lives in ~/.config/kassensturz/setup.json, which the sandboxed server can
+    read but not change; a value in the database does not count.
+    """
+    state = load_state(Paths(home or Path.home()))
+    lock = state.get("tailnet_lock") if isinstance(state.get("tailnet_lock"), dict) else {}
+    since = lock.get("owner_accepted_without")
+    if isinstance(since, str) and since:
+        return {"since": since, "reason": str(lock.get("reason") or "")}
     return None
 
 
@@ -880,8 +934,10 @@ def run_account(ctx: Context, migration: Optional[Callable] = None, steps: Seque
 def wrapper_text(paths: Paths) -> str:
     """~/.local/bin/kassensturz: the installed interpreter, isolated (-I), with the program folder as
     the only extra import path. The owner's current folder never lands on sys.path."""
+    # `entry` routes the command's logging through the redacting handlers; a kept older version
+    # (`kassensturz update --zurueck`) without it still starts through `main`.
     code = ("import sys; sys.path.insert(0, " + repr(os.fspath(paths.program)) + "); "
-            "from kassensturz.__main__ import main; sys.exit(main(sys.argv[1:]))")
+            'import kassensturz.__main__ as m; sys.exit(getattr(m, "entry", m.main)(sys.argv[1:]))')
     return (
         "#!/bin/sh\n"
         f"{WRAPPER_MARKER}\n"
@@ -1176,8 +1232,8 @@ def build_plist(paths: Paths, params: dict, transport: str, sandbox: bool, templ
     return plist
 
 
-def write_agent(ctx: Context, plist: dict) -> None:
-    path = ctx.paths.plist
+def write_agent(ctx: Context, plist: dict, path: Optional[Path] = None) -> None:
+    path = path or ctx.paths.plist
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".kassensturz-", suffix=".plist")
     with os.fdopen(fd, "wb") as handle:
@@ -1330,22 +1386,64 @@ def publish(ctx: Context, status: macos.TailnetStatus, state: dict, force_tcp: b
     return None
 
 
-def tailnet_lock(ctx: Context) -> None:
+TAILNET_LOCK_WHY = (
+    "Tailnet Lock sorgt dafür, dass nur Geräte in dein Tailscale-Netz kommen, die du selbst unterschrieben hast – "
+    "auch dann, wenn jemand bei Tailscale selbst etwas verändert. Ohne Tailnet Lock müsstest du Tailscale dabei "
+    "vertrauen. Dein Kassensturz-Passwort und die Geräte-Freigabe am Mac schützen weiterhin."
+)
+
+
+def _tailnet_lock_steps(ui: Any, key: Optional[str]) -> None:
+    ui.say("So schaltest du es ein (einmalig, Anleitung: tailscale.com/kb/1226):")
+    ui.say("  1. login.tailscale.com → Settings → Device management → Tailnet lock.")
+    ui.say("  2. Den Mac (und, wenn angeboten, dein iPhone) als vertrauenswürdige Geräte wählen.")
+    ui.say("  3. Die „Disablement Secrets“ ausdrucken oder im Passwort-Manager ablegen – nicht auf dem Mac.")
+    if key:
+        ui.say(f"  Der Tailnet-Lock-Schlüssel dieses Macs: {key}")
+
+
+def tailnet_lock(ctx: Context, state: Optional[dict] = None) -> None:
+    """Tailnet Lock (security model §4.2 step 5, §6 V13). If it is off or cannot be read, setup explains it
+    and asks once whether to continue without it; the answer is stored in setup.json (like the sandbox
+    decision, build plan §1.3) and the self-check then shows `tailnet_lock` in yellow instead of blocking.
+    Once Tailnet Lock is on, a stored "without" ends: if it goes off again later, Kassensturz blocks."""
     ui = ctx.ui
+    state = state if state is not None else {}
     ui.heading("Tailnet Lock")
     probe = ctx.tools.lock_status()
+    previous = state.get("tailnet_lock") if isinstance(state.get("tailnet_lock"), dict) else {}
+    accepted = previous.get("owner_accepted_without") if isinstance(previous.get("owner_accepted_without"), str) else None
     if probe.state == "on":
         ui.say(probe.detail)
+        state["tailnet_lock"] = {"on_since": previous.get("on_since") or now_iso(), "checked_at": now_iso()}
+        if accepted:
+            ui.say("Deine frühere Entscheidung „ohne Tailnet Lock“ ist damit erledigt. Geht Tailnet Lock später "
+                   "wieder aus, zeigt Kassensturz keine Daten, bis du es wieder einschaltest oder hier neu entscheidest.")
         return
     ui.say(probe.detail)
-    if probe.state in ("off", "locked_out"):
-        ui.say("So schaltest du es ein (einmalig, Anleitung: tailscale.com/kb/1226):")
-        ui.say("  1. login.tailscale.com → Settings → Device management → Tailnet lock.")
-        ui.say("  2. Den Mac (und, wenn angeboten, dein iPhone) als vertrauenswürdige Geräte wählen.")
-        ui.say("  3. Die „Disablement Secrets“ ausdrucken oder im Passwort-Manager ablegen – nicht auf dem Mac.")
-        if probe.data:
-            ui.say(f"  Der Tailnet-Lock-Schlüssel dieses Macs: {probe.data}")
-        ui.say("Ohne Tailnet Lock zeigt Kassensturz keine Daten. Die Einrichtung geht trotzdem weiter.")
+    if probe.state == "locked_out":
+        # Tailnet Lock is on, but this Mac is not signed: the iPhone cannot reach it anyway. The fix is the signature.
+        ui.say("In login.tailscale.com steht bei diesem Mac ein Befehl, der mit „tailscale lock sign“ beginnt. Führe ihn "
+               "auf einem Gerät aus, dem Tailnet Lock schon vertraut (Anleitung: tailscale.com/kb/1226). Danach musst du "
+               "hier nichts weiter tun.")
+        return
+    ui.say(TAILNET_LOCK_WHY)
+    _tailnet_lock_steps(ui, probe.data if isinstance(probe.data, str) else None)
+    reason = probe.detail
+    if accepted:
+        ui.say(f"Du hattest am {german_date(accepted)} entschieden, ohne Tailnet Lock weiterzumachen. Die Selbstprüfung zeigt das "
+               "gelb an. Schaltest du es ein, wird sie von selbst grün.")
+        state["tailnet_lock"] = {**previous, "reason": reason, "checked_at": now_iso()}
+        return
+    ui.say("Gibt es Tailnet Lock in deinem Tailscale-Tarif nicht, oder möchtest du es später einschalten, kannst du "
+           "ohne weitermachen. Die Selbstprüfung zeigt das dann gelb an, und ich frage nicht noch einmal.")
+    if ui.confirm("Ohne Tailnet Lock weitermachen?", default=False):
+        state["tailnet_lock"] = {"owner_accepted_without": now_iso(), "reason": reason, "checked_at": now_iso()}
+        ui.say("Gespeichert: Kassensturz läuft ohne Tailnet Lock. Schaltest du es später ein, ist alles grün.")
+        return
+    state["tailnet_lock"] = {"checked_at": now_iso(), "reason": reason}
+    ui.say("Gut. Kassensturz zeigt keine Daten, bis Tailnet Lock an ist. Danach musst du nichts weiter tun "
+           "(prüfen: kassensturz check). Doch ohne? Dann: kassensturz setup")
 
 
 def probe_through_tailscale(ctx: Context, host: str) -> Optional[bool]:
@@ -1354,6 +1452,37 @@ def probe_through_tailscale(ctx: Context, host: str) -> Optional[bool]:
     if code is None:
         return None
     return code not in (502, 504)
+
+
+REPORT_WAIT = 60  # seconds: the server checks itself right after its start (security model §4.7)
+REPORT_POLL = 2.0
+
+
+def agent_pid(ctx: Context) -> Optional[int]:
+    probe = ctx.tools.agent_state(LABEL)
+    return probe.data if probe.state == "loaded" and isinstance(probe.data, int) and not isinstance(probe.data, bool) else None
+
+
+def wait_for_first_report(ctx: Context, seconds: float = REPORT_WAIT) -> bool:
+    """Right after the agent starts, its server runs the whole self-check once and writes
+    ``run/selfcheck.json``. Wait for that report (bounded, about a minute), so the `kassensturz check` at the
+    end of the setup shows the server's real results instead of „noch nicht geprüft“. False on timeout."""
+    try:
+        from .selfcheck import report_ready
+    except ImportError:  # a program version without the self-check: nothing to wait for
+        return False
+    ui = ctx.ui
+    ui.say("Kassensturz prüft sich jetzt selbst (bis zu einer Minute) …")
+    deadline = ctx.clock() + seconds
+    for _ in range(int(seconds / REPORT_POLL) + 1):  # bounded even with a clock that does not move
+        if report_ready(ctx.paths.data, agent_pid(ctx)):
+            return True
+        if ctx.clock() >= deadline:
+            break
+        ctx.sleep(REPORT_POLL)
+    ui.say("Die erste Selbstprüfung läuft noch. Was du unten mit „…“ siehst, wird noch geprüft; schau in ein paar "
+           "Minuten mit kassensturz check nach.")
+    return False
 
 
 def run_check(ctx: Context) -> Optional[int]:
@@ -1441,7 +1570,8 @@ def run_setup(ctx: Context, *, force_tcp: bool = False, source: Optional[dict] =
         if transport is None:
             save_state(paths, state)
             return 2
-        tailnet_lock(ctx)
+        tailnet_lock(ctx, state)
+        save_state(paths, state)  # the decision counts even if a later step fails
         ui.heading("Hintergrunddienst")
         healthy = _start_agent(ctx, params, transport, use_sandbox)
         if healthy and transport == "socket":
@@ -1459,6 +1589,7 @@ def run_setup(ctx: Context, *, force_tcp: bool = False, source: Optional[dict] =
             elif reached is None:
                 ui.say("Ob Tailscale Kassensturz erreicht, ließ sich vom Mac aus nicht prüfen. Probiere es am iPhone; "
                        "klappt es nicht: kassensturz setup --tcp")
+        refresh_mail_agent(ctx)
         pins.update({"transport": transport, "serve_target": target_for(paths, transport),
                      "socket": os.fspath(paths.socket) if transport == "socket" else None,
                      "port": PORT if transport == "tcp" else None})
@@ -1469,6 +1600,8 @@ def run_setup(ctx: Context, *, force_tcp: bool = False, source: Optional[dict] =
         if not healthy:
             ui.say(f"Kassensturz antwortet noch nicht. Schau in {paths.data / 'logs' / 'launchd.log'} "
                    "oder starte die Einrichtung erneut.")
+        else:
+            wait_for_first_report(ctx)
         check = run_check(ctx)
         for note in ctx.notes:
             ui.say(f"Hinweis: {note}")
@@ -1492,6 +1625,190 @@ def _start_agent(ctx: Context, params: dict, transport: str, sandbox: bool) -> b
     healthy = wait_for_health(ctx, transport)
     ctx.ui.say("Kassensturz läuft." if healthy else "Kassensturz ist gestartet, antwortet aber noch nicht.")
     return healthy
+
+
+# ---------------------------------------------------------------------------------------------
+# The Yahoo receipts fetcher (build plan §4, security model §3.24): LaunchAgent and removal.
+# `kassensturz yahoo …` (kassensturz/cli_yahoo.py) drives it; setup, update and removal keep it in step.
+# ---------------------------------------------------------------------------------------------
+
+
+def mail_sandbox_params(paths: Paths) -> dict:
+    """The -D parameters of macos/kassensturz-mail.sb: absolute, resolved, none containing the home folder."""
+    python, prefix = resolved_python(paths)
+    params = {
+        "PROGRAM": os.path.realpath(paths.program),
+        "SPOOL": os.path.join(os.path.realpath(paths.data), MAIL_SPOOL_NAME),
+        "KEYCHAINS": os.path.realpath(paths.keychains),
+        "PYTHON": os.fspath(python),
+        "PYTHON_PREFIX": os.fspath(prefix),
+        "VENV_PYTHON": os.fspath(paths.venv_python),
+    }
+    home = Path(os.path.realpath(paths.home))
+    for key, value in params.items():
+        if not os.path.isabs(value) or "\n" in value or "\0" in value:
+            raise SetupError(f"Ungültiger Pfad für die Sandbox des Abholers ({key}).")
+        if key not in ("PYTHON", "VENV_PYTHON") and _is_ancestor_or_same(Path(value), home):
+            raise SetupError(f"Die Sandbox des Abholers würde deinen ganzen Benutzerordner freigeben ({key}). Abgebrochen.")
+    return params
+
+
+def mail_argv(paths: Paths, params: dict, sandbox: bool, action: str) -> list:
+    """How the fetcher is started for ``action`` (abholen | pruefen), with or without its sandbox."""
+    if action not in ("abholen", "pruefen"):
+        raise SetupError("Unbekannte Aktion des Abholers.")
+    tail = [os.fspath(paths.venv_python), "-I", "-B", "-c", MAIL_START, os.fspath(paths.program), action]
+    if not sandbox:
+        return tail
+    head = [macos.SANDBOX_EXEC]
+    for key in MAIL_PARAMS:
+        head += ["-D", f"{key}={params[key]}"]
+    return head + ["-f", os.fspath(paths.mail_profile)] + tail
+
+
+def build_mail_plist(paths: Paths, params: dict, address: str, sandbox: bool, template: Optional[dict] = None) -> dict:
+    """The fetcher's LaunchAgent as a dict: every 30 minutes, sandbox-exec first unless the owner accepted
+    running the fetcher without its sandbox. The address is the only personal value in it."""
+    if not MAIL_ADDRESS.fullmatch(address or ""):
+        raise SetupError("Das sieht nicht nach einer E-Mail-Adresse aus.")
+    values = dict(params)
+    values.update({
+        "PROGRAM_DIR": os.fspath(paths.program),
+        "PROFILE": os.fspath(paths.mail_profile),
+        "LOG": os.fspath(paths.data / "logs" / "yahoo.log"),
+        "LABEL": MAIL_LABEL,
+        "ADDRESS": address,
+        "START": MAIL_START,
+    })
+    for key, value in values.items():
+        if "\n" in value or "\0" in value:
+            raise SetupError(f"Ungültiger Wert für {key}.")
+    plist = _fill(template if template is not None else load_template(MACOS_DIR / MAIL_PLIST_TEMPLATE), values)
+    args = plist.get("ProgramArguments")
+    if not isinstance(args, list) or args[0] != macos.SANDBOX_EXEC or values["VENV_PYTHON"] not in args \
+            or args[-1] != "abholen":
+        raise SetupError("Die Vorlage für den Abholer ist kaputt.")
+    if not sandbox:
+        plist["ProgramArguments"] = args[args.index(values["VENV_PYTHON"]):]
+    return plist
+
+
+def install_mail_agent(ctx: Context, address: str, sandbox: bool) -> bool:
+    """Write and (re)load the fetcher's LaunchAgent. True when launchd has it."""
+    paths, tools = ctx.paths, ctx.tools
+    plist = build_mail_plist(paths, mail_sandbox_params(paths), address, sandbox)
+    (paths.data / "logs").mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_agent(ctx, plist, paths.mail_plist)
+    tools.agent_bootout(MAIL_LABEL)
+    result = tools.agent_bootstrap(paths.mail_plist)
+    if not result.ok and tools.agent_state(MAIL_LABEL).state != "loaded":
+        ctx.ui.say("Der Hintergrunddienst des Abholers ließ sich nicht starten. " + (result.stderr or "").strip()[:200])
+        return False
+    return True
+
+
+def mail_agent_address(paths: Paths) -> Optional[str]:
+    """The Yahoo address in the installed LaunchAgent, if there is one."""
+    try:
+        data = plistlib.loads(paths.mail_plist.read_bytes())
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return None
+    env = data.get("EnvironmentVariables") if isinstance(data, dict) else None
+    address = env.get("KASSENSTURZ_YAHOO_ADDRESS") if isinstance(env, dict) else None
+    return address if isinstance(address, str) and MAIL_ADDRESS.fullmatch(address) else None
+
+
+def mail_settings(paths: Paths) -> Optional[dict]:
+    """~/.config/kassensturz/yahoo.json (written by `kassensturz yahoo einrichten`), or None."""
+    try:
+        with open(paths.mail_config, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and data.get("format") == "kassensturz-yahoo" else None
+
+
+def refresh_mail_agent(ctx: Context) -> None:
+    """`kassensturz setup` and updates: rewrite the fetcher's LaunchAgent with the current paths (a new
+    Python runtime changes them), if the fetcher is set up. Nothing happens when it is not."""
+    settings = mail_settings(ctx.paths)
+    address = mail_agent_address(ctx.paths)
+    if settings is None or address is None:
+        return
+    try:
+        if install_mail_agent(ctx, address, settings.get("sandbox") is not False):
+            ctx.ui.say("Abholer für Yahoo-Belege: Hintergrunddienst aktualisiert.")
+    except SetupError as exc:
+        ctx.ui.say(f"Abholer für Yahoo-Belege: {exc}")
+
+
+def delete_mail_secret(tools: macos.Tools, address: Optional[str] = None) -> str:
+    """Delete the app password from the login keychain (every matching item). deleted / absent / unknown."""
+    deleted = False
+    for _ in range(10):
+        argv = [macos.SECURITY, "delete-generic-password", "-s", MAIL_SERVICE]
+        if address:
+            argv += ["-a", address]
+        result = tools.run(argv)
+        if result.ok:
+            deleted = True
+            continue
+        if result.returncode == 44 or "could not be found" in (result.stderr or ""):
+            return "deleted" if deleted else "absent"
+        return "unknown"
+    return "unknown"
+
+
+def remove_spool(paths: Paths) -> bool:
+    """Delete the spool folder (waiting receipts, status). Never follows a link. True when it is gone."""
+    spool = paths.spool
+    try:
+        mode = os.lstat(spool).st_mode
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    try:
+        if S_ISDIR(mode):  # lstat: a link to a folder is not a folder here, it is removed itself
+            shutil.rmtree(spool)
+        else:
+            spool.unlink()
+    except OSError:
+        return False
+    return not os.path.lexists(spool)
+
+
+def remove_mail(ctx: Context, *, quiet: bool = False) -> list:
+    """Remove the fetcher: LaunchAgent, keychain item, spool folder, yahoo.json. Returns German lines;
+    with ``quiet`` (Kassensturz is being removed) only lines about something that was there or failed."""
+    paths, tools = ctx.paths, ctx.tools
+    lines = []
+    address = mail_agent_address(paths)
+    tools.agent_bootout(MAIL_LABEL)
+    if paths.mail_plist.exists() or paths.mail_plist.is_symlink():
+        paths.mail_plist.unlink()
+        lines.append("Hintergrunddienst des Abholers für Yahoo-Belege entfernt.")
+    state = delete_mail_secret(tools, address)
+    if state == "absent" and address:
+        state = delete_mail_secret(tools)
+    if state == "deleted":
+        lines.append("Das Yahoo-App-Passwort ist aus dem Schlüsselbund gelöscht.")
+    elif state == "absent":
+        if not quiet:
+            lines.append("Im Schlüsselbund lag kein App-Passwort für Yahoo.")
+    else:
+        lines.append(f"Das Yahoo-App-Passwort ließ sich nicht aus dem Schlüsselbund löschen. Öffne "
+                     f"„Schlüsselbundverwaltung“ und lösche „{MAIL_SERVICE}“ von Hand.")
+    had_spool = os.path.lexists(paths.spool)
+    if not remove_spool(paths):
+        lines.append(f"Der Ordner {paths.spool} ließ sich nicht löschen. Bitte von Hand in den Papierkorb legen.")
+    elif had_spool:
+        lines.append("Wartende Belege und der Status des Abholers sind gelöscht.")
+    try:
+        paths.mail_config.unlink()
+    except FileNotFoundError:
+        pass
+    return lines
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1667,6 +1984,9 @@ def uv_sync(ctx: Context) -> bool:
 
 
 def _restart(ctx: Context, state: dict) -> bool:
+    if ctx.paths.mail_plist.exists():  # the Yahoo fetcher (build plan §4) restarts with the new program too
+        ctx.tools.agent_bootout(MAIL_LABEL)
+        ctx.tools.agent_bootstrap(ctx.paths.mail_plist)
     if not ctx.paths.plist.exists():
         return True
     ctx.tools.agent_bootout(LABEL)
@@ -1842,6 +2162,8 @@ def run_uninstall(ctx: Context) -> int:
             ui.say("Ob die Freigabe in Tailscale noch besteht, ließ sich nicht prüfen. Im Terminal: tailscale serve status")
     keychain = tools.keychain_delete(ctx.user)
     ui.say(keychain.detail)
+    for line in remove_mail(ctx, quiet=True):  # the Yahoo fetcher: agent, app password, spool (build plan §4)
+        ui.say(line)
     if paths.wrapper.exists():
         try:
             if WRAPPER_MARKER in paths.wrapper.read_text(encoding="utf-8", errors="replace"):

@@ -1,352 +1,418 @@
-// Buchungen: every booking across all accounts with search, filters (kept in the URL so other pages can link
-// here, e.g. #/buchungen?account=5, ?merchant=netflix, ?category=12, ?contract=3), day groups, paging and a
-// sheet for entering a booking by hand.
+// Buchungen `#/buchungen` (design-spec §5.5): „Was ist auf meinen Konten passiert?"
+// Every booking of every account, newest first, in day groups. A sticky search, the kind chips
+// [Alle | Ausgaben | Einnahmen | Vorgemerkt] with the filter chip, removable chips for the active
+// filters, a summary line with the sum, the Stichwort as a collection (§7.13), paging by 50, the
+// filter sheet (§5.5.1) and the sheet for a booking entered by hand (§5.5.3). The booking sheet
+// itself is shared (`openTransaction`, lib/shared.js, §5.5.2).
+//
+// The filters live in the URL, so other pages link here: q, account, category, tag, kind, start,
+// end, merchant, contract, and tx (opens the booking sheet once). The old `month=YYYY-MM` still means
+// that calendar month.
+//
+// Security (security-model §3.8, §3.12, §3.23): everything goes through html`` (escaped) and mount();
+// raw() only for constant attributes, no storage, network only through lib/api.js. Third-party text (counterparty,
+// merchant, the purpose) only appears as data: rows show the merchant or counterparty as a title,
+// the purpose is shown only in the booking sheet under „Text des Absenders", IBANs only masked as the
+// API sends them. Nothing here moves money: a booking entered by hand is a note in the overview.
 
 import { api, qs } from "../lib/api.js";
-import { $, avatar, busy, emptyState, formData, html, icon, mount, on, sheet, showError, skeleton, toast } from "../lib/dom.js";
-import { centsToInput, dateShort, eur, isoDate, parseEuro } from "../lib/format.js";
 import {
-  accountOptions,
-  accounts as loadAccounts,
-  categories as loadCategories,
-  invalidateCaches,
-  openTransaction,
-  pickCategory,
-  txListByDay,
-} from "../lib/shared.js";
+  $, actionSheet, amountInput, avatar, busy, CHEVRON, chips, emptyState, html, icon, iconTile, mount, on, pageHeader, raw,
+  searchField, segmented, sheet, showError, skeleton, toast,
+} from "../lib/dom.js";
+import { centsToInput, dateShortDE, eur, isoDate, parseEuro, parseISO, periodLabel, todayISO } from "../lib/format.js";
+import { accounts as loadAccounts, categories as loadCategories, invalidateCaches, openTransaction, pickAccount, pickCategory, txListByDay } from "../lib/shared.js";
 
 export const css = true;
+export const shell = 2;
 
-const PAGE_SIZE = 100;
-const MAX_LIMIT = 500; // the API caps limit at 500
-const SEARCH_DELAY = 250;
+const PAGE = 50;
+const MAX_LIMIT = 500; // the API caps `limit` at 500
+const DEBOUNCE = 250;
+const MAX_CENTS = 10_000_000_000; // 100 Mio. €, the server's limit for one booking
+const ISO = /^\d{4}-\d{2}-\d{2}$/;
+const ID = /^\d{1,9}$/;
 
-const KINDS = [
-  ["", "Alle"],
-  ["expense", "Ausgaben"],
-  ["income", "Einnahmen"],
-  ["transfer", "Umbuchungen"],
-  ["pending", "Vorgemerkt"],
-  ["uncategorized", "Ohne Kategorie"],
-  ["excluded", "Ausgeschlossen"],
-];
+const KINDS = ["", "expense", "income", "transfer", "pending", "uncategorized", "excluded"];
+const KIND_CHIPS = [["", "Alle"], ["expense", "Ausgaben"], ["income", "Einnahmen"], ["pending", "Vorgemerkt"]];
+const KIND_LABELS = {
+  "": "Alle", expense: "Ausgaben", income: "Einnahmen", transfer: "Zwischen deinen Konten", pending: "Vorgemerkt",
+  uncategorized: "Ohne Kategorie", excluded: "Nicht mitgezählt",
+};
+const CHIP_KINDS = new Set(KIND_CHIPS.map(([value]) => value));
+const EMPTY_FILTERS = { kind: "", account: "", category: "", tag: "", merchant: "", contract: "", start: "", end: "" };
 
-const PERIODS = [
-  ["", "Alle"],
-  ["month", "Dieser Monat"],
-  ["lastmonth", "Letzter Monat"],
-  ["90", "Letzte 90 Tage"],
-  ["year", "Dieses Jahr"],
-  ["custom", "Eigener Zeitraum"],
-];
+const SUBTITLE_EXPLAIN = "Alle Umsätze deiner Konten. Tippe eine Buchung an, um sie einzuordnen.";
 
-// Same rule the API uses to treat a search term as an amount ("15,99", "12", "8.50 €").
-const AMOUNT_RE = /^[-+]?\d+([.,]\d{1,2})?\s*€?$/;
-const ISO_RE = /^\d{4}-\d{2}-\d{2}$/;
+let seq = 0;
 
 // ---------------------------------------------------------------------------- filter state <-> URL
 
-function readState(query) {
-  const digits = (value) => (/^\d+$/.test(value || "") ? value : "");
-  const iso = (value) => (ISO_RE.test(value || "") ? value : "");
-  const account = query.account || "";
+const validISO = (value) => typeof value === "string" && ISO.test(value) && isoDate(parseISO(value)) === value;
+const clip = (value, max) => String(value ?? "").replace(/\s+/g, " ").trim().slice(0, max);
+
+/** The page's filters from the route query; anything malformed is dropped (fail closed: no filter). */
+export function readState(query = {}) {
+  const digits = (value) => (ID.test(String(value ?? "")) ? String(value) : "");
+  const account = String(query.account ?? "");
   const state = {
-    q: query.q || "",
-    kind: KINDS.some(([key]) => key && key === query.kind) ? query.kind : "",
-    account: account === "shared" || account === "private" || /^\d+(,\d+)*$/.test(account) ? account : "",
+    q: clip(query.q, 100),
+    kind: KINDS.includes(query.kind) ? query.kind : "",
+    account: /^(shared|private|\d{1,9}(,\d{1,9}){0,19})$/.test(account) ? account : "",
     category: digits(query.category),
-    merchant: query.merchant || "",
+    tag: clip(query.tag, 100),
+    merchant: clip(query.merchant, 80),
     contract: digits(query.contract),
-    period: PERIODS.some(([key]) => key && key === query.period) ? query.period : "",
-    start: iso(query.start),
-    end: iso(query.end),
+    start: validISO(query.start) ? query.start : "",
+    end: validISO(query.end) ? query.end : "",
   };
-  // Convenience for links from other pages: ?month=2026-10 means that calendar month.
-  if (/^\d{4}-\d{2}$/.test(query.month || "") && !state.start && !state.end && !state.period) {
+  // Older links: ?month=2026-10 means that calendar month.
+  if (!state.start && !state.end && /^\d{4}-(0[1-9]|1[0-2])$/.test(String(query.month ?? ""))) {
     const [y, m] = query.month.split("-").map(Number);
-    state.period = "custom";
     state.start = `${query.month}-01`;
     state.end = isoDate(new Date(y, m, 0));
   }
-  if (!state.period && (state.start || state.end)) state.period = "custom";
-  if (state.period !== "custom") {
-    state.start = "";
-    state.end = "";
-  }
+  if (state.start && state.end && state.start > state.end) [state.start, state.end] = [state.end, state.start];
   return state;
 }
 
+/** What goes into the address bar (never `tx`: the booking sheet opens once). */
 function urlQuery(state) {
-  const custom = state.period === "custom";
   return {
-    q: state.q.trim(),
-    kind: state.kind,
-    account: state.account,
-    category: state.category,
-    merchant: state.merchant,
-    contract: state.contract,
-    period: state.period,
-    start: custom ? state.start : "",
-    end: custom ? state.end : "",
+    q: state.q.trim(), kind: state.kind, account: state.account, category: state.category, tag: state.tag,
+    merchant: state.merchant, contract: state.contract, start: state.start, end: state.end,
   };
 }
 
-/** Preset -> concrete dates (computed at request time so a saved link "Dieser Monat" stays current). */
-function periodRange(state) {
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const y = today.getFullYear();
-  const m = today.getMonth();
-  switch (state.period) {
-    case "month":
-      return { start: isoDate(new Date(y, m, 1)), end: isoDate(new Date(y, m + 1, 0)) };
-    case "lastmonth":
-      return { start: isoDate(new Date(y, m - 1, 1)), end: isoDate(new Date(y, m, 0)) };
-    case "90":
-      return { start: isoDate(new Date(y, m, today.getDate() - 89)), end: isoDate(today) };
-    case "year":
-      return { start: `${y}-01-01`, end: `${y}-12-31` };
-    case "custom":
-      // dates typed the wrong way round still mean "between these two days"
-      return state.start && state.end && state.start > state.end
-        ? { start: state.end, end: state.start }
-        : { start: state.start, end: state.end };
-    default:
-      return { start: "", end: "" };
-  }
-}
-
-function apiPath(state, offset, limit) {
-  const { start, end } = periodRange(state);
+function listPath(state, offset, limit) {
+  let { start, end } = state;
+  if (start && end && start > end) [start, end] = [end, start];
   return `/api/transactions${qs({
-    q: state.q.trim(),
-    kind: state.kind,
-    account: state.account,
-    category: state.category,
-    merchant: state.merchant,
-    contract: state.contract,
-    start,
-    end,
-    limit,
-    offset,
+    q: state.q.trim().slice(0, 100), kind: state.kind, account: state.account, category: state.category, tag: state.tag,
+    merchant: state.merchant, contract: state.contract, start, end, limit, offset,
   })}`;
 }
 
-/** Filters besides the kind chips. */
-function hasFilters(state) {
-  return Boolean(state.q.trim() || state.account || state.category || state.merchant || state.contract || state.period);
+/** Filters behind the filter chip (design-spec §5.5: account, category, tag, start/end, merchant, contract, kind ∉ chips). */
+export function filterCount(state) {
+  return [state.account, state.category, state.tag, state.start || state.end, state.merchant, state.contract, !CHIP_KINDS.has(state.kind)]
+    .filter(Boolean).length;
 }
 
-/** Number of active filters incl. search and kind (a single one has its own ×, so "Alle zurücksetzen" waits for two). */
-function activeCount(state) {
-  return [state.q.trim(), state.kind, state.account, state.category, state.merchant, state.contract, state.period].filter(Boolean).length;
+const isFiltered = (state) => Boolean(state.q.trim() || state.kind || filterCount(state));
+
+export const countLabel = (n) => (n === 1 ? "1 Buchung" : `${Number(n || 0).toLocaleString("de-DE")} Buchungen`);
+
+function rangeLabel(start, end) {
+  if (start && end) return start === end ? dateShortDE(start) : periodLabel(start, end);
+  if (start) return `ab ${dateShortDE(start)}`;
+  if (end) return `bis ${dateShortDE(end)}`;
+  return "";
 }
 
-function amountSearch(term) {
-  const text = term.trim();
-  if (!AMOUNT_RE.test(text)) return null;
-  const cents = parseEuro(text);
-  return cents ? Math.abs(cents) : null;
-}
+const shiftDays = (days) => {
+  const d = new Date();
+  d.setHours(12, 0, 0, 0);
+  d.setDate(d.getDate() + days);
+  return isoDate(d);
+};
 
-function countLabel(n) {
-  return n === 1 ? "1 Buchung" : `${n.toLocaleString("de-DE")} Buchungen`;
+function calendarMonth(offset) {
+  const now = new Date();
+  return { start: isoDate(new Date(now.getFullYear(), now.getMonth() + offset, 1)), end: isoDate(new Date(now.getFullYear(), now.getMonth() + offset + 1, 0)) };
 }
 
 // ---------------------------------------------------------------------------- page
 
 export async function render(view, route, app) {
-  mount(view, skeleton(6));
-  const [accountList, groups] = await Promise.all([loadAccounts(), loadCategories()]);
-  const state = readState(route.query);
+  view.classList.add("bk-page");
+  mount(view, skeleton("list"));
 
-  let items = [];
-  let total = 0;
-  let sum = 0;
+  const state = readState(route.query);
+  const deepTx = ID.test(String(route.query.tx ?? "")) ? Number(route.query.tx) : null;
+  const filtered = isFiltered(state);
+
+  const [accountList, groups, first, everything, contractInfo, merchantInfo] = await Promise.all([
+    loadAccounts(),
+    loadCategories(),
+    api.get(listPath(state, 0, PAGE)).catch((error) => ({ error })),
+    filtered ? api.get("/api/transactions?limit=1").catch(() => null) : null,
+    state.contract ? api.get(`/api/contracts/${state.contract}`).catch(() => null) : null,
+    state.merchant ? api.get(`/api/transactions${qs({ merchant: state.merchant, limit: 1 })}`).catch(() => null) : null,
+  ]);
+
+  const listOk = first && !first.error && Array.isArray(first.items);
+  let items = listOk ? first.items.slice() : [];
+  let total = listOk ? Number(first.total) || 0 : 0;
+  let sum = listOk ? Number(first.sum) || 0 : 0;
+  const allTotal = filtered ? (everything && Number.isFinite(everything.total) ? everything.total : null) : listOk ? total : null;
+  const visibleAccounts = accountList.filter((a) => !a.hidden);
+  let contractName = contractInfo ? String(contractInfo.user_name || contractInfo.name || "") : "";
+  let merchantName = merchantInfo?.items?.[0]?.merchant || "";
+
+  let disposed = false;
   let token = 0;
-  let timer = null;
-  let merchantName = "";
-  let contractName = "";
+  let searchTimer = null;
+  let staleTimer = null;
+  let loadingMore = false;
+  let observer = null;
+  let periodCache = null;
+  const timers = new Set();
+  const later = (fn, ms) => {
+    const id = setTimeout(() => {
+      timers.delete(id);
+      if (!disposed) fn();
+    }, ms);
+    timers.add(id);
+    return id;
+  };
+
+  // ------------------------------------------------------------------ lookups
 
   const findCategory = (id) => {
-    for (const group of groups) {
-      if (String(group.id) === String(id)) return { name: group.name, key: group.key, icon: group.icon, kind: group.kind };
-      const child = group.children.find((c) => String(c.id) === String(id));
-      if (child) return { name: child.name, key: group.key, icon: group.icon, kind: group.kind };
+    for (const g of groups || []) {
+      if (String(g.id) === String(id)) return { name: g.name, key: g.key, icon: g.icon, kind: g.kind };
+      const child = (g.children || []).find((c) => String(c.id) === String(id));
+      if (child) return { name: child.name, key: g.key, icon: g.icon, kind: g.kind };
     }
     return null;
   };
 
   const accountLabel = (value) => {
     if (!value) return "Alle Konten";
-    if (value === "shared") return "Gemeinschaftskonten";
-    if (value === "private") return "Private Konten";
+    if (value === "shared") return "Nur Gemeinschaftskonto";
+    if (value === "private") return "Nur private Konten";
     if (value.includes(",")) return `${value.split(",").length} Konten`;
     return accountList.find((a) => String(a.id) === value)?.name || "Unbekanntes Konto";
   };
 
-  const periodLabel = () => {
-    if (state.period !== "custom") return state.period ? PERIODS.find(([key]) => key === state.period)[1] : "Zeitraum";
-    const { start, end } = periodRange(state);
-    if (start && end) return start === end ? dateShort(start) : `${dateShort(start)} – ${dateShort(end)}`;
-    if (start) return `ab ${dateShort(start)}`;
-    if (end) return `bis ${dateShort(end)}`;
-    return "Eigener Zeitraum";
+  const sameTag = (a, b) => String(a).toLocaleLowerCase("de-DE") === String(b).toLocaleLowerCase("de-DE");
+
+  /** The tag as the owner spells it (the URL may hold another case). */
+  const tagSpelling = () => {
+    const wanted = state.tag.toLocaleLowerCase("de-DE");
+    for (const tx of items) {
+      const hit = (tx.tag_list || []).find((t) => String(t).toLocaleLowerCase("de-DE") === wanted);
+      if (hit) return hit;
+    }
+    return state.tag;
   };
 
-  // An account from a link may be hidden (not offered by accountOptions): keep it selectable.
-  const accountSelectOptions = () => {
-    const extra = /^\d+$/.test(state.account) && !accountList.some((a) => !a.hidden && String(a.id) === state.account);
-    return html`${accountOptions(accountList, state.account)}${extra ? html`<option value="${state.account}" selected>${accountLabel(state.account)}</option>` : ""}`;
-  };
+  // ------------------------------------------------------------------ the empty app (no bookings at all)
 
-  mount(view, html`<div class="bk" data-bk-root>
-    <div class="page-head">
-      <div><h1>Buchungen</h1><div class="sub" data-bk-summary><span class="skeleton bk-sub-skel"></span></div></div>
-      <div class="actions">
-        <a class="btn" href="#/mehr/import">${icon("upload")} CSV-Import</a>
-        <button class="btn primary" data-bk-action="add">${icon("plus")} Buchung</button>
-      </div>
-    </div>
-    <div class="bk-filters">
-      <div class="search bk-search" role="search">
-        ${icon("search")}
-        <input class="input" type="search" data-bk-search value="${state.q}" placeholder="Händler, Zweck, Notiz oder Betrag"
-          aria-label="Buchungen durchsuchen" autocomplete="off" enterkeyhint="search" spellcheck="false">
-        <button type="button" class="bk-clear ${state.q ? "" : "hidden"}" data-bk-action="clear-search" aria-label="Suche leeren">${icon("close")}</button>
-      </div>
-      <p class="bk-hint hidden" data-bk-hint></p>
-      <div class="chips bk-kinds" data-bk-kinds></div>
-      <div data-bk-chiprow></div>
-      <div data-bk-range></div>
-    </div>
-    <div class="bk-results" data-bk-results aria-live="polite">${skeleton(6)}</div>
-  </div>`);
+  if (listOk && total === 0 && (!filtered || allTotal === 0)) {
+    const noAccounts = visibleAccounts.length === 0;
+    mount(view, html`
+      ${pageHeader({ title: "Buchungen", subtitle: SUBTITLE_EXPLAIN, actions: noAccounts ? [] : [{ icon: "plus", label: "Buchung hinzufügen", action: "bk-add" }] })}
+      <div class="bk-empty-page">
+        ${noAccounts
+          ? html`${emptyState({ icon: "list", title: "Noch keine Buchungen", text: "Verbinde ein Konto, dann erscheinen deine Umsätze hier von selbst.", action: { label: "Konto verbinden", href: "#/konten/verbinden", primary: true } })}
+            <p class="bk-empty-foot"><a href="#/einstellungen/import">Oder eine CSV-Datei importieren</a></p>`
+          : emptyState({ icon: "list", title: "Noch keine Buchungen", text: "Sobald deine Bank Umsätze meldet, erscheinen sie hier von selbst. Bargeld trägst du mit dem Plus oben ein.", action: { label: "Buchung hinzufügen", action: "bk-add", primary: true } })}
+      </div>`);
+    const offAdd = on(view, "click", "[data-action=bk-add]", () => addBooking({ accountList, findCategory, preset: "", kind: "", onSaved: () => app.refresh() }));
+    return () => {
+      disposed = true;
+      offAdd();
+    };
+  }
 
-  const root = $("[data-bk-root]", view);
-  const searchInput = $("[data-bk-search]", root);
-  const results = $("[data-bk-results]", root);
+  // ------------------------------------------------------------------ the page
+
+  const context = Number.isFinite(allTotal) && allTotal > 0 ? countLabel(allTotal) : "";
+  mount(view, html`
+    ${pageHeader({
+      title: "Buchungen",
+      subtitle: { key: "buchungen", explain: SUBTITLE_EXPLAIN, context },
+      actions: [{ icon: "plus", label: "Buchung hinzufügen", action: "bk-add" }],
+    })}
+    <div class="bk-search" role="search"><label class="bk-search-band">${searchField({ name: "q", placeholder: "Händler, Zweck, Notiz oder Betrag", value: state.q })}</label></div>
+    <div class="bk-controls" data-bk-controls></div>
+    <div class="bk-status" data-bk-status aria-live="polite"></div>
+    <div class="bk-results" data-bk-results></div>
+    <div class="bk-foot" data-bk-foot></div>`);
+
+  const controls = $("[data-bk-controls]", view);
+  const status = $("[data-bk-status]", view);
+  const results = $("[data-bk-results]", view);
+  const foot = $("[data-bk-foot]", view);
+  const searchInput = $(".bk-search input", view);
 
   // ------------------------------------------------------------------ rendering
 
-  function renderHint() {
-    const cents = amountSearch(state.q);
-    const hint = $("[data-bk-hint]", root);
-    hint.textContent = cents ? `Suche nach dem Betrag ${eur(cents)}` : "";
-    hint.classList.toggle("hidden", !cents);
-    $("[data-bk-action=clear-search]", root).classList.toggle("hidden", !state.q);
-  }
-
-  /** keepRange: leave the date inputs alone (re-rendering them would interrupt someone typing a date). */
-  function renderFilters({ keepRange = false } = {}) {
-    mount($("[data-bk-kinds]", root), html`${KINDS.map(([key, label]) => html`<button type="button" class="chip ${state.kind === key ? "active" : ""}"
-      data-bk-kind="${key}" aria-pressed="${state.kind === key ? "true" : "false"}">${label}</button>`)}`);
+  /** The chip rows. The kind chips are drawn once and only updated, so their scroll position and focus stay. */
+  function renderControls() {
+    if (!controls.firstElementChild) {
+      mount(controls, html`
+        <div class="bk-chipbar">
+          ${chips(KIND_CHIPS.map(([value, label]) => ({ value, label, active: state.kind === value })), { name: "bk-kind", label: "Welche Buchungen" })}
+          <button type="button" class="chip bk-filter-chip" data-bk-filter aria-haspopup="dialog">${icon("filter", { size: 16, stroke: 2.2 })}<span data-bk-filter-label>Filter</span></button>
+        </div>
+        <div class="bk-active" data-bk-active></div>`);
+    }
+    for (const chip of controls.querySelectorAll("[data-chips=bk-kind] .chip")) {
+      chip.setAttribute("aria-pressed", (chip.dataset.value || "") === state.kind ? "true" : "false");
+    }
+    const n = filterCount(state);
+    const filterChip = $("[data-bk-filter]", controls);
+    filterChip.classList.toggle("active", n > 0);
+    filterChip.setAttribute("aria-label", n ? `Filter, ${n} aktiv` : "Filter");
+    $("[data-bk-filter-label]", filterChip).textContent = n ? `Filter · ${n}` : "Filter";
 
     const category = state.category ? findCategory(state.category) : null;
-    const clear = (what, label) => html`<button type="button" class="fchip-x" data-bk-clear="${what}" aria-label="${label}">${icon("close")}</button>`;
-    mount($("[data-bk-chiprow]", root), html`
-      <div class="bk-fchips">
-        <span class="fchip ${state.account ? "on" : ""}">
-          <label class="fchip-main">
-            ${icon(state.account === "shared" ? "shared" : "bank")}<span class="fchip-label">${accountLabel(state.account)}</span>${icon("down", "chev")}
-            <select data-bk-filter="account" aria-label="Konto">${accountSelectOptions()}</select>
-          </label>
-          ${state.account ? clear("account", "Kontofilter entfernen") : ""}
-        </span>
-        <span class="fchip ${state.category ? "on" : ""}">
-          <button type="button" class="fchip-main" data-bk-action="category" aria-label="Kategorie wählen">
-            ${icon(category ? category.icon : "tag")}<span class="fchip-label">${state.category ? category?.name || "Unbekannte Kategorie" : "Kategorie"}</span>${icon("down", "chev")}
-          </button>
-          ${state.category ? clear("category", "Kategoriefilter entfernen") : ""}
-        </span>
-        <span class="fchip ${state.period ? "on" : ""}">
-          <label class="fchip-main">
-            ${icon("calendar")}<span class="fchip-label">${periodLabel()}</span>${icon("down", "chev")}
-            <select data-bk-filter="period" aria-label="Zeitraum">${PERIODS.map(([key, label]) => html`<option value="${key}" ${state.period === key ? "selected" : ""}>${label}</option>`)}</select>
-          </label>
-          ${state.period ? clear("period", "Zeitraum entfernen") : ""}
-        </span>
-        ${state.merchant ? html`<span class="fchip on special"><span class="fchip-main static">${icon("bag")}<span class="fchip-label">Händler: ${merchantName || state.merchant}</span></span>${clear("merchant", "Händlerfilter entfernen")}</span>` : ""}
-        ${state.contract ? html`<span class="fchip on special"><span class="fchip-main static">${icon("contract")}<span class="fchip-label">Vertrag: ${contractName || `#${state.contract}`}</span></span>${clear("contract", "Vertragsfilter entfernen")}</span>` : ""}
-        ${activeCount(state) >= 2 ? html`<button type="button" class="linklike small bk-reset" data-bk-action="reset">Alle zurücksetzen</button>` : ""}
-      </div>`);
-
-    const rangeBox = $("[data-bk-range]", root);
-    const custom = state.period === "custom";
-    if (keepRange && custom && rangeBox.firstElementChild) return;
-    mount(rangeBox, custom ? html`<div class="bk-range">
-        <label class="field"><span>Von</span><input class="input" type="date" data-bk-filter="start" value="${state.start}"></label>
-        <label class="field"><span>Bis</span><input class="input" type="date" data-bk-filter="end" value="${state.end}"></label>
-      </div>` : "");
+    const active = [];
+    if (state.account) active.push({ value: "account", label: accountLabel(state.account) });
+    if (state.category) active.push({ value: "category", label: category?.name || "Unbekannte Kategorie" });
+    if (state.tag) active.push({ value: "tag", label: tagSpelling() });
+    if (state.merchant) active.push({ value: "merchant", label: merchantName || state.merchant });
+    if (state.contract) active.push({ value: "contract", label: `Vertrag: ${contractName || "unbekannt"}` });
+    if (state.start || state.end) active.push({ value: "period", label: rangeLabel(state.start, state.end) });
+    if (!CHIP_KINDS.has(state.kind)) active.push({ value: "kind", label: KIND_LABELS[state.kind] });
+    const activeBox = $("[data-bk-active]", controls);
+    activeBox.hidden = !active.length;
+    mount(activeBox, active.length ? chips(active.map((a) => ({ ...a, removable: true })), { name: "bk-active", label: "Aktive Filter", wrap: true }) : "");
   }
 
-  function renderSummary() {
-    const element = $("[data-bk-summary]", root);
-    if (!total) {
-      mount(element, html`Keine Buchungen`);
+  /** An active kind chip outside the visible part of the row (e.g. „Vorgemerkt" from a link) is scrolled into view. */
+  function revealActiveKind() {
+    const box = $("[data-chips=bk-kind]", controls);
+    const chip = box && $('.chip[aria-pressed="true"]', box);
+    if (!chip) return;
+    const r = chip.getBoundingClientRect();
+    const b = box.getBoundingClientRect();
+    const overflow = r.right - (b.right - 28);
+    if (overflow > 0) box.scrollLeft += overflow;
+  }
+
+  function renderStatus() {
+    if (results.querySelector(".bk-error")) {
+      mount(status, "");
       return;
     }
-    const noSum = state.kind === "transfer" || state.kind === "excluded";
-    mount(element, html`${countLabel(total)}${noSum
-      ? html` · <span title="Umbuchungen und ausgeschlossene Buchungen zählen nicht zu Einnahmen und Ausgaben">zählen nicht zur Summe</span>`
-      : html` · Summe <span class="num ${sum > 0 ? "pos" : ""}" title="Ohne Umbuchungen und ausgeschlossene Buchungen">${eur(sum, { sign: true })}</span>`}`);
+    if (state.tag && total > 0) {
+      mount(status, html`<section class="card bk-collection" aria-label="Sammlung">
+        <span class="bk-col-icon" aria-hidden="true">${icon("tag", { size: 20 })}</span>
+        <div class="bk-col-body">
+          <h2 class="bk-col-title">${tagSpelling()}</h2>
+          <p class="bk-col-meta">${countLabel(total)} · Summe ${eur(sum)}</p>
+          <button type="button" class="btn small bk-col-btn" data-bk-tags>Alle Stichwörter</button>
+        </div>
+      </section>`);
+      return;
+    }
+    if (!total) {
+      mount(status, "");
+      return;
+    }
+    let text;
+    if (!isFiltered(state)) {
+      // The subtitle already says „741 Buchungen" after the first visits: do not say it twice.
+      if ($(".subtitle", view)?.textContent.trim() === countLabel(total)) {
+        mount(status, "");
+        return;
+      }
+      text = countLabel(total);
+    } else if (state.kind === "transfer" || state.kind === "excluded") {
+      text = `${total.toLocaleString("de-DE")} Treffer · zählen nicht zur Summe`;
+    } else {
+      text = `${total.toLocaleString("de-DE")} Treffer · Summe ${eur(sum, { sign: true })}`;
+    }
+    mount(status, html`<p class="bk-summary">${text}</p>`);
   }
 
-  function emptyView() {
-    const filtered = hasFilters(state);
-    let content;
-    if (!filtered && state.kind === "pending") {
-      content = emptyState("clock", "Nichts vorgemerkt", "Vorgemerkte Zahlungen, z. B. von Apple Pay, stehen hier, bis die Bank sie bucht.");
-    } else if (!filtered && state.kind === "uncategorized") {
-      content = emptyState("check", "Alles einsortiert", "Jede Buchung hat eine Kategorie.");
-    } else if (!filtered && state.kind === "excluded") {
-      content = emptyState("eyeoff", "Nichts ausgeschlossen", "Buchungen, die du aus den Auswertungen nimmst (z. B. Auslagen, die erstattet werden), findest du hier.");
-    } else if (!filtered && !state.kind) {
-      content = emptyState("list", "Noch keine Buchungen", "Verbinde ein Konto oder importiere eine CSV-Datei aus deinem Online-Banking.",
-        html`<div class="bk-empty-actions"><a class="btn primary" href="#/mehr/verbindungen">${icon("bank")} Konto verbinden</a><a class="btn" href="#/mehr/import">${icon("upload")} CSV importieren</a></div>`);
-    } else {
-      const term = state.q.trim();
-      const text = term
-        ? `Nichts passt zu „${term}“. Prüf die Schreibweise oder setz die Filter zurück.`
-        : state.period
-          ? "In diesem Zeitraum passt keine Buchung zu deinen Filtern. Wähl einen längeren Zeitraum oder setz die Filter zurück."
-          : "Keine Buchung passt zu deinen Filtern. Setz sie zurück, um wieder alle zu sehen.";
-      content = emptyState("search", "Keine Buchungen gefunden", text, html`<button type="button" class="btn" data-bk-action="reset">Filter zurücksetzen</button>`);
+  /** One day block: the shared day head and group, wrapped so the sticky head leaves with its day. */
+  function dayBlock(day, dayItems) {
+    return html`<section class="bk-day" data-day="${day}">${txListByDay(dayItems)}</section>`;
+  }
+
+  /** txRow has no receipt glyph yet (design-spec §5.5): add it to the end meta of rows with receipts. */
+  function markReceipts(root) {
+    for (const tx of items) {
+      if (!(Number(tx.emails) > 0)) continue;
+      const end = root.querySelector(`[data-tx="${Number(tx.id)}"] .end`);
+      if (!end || end.querySelector(".bk-receipt")) continue;
+      const box = document.createElement("span");
+      mount(box, html`<span class="meta bk-receipt" role="img" aria-label="Beleg vorhanden">${icon("receipt", { size: 13 })}</span>`);
+      end.append(...box.childNodes);
     }
-    return html`<section class="card">${content}</section>`;
+  }
+
+  function groupByDay(list) {
+    const days = [];
+    for (const tx of list) {
+      const last = days[days.length - 1];
+      if (last && last.day === tx.booking_date) last.items.push(tx);
+      else days.push({ day: tx.booking_date, items: [tx] });
+    }
+    return days;
   }
 
   function renderResults() {
+    results.classList.remove("is-stale");
     if (!items.length) {
-      mount(results, emptyView());
-      return;
+      mount(results, noResults());
+    } else {
+      mount(results, html`${groupByDay(items).map((d) => dayBlock(d.day, d.items))}`);
+      markReceipts(results);
     }
+    renderFoot();
+  }
+
+  /** After paging: re-draw the last day if it continues, append the new days. */
+  function appendResults(added) {
+    if (!added.length) return renderFoot();
+    const blocks = [...results.querySelectorAll(":scope > .bk-day")];
+    const lastBlock = blocks[blocks.length - 1];
+    let rest = added;
+    const tmp = document.createElement("div");
+    if (lastBlock && lastBlock.dataset.day === added[0].booking_date) {
+      const day = lastBlock.dataset.day;
+      mount(tmp, dayBlock(day, items.filter((t) => t.booking_date === day)));
+      lastBlock.replaceWith(...tmp.childNodes);
+      rest = added.filter((t) => t.booking_date !== day);
+    }
+    if (rest.length) {
+      mount(tmp, html`${groupByDay(rest).map((d) => dayBlock(d.day, d.items))}`);
+      results.append(...tmp.childNodes);
+    }
+    markReceipts(results);
+    renderFoot();
+  }
+
+  function renderFoot() {
     const left = total - items.length;
-    mount(results, html`
-      <section class="card tight bk-list" data-bk-list>${txListByDay(items)}</section>
-      ${left > 0
-        ? html`<div class="bk-loadmore">
-            <button type="button" class="btn" data-bk-action="more">${icon("down")} Weitere laden</button>
-            <span class="small faint">${items.length.toLocaleString("de-DE")} von ${total.toLocaleString("de-DE")} angezeigt</span></div>`
-        : items.length > 12 ? html`<p class="small faint bk-end">Das waren alle ${countLabel(total)}.</p>` : ""}`);
-    // txListByDay renders day headers and lists as flat siblings; wrap each day so its sticky header
-    // scrolls away together with the day's bookings instead of piling up.
-    const list = $("[data-bk-list]", results);
-    for (const header of [...list.querySelectorAll(":scope > .list-day")]) {
-      const day = document.createElement("div");
-      day.className = "bk-day";
-      header.before(day);
-      const rows = header.nextElementSibling;
-      day.append(header);
-      if (rows?.classList.contains("list")) day.append(rows);
+    if (items.length && left > 0) {
+      mount(foot, html`<button type="button" class="btn block bk-more" data-bk-more>Weitere laden</button>`);
+    } else if (items.length > 5) {
+      mount(foot, html`<p class="bk-end">Das waren alle Buchungen.</p>`);
+    } else {
+      mount(foot, "");
     }
   }
 
+  function noResults() {
+    const term = state.q.trim();
+    if (!term && state.kind === "pending" && !filterCount(state)) {
+      return emptyState({ icon: "clock", title: "Nichts vorgemerkt", text: "Vorgemerkte Zahlungen, z. B. mit Apple Pay, stehen hier, bis die Bank sie bucht.", action: { label: "Alle Buchungen zeigen", action: "bk-reset" } });
+    }
+    const shown = term.length > 40 ? `${term.slice(0, 39)}…` : term;
+    return emptyState({
+      icon: "search",
+      title: term ? `Nichts gefunden für „${shown}“` : "Keine passenden Buchungen",
+      text: "Du kannst nach Händler, Verwendungszweck, Notiz oder Betrag suchen, z. B. 15,99.",
+      action: { label: "Filter zurücksetzen", action: "bk-reset" },
+    });
+  }
+
   function renderError(error) {
-    mount(results, html`<section class="card"><div class="callout alert">${icon("alert")}<div>
-      <div class="title">Buchungen konnten nicht geladen werden</div><div class="text">${error?.message || "Unbekannter Fehler."}</div></div></div>
-      <button type="button" class="btn mt-2" data-bk-action="retry">${icon("refresh")} Erneut versuchen</button></section>`);
-    mount($("[data-bk-summary]", root), html`–`);
+    results.classList.remove("is-stale");
+    mount(results, html`<div class="card bk-error" role="alert">
+      <p class="bk-error-title">${icon("exclamation-circle", { size: 20 })}<span>Buchungen konnten nicht geladen werden</span></p>
+      <p class="bk-error-text">${error?.message || "Unerwarteter Fehler. Versuch es gleich noch einmal."}</p>
+      <button type="button" class="btn small" data-bk-retry>Erneut versuchen</button>
+    </div>`);
+    mount(status, "");
+    mount(foot, "");
   }
 
   // ------------------------------------------------------------------ data
@@ -357,358 +423,658 @@ export async function render(view, route, app) {
     for (;;) {
       const have = out ? out.items.length : 0;
       const limit = Math.min(MAX_LIMIT, count - have);
-      const data = await api.get(apiPath(state, have, limit));
-      if (!out) out = data;
+      const data = await api.get(listPath(state, have, limit));
+      if (!data || !Array.isArray(data.items)) throw new Error("Ungültige Antwort.");
+      if (!out) out = { items: data.items.slice(), total: data.total, sum: data.sum };
       else out.items.push(...data.items);
       if (data.items.length < limit || out.items.length >= count) return out;
     }
   }
 
-  /** (Re)load the list. keep: reload as many rows as are currently shown (after an edit). */
+  /** (Re)load the list. keep: as many rows as are shown now (after an edit), so the place stays. */
   async function load({ keep = false } = {}) {
     const mine = ++token;
-    results.classList.add("is-loading");
+    loadingMore = false;
+    clearTimeout(staleTimer);
+    staleTimer = later(() => results.classList.add("is-stale"), 150);
     results.setAttribute("aria-busy", "true");
     try {
-      const data = await fetchFirst(keep ? Math.max(PAGE_SIZE, items.length) : PAGE_SIZE);
-      if (mine !== token) return false;
+      const data = await fetchFirst(keep ? Math.max(PAGE, items.length) : PAGE);
+      if (mine !== token || disposed) return false;
       items = data.items;
-      total = data.total;
-      sum = data.sum;
-      const knownMerchant = state.merchant && items.find((t) => t.merchant_key === state.merchant)?.merchant;
-      if (knownMerchant && knownMerchant !== merchantName) {
-        merchantName = knownMerchant;
-        renderFilters();
-      }
+      total = Number(data.total) || 0;
+      sum = Number(data.sum) || 0;
+      if (state.merchant && !merchantName) merchantName = items.find((t) => t.merchant_key === state.merchant)?.merchant || "";
+      renderControls();
       renderResults();
-      renderSummary();
+      renderStatus();
       return true;
     } catch (error) {
-      if (mine !== token) return false;
-      console.warn(error);
+      if (mine !== token || disposed) return false;
+      if (error?.cancelled) return false;
       renderError(error);
       return false;
     } finally {
       if (mine === token) {
-        results.classList.remove("is-loading");
+        clearTimeout(staleTimer);
         results.removeAttribute("aria-busy");
       }
     }
   }
 
   async function loadMore(button) {
+    if (loadingMore || items.length >= total || disposed) return;
+    loadingMore = true;
     const mine = token;
-    await busy(button, async () => {
+    const run = async () => {
       try {
-        const data = await api.get(apiPath(state, items.length, PAGE_SIZE));
-        if (mine !== token) return;
+        const data = await api.get(listPath(state, items.length, PAGE));
+        if (mine !== token || disposed) return;
         const seen = new Set(items.map((t) => t.id));
-        items = items.concat(data.items.filter((t) => !seen.has(t.id)));
-        total = data.total;
-        sum = data.sum;
+        const added = (data.items || []).filter((t) => !seen.has(t.id));
+        items = items.concat(added);
+        total = Number(data.total) || total;
+        sum = Number(data.sum) || 0;
+        if (!added.length) total = items.length; // the list shrank meanwhile: stop asking
+        appendResults(added);
+        renderStatus();
       } catch (error) {
-        showError(error);
+        if (!error?.cancelled) showError(error);
       }
-    });
-    if (mine !== token) return;
-    renderResults();
-    renderSummary();
-    $("[data-bk-action=more]", results)?.focus({ preventScroll: true });
+    };
+    try {
+      if (button && button.isConnected) await busy(button, run);
+      else await run();
+    } finally {
+      if (mine === token) loadingMore = false;
+    }
   }
 
-  function apply({ keepRange = false } = {}) {
-    clearTimeout(timer);
+  /** Apply the state: address bar, controls, list. */
+  function update() {
+    clearTimeout(searchTimer);
     app.setQuery(urlQuery(state));
-    renderFilters({ keepRange });
-    renderHint();
+    renderControls();
     return load();
   }
 
   const reloadAfterChange = () => load({ keep: true });
 
-  // Re-rendering the filter row replaces its controls; give keyboard users their focus back.
-  let keyboard = false;
-  root.addEventListener("keydown", () => (keyboard = true), true);
-  root.addEventListener("pointerdown", () => (keyboard = false), true);
-  const refocus = (selector) => {
-    if (keyboard) $(selector, root)?.focus({ preventScroll: true });
-  };
+  // ------------------------------------------------------------------ the period presets of the filter sheet
 
-  // ------------------------------------------------------------------ events (delegated on the page root)
+  async function periodInfo() {
+    if (periodCache) return periodCache;
+    const [cur, prev] = await Promise.all([0, -1].map((offset) => api.get(`/api/analysis/period?offset=${offset}`).catch(() => null)));
+    const ok = (p) => p && validISO(p.start) && validISO(p.end);
+    periodCache = {
+      salary: Boolean(ok(cur) && cur.mode === "salary"),
+      cur: ok(cur) ? { start: cur.start, end: cur.end } : calendarMonth(0),
+      prev: ok(prev) ? { start: prev.start, end: prev.end } : calendarMonth(-1),
+    };
+    return periodCache;
+  }
 
-  on(root, "input", "[data-bk-search]", (_event, input) => {
-    state.q = input.value;
-    renderHint();
-    clearTimeout(timer);
-    timer = setTimeout(apply, SEARCH_DELAY);
-  });
-  on(root, "keydown", "[data-bk-search]", (event, input) => {
+  function presets(info) {
+    const year = new Date().getFullYear();
+    return [
+      { value: "all", label: "Alle", start: "", end: "" },
+      { value: "cur", label: info.salary ? "Dieser Gehaltsmonat" : "Dieser Monat", ...info.cur },
+      { value: "prev", label: info.salary ? "Letzter Gehaltsmonat" : "Letzter Monat", ...info.prev },
+      { value: "d90", label: "Letzte 90 Tage", start: shiftDays(-89), end: todayISO() },
+      { value: "year", label: "Dieses Jahr", start: `${year}-01-01`, end: `${year}-12-31` },
+    ];
+  }
+
+  // ------------------------------------------------------------------ filter sheet (§5.5.1)
+
+  async function openFilter() {
+    const info = await periodInfo();
+    if (disposed) return;
+    const id = ++seq;
+    const draft = { ...state };
+    const list = presets(info);
+    let countTimer = null;
+    let countToken = 0;
+    const presetOf = (d) => {
+      const hit = list.find((p) => p.start === d.start && p.end === d.end);
+      return hit ? hit.value : "custom";
+    };
+
+    const radios = (name, label, options, value) => html`<div class="group bk-radios" role="radiogroup" aria-label="${label}">
+      ${options.map((o) => html`<label class="item no-lead bk-opt">
+        <input type="radio" class="bk-radio" name="${name}" value="${o.value}" ${o.value === value ? raw("checked") : ""}>
+        <span class="body"><span class="title">${o.label}</span>${o.meta ? html`<span class="meta">${o.meta}</span>` : ""}</span>
+        ${icon("check", { size: 20, stroke: 2.4, cls: "bk-check" })}
+      </label>`)}
+    </div>`;
+
+    const accountOptions = () => {
+      const options = [{ value: "", label: "Alle Konten" }];
+      if (visibleAccounts.some((a) => a.shared)) {
+        options.push({ value: "shared", label: "Nur Gemeinschaftskonto" }, { value: "private", label: "Nur private Konten" });
+      }
+      for (const a of visibleAccounts) options.push({ value: String(a.id), label: a.name });
+      if (draft.account && !options.some((o) => o.value === draft.account)) options.push({ value: draft.account, label: accountLabel(draft.account) });
+      return options;
+    };
+
+    const pickerRows = () => {
+      const category = draft.category ? findCategory(draft.category) : null;
+      return html`
+        <div class="form-row bk-pick">
+          <button type="button" class="bk-pick-main" data-bk-pick="category">
+            <span class="label">Kategorie</span>
+            <span class="form-value">${category ? avatar(category.key, category.icon, { size: 29 }) : ""}<span>${draft.category ? category?.name || "Unbekannte Kategorie" : "Alle"}</span>${CHEVRON}</span>
+          </button>
+          ${draft.category ? html`<button type="button" class="bk-pick-clear" data-bk-unset="category" aria-label="Kategorie-Filter entfernen">${icon("close-circle", { size: 20 })}</button>` : ""}
+        </div>
+        <div class="form-row bk-pick">
+          <button type="button" class="bk-pick-main" data-bk-pick="tag">
+            <span class="label">Stichwort</span>
+            <span class="form-value"><span>${draft.tag ? (sameTag(draft.tag, state.tag) ? tagSpelling() : draft.tag) : "Alle"}</span>${CHEVRON}</span>
+          </button>
+          ${draft.tag ? html`<button type="button" class="bk-pick-clear" data-bk-unset="tag" aria-label="Stichwort-Filter entfernen">${icon("close-circle", { size: 20 })}</button>` : ""}
+        </div>`;
+    };
+
+    const extraRows = () => {
+      const rows = [];
+      if (draft.merchant) rows.push(["merchant", "Händler", merchantName || draft.merchant]);
+      if (draft.contract) rows.push(["contract", "Vertrag", contractName || "unbekannt"]);
+      if (!rows.length) return "";
+      return html`<p class="group-head">Außerdem</p>
+        <div class="form-group">${rows.map(([key, label, value]) => html`<div class="form-row bk-pick">
+          <span class="bk-pick-static"><span class="label">${label}</span><span class="form-value"><span>${value}</span></span></span>
+          <button type="button" class="bk-pick-clear" data-bk-unset="${key}" aria-label="${label}-Filter entfernen">${icon("close-circle", { size: 20 })}</button>
+        </div>`)}</div>`;
+    };
+
+    const body = () => {
+      const preset = presetOf(draft);
+      const range = preset === "custom" ? { start: draft.start, end: draft.end } : { start: "", end: "" };
+      return html`
+        <div data-bk-extra>${extraRows()}</div>
+        <p class="group-head">Zeitraum</p>
+        ${radios(`bk-period-${id}`, "Zeitraum", [
+          ...list.map((p) => ({ value: p.value, label: p.label, meta: p.value === "all" ? "" : rangeLabel(p.start, p.end) })),
+          { value: "custom", label: "Eigener Zeitraum …" },
+        ], preset)}
+        <div class="form-group bk-custom" data-bk-custom ${preset === "custom" ? "" : raw("hidden")}>
+          <div class="form-row"><label for="bk-from-${id}">Von</label><input type="date" id="bk-from-${id}" name="bk-start" value="${range.start}"></div>
+          <div class="form-row"><label for="bk-to-${id}">Bis</label><input type="date" id="bk-to-${id}" name="bk-end" value="${range.end}"></div>
+        </div>
+        <p class="group-head">Konto</p>
+        ${radios(`bk-account-${id}`, "Konto", accountOptions(), draft.account)}
+        <p class="group-head">Kategorie und Stichwort</p>
+        <div class="form-group" data-bk-pickers>${pickerRows()}</div>
+        <p class="group-head">Art</p>
+        ${radios(`bk-kind-${id}`, "Art", KINDS.map((value) => ({ value, label: KIND_LABELS[value] })), draft.kind)}`;
+    };
+
+    const s = sheet("Filter", html`<div class="bk-filter" data-bk-filter-body></div>`, {
+      detent: "large",
+      className: "bk-sheet",
+      lead: {
+        label: "Zurücksetzen",
+        action: () => {
+          Object.assign(draft, EMPTY_FILTERS);
+          paint();
+          count();
+        },
+      },
+      foot: html`<button type="button" class="btn primary block" data-bk-apply>${countLabel(total)} anzeigen</button>`,
+      onClose: () => {
+        clearTimeout(countTimer);
+        countToken += 1;
+      },
+    });
+    const root = $("[data-bk-filter-body]", s.element);
+    const applyButton = $("[data-bk-apply]", s.element);
+
+    function paint() {
+      mount(root, body());
+    }
+
+    function setApply(n) {
+      applyButton.disabled = n === 0;
+      applyButton.textContent = n === 0 ? "Keine passenden Buchungen" : `${countLabel(n)} anzeigen`;
+    }
+
+    /** Live count for the foot button (250 ms after the last change). */
+    function count() {
+      clearTimeout(countTimer);
+      const mine = ++countToken;
+      countTimer = setTimeout(async () => {
+        try {
+          const data = await api.get(listPath(draft, 0, 1));
+          if (mine === countToken && !disposed) setApply(Number(data?.total) || 0);
+        } catch (error) {
+          if (mine === countToken && !error?.cancelled) applyButton.textContent = "Buchungen anzeigen";
+        }
+      }, DEBOUNCE);
+    }
+
+    paint();
+    setApply(total);
+
+    on(root, "change", "input", (_event, input) => {
+      if (input.name === `bk-period-${id}`) {
+        const custom = $("[data-bk-custom]", root);
+        if (input.value === "custom") {
+          if (presetOf(draft) !== "custom" || (!draft.start && !draft.end)) {
+            draft.start = draft.start || shiftDays(-30);
+            draft.end = draft.end || todayISO();
+          }
+          custom.hidden = false;
+          $(`#bk-from-${id}`, root).value = draft.start;
+          $(`#bk-to-${id}`, root).value = draft.end;
+        } else {
+          const preset = list.find((p) => p.value === input.value) || list[0];
+          draft.start = preset.start;
+          draft.end = preset.end;
+          custom.hidden = true;
+        }
+      } else if (input.name === "bk-start" || input.name === "bk-end") {
+        draft[input.name === "bk-start" ? "start" : "end"] = validISO(input.value) ? input.value : "";
+      } else if (input.name === `bk-account-${id}`) {
+        draft.account = input.value;
+      } else if (input.name === `bk-kind-${id}`) {
+        draft.kind = KINDS.includes(input.value) ? input.value : "";
+      } else {
+        return;
+      }
+      count();
+    });
+
+    on(root, "click", "[data-bk-pick]", async (_event, button) => {
+      if (button.dataset.bkPick === "category") {
+        const picked = await pickCategory({ title: "Nach Kategorie filtern", current: draft.category ? Number(draft.category) : null });
+        if (!picked) return;
+        draft.category = String(picked);
+      } else {
+        const picked = await pickTag({ current: draft.tag, allowAll: true });
+        if (picked === undefined) return;
+        draft.tag = picked;
+      }
+      s.markDirty();
+      mount($("[data-bk-pickers]", root), pickerRows());
+      $(`[data-bk-pick="${button.dataset.bkPick}"]`, root)?.focus({ preventScroll: true });
+      count();
+    });
+
+    on(root, "click", "[data-bk-unset]", (_event, button) => {
+      const key = button.dataset.bkUnset;
+      draft[key] = "";
+      s.markDirty();
+      if (key === "category" || key === "tag") {
+        mount($("[data-bk-pickers]", root), pickerRows());
+        $(`[data-bk-pick="${key}"]`, root)?.focus({ preventScroll: true });
+      } else {
+        mount($("[data-bk-extra]", root), extraRows());
+      }
+      count();
+    });
+
+    applyButton.addEventListener("click", () => {
+      Object.assign(state, { ...draft, q: state.q });
+      if (state.start && state.end && state.start > state.end) [state.start, state.end] = [state.end, state.start];
+      s.markClean();
+      s.close();
+      update();
+      if (!view.contains(document.activeElement)) $("[data-bk-filter]", view)?.focus({ preventScroll: true });
+    });
+    return s.done;
+  }
+
+  // ------------------------------------------------------------------ Stichwörter (§7.13)
+
+  /** The Stichwort choice: every tag with its count and sum. Resolves with the tag, "" (all) or undefined. */
+  async function pickTag({ current = "", allowAll = false, title = "Stichwort wählen" } = {}) {
+    let list;
+    try {
+      list = await api.get("/api/tags");
+    } catch (error) {
+      if (!error?.cancelled) showError(error);
+      return undefined;
+    }
+    list = (Array.isArray(list) ? list : []).filter((t) => t && typeof t.tag === "string" && t.tag.trim());
+    const wanted = String(current || "").toLocaleLowerCase("de-DE");
+    const check = icon("check", { size: 20, stroke: 2.4, cls: "check-glyph" });
+    const content = list.length
+      ? html`<div class="group pick-list bk-tag-list">
+          ${allowAll ? html`<button type="button" class="item pick no-lead" data-tag-all ${wanted ? "" : raw('aria-current="true"')}>
+            <span class="body"><span class="title">Alle Stichwörter</span></span>${wanted ? "" : check}</button>` : ""}
+          ${list.map((t, i) => {
+            const selected = t.tag.toLocaleLowerCase("de-DE") === wanted;
+            return html`<button type="button" class="item pick" data-tag-index="${i}" ${selected ? raw('aria-current="true"') : ""}>
+              ${iconTile("tag")}
+              <span class="body"><span class="title">${t.tag}</span><span class="meta">${countLabel(t.count)}</span></span>
+              <span class="end"><span class="amount ${Number(t.sum) > 0 ? "pos" : ""}">${eur(Number(t.sum) || 0, { sign: true })}</span></span>
+              ${selected ? check : ""}</button>`;
+          })}
+        </div>
+        <p class="section-foot">Alle Buchungen mit demselben Stichwort bilden eine Sammlung mit Summe. Stichwörter vergibst du in einer Buchung.</p>`
+      : emptyState({ icon: "tag", title: "Noch keine Stichwörter", text: "Tippe eine Buchung an und gib ihr unter „Stichwörter“ z. B. „Urlaub“. Dann siehst du hier alle Buchungen dazu mit ihrer Summe." });
+    const s = sheet(title, content, { detent: "auto" });
+    on(s.element, "click", "[data-tag-index]", (_event, button) => s.close(list[Number(button.dataset.tagIndex)]?.tag ?? undefined));
+    on(s.element, "click", "[data-tag-all]", () => s.close(""));
+    return s.done;
+  }
+
+  // ------------------------------------------------------------------ events (delegated on the view)
+
+  const offs = [];
+
+  offs.push(on(view, "input", ".bk-search input", (_event, input) => {
+    clearTimeout(searchTimer);
+    searchTimer = later(() => {
+      state.q = clip(input.value, 100);
+      update();
+    }, DEBOUNCE);
+  }));
+  offs.push(on(view, "keydown", ".bk-search input", (event, input) => {
     if (event.key === "Enter") {
       event.preventDefault();
-      state.q = input.value;
-      apply();
-      if (matchMedia("(pointer: coarse)").matches) input.blur();
+      state.q = clip(input.value, 100);
+      update();
+      if (window.matchMedia?.("(pointer: coarse)").matches) input.blur();
     } else if (event.key === "Escape" && input.value) {
+      event.preventDefault();
       event.stopPropagation();
       input.value = "";
-      state.q = "";
-      apply();
+      input.dispatchEvent(new Event("input", { bubbles: true }));
     }
-  });
-  on(root, "click", "[data-bk-action=clear-search]", () => {
-    searchInput.value = "";
-    state.q = "";
-    apply();
-    searchInput.focus();
-  });
+  }));
 
-  on(root, "click", "[data-bk-kind]", (_event, chip) => {
-    if (state.kind === chip.dataset.bkKind) return;
-    state.kind = chip.dataset.bkKind;
-    apply();
-    refocus(`[data-bk-kind="${state.kind}"]`);
-    $(`[data-bk-kind="${state.kind}"]`, root)?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  });
+  offs.push(on(view, "click", "[data-chips=bk-kind] .chip", (_event, chip) => {
+    const value = chip.dataset.value || "";
+    if (!KINDS.includes(value) || state.kind === value) return;
+    state.kind = value;
+    update();
+    const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    chip.scrollIntoView({ block: "nearest", inline: "nearest", behavior: reduce ? "auto" : "smooth" });
+  }));
 
-  on(root, "change", "[data-bk-filter]", (_event, input) => {
-    const what = input.dataset.bkFilter;
-    if (what === "account") state.account = input.value;
-    if (what === "period") {
-      state.period = input.value;
-      if (state.period === "custom" && !state.start && !state.end) {
-        const today = new Date();
-        state.end = isoDate(today);
-        state.start = isoDate(new Date(today.getFullYear(), today.getMonth(), today.getDate() - 30));
-      }
-      if (state.period !== "custom") {
-        state.start = "";
-        state.end = "";
-      }
+  let filterOpen = false;
+  offs.push(on(view, "click", "[data-bk-filter], [data-chips=bk-active] .chip-main", async () => {
+    if (filterOpen) return;
+    filterOpen = true;
+    try {
+      await openFilter();
+    } finally {
+      filterOpen = false;
     }
-    if (what === "start" || what === "end") {
-      state[what] = ISO_RE.test(input.value) ? input.value : "";
-      apply({ keepRange: true });
-      return;
-    }
-    apply();
-    refocus(`[data-bk-filter=${what}]`);
-  });
+  }));
 
-  on(root, "click", "[data-bk-action=category]", async () => {
-    const id = await pickCategory({ title: "Nach Kategorie filtern", current: state.category ? Number(state.category) : null });
-    if (!id) return;
-    state.category = String(id);
-    apply();
-    refocus("[data-bk-action=category]");
-  });
-
-  on(root, "click", "[data-bk-clear]", (_event, button) => {
-    const what = button.dataset.bkClear;
-    state[what] = "";
-    if (what === "period") {
+  offs.push(on(view, "click", "[data-chips=bk-active] [data-remove]", (_event, button) => {
+    const key = button.dataset.remove;
+    if (key === "period") {
       state.start = "";
       state.end = "";
+    } else if (key in EMPTY_FILTERS) {
+      state[key] = "";
     }
-    apply();
-    const target = { account: "[data-bk-filter=account]", category: "[data-bk-action=category]", period: "[data-bk-filter=period]" }[what];
-    refocus(target || "[data-bk-search]");
-  });
+    update();
+    ($("[data-chips=bk-active] .chip-main", view) || $("[data-bk-filter]", view))?.focus({ preventScroll: true });
+  }));
 
-  on(root, "click", "[data-bk-action=reset]", () => {
-    Object.assign(state, { q: "", kind: "", account: "", category: "", merchant: "", contract: "", period: "", start: "", end: "" });
-    searchInput.value = "";
-    apply();
-  });
+  offs.push(on(view, "click", "[data-bk-tags]", async () => {
+    const picked = await pickTag({ current: state.tag, title: "Stichwörter" });
+    if (picked === undefined || disposed || picked === state.tag) return;
+    state.tag = picked;
+    update();
+  }));
 
-  on(root, "click", "[data-bk-action=retry]", () => load({ keep: true }));
-  on(root, "click", "[data-bk-action=more]", (_event, button) => loadMore(button));
+  offs.push(on(view, "click", "[data-action=bk-reset]", () => {
+    Object.assign(state, EMPTY_FILTERS, { q: "" });
+    if (searchInput) {
+      searchInput.value = "";
+      searchInput.closest(".search-wrap")?.classList.remove("has-value");
+    }
+    update();
+  }));
 
-  on(root, "click", "[data-tx]", (_event, row) => {
-    openTransaction(Number(row.dataset.tx), { onChange: reloadAfterChange });
-  });
+  offs.push(on(view, "click", "[data-bk-retry]", () => load({ keep: true })));
+  offs.push(on(view, "click", "[data-bk-more]", (_event, button) => loadMore(button)));
+  offs.push(on(view, "click", "[data-tx]", (_event, row) => {
+    const txId = Number(row.dataset.tx);
+    if (ID.test(String(txId))) openTransaction(txId, { onChange: reloadAfterChange });
+  }));
 
-  on(root, "click", "[data-bk-action=add]", () =>
-    addBooking({
-      accountList,
-      findCategory,
-      preset: state.account,
-      kind: state.kind,
-      onSaved: async (id) => {
-        const ok = await load({ keep: true });
-        if (!ok) return;
-        const row = $(`[data-tx="${id}"]`, results);
-        if (row) {
-          row.classList.add("bk-flash");
-          row.scrollIntoView({ block: "center", behavior: "smooth" });
-          toast("Buchung gespeichert.");
-        } else {
-          toast("Buchung gespeichert. Sie passt gerade nicht zu deinen Filtern.");
-        }
-      },
-    }),
-  );
-
-  // Links inside sheets opened from here (e.g. "Alle von Netflix", the contract badge) navigate but would leave
-  // the sheet open on top of the new page: close it first.
-  const onDocumentClick = (event) => {
-    const link = event.target.closest?.(".overlay .sheet a[href^='#/']");
-    if (!link || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey) return;
-    const closer = link.closest(".sheet").querySelector("[data-close]");
-    if (!closer) return;
-    event.preventDefault();
-    closer.click();
-    location.hash = link.getAttribute("href");
-  };
-  document.addEventListener("click", onDocumentClick);
+  offs.push(on(view, "click", "[data-action=bk-add]", () => addBooking({
+    accountList,
+    findCategory,
+    preset: state.account,
+    kind: state.kind,
+    onSaved: async (newId) => {
+      const ok = await load({ keep: true });
+      if (!ok || disposed) return;
+      const row = $(`[data-tx="${Number(newId)}"]`, results);
+      if (row) {
+        const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+        row.classList.add("bk-flash");
+        row.scrollIntoView({ block: "center", behavior: reduce ? "auto" : "smooth" });
+        toast("Buchung gespeichert.");
+      } else {
+        toast("Gespeichert. Sie passt gerade nicht zu deinen Filtern.");
+      }
+    },
+  })));
 
   // ------------------------------------------------------------------ go
 
-  renderFilters();
-  renderHint();
+  renderControls();
+  revealActiveKind();
+  if (listOk) {
+    renderResults();
+    renderStatus();
+  } else {
+    renderError(first?.error);
+  }
   app.setQuery(urlQuery(state));
-  load();
 
-  if (state.contract) {
-    api.get(`/api/contracts/${state.contract}`)
-      .then((contract) => {
-        contractName = contract.user_name || contract.name || "";
-        if (root.isConnected) renderFilters();
-      })
-      .catch(() => {});
+  // Paging: the next 50 load when the person scrolls near the end of the list. Only scrolling by
+  // hand loads more (wheel, touch, scroll keys); a jump by code (scroll restore, a new row scrolled
+  // into view) does not start a chain of requests. The button stays as the fallback.
+  let near = false;
+  let scrolledByHand = -Infinity;
+  const maybeMore = () => {
+    if (!near || disposed || view.classList.contains("is-pending") || performance.now() - scrolledByHand > 3000) return;
+    const button = $("[data-bk-more]", foot);
+    if (button) loadMore(button);
+  };
+  const onHandScroll = (event) => {
+    if (event.type === "keydown" && !["PageDown", "End", "ArrowDown", " ", "Spacebar"].includes(event.key)) return;
+    scrolledByHand = performance.now();
+    maybeMore();
+  };
+  const handEvents = ["wheel", "touchmove", "keydown"];
+  handEvents.forEach((type) => window.addEventListener(type, onHandScroll, { passive: true }));
+  window.addEventListener("scroll", maybeMore, { passive: true }); // momentum after the finger left the glass
+  if ("IntersectionObserver" in window) {
+    observer = new IntersectionObserver((entries) => {
+      near = entries.some((e) => e.isIntersecting);
+      maybeMore();
+    }, { rootMargin: "0px 0px 600px 0px" });
+    observer.observe(foot);
+  }
+
+  // Deep link ?tx=ID: the booking sheet opens once, after the list is on screen.
+  if (deepTx) {
+    later(() => {
+      if (!view.isConnected) return;
+      openTransaction(deepTx, { onChange: reloadAfterChange });
+    }, 60);
   }
 
   return () => {
-    clearTimeout(timer);
-    token++;
-    document.removeEventListener("click", onDocumentClick);
+    disposed = true;
+    token += 1;
+    clearTimeout(searchTimer);
+    clearTimeout(staleTimer);
+    timers.forEach((t) => clearTimeout(t));
+    timers.clear();
+    observer?.disconnect();
+    handEvents.forEach((type) => window.removeEventListener(type, onHandScroll));
+    window.removeEventListener("scroll", maybeMore);
+    offs.forEach((off) => off());
   };
 }
 
-// ---------------------------------------------------------------------------- manual booking
+// ---------------------------------------------------------------------------- new booking (§5.5.3)
 
 function addBooking({ accountList, findCategory, preset, kind, onSaved }) {
   const visible = accountList.filter((a) => !a.hidden);
   if (!visible.length) {
-    toast("Leg zuerst ein Konto an: Mehr → Konten.", { error: true });
+    actionSheet({
+      title: "Noch kein Konto",
+      message: "Leg zuerst ein Konto an, zum Beispiel „Bargeld“. Dann kannst du hier Buchungen eintragen.",
+      actions: [{ label: "Konto anlegen", value: "go", bold: true }],
+    }).then((value) => {
+      if (value === "go") location.hash = "#/einstellungen/konten";
+    });
     return;
   }
-  const chosen = (/^\d+$/.test(preset || "") && visible.find((a) => String(a.id) === preset))
+  const id = ++seq;
+  const initial = (ID.test(preset || "") && visible.find((a) => String(a.id) === preset))
     || visible.find((a) => a.manual && a.type === "cash")
-    || visible.find((a) => a.type === "giro" && !a.shared)
+    || visible.find((a) => a.type === "giro")
     || visible[0];
-  let direction = kind === "income" ? "in" : "out";
-  let categoryId = null;
+  const form = { direction: kind === "income" ? "in" : "out", accountId: initial.id, categoryId: null };
 
-  const s = sheet("Buchung hinzufügen", html`<form data-bk-add novalidate>
-    <div class="segmented bk-dir" role="group" aria-label="Art der Buchung">
-      <button type="button" data-dir="out" class="${direction === "out" ? "active" : ""}" aria-pressed="${direction === "out" ? "true" : "false"}">${icon("arrowdown")} Ausgabe</button>
-      <button type="button" data-dir="in" class="${direction === "in" ? "active" : ""}" aria-pressed="${direction === "in" ? "true" : "false"}">${icon("up")} Einnahme</button>
-    </div>
-    <label class="field bk-amount"><span>Betrag</span>
-      <span class="bk-amount-wrap"><input class="input num" name="amount" inputmode="decimal" autocomplete="off" placeholder="0,00" required><span class="bk-cur" aria-hidden="true">€</span></span>
-    </label>
-    <div class="grid cols-2 bk-pair">
-      <label class="field"><span>Konto</span><select class="input" name="account_id">
-        ${visible.map((a) => html`<option value="${a.id}" ${a.id === chosen.id ? "selected" : ""}>${a.name}${a.shared ? " (gemeinsam)" : ""}</option>`)}
-      </select></label>
-      <label class="field"><span>Datum</span><input class="input" type="date" name="date" value="${isoDate(new Date())}" required></label>
-    </div>
-    <p class="small muted bk-acc-hint" data-acc-hint></p>
-    <label class="field"><span>Händler / Gegenpartei</span><input class="input" name="counterparty" maxlength="120" autocomplete="off" placeholder="z. B. Wochenmarkt"></label>
-    <label class="field"><span>Verwendungszweck <span class="faint">(optional)</span></span><input class="input" name="purpose" maxlength="240" autocomplete="off" placeholder="z. B. Obst und Gemüse"></label>
-    <div class="field"><span>Kategorie <span class="faint">(optional)</span></span><div data-cat></div></div>
-    <p class="small neg hidden" data-error role="alert"></p>
-    <div class="sheet-actions">
-      <button type="button" class="btn" data-close>Abbrechen</button>
-      <button type="submit" class="btn primary">${icon("check")} Speichern</button>
-    </div>
-  </form>`);
-
-  const form = $("[data-bk-add]", s.element);
-  const errorBox = $("[data-error]", form);
-
-  const renderCategory = () => {
-    const category = categoryId ? findCategory(categoryId) : null;
-    mount($("[data-cat]", form), category
-      ? html`<div class="bk-catpick"><button type="button" class="bk-catbtn" data-pick-cat>${avatar(category.key, category.icon, true)}<span class="ellipsis">${category.name}</span></button>
-          <button type="button" class="btn ghost icon" data-clear-cat aria-label="Kategorie entfernen">${icon("close")}</button></div>`
-      : html`<div class="bk-catpick"><button type="button" class="bk-catbtn" data-pick-cat><span class="avatar sm">${icon("sparkle")}</span>
-          <span class="body"><span>Automatisch erkennen</span><span class="tiny faint">Tippen, um selbst zu wählen</span></span>${icon("right")}</button></div>`);
+  const categoryValue = () => {
+    const category = form.categoryId ? findCategory(form.categoryId) : null;
+    return category
+      ? html`${avatar(category.key, category.icon, { size: 29 })}<span>${category.name}</span>${CHEVRON}`
+      : html`<span>Automatisch</span>${CHEVRON}`;
+  };
+  const accountValue = () => {
+    const account = visible.find((a) => a.id === form.accountId);
+    return html`<span>${account ? account.name : "Bitte wählen"}</span>${CHEVRON}`;
   };
 
-  const renderAccountHint = () => {
-    const account = visible.find((a) => String(a.id) === form.account_id.value);
-    $("[data-acc-hint]", form).textContent = !account
-      ? ""
-      : account.manual
-        ? `Der Kontostand von „${account.name}“ wird um den Betrag angepasst.`
-        : `„${account.name}“ wird von der Bank abgerufen. Trag hier nur ein, was dort fehlt – der Kontostand ändert sich dadurch nicht.`;
+  const s = sheet("Buchung hinzufügen", html`<form class="bk-add" data-bk-add novalidate>
+      ${segmented({ name: `bk-direction-${id}`, label: "Art der Buchung", value: form.direction, options: [{ value: "out", label: "Ausgabe" }, { value: "in", label: "Einnahme" }] })}
+      <div class="bk-amount">${amountInput("amount", null, { label: "Betrag" })}</div>
+      <p class="field-error bk-amount-error" id="bk-amount-error-${id}" data-bk-amount-error hidden>${icon("exclamation-circle", { size: 13 })}<span>Bitte einen Betrag eingeben, z. B. 12,50.</span></p>
+      <div class="form-group">
+        <div class="form-row"><label for="bk-merchant-${id}">Händler</label><input id="bk-merchant-${id}" name="counterparty" maxlength="120" placeholder="z. B. Wochenmarkt" autocomplete="off" enterkeyhint="next"></div>
+        <button type="button" class="form-row as-button" data-bk-pick="category"><span class="label">Kategorie</span><span class="form-value" data-bk-category>${categoryValue()}</span></button>
+        <button type="button" class="form-row as-button" data-bk-pick="account"><span class="label">Konto</span><span class="form-value" data-bk-account>${accountValue()}</span></button>
+        <div class="form-row"><label for="bk-date-${id}">Datum</label><input type="date" id="bk-date-${id}" name="date" value="${todayISO()}" required></div>
+        <div class="form-row"><label for="bk-note-${id}">Notiz</label><input id="bk-note-${id}" name="note" maxlength="500" placeholder="Optional" autocomplete="off" enterkeyhint="done"></div>
+      </div>
+      <p class="section-foot">Für Bargeld oder Zahlungen, die keine Bank meldet.</p>
+    </form>`, {
+    detent: "large",
+    className: "bk-sheet",
+    lead: { label: "Abbrechen" },
+    trail: { label: "Sichern", strong: true, disabled: true, action: () => save() },
+  });
+
+  const element = s.element;
+  const root = $("[data-bk-add]", element);
+  const amount = $("input[name=amount]", root);
+  const date = $("input[name=date]", root);
+  const errorLine = $("[data-bk-amount-error]", root);
+  const saveButton = $("[data-sheet-trail]", element);
+  amount.setAttribute("aria-describedby", `bk-amount-error-${id}`);
+  let saving = false;
+
+  const cents = () => {
+    const value = parseEuro(amount.value);
+    return value && Math.abs(value) <= MAX_CENTS ? Math.abs(value) : null;
+  };
+  const valid = () => Boolean(cents() && form.accountId && validISO(date.value));
+  const refresh = () => {
+    if (saveButton) saveButton.disabled = saving || !valid();
+  };
+  const showAmountError = (show) => {
+    errorLine.hidden = !show;
+    if (show) amount.setAttribute("aria-invalid", "true");
+    else amount.removeAttribute("aria-invalid");
   };
 
-  renderCategory();
-  renderAccountHint();
-
-  on(form, "click", "[data-dir]", (_event, button) => {
-    direction = button.dataset.dir;
-    form.querySelectorAll("[data-dir]").forEach((b) => {
-      b.classList.toggle("active", b === button);
-      b.setAttribute("aria-pressed", b === button ? "true" : "false");
-    });
-    const category = categoryId ? findCategory(categoryId) : null;
-    if (category && category.kind !== "neutral" && category.kind !== (direction === "in" ? "income" : "expense")) {
-      categoryId = null;
-      renderCategory();
-    }
+  root.addEventListener("submit", (event) => event.preventDefault());
+  root.addEventListener("input", () => {
+    if (!errorLine.hidden && cents()) showAmountError(false);
+    refresh();
   });
-  on(form, "click", "[data-pick-cat]", async () => {
-    const id = await pickCategory({ current: categoryId, kind: direction === "in" ? "income" : "expense" });
-    if (!id) return;
-    categoryId = id;
-    renderCategory();
-  });
-  on(form, "click", "[data-clear-cat]", () => {
-    categoryId = null;
-    renderCategory();
-  });
-  form.account_id.addEventListener("change", renderAccountHint);
-  form.amount.addEventListener("input", () => {
-    errorBox.classList.add("hidden");
-    form.amount.removeAttribute("aria-invalid");
-  });
-
-  form.addEventListener("submit", async (event) => {
+  date.addEventListener("change", refresh);
+  amount.addEventListener("blur", () => showAmountError(Boolean(amount.value.trim()) && !cents()));
+  root.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" || !(event.target instanceof HTMLInputElement)) return;
     event.preventDefault();
-    const data = formData(form);
-    const cents = parseEuro(data.amount);
-    const fail = (message, field) => {
-      errorBox.textContent = message;
-      errorBox.classList.remove("hidden");
-      if (field) {
-        field.setAttribute("aria-invalid", "true");
-        field.focus();
-      }
-    };
-    if (!cents) return fail("Bitte einen Betrag eingeben, z. B. 12,50.", form.amount);
-    if (!ISO_RE.test(data.date)) return fail("Bitte ein Datum wählen.", form.date);
-    errorBox.classList.add("hidden");
-    const body = {
-      account_id: Number(data.account_id),
-      date: data.date,
-      amount: centsToInput(Math.abs(cents)),
-      direction,
-      counterparty: data.counterparty.trim(),
-      purpose: data.purpose.trim(),
-      category_id: categoryId,
-    };
-    await busy(event.submitter || $("[type=submit]", form), async () => {
-      try {
-        const result = await api.post("/api/transactions", body);
-        invalidateCaches();
-        s.close();
-        await onSaved(result.id);
-      } catch (error) {
-        showError(error);
-      }
-    });
+    if (valid()) save();
+    else if (event.target === amount) showAmountError(!cents());
   });
+
+  $(`[data-seg="bk-direction-${id}"]`, root).addEventListener("change", (event) => {
+    form.direction = event.detail.value === "in" ? "in" : "out";
+    const category = form.categoryId ? findCategory(form.categoryId) : null;
+    if (category && category.kind !== "neutral" && category.kind !== (form.direction === "in" ? "income" : "expense")) {
+      form.categoryId = null;
+      mount($("[data-bk-category]", root), categoryValue());
+    }
+    s.markDirty();
+  });
+
+  on(root, "click", "[data-bk-pick]", async (_event, button) => {
+    if (button.dataset.bkPick === "category") {
+      const picked = await pickCategory({ current: form.categoryId, kind: form.direction === "in" ? "income" : "expense" });
+      if (!picked) return;
+      form.categoryId = picked;
+      mount($("[data-bk-category]", root), categoryValue());
+    } else {
+      const picked = await pickAccount({ title: "Konto wählen", current: form.accountId });
+      if (!picked) return;
+      form.accountId = picked;
+      mount($("[data-bk-account]", root), accountValue());
+    }
+    s.markDirty();
+    refresh();
+    button.focus({ preventScroll: true });
+  });
+
+  async function save() {
+    if (saving) return;
+    if (!valid()) {
+      showAmountError(!cents());
+      if (!cents()) amount.focus();
+      return;
+    }
+    saving = true;
+    refresh();
+    const note = clip($("input[name=note]", root).value, 500);
+    const body = {
+      account_id: Number(form.accountId),
+      amount: centsToInput(cents()),
+      date: date.value,
+      direction: form.direction,
+      counterparty: clip($("input[name=counterparty]", root).value, 120),
+    };
+    if (form.categoryId) body.category_id = Number(form.categoryId);
+    try {
+      await busy(saveButton, async () => {
+        const result = await api.post("/api/transactions", body);
+        const newId = Number(result?.id);
+        if (note && ID.test(String(newId))) {
+          try {
+            await api.patch(`/api/transactions/${newId}`, { note });
+          } catch (error) {
+            if (!error?.cancelled) toast("Die Buchung ist gespeichert, die Notiz nicht. Trag sie in der Buchung noch einmal ein.", { error: true });
+          }
+        }
+        invalidateCaches();
+        s.markClean();
+        s.close();
+        onSaved(newId);
+      });
+    } catch (error) {
+      if (!error?.cancelled) showError(error);
+    } finally {
+      saving = false;
+      if (element.isConnected) refresh();
+    }
+  }
 }

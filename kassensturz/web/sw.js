@@ -1,65 +1,215 @@
-// Service worker: makes the app installable, keeps the shell available offline, shows push notifications.
-// API responses are never cached (always live data).
-const CACHE = "kassensturz-shell-v2";
-const SHELL = ["./", "styles.css", "app.js", "icon.svg", "icon-192.png", "manifest.webmanifest"];
+// Kassensturz service worker (security-model §3.11, §3.12; api-contract §4).
+// - Caches only the fixed list of shell files below (code, styles, icons), network first, so the
+//   app starts and can say „Mac nicht erreichbar". Never /api/, never a page with data.
+// - Push: shows only its own fixed German texts, chosen by `kind`. `title` and `body` in a payload
+//   are ignored; an amount is shown only as an integer number of cents this file formats itself.
+// - A tap on a notification opens Kassensturz itself and nothing else (safeTarget).
+// Node tests load this file in a sandbox and read the exported functions (tests/web/sw.test.js).
+"use strict";
 
-self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(SHELL)).then(() => self.skipWaiting()));
+const CACHE = "kassensturz-shell-v3";
+const SHELL = Object.freeze([
+  "/", "/styles.css", "/app.js", "/manifest.webmanifest",
+  "/lib/api.js", "/lib/charts.js", "/lib/dom.js", "/lib/format.js", "/lib/jobs.js",
+  "/lib/onboarding.js", "/lib/push.js", "/lib/shared.js",
+  "/icon.svg", "/icon-180.png", "/icon-192.png", "/icon-512.png",
+]);
+
+const TITLE = "Kassensturz";
+const FALLBACK_KIND = "insight";
+// One fixed text per push kind (api-contract §4; security-model §3.11). Unknown or missing → „Neuer Hinweis".
+const TEXTS = Object.freeze({
+  salary: "Dein Gehalt ist da",
+  salary_missing: "Dein Gehalt ist noch nicht da",
+  forecast: "Es wird knapp bis zum Gehalt",
+  overdrawn: "Ein Konto ist im Minus",
+  low_balance: "Kontowecker: Kontostand unter deiner Grenze",
+  unusual: "Größere Ausgabe",
+  duplicate: "Doppelt abgebucht?",
+  refund: "Geld zurück",
+  contract_new: "Neuer Vertrag erkannt",
+  price: "Ein Vertrag wird teurer",
+  overdue: "Eine erwartete Zahlung fehlt",
+  notice: "Eine Kündigungsfrist läuft ab",
+  review: "Dein Monatsrückblick ist da",
+  budget: "Ein Budget ist überschritten",
+  goal: "Sparziel erreicht",
+  weekend: "Deine Wochenend-Übersicht ist da",
+  consent_expiry: "Bankfreigabe bald erneuern",
+  new_creditor: "Neue Lastschrift von einem unbekannten Gläubiger",
+  mini_transfer: "Mini-Überweisung mit Text – Vorsicht",
+  test: "So sehen Mitteilungen aus",
+  failed_logins: "Ungewöhnlich viele Fehlversuche bei der Anmeldung",
+  security_check: "Sicherheitsprüfung braucht dich",
+  new_push_device: "Neues Gerät für Mitteilungen angemeldet",
+  start_failure: "Kassensturz konnte nicht starten",
+  insight: "Neuer Hinweis",
 });
 
-self.addEventListener("activate", (event) => {
-  event.waitUntil(
-    caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim()),
-  );
-});
+const DEFAULT_TARGET = "/#/start";
+// The same rule the server applies to the payload's url (api-contract §4).
+const TARGET = /^\/#\/[A-Za-z0-9/_?=&.%-]*$/;
+const MAX_CENTS = 100000000000; // 1 billion euros: anything larger is not an amount we show
 
-self.addEventListener("fetch", (event) => {
-  const url = new URL(event.request.url);
-  if (event.request.method !== "GET" || url.origin !== location.origin || url.pathname.startsWith("/api/")) return;
-  // Network first, so updates show up immediately; the cache is only the offline fallback.
-  event.respondWith(
-    fetch(event.request)
-      .then((response) => {
-        if (response.ok) {
-          const copy = response.clone();
-          caches.open(CACHE).then((cache) => cache.put(event.request, copy));
-        }
-        return response;
-      })
-      .catch(() => caches.match(event.request)),
-  );
-});
+function hasOwn(object, key) {
+  return Object.prototype.hasOwnProperty.call(object, key);
+}
 
-self.addEventListener("push", (event) => {
-  let data = {};
+/** „49,99 €", „1.234,50 €", „−20,00 €" (U+2212) from integer cents; null for anything else. */
+function formatAmount(cents) {
+  if (typeof cents !== "number" || !Number.isSafeInteger(cents) || Math.abs(cents) >= MAX_CENTS) return null;
+  const negative = cents < 0;
+  const abs = Math.abs(cents);
+  const euros = String(Math.floor(abs / 100)).replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+  const rest = String(abs % 100).padStart(2, "0");
+  return `${negative ? "−" : ""}${euros},${rest} €`;
+}
+
+/** {title, body, kind} for a push payload. Only `kind` and `amount_cents` are read. */
+function notificationFor(payload) {
+  const data = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {};
+  const kind = typeof data.kind === "string" && hasOwn(TEXTS, data.kind) ? data.kind : FALLBACK_KIND;
+  const amount = formatAmount(data.amount_cents);
+  const body = amount ? `${TEXTS[kind]}: ${amount}` : TEXTS[kind];
+  return { title: TITLE, body, kind };
+}
+
+/**
+ * Where a notification tap may go: `url` must look like "/#/…" and resolve to this origin with
+ * path "/" and no query; anything else opens "/#/start". Returns an absolute URL.
+ */
+function safeTarget(url, origin) {
+  let home;
   try {
-    data = event.data ? event.data.json() : {};
+    home = new URL(String(origin));
   } catch {
-    data = { body: event.data ? event.data.text() : "" };
+    return DEFAULT_TARGET;
   }
-  event.waitUntil(
-    self.registration.showNotification(data.title || "Kassensturz", {
-      body: data.body || "",
-      icon: "icon-192.png",
-      badge: "icon-192.png",
-      tag: data.tag || undefined,
-      data: { url: data.url || "/#/start" },
-    }),
-  );
-});
+  const fallback = new URL(DEFAULT_TARGET, home.origin).href;
+  if (typeof url !== "string" || url.length > 512 || !TARGET.test(url)) return fallback;
+  let target;
+  try {
+    target = new URL(url, home.origin);
+  } catch {
+    return fallback;
+  }
+  if (target.origin !== home.origin || target.pathname !== "/" || target.search !== "" || target.username || target.password) return fallback;
+  return target.href;
+}
 
-self.addEventListener("notificationclick", (event) => {
-  event.notification.close();
-  const target = new URL(event.notification.data?.url || "/#/start", self.location.origin).href;
-  event.waitUntil(
-    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((windows) => {
-      for (const client of windows) {
-        if (client.url.startsWith(self.location.origin)) {
-          client.navigate(target);
-          return client.focus();
-        }
+/** True when a GET for this URL may be answered from (and stored in) the shell cache. */
+function cacheable(url, origin) {
+  let parsed;
+  let home;
+  try {
+    parsed = new URL(String(url));
+    home = new URL(String(origin));
+  } catch {
+    return false;
+  }
+  if (parsed.origin !== home.origin || parsed.search !== "" || parsed.username || parsed.password) return false;
+  if (parsed.pathname.startsWith("/api/")) return false;
+  return SHELL.includes(parsed.pathname);
+}
+
+async function precache() {
+  const cache = await caches.open(CACHE);
+  await Promise.all(SHELL.map(async (path) => {
+    try {
+      const response = await fetch(path, { cache: "no-cache", credentials: "same-origin" });
+      if (response.ok && response.type === "basic" && !response.redirected) await cache.put(path, response);
+    } catch {
+      /* offline during install: filled on the next start */
+    }
+  }));
+}
+
+async function networkFirst(event, path) {
+  try {
+    const response = await fetch(event.request);
+    if (response.ok && response.type === "basic" && !response.redirected) {
+      const copy = response.clone();
+      event.waitUntil(caches.open(CACHE).then((cache) => cache.put(path, copy)).catch(() => {}));
+    }
+    return response;
+  } catch (error) {
+    const hit = await caches.open(CACHE).then((cache) => cache.match(path)).catch(() => undefined);
+    if (hit) return hit;
+    throw error;
+  }
+}
+
+async function openTarget(target) {
+  const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  for (const client of windows) {
+    let sameOrigin = false;
+    try {
+      sameOrigin = new URL(client.url).origin === self.location.origin;
+    } catch {
+      sameOrigin = false;
+    }
+    if (!sameOrigin) continue;
+    try {
+      await client.focus();
+    } catch {
+      /* focus is best effort */
+    }
+    try {
+      if (typeof client.navigate === "function") {
+        await client.navigate(target);
+        return;
       }
-      return self.clients.openWindow(target);
-    }),
-  );
-});
+    } catch {
+      /* an uncontrolled window: let the page navigate itself */
+    }
+    client.postMessage({ type: "kassensturz-open", hash: new URL(target).hash });
+    return;
+  }
+  if (self.clients.openWindow) await self.clients.openWindow(target);
+}
+
+if (typeof ServiceWorkerGlobalScope !== "undefined" && self instanceof ServiceWorkerGlobalScope) {
+  self.addEventListener("install", (event) => {
+    event.waitUntil(precache().then(() => self.skipWaiting()));
+  });
+
+  self.addEventListener("activate", (event) => {
+    event.waitUntil(
+      caches.keys()
+        .then((keys) => Promise.all(keys.filter((key) => key !== CACHE).map((key) => caches.delete(key))))
+        .then(() => self.clients.claim()),
+    );
+  });
+
+  self.addEventListener("fetch", (event) => {
+    const request = event.request;
+    if (request.method !== "GET") return;
+    if (!cacheable(request.url, self.location.origin)) return; // /api/ and everything else: the network only
+    event.respondWith(networkFirst(event, new URL(request.url).pathname));
+  });
+
+  self.addEventListener("push", (event) => {
+    let payload = null;
+    try {
+      payload = event.data ? event.data.json() : null;
+    } catch {
+      payload = null; // never fall back to the payload's text
+    }
+    const note = notificationFor(payload);
+    const url = safeTarget(payload && typeof payload === "object" ? payload.url : null, self.location.origin);
+    event.waitUntil(self.registration.showNotification(note.title, {
+      body: note.body, icon: "/icon-192.png", badge: "/icon-192.png", lang: "de", data: { url },
+    }));
+  });
+
+  self.addEventListener("notificationclick", (event) => {
+    event.notification.close();
+    const data = event.notification.data;
+    const target = safeTarget(data && typeof data === "object" ? data.url : null, self.location.origin);
+    event.waitUntil(openTarget(target));
+  });
+}
+
+if (typeof module === "object" && module && module.exports) {
+  module.exports = { CACHE, SHELL, TITLE, TEXTS, formatAmount, notificationFor, safeTarget, cacheable };
+}

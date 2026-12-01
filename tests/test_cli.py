@@ -59,7 +59,7 @@ def run(config, db, *answers, password=PASSWORD, client=None, log=None, **flags)
 
 def vault(db, connection_id=None):
     security = Security(db)
-    security._vault_key = security._unwrap_vault_key(PASSWORD)
+    security.unlock(PASSWORD)
     row = db.one("SELECT * FROM connections WHERE type='enablebanking' ORDER BY id" + (f" LIMIT 1 OFFSET {connection_id}" if connection_id else ""))
     return security.decrypt(row["vault_blob"]), row
 
@@ -159,7 +159,7 @@ def test_a_new_key_replaces_every_connection_and_ends_the_old_consent(home):
     run(config, db, APP_ID)
     run(config, db, "Zweite", weitere=True)
     security = Security(db)
-    security._vault_key = security._unwrap_vault_key(PASSWORD)
+    security.unlock(PASSWORD)
     old_key = vault(db)[0]["secrets"]["private_key"]
     for row in db.all("SELECT id FROM connections"):
         blob = security.encrypt({"secrets": {"private_key": old_key},
@@ -269,3 +269,38 @@ def test_umstieg_erledigt_and_reset_password(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "kassensturz setup" in out and "Erledigt" in out
     db.close()
+
+
+def test_kassensturz_bank_opens_the_vault_only_through_the_public_api(home, monkeypatch):
+    """`kassensturz bank` never touches the vault key directly: it uses `Security.unlock` (one password check)."""
+    import inspect
+
+    source = inspect.getsource(cli_bank)
+    assert "._vault_key" not in source and "._unwrap_vault_key" not in source
+    config, db = home
+    calls = []
+    original = Security.unlock
+
+    def unlock(self, password, client="local"):
+        calls.append(client)
+        return original(self, password, client)
+
+    monkeypatch.setattr(Security, "unlock", unlock)
+    code, out, _ = run(config, db, APP_ID)
+    assert code == 0, out
+    assert calls == ["terminal"]
+    # Three wrong passwords end it; nothing is stored.
+    calls.clear()
+    before = db.scalar("SELECT COUNT(*) FROM connections")
+    code, out, _ = run(config, db, password="falsch-falsch-falsch", weitere=True)
+    assert code == 1 and calls == ["terminal"] * 3 and "Falsches Passwort" in out and "Abgebrochen" in out
+    assert db.scalar("SELECT COUNT(*) FROM connections") == before
+
+
+def test_kassensturz_bank_with_a_vault_the_password_cannot_open(home):
+    """A wrapped key that does not open (a damaged record) is a German message, never a traceback."""
+    config, db = home
+    vault_record = db.get_setting("vault")
+    db.set_setting("vault", {**vault_record, "wrapped": "kaputt"})
+    code, out, _ = run(config, db, APP_ID)
+    assert code == 1 and "Tresor" in out and "Traceback" not in out

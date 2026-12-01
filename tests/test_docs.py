@@ -15,7 +15,6 @@ from kassensturz.__main__ import build_parser
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = [ROOT / "README.md", ROOT / "docs" / "mac-einrichtung.md", ROOT / "docs" / "security-model.md"]
 OWNER_DOCS = DOCS[:2]
-PLANNED = {"kassensturz yahoo einrichten", "kassensturz yahoo entfernen"}  # build-plan §4, not built yet
 PLACEHOLDERS = {"<datei>": "x.kbak", "<name>": "iphone", "[datei]": "x.csv", "[--jahr 2026]": "--jahr 2026"}
 
 
@@ -23,8 +22,7 @@ def _snippets():
     found = set()
     for doc in DOCS:
         for snippet in re.findall(r"`(kassensturz [^`\n]*)`", doc.read_text(encoding="utf-8")):
-            if snippet not in PLANNED:
-                found.add(snippet)
+            found.add(snippet)
     return sorted(found)
 
 

@@ -5,7 +5,6 @@ Every command and every help text is German. `python -m kassensturz --help` list
 
 from __future__ import annotations
 
-import argparse
 import logging
 import os
 import socket
@@ -13,42 +12,22 @@ import stat
 import sys
 import webbrowser
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
-from .config import ConfigError, load_config
+from .cli_parser import GermanParser
+from .config import ConfigError, dev_refusal, load_config
 
 log = logging.getLogger("kassensturz")
+
+__all__ = ["GermanParser", "build_parser", "entry", "main"]
 
 
 # -- German command line ----------------------------------------------------------------------------
 
 
-class _Formatter(argparse.HelpFormatter):
-    def add_usage(self, usage, actions, groups, prefix=None):
-        return super().add_usage(usage, actions, groups, prefix="Aufruf: " if prefix is None else prefix)
-
-
-class GermanParser(argparse.ArgumentParser):
-    """argparse with German headings, a German -h and German errors (no English UI words)."""
-
-    def __init__(self, *args: Any, **kwargs: Any):
-        kwargs.setdefault("formatter_class", _Formatter)
-        kwargs["add_help"] = False
-        super().__init__(*args, **kwargs)
-        self._positionals.title = "Angaben"
-        self._optionals.title = "Optionen"
-        self.add_argument("-h", "--help", "--hilfe", action="help", default=argparse.SUPPRESS,
-                          help="Diese Hilfe zeigen")
-
-    def error(self, message: str):  # noqa: D401 - argparse API
-        self.print_usage(sys.stderr)
-        self.exit(2, "kassensturz: Das habe ich nicht verstanden (unbekannter Befehl oder falsche Angabe). "
-                     "Hilfe: kassensturz --help\n")
-
-
 def build_parser() -> GermanParser:
     parser = GermanParser(prog="kassensturz", description="Kassensturz – dein privates Haushaltsbuch, nur lesend.")
-    sub = parser.add_subparsers(dest="command", title="Befehle", metavar="<befehl>")
+    sub = parser.add_subparsers(dest="command")
     serve = sub.add_parser("serve", help="App starten (Standard, wenn du keinen Befehl angibst)")
     serve.add_argument("--host", help="Adresse (nur die Testversion darf eine Netzwerk-Adresse nutzen)")
     serve.add_argument("--port", type=int, help="Anschluss (Port)")
@@ -69,9 +48,10 @@ def build_parser() -> GermanParser:
     sub.add_parser("demo", help="Beispieldaten laden (nur ohne echte Konten)")
     sub.add_parser("reset-password", help="Passwort zurücksetzen (der gespeicherte Bankzugang wird gelöscht)")
     sub.add_parser("refresh", help="Alles neu auswerten")
-    from . import cli_auth
+    from . import cli_auth, cli_yahoo
 
     cli_auth.register(sub)
+    cli_yahoo.register(sub)
     try:
         from . import cli_setup
     except ImportError:  # the setup lane's commands are optional in a stripped copy
@@ -79,6 +59,36 @@ def build_parser() -> GermanParser:
     if cli_setup is not None:
         cli_setup.register(sub)
     return parser
+
+
+def entry(argv: list[str] | None = None) -> int:
+    """The program's real entry: `python -m kassensturz` (the LaunchAgent) and the `kassensturz` command
+    (the wrapper of `kassensturz setup`). Terminal commands log through the same redacting handlers as the
+    server (security-model §3.14); `serve` installs its own. ``main()`` itself changes no global logging
+    state, so tests can call it."""
+    argv = sys.argv[1:] if argv is None else list(argv)
+    args = build_parser().parse_args(argv)  # --help and errors end here, before anything is set up
+    if (args.command or "serve") != "serve":
+        terminal_logging()
+    return main(argv)
+
+
+def terminal_logging() -> None:
+    """Redacting handlers for a Terminal command: the owner's Terminal and `logs/terminal.log` in the data
+    folder (only when it exists; never in a development copy that points at the real data folder)."""
+    from . import logsetup
+
+    data_dir = None
+    try:
+        config = load_config()
+        if dev_refusal(config) is None:
+            data_dir = config.data_dir
+    except ConfigError:
+        data_dir = None
+    try:
+        logsetup.setup_terminal(data_dir)
+    except OSError:
+        logsetup.setup_terminal(None)  # no log file, but the Terminal output is still redacted
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -97,6 +107,10 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         print(str(exc))
         return 2
+    refusal = dev_refusal(config)
+    if refusal:
+        print(refusal)
+        return 2
     command = args.command or "serve"
 
     if command == "serve":
@@ -108,6 +122,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if command in ("passwort", "auto-entsperren", "notfall", "entsperren", "reset-password"):
         return cli_auth.run(command, args, config)
+    if command == "yahoo":
+        # The Yahoo receipts fetcher (build-plan §4): set up only here; it runs as its own process.
+        from . import cli_yahoo
+
+        return cli_yahoo.run(args, config)
     if command == "bank":
         from .cli_bank import run
 
@@ -394,4 +413,4 @@ def reset_credentials(db, data_dir, security=None) -> None:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(entry())

@@ -1,16 +1,33 @@
-// App shell: login, navigation, hash router. Pages live in pages/<name>.js and export
+// App shell: the secure frame around every page, plus navigation and the hash router.
+//
+// Pages live in pages/<name>.js and export
 //   render(view, route, app) -> optional cleanup function
 //   css (optional): true -> pages/<module>.css, "start" -> pages/start.css (loaded once)
 //   shell (optional): 2 -> the module is written for the new route shape (no legacy rewrites).
 // Navigation follows design-spec §2: five tabs, per-tab stacks, back button, Einstellungen as a
-// modal page below 1000 px, redirects for old links. No inline handlers (CSP, security-model §3.8).
+// modal page below 1000 px, redirects for old links.
+//
+// Security (security-model §3.6–§3.12, api-contract §1.4/§1.5), all fail-closed:
+// - Start: GET /api/auth/state decides: blocked screen, login, lock screen or the app.
+// - Client idle lock: after `idle_lock_minutes` (default 5) without real input, and on returning
+//   to the app after that time, the view DOM and all in-memory data are wiped first, then the
+//   lock screen shows. The server locks on its own as well (401 {locked}).
+// - Privacy cover while the app is in the background.
+// - Blocked screens for every blocked reason, the network gate (empty 403) and an unreachable Mac.
+// - The shared password sheet for step-up and a locked vault (registered with lib/api.js).
+// - Only our own service worker (/sw.js, scope /) may exist; stale push subscriptions go away.
+// No inline handlers, no inline scripts, nothing from other servers (CSP, §3.8).
 
-import { api, onApi } from "./lib/api.js";
 import {
-  $, busy, closeAllSheets, closeMenus, emptyState, html, icon, LOGO, mount, noteNavigation, segmented, sheet, shellState, showError, toast,
+  api, ApiError, endEpoch, idleSince, lastContact, logout, onApi, setPasswordPrompt, setSessionActive,
+} from "./lib/api.js";
+import {
+  $, busy, closeAllSheets, closeMenus, emptyState, html, icon, LOGO, mount, noteNavigation, segmented, sheet, shellState, showError,
 } from "./lib/dom.js";
+import { timeHM } from "./lib/format.js";
 import { followJob } from "./lib/jobs.js";
 import { showWelcome, welcomeDue } from "./lib/onboarding.js";
+import { checkPushSubscription } from "./lib/push.js";
 import { invalidateCaches } from "./lib/shared.js";
 
 // ---------------------------------------------------------------------------- routes (§2.3, §2.4)
@@ -112,6 +129,8 @@ function resolveRoute() {
 
 // ---------------------------------------------------------------------------- app object
 
+/** "boot" | "auth" | "lock" | "blocked" | "shell" – pages render only in "shell". */
+let mode = "boot";
 const loadedCss = new Set();
 let cleanup = null;
 let current = null;
@@ -144,12 +163,14 @@ export const app = {
   },
   /** Re-render the current page (after data changed), keeping the scroll position. */
   async refresh() {
+    if (mode !== "shell") return undefined;
     invalidateCaches();
     await loadState().catch(() => {});
     return renderRoute({ keepScroll: true, refresh: true });
   },
   /** Update the query string of the current page without adding history entries. */
   setQuery(query) {
+    if (mode !== "shell") return;
     const { path } = parseHash();
     const search = new URLSearchParams();
     for (const [k, v] of Object.entries(query)) if (v !== undefined && v !== null && v !== "") search.set(k, v);
@@ -188,7 +209,6 @@ export const app = {
   /** {demo, test_instance, has_data, intro_seen}, refreshed on every refresh(). */
   state: shellState,
 };
-window.kassensturz = app;
 
 // ---------------------------------------------------------------------------- shell markup
 
@@ -220,6 +240,7 @@ function shell() {
       <nav class="tabbar" aria-label="Bereiche"><span class="tab-lens" aria-hidden="true"></span>${tabs}</nav>
     </div>`);
   $("[data-seg=theme]").addEventListener("change", (event) => setTheme(event.detail.value));
+  syncThemeColor();
   renderTrust();
 }
 
@@ -346,8 +367,10 @@ function notFound(view, { missing = false } = {}) {
 }
 
 function errorView(view, error) {
+  // Only our own German texts reach the screen; a program error says so in German.
+  const text = error instanceof ApiError ? error.message : "In der Anzeige ist ein Fehler aufgetreten. Lade die Seite neu; hilft das nicht, starte Kassensturz am Mac neu.";
   mount(view, html`<div class="card mt-3"><div class="callout alert">${icon("exclamation-circle")}<div><div class="title">Diese Seite konnte nicht geladen werden</div>
-    <div class="text">${error?.message || String(error)}</div></div></div><div class="mt-2"><button type="button" class="btn" data-shell-reload>${icon("refresh")} Neu laden</button></div></div>`);
+    <div class="text">${text}</div></div></div><div class="mt-2"><button type="button" class="btn" data-shell-reload>${icon("refresh")} Neu laden</button></div></div>`);
 }
 
 /** Compact nav bar: stuck once the title sentinel scrolls under it (§4.4). */
@@ -376,18 +399,19 @@ function legacyShim(view, route, module) {
   if (route.modal) markup = html`<button type="button" class="done-btn" data-close-modal>Fertig</button>`;
   else if (TAB_KEYS.includes(route.tab)) markup = html`<a class="nav-btn gear ${shellState.attention ? "has-dot" : ""}" href="#/einstellungen" data-gear aria-label="Einstellungen">${icon("gear")}<span class="dot" aria-hidden="true"></span></a>`;
   else return;
+  const box = document.createElement("div");
+  mount(box, markup);
   const actions = head.querySelector(":scope > .actions");
   if (actions && !route.modal) {
-    actions.insertAdjacentHTML("beforeend", String(markup));
+    actions.append(...box.childNodes);
     return;
   }
-  const box = document.createElement("div");
   box.className = "title-actions";
-  box.innerHTML = String(markup);
   head.append(box);
 }
 
 async function renderRoute({ keepScroll = false, refresh = false } = {}) {
+  if (mode !== "shell") return;
   const host = document.getElementById("main");
   const old = document.getElementById("view");
   if (!host || !old) return;
@@ -419,7 +443,7 @@ async function renderRoute({ keepScroll = false, refresh = false } = {}) {
 
   let revealed = false;
   const reveal = () => {
-    if (revealed) return;
+    if (revealed || token !== renderToken) return;
     revealed = true;
     const swap = () => {
       runCleanup();
@@ -479,10 +503,6 @@ async function renderRoute({ keepScroll = false, refresh = false } = {}) {
       return;
     }
     console.error(error);
-    if (error?.status === 401) {
-      finish();
-      return;
-    }
     errorView(view, error);
   }
   finish();
@@ -506,6 +526,11 @@ function onShellClick(event) {
   if (event.defaultPrevented || event.button > 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   const target = event.target instanceof Element ? event.target : null;
   if (!target) return;
+  if (target.closest("[data-shell-reload]")) {
+    location.reload();
+    return;
+  }
+  if (mode !== "shell") return;
   const nav = target.closest("[data-nav]");
   if (nav) {
     event.preventDefault();
@@ -529,15 +554,12 @@ function onShellClick(event) {
     app.closeModal();
     return;
   }
-  if (target.closest("[data-shell-reload]")) {
-    location.reload();
-    return;
-  }
   const sync = target.closest("[data-sync]");
   if (sync) busy(sync, syncAll);
 }
 
 function onHashChange() {
+  if (mode !== "shell") return; // the lock and login screens keep the address for later
   // A new history entry has no state yet: remember where it came from (for the back button).
   if (!history.state || typeof history.state.idx !== "number") {
     history.replaceState({ idx: ++navIdx, from: current?.full ?? null }, "", location.href);
@@ -558,30 +580,23 @@ function watchKeyboard() {
   vv.addEventListener("resize", update);
 }
 
-/** {demo, test_instance, has_data, intro_seen} from /api/auth/state (older servers: from the accounts). */
-async function loadState(given) {
-  const state = given || (await api.get("/api/auth/state"));
-  shellState.test_instance = Boolean(state.test_instance);
-  shellState.intro_seen = state.intro_seen === undefined ? true : Boolean(state.intro_seen);
-  if (state.demo === undefined || state.has_data === undefined) {
-    try {
-      const list = await api.get("/api/accounts");
-      shellState.demo = list.some((a) => a.demo);
-      shellState.has_data = list.length > 0;
-    } catch {
-      /* keep the last known values */
-    }
-  } else {
+/** {demo, test_instance, has_data, intro_seen} from GET /api/onboarding (never from /api/auth/state). */
+async function loadState() {
+  const state = await api.get("/api/onboarding", { passive: true });
+  if (state && typeof state === "object") {
+    shellState.intro_seen = state.intro_seen !== false;
     shellState.demo = Boolean(state.demo);
     shellState.has_data = Boolean(state.has_data);
+    if (typeof state.test_instance === "boolean") shellState.test_instance = state.test_instance;
   }
   renderTrust();
   return state;
 }
 
 async function maybeWelcome() {
-  if (!welcomeDue()) return;
+  if (mode !== "shell" || !welcomeDue()) return;
   const choice = await showWelcome();
+  if (mode !== "shell") return;
   if (choice === "connect") app.navigate("#/konten/verbinden");
   else if (choice === "demo") {
     if (current?.path === "start") app.refresh();
@@ -589,103 +604,604 @@ async function maybeWelcome() {
   }
 }
 
-// ---------------------------------------------------------------------------- auth
+// ---------------------------------------------------------------------------- wiping
 
-const testNote = () => html`<div class="callout warn mt-2">${icon("alert")}<div><div class="title">Testversion im Internet</div>
-  <div class="text">Mit Beispieldaten zum Ausprobieren. Nach etwa 15 Minuten ohne Nutzung schläft der Server ein und alles wird zurückgesetzt. Bank-Verbindungen sind hier aus: Deine echten Konten verbindest du in Kassensturz auf deinem Rechner.</div></div></div>`;
+let retryTimer = null;
 
-function authScreen(setup, testInstance = false) {
-  mount(document.getElementById("app"), html`
-    <div class="auth"><div class="card">
-      <div class="brand">${LOGO}<span>Kassensturz</span></div>
-      ${setup
-        ? html`<h2 style="text-align:center">Willkommen!</h2>
-          <p class="muted" style="text-align:center">Lege ein Passwort fest. Damit werden auch deine Bank-Zugangsdaten verschlüsselt. Ohne das Passwort kommt niemand an deine Daten.</p>`
-        : html`<p class="muted" style="text-align:center">Bitte melde dich an.</p>`}
-      ${testInstance ? testNote() : ""}
-      <form data-auth class="mt-2">
-        <label class="field"><span>Passwort</span><input class="input" type="password" name="password" autocomplete="${setup ? "new-password" : "current-password"}" required minlength="${setup ? 8 : 1}"></label>
-        ${setup ? html`<label class="field"><span>Passwort wiederholen</span><input class="input" type="password" name="repeat" autocomplete="new-password" required></label>
-          <p class="small faint">Mindestens 8 Zeichen. Gut merken: Ohne Passwort müssen Bank-Zugänge neu eingerichtet werden.</p>` : ""}
-        <p class="small neg hidden" data-error></p>
-        <button class="btn primary block">${setup ? "Passwort festlegen" : "Anmelden"}</button>
+/** Empty the screen and forget everything in memory (runs on every "wipe" from lib/api.js). */
+function wipeDom() {
+  clearTimeout(retryTimer);
+  retryTimer = null;
+  renderToken += 1;
+  runCleanup();
+  headerObserver?.disconnect();
+  headerObserver = null;
+  try {
+    closeAllSheets();
+    closeMenus();
+  } catch {
+    /* the elements go below anyway */
+  }
+  document.querySelectorAll(".overlay, .action-overlay, .popover, .toast-host, .tooltip").forEach((el) => el.remove());
+  const root = document.documentElement;
+  root.classList.remove("has-sheet");
+  root.dataset.presentation = "";
+  delete root.dataset.nav;
+  document.getElementById("app")?.replaceChildren();
+  current = null;
+  firstRender = true;
+  modalReturn = "#/start";
+  restoreScrollNext = false;
+  for (const key of Object.keys(tabMemory)) delete tabMemory[key];
+  scrollMemory.clear();
+  invalidateCaches();
+  shellState.attention = 0;
+  window.scrollTo(0, 0);
+}
+
+// ---------------------------------------------------------------------------- idle lock (§3.7)
+
+const IDLE_CHECK_MS = 5000;
+let idleMinutes = 5;
+
+function setIdleMinutes(value) {
+  const n = Number(value);
+  idleMinutes = Number.isInteger(n) && n >= 1 && n <= 15 ? n : 5;
+}
+
+function idleExpired() {
+  return Date.now() - idleSince() >= idleMinutes * 60000;
+}
+
+/** Wipe first, then the lock screen (the order matters: nothing readable survives). */
+function lockNow(message = "") {
+  endEpoch();
+  showLock(message);
+}
+
+function checkIdle() {
+  if (mode === "shell" && idleExpired()) lockNow();
+}
+
+// ---------------------------------------------------------------------------- privacy cover (§3.12, V11)
+
+let cover = null;
+
+function showCover() {
+  if (cover) return;
+  cover = document.createElement("div");
+  cover.className = "privacy-cover";
+  cover.setAttribute("aria-hidden", "true");
+  mount(cover, LOGO);
+  document.body.append(cover);
+}
+
+function hideCover() {
+  cover?.remove();
+  cover = null;
+}
+
+function onVisible() {
+  checkIdle(); // wipes before the cover goes away
+  hideCover();
+}
+
+// ---------------------------------------------------------------------------- screens
+
+const TEST_NOTE = "Mit Beispieldaten zum Ausprobieren. Bankverbindungen sind hier aus. Nach 15 Minuten ohne Nutzung wird alles zurückgesetzt. Nimm hier nie dein echtes Passwort.";
+const WRONG_PASSWORD = "Das Passwort stimmt nicht.";
+
+function friendlyError(error) {
+  if (error instanceof ApiError) return error.message === "Falsches Passwort." ? WRONG_PASSWORD : error.message;
+  return "Das hat nicht geklappt. Bitte versuch es noch einmal.";
+}
+
+const usernameField = () => html`<input class="sr-only" type="text" name="username" autocomplete="username" value="kassensturz" tabindex="-1" aria-hidden="true">`;
+
+function passwordRow({ id, label = "Passwort", autocomplete = "current-password", name = "password" }) {
+  return html`<div class="form-row pw-row">
+    <label for="${id}">${label}</label>
+    <input id="${id}" type="password" name="${name}" autocomplete="${autocomplete}" required autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go">
+    <button type="button" class="pw-eye" data-eye aria-label="Passwort anzeigen" aria-pressed="false">${icon("eye")}</button>
+  </div>`;
+}
+
+const formError = () => html`<p class="form-error auth-error" data-error role="alert" hidden>${icon("exclamation-circle")}<span data-error-text></span></p>`;
+
+function setFormError(form, text) {
+  const box = form.querySelector("[data-error]");
+  if (!box) return;
+  box.querySelector("[data-error-text]").textContent = text || "";
+  box.hidden = !text;
+  form.querySelectorAll("input[type=password], input[type=text]:not([name=username])").forEach((input) => {
+    if (text) input.setAttribute("aria-invalid", "true");
+    else input.removeAttribute("aria-invalid");
+  });
+}
+
+/** Eye toggles in a container: show or hide the password next to them. */
+function wireEyes(root) {
+  root.addEventListener("click", (event) => {
+    const eye = event.target instanceof Element ? event.target.closest("[data-eye]") : null;
+    if (!eye) return;
+    const input = eye.parentElement?.querySelector("input");
+    if (!input) return;
+    const show = input.type === "password";
+    input.type = show ? "text" : "password";
+    eye.setAttribute("aria-pressed", show ? "true" : "false");
+    eye.setAttribute("aria-label", show ? "Passwort verbergen" : "Passwort anzeigen");
+    mount(eye, icon(show ? "eye-off" : "eye"));
+    input.focus({ preventScroll: true });
+  });
+}
+
+function screen(markup, name) {
+  const root = document.getElementById("app");
+  mount(root, html`<div class="auth" data-screen="${name}">${markup}</div>`);
+  window.scrollTo(0, 0);
+  return root.firstElementChild;
+}
+
+function focusPassword(root) {
+  const input = root.querySelector("input[type=password]");
+  if (input) setTimeout(() => input.isConnected && input.focus({ preventScroll: true }), 50);
+}
+
+/** Login (and, in dev mode only, the first password). Test copies show their notice and demo password. */
+function showAuth({ setup = false, testInstance = false, demoPassword = null } = {}) {
+  mode = "auth";
+  document.title = "Kassensturz";
+  const demo = typeof demoPassword === "string" && demoPassword ? demoPassword : "";
+  const note = testInstance ? html`<div class="callout warn auth-note">${icon("alert")}<div><div class="title">Testversion</div>
+    <div class="text">${TEST_NOTE}</div>
+    ${demo ? html`<div class="demo-pass"><span>Passwort der Testversion:<br><strong>${demo}</strong></span><button type="button" class="btn small" data-fill-demo>Einsetzen</button></div>` : ""}
+    </div></div>` : "";
+  const root = screen(html`<div class="card auth-card">
+      <div class="brand">${LOGO}<h1>Kassensturz</h1></div>
+      <p class="auth-sub">${setup ? "Willkommen! Lege ein Passwort fest." : "Melde dich an, um deine Finanzen zu sehen."}</p>
+      ${note}
+      <form data-auth method="post" action="/" novalidate>
+        ${usernameField()}
+        <div class="form-group">
+          ${passwordRow({ id: "auth-pw", autocomplete: setup ? "new-password" : "current-password" })}
+          ${setup ? passwordRow({ id: "auth-repeat", label: "Wiederholen", autocomplete: "new-password", name: "repeat" }) : ""}
+        </div>
+        ${setup ? html`<p class="auth-hint" data-hint>Mindestens 12 Zeichen</p>` : ""}
+        ${formError()}
+        <button type="submit" class="btn primary block">${setup ? "Weiter" : "Anmelden"}</button>
       </form>
-    </div></div>`);
-  const form = $("[data-auth]");
-  form.password.focus();
+      <p class="auth-foot">${icon("lock", { size: 14 })}<span>${setup
+        ? "Damit werden auch deine Bank-Zugänge verschlüsselt. Ohne das Passwort musst du sie neu einrichten."
+        : "Deine Bank-Zugänge sind mit diesem Passwort verschlüsselt. Nach 5 Minuten ohne Eingabe sperrt sich Kassensturz."}</span></p>
+    </div>`, setup ? "setup" : "login");
+  const form = root.querySelector("[data-auth]");
+  wireEyes(form);
+  root.querySelector("[data-fill-demo]")?.addEventListener("click", () => {
+    form.elements.password.value = demo;
+    form.elements.password.focus({ preventScroll: true });
+  });
+  if (setup) {
+    const hint = root.querySelector("[data-hint]");
+    form.elements.password.addEventListener("input", () => {
+      const ok = form.elements.password.value.length >= 12;
+      hint.classList.toggle("ok", ok);
+      hint.textContent = ok ? "✓ Mindestens 12 Zeichen" : "Mindestens 12 Zeichen";
+    });
+  }
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    const error = $("[data-error]");
-    error.classList.add("hidden");
-    if (setup && form.password.value !== form.repeat.value) {
-      error.textContent = "Die Passwörter stimmen nicht überein.";
-      error.classList.remove("hidden");
-      return;
-    }
-    await busy(form.querySelector("button"), async () => {
+    const password = form.elements.password.value;
+    if (!password) return setFormError(form, "Bitte gib dein Passwort ein.");
+    if (setup && password !== form.elements.repeat.value) return setFormError(form, "Die Passwörter stimmen nicht überein.");
+    setFormError(form, "");
+    await busy(form.querySelector("button[type=submit]"), async () => {
       try {
-        await api.post(setup ? "/api/auth/setup" : "/api/auth/login", { password: form.password.value });
-        start();
-      } catch (e) {
-        error.textContent = e.message;
-        error.classList.remove("hidden");
+        await api.post(setup ? "/api/auth/setup" : "/api/auth/login", { password }, { stepUp: false });
+      } catch (error) {
+        if (mode !== "auth") return;
+        setFormError(form, friendlyError(error));
+        form.elements.password.select();
+        return;
       }
+      form.reset();
+      enterShell();
+    });
+  });
+  focusPassword(root);
+}
+
+/** The lock screen: nothing of the app is left in the DOM; the password (Face ID) opens it again. */
+function showLock(message = "") {
+  mode = "lock";
+  setSessionActive(false);
+  const root = screen(html`<div class="card auth-card">
+      <div class="brand">${LOGO}<h1>Kassensturz</h1></div>
+      <div class="lock-badge">${icon("lock", { size: 16 })}<span>Gesperrt</span></div>
+      <p class="auth-sub">${message || `Nach ${idleMinutes} ${idleMinutes === 1 ? "Minute" : "Minuten"} ohne Eingabe sperrt sich Kassensturz. Gib dein Passwort ein, um weiterzumachen.`}</p>
+      <form data-auth data-unlock method="post" action="/" novalidate>
+        ${usernameField()}
+        <div class="form-group">${passwordRow({ id: "lock-pw" })}</div>
+        ${formError()}
+        <button type="submit" class="btn primary block">Entsperren</button>
+      </form>
+      <button type="button" class="btn plain lock-logout" data-logout>Abmelden</button>
+    </div>`, "lock");
+  const form = root.querySelector("[data-unlock]");
+  wireEyes(form);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const password = form.elements.password.value;
+    if (!password) return setFormError(form, "Bitte gib dein Passwort ein.");
+    setFormError(form, "");
+    await busy(form.querySelector("button[type=submit]"), async () => {
+      try {
+        await api.post("/api/auth/unlock", { password }, { stepUp: false });
+      } catch (error) {
+        if (mode !== "lock") return;
+        setFormError(form, friendlyError(error));
+        form.elements.password.select();
+        return;
+      }
+      form.reset();
+      enterShell();
+    });
+  });
+  root.querySelector("[data-logout]").addEventListener("click", (event) => busy(event.currentTarget, () => logout()));
+  focusPassword(root);
+}
+
+// Blocked reasons (api-contract §1.4) plus the network gate and an unreachable Mac.
+const SELF_CHECK_IDS = new Set(["mode", "sandbox", "filevault", "bind", "tailscale", "devices", "serve", "tailnet_lock", "connectors", "vault", "eb_app"]);
+const BLOCKED = {
+  migration: {
+    icon: "shield", tone: "warning", title: "Umstellung am Mac nötig",
+    text: "Kassensturz zeigt erst wieder Daten, wenn die Umstellung auf die neue, sichere Version fertig ist.",
+    fix: "Am Mac im Terminal eingeben:", command: "kassensturz setup",
+  },
+  remote_lock: {
+    icon: "lock", tone: "critical", title: "Notfall-Sperre ist aktiv",
+    text: "Alle Anmeldungen sind beendet. Kassensturz zeigt auf keinem Gerät Daten.",
+    fix: "Aufheben kannst du sie nur am Mac im Terminal:", command: "kassensturz entsperren",
+  },
+  password_change: {
+    icon: "lock", tone: "warning", title: "Neues Passwort nötig",
+    text: "Dein Kassensturz-Passwort ist zu schwach. Bis du es am Mac änderst, zeigt Kassensturz keine Daten.",
+    fix: "Am Mac im Terminal eingeben:", command: "kassensturz passwort",
+  },
+  serve_unverified: {
+    icon: "refresh", tone: "neutral", title: "Verbindung wird geprüft",
+    text: "Kassensturz prüft gerade, ob es nur über deine Tailscale-Freigabe erreichbar ist. Das dauert meist nur eine Minute.",
+    fix: "Dauert es länger, prüfe, ob dein Mac läuft und Tailscale dort an ist. Sobald die Prüfung klappt, geht es von allein weiter.",
+    retryMs: 15000,
+  },
+  unreachable: {
+    icon: "phone", tone: "warning", title: "Von diesem Gerät nicht erreichbar",
+    text: "Kassensturz ist von diesem Gerät aus nicht erreichbar.",
+    fix: "Ein Gerät freigeben kannst du nur am Mac im Terminal:", command: "kassensturz geraete hinzufuegen",
+  },
+  offline: {
+    icon: "exclamation-circle", tone: "neutral", title: "Mac nicht erreichbar",
+    text: "Kassensturz antwortet gerade nicht. Läuft dein Mac, und ist Tailscale auf diesem Gerät an?",
+    button: "Erneut versuchen", retryMs: 30000,
+  },
+  self_check: {
+    icon: "shield", tone: "critical", title: "Sicherheitsprüfung hat angeschlagen",
+    text: "Kassensturz zeigt keine Daten, bis das Problem am Mac behoben ist.",
+    fix: "Mehr dazu am Mac im Terminal:", command: "kassensturz check",
+  },
+  unknown: {
+    icon: "shield", tone: "critical", title: "Kassensturz ist gesperrt",
+    text: "Kassensturz zeigt gerade keine Daten.",
+    fix: "Mehr dazu am Mac im Terminal:", command: "kassensturz check",
+  },
+};
+
+// Notfall-Sperre steps (api-contract §3.1): [text, ok] per value; null = show nothing.
+const EMERGENCY_STEPS = {
+  sessions: { ended: ["Alle Anmeldungen beendet", true], failed: ["Anmeldungen ließen sich nicht beenden", false] },
+  push: { removed: ["Alle Geräte für Mitteilungen entfernt", true], failed: ["Geräte für Mitteilungen ließen sich nicht entfernen", false] },
+  wallet: { rotated: ["Apple-Pay-Link erneuert (der alte funktioniert nicht mehr)", true], failed: ["Apple-Pay-Link ließ sich nicht erneuern", false] },
+  vault: { locked: ["Tresor gesperrt", true] },
+  keychain: { deleted: ["Schlüssel aus dem Schlüsselbund gelöscht", true], absent: ["Kein Schlüssel im Schlüsselbund", true], unavailable: null, failed: ["Schlüssel ließ sich nicht löschen", false] },
+  bank: { revoked: ["Bankfreigabe beendet", true], no_session: ["Es bestand keine Bankfreigabe", true], none: null, not_revoked: ["Bankfreigabe konnte nicht beendet werden", false] },
+  remote_lock: { set: ["Kassensturz auf allen Geräten gesperrt", true], failed: ["Die Sperre ließ sich nicht setzen", false] },
+};
+const STEP_ORDER = ["bank", "sessions", "push", "wallet", "vault", "keychain", "remote_lock"];
+
+let lastEmergency = null; // the result of a Notfall-Sperre from this device, in memory only
+
+function emergencySteps(result) {
+  const steps = result && typeof result.steps === "object" && result.steps ? result.steps : {};
+  const rows = STEP_ORDER.map((key) => {
+    const entry = EMERGENCY_STEPS[key]?.[steps[key]];
+    if (!entry) return "";
+    const [text, ok] = entry;
+    return html`<li class="item gate-step"><span class="gate-step-icon ${ok ? "good" : "bad"}">${icon(ok ? "check" : "exclamation", { size: 16, stroke: 2.4 })}</span><span class="body"><span class="title">${text}</span></span></li>`;
+  });
+  return html`<ul class="group gate-steps" aria-label="Ergebnis der Notfall-Sperre">${rows}</ul>`;
+}
+
+function bankForm() {
+  return html`<div class="gate-bank">
+    <p class="gate-bank-text">Gib dein Passwort ein, dann beendet Kassensturz die Bankfreigabe jetzt. Oder lösche die Application im Enable-Banking-Kontrollzentrum.</p>
+    <form data-bank method="post" action="/" novalidate>
+      ${usernameField()}
+      <div class="form-group">${passwordRow({ id: "bank-pw" })}</div>
+      ${formError()}
+      <p class="gate-bank-result" data-bank-result role="status" hidden></p>
+      <button type="submit" class="btn primary block">Bankfreigabe beenden</button>
+    </form>
+  </div>`;
+}
+
+function wireBankForm(root) {
+  const form = root.querySelector("[data-bank]");
+  if (!form) return;
+  wireEyes(form);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const password = form.elements.password.value;
+    if (!password) return setFormError(form, "Bitte gib dein Passwort ein.");
+    setFormError(form, "");
+    await busy(form.querySelector("button[type=submit]"), async () => {
+      let answer;
+      try {
+        answer = await api.post("/api/emergency/bank", { password }, { stepUp: false });
+      } catch (error) {
+        setFormError(form, friendlyError(error));
+        return;
+      }
+      form.reset();
+      if (lastEmergency) {
+        lastEmergency = { ...lastEmergency, bank_pending: false, steps: { ...(lastEmergency.steps || {}), bank: answer?.bank || "revoked" } };
+      }
+      const result = form.querySelector("[data-bank-result]");
+      result.textContent = typeof answer?.detail === "string" && answer.detail ? answer.detail : "Bankfreigabe beendet.";
+      result.hidden = false;
+      form.querySelector(".form-group").hidden = true;
+      form.querySelector("button[type=submit]").hidden = true;
     });
   });
 }
 
-let unlockOpen = false;
-function unlockDialog(message) {
-  if (unlockOpen) return;
-  unlockOpen = true;
-  const s = sheet("Passwort nötig", html`
-    <p class="muted">${message || "Zum Entschlüsseln der Bank-Zugangsdaten brauche ich einmal dein Passwort."}</p>
-    <form data-unlock><label class="field"><span>Passwort</span><input class="input" type="password" name="password" autocomplete="current-password" required></label>
-    <div class="sheet-actions"><button type="button" class="btn" data-close>Abbrechen</button><button class="btn primary">Entsperren</button></div></form>`,
-  { onClose: () => (unlockOpen = false) });
-  $("[data-unlock]", s.element).addEventListener("submit", async (event) => {
+function lastContactText() {
+  const at = lastContact();
+  if (!at) return "";
+  const today = new Date();
+  const sameDay = at.toDateString() === today.toDateString();
+  const time = timeHM(at.toISOString());
+  if (sameDay) return `Letzter Kontakt: heute, ${time} Uhr.`;
+  const day = new Intl.DateTimeFormat("de-DE", { day: "numeric", month: "short" }).format(at);
+  return `Letzter Kontakt: ${day}, ${time} Uhr.`;
+}
+
+/** Full-screen explanation for every reason Kassensturz shows no data (api-contract §1.4). */
+function showBlocked({ reason = "unknown", detail = "", emergency = null } = {}) {
+  mode = "blocked";
+  setSessionActive(false);
+  if (emergency) lastEmergency = emergency;
+  const key = BLOCKED[reason] ? reason : SELF_CHECK_IDS.has(reason) ? "self_check" : "unknown";
+  const spec = BLOCKED[key];
+  let text = spec.text;
+  let fix = spec.fix || "";
+  let command = spec.command || "";
+  const serverText = typeof detail === "string" ? detail.trim() : "";
+  // Fixed screens use their own complete texts; a self-check names its finding and its fix.
+  if (serverText && (key === "self_check" || key === "unknown")) {
+    // Self-check details read „<Titel>: <was los ist> Lösung: <was zu tun ist>" (our own fixed texts).
+    const [what, how] = serverText.split(/\s*Lösung:\s*/);
+    text = what || spec.text;
+    if (how) {
+      fix = how;
+      command = "";
+    }
+  }
+  const result = reason === "remote_lock" ? lastEmergency : null;
+  const bankPending = Boolean(result && result.bank_pending);
+  const note = key === "offline" ? lastContactText() : "";
+  const root = screen(html`<div class="card auth-card gate">
+      <span class="gate-icon ${spec.tone}" aria-hidden="true">${icon(spec.icon)}</span>
+      <h1 class="gate-title">${spec.title}</h1>
+      <p class="gate-text">${text}</p>
+      ${result ? emergencySteps(result) : ""}
+      ${bankPending ? bankForm() : ""}
+      ${fix ? html`<div class="gate-fix"><span class="gate-fix-label">So geht es weiter</span><span class="gate-fix-text">${fix}</span>${command ? html`<code class="gate-cmd">${command}</code>` : ""}</div>` : ""}
+      <button type="button" class="btn ${bankPending ? "plain" : "primary block"}" data-gate-retry>${spec.button || "Erneut prüfen"}</button>
+      ${note ? html`<p class="gate-note">${note}</p>` : ""}
+    </div>`, `blocked-${key}`);
+  root.dataset.reason = reason;
+  root.querySelector("[data-gate-retry]").addEventListener("click", (event) => busy(event.currentTarget, () => start()));
+  wireBankForm(root);
+  clearTimeout(retryTimer);
+  if (spec.retryMs) {
+    retryTimer = setTimeout(() => {
+      if (mode === "blocked" && document.visibilityState === "visible") start();
+    }, spec.retryMs);
+  }
+}
+
+// ---------------------------------------------------------------------------- password sheet (step-up, vault)
+
+/** Registered with lib/api.js: the one sheet that asks for the password. Resolves true when confirmed. */
+function passwordSheet({ kind = "step_up", text = "" } = {}) {
+  if (mode !== "shell") return Promise.resolve(false);
+  const vault = kind === "vault";
+  const title = vault ? "Passwort nötig" : "Mit Passwort bestätigen";
+  const lead = text || (vault
+    ? "Zum Entschlüsseln deiner Bank-Zugänge brauche ich einmal dein Passwort."
+    : "Zur Sicherheit brauche ich dafür noch einmal dein Passwort.");
+  const formId = `pw-sheet-${Date.now()}`;
+  const s = sheet(title, html`<p class="sheet-lead-text">${lead}</p>
+    <form id="${formId}" data-confirm method="post" action="/" novalidate>
+      ${usernameField()}
+      <div class="form-group">${passwordRow({ id: `${formId}-pw` })}</div>
+      ${formError()}
+    </form>`, {
+    detent: "medium",
+    foot: html`<button type="submit" form="${formId}" class="btn primary block">${vault ? "Entsperren" : "Bestätigen"}</button>`,
+    className: "pw-sheet",
+  });
+  const form = s.element.querySelector("[data-confirm]");
+  const input = form.elements.password;
+  input.setAttribute("autofocus", "");
+  wireEyes(form);
+  form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    await busy(event.submitter, async () => {
+    const password = input.value;
+    if (!password) return setFormError(form, "Bitte gib dein Passwort ein.");
+    setFormError(form, "");
+    await busy(s.element.querySelector(".sheet-foot .btn.primary"), async () => {
       try {
-        await api.post("/api/auth/login", { password: event.target.password.value });
-        s.close();
-        toast("Entsperrt. Bitte die Aktion noch einmal ausführen.");
-      } catch (e) {
-        showError(e);
+        await api.post("/api/auth/confirm", { password }, { stepUp: false });
+      } catch (error) {
+        setFormError(form, friendlyError(error));
+        input.select();
+        return;
       }
+      input.value = "";
+      s.close(true);
     });
   });
+  return s.done.then((value) => value === true);
+}
+
+// ---------------------------------------------------------------------------- service worker (§3.11, §3.12)
+
+const SW_URL = "/sw.js";
+const HASH_RULE = /^#\/[A-Za-z0-9/_?=&.%-]*$/;
+
+/** Unregister every service worker that is not exactly ours, then (re)register ours. */
+async function setUpServiceWorker() {
+  if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
+  const own = `${location.origin}${SW_URL}`;
+  try {
+    const registrations = await navigator.serviceWorker.getRegistrations();
+    await Promise.all(registrations.map((registration) => {
+      const worker = registration.active || registration.waiting || registration.installing;
+      const ours = registration.scope === `${location.origin}/` && worker && worker.scriptURL === own;
+      return ours ? null : registration.unregister();
+    }));
+    await navigator.serviceWorker.register(SW_URL, { scope: "/", updateViaCache: "none" });
+  } catch {
+    /* no service worker: the app works without it */
+  }
+}
+
+/** A notification tap for a window the service worker could not navigate itself. */
+function onWorkerMessage(event) {
+  const data = event.data;
+  if (!data || data.type !== "kassensturz-open" || typeof data.hash !== "string") return;
+  if (!event.source || event.source.scriptURL !== `${location.origin}${SW_URL}`) return;
+  if (!HASH_RULE.test(data.hash)) return;
+  if (mode === "shell") app.navigate(data.hash);
+  else history.replaceState(history.state, "", data.hash); // shown after login or unlock
+}
+
+// ---------------------------------------------------------------------------- start
+
+/** Deep links after login: only a known route; anything else goes to the Übersicht. */
+function acceptDeepLink() {
+  if (!/^#\/[^\s]*$/.test(location.hash) && location.hash !== "") {
+    history.replaceState(null, "", "#/start");
+    return;
+  }
+  const route = resolveRoute();
+  if (!route.module) history.replaceState(null, "", "#/start");
+}
+
+async function enterShell() {
+  endEpoch(); // nothing from before the login survives
+  mode = "shell";
+  setSessionActive(true);
+  acceptDeepLink();
+  shell();
+  try {
+    await loadState();
+  } catch {
+    /* the pages load their own data and show their own errors */
+  }
+  if (mode !== "shell") return;
+  api.get("/api/settings", { passive: true }).then((settings) => setIdleMinutes(settings?.idle_lock_minutes), () => {});
+  history.replaceState({ idx: 0, from: null }, "", location.href);
+  navIdx = 0;
+  await renderRoute();
+  if (mode !== "shell") return;
+  maybeWelcome();
+  checkPushSubscription().catch(() => {});
 }
 
 async function start() {
+  clearTimeout(retryTimer);
   let state;
   try {
-    state = await api.get("/api/auth/state");
+    state = await api.get("/api/auth/state", { passive: true });
   } catch (error) {
-    mount(document.getElementById("app"), html`<div class="auth">${emptyState({
-      icon: "exclamation-circle",
-      title: "Server nicht erreichbar",
-      text: "Läuft Kassensturz noch? Prüfe auch die Verbindung zu deinem Server.",
-      action: html`<button type="button" class="btn primary" data-shell-reload>Erneut versuchen</button>`,
-    })}</div>`);
+    endEpoch();
+    showBlocked({ reason: "offline" });
     return;
   }
+  if (!state || typeof state !== "object") {
+    endEpoch();
+    showBlocked({ reason: "offline" });
+    return;
+  }
+  shellState.test_instance = Boolean(state.test_instance);
   if (state.test_instance) document.documentElement.dataset.testInstance = "1";
-  if (!state.setup) return authScreen(true, state.test_instance);
-  if (!state.logged_in) return authScreen(false, state.test_instance);
-  shell();
-  await loadState(state).catch(() => {});
-  if (!history.state || typeof history.state.idx !== "number") history.replaceState({ idx: 0, from: null }, "", location.href);
-  else navIdx = history.state.idx;
-  await renderRoute();
-  maybeWelcome();
+  if (state.blocked) {
+    // The reason's German text comes with any data request: 503/423 {blocked, detail}.
+    endEpoch();
+    showBlocked({ reason: String(state.blocked) });
+    api.get("/api/onboarding", { passive: true }).then(() => start(), () => {});
+    return;
+  }
+  if (!state.setup) {
+    endEpoch();
+    showAuth({ setup: true, testInstance: state.test_instance });
+    return;
+  }
+  if (!state.logged_in) {
+    endEpoch();
+    showAuth({ testInstance: state.test_instance, demoPassword: state.demo_password });
+    return;
+  }
+  if (state.locked) {
+    endEpoch();
+    showLock();
+    return;
+  }
+  enterShell();
 }
 
-onApi("unauthorized", () => authScreen(false));
-onApi("locked", (message) => unlockDialog(message));
+// Events from lib/api.js: the server's answers decide which screen shows.
+onApi("wipe", wipeDom);
+onApi("login", () => {
+  endEpoch();
+  start();
+});
+onApi("locked", ({ detail } = {}) => {
+  // Already on an intact lock screen (e.g. a late answer): leave the person's typing alone.
+  if (mode === "lock" && !detail && document.querySelector("[data-screen=lock]")) return;
+  lockNow(detail || "");
+});
+onApi("blocked", (info) => {
+  endEpoch();
+  showBlocked(info || {});
+});
+onApi("settings", ({ idle_lock_minutes: minutes } = {}) => setIdleMinutes(minutes));
+setPasswordPrompt(passwordSheet);
+
 window.addEventListener("hashchange", onHashChange);
 document.addEventListener("click", onShellClick);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") showCover();
+  else onVisible();
+});
+window.addEventListener("pagehide", showCover);
+window.addEventListener("pageshow", onVisible);
+window.addEventListener("focus", checkIdle);
+setInterval(checkIdle, IDLE_CHECK_MS);
 watchKeyboard();
+navigator.serviceWorker?.addEventListener("message", onWorkerMessage);
 
 try {
   const saved = localStorage.getItem("ks-theme");
@@ -696,8 +1212,5 @@ try {
 syncThemeColor();
 new MutationObserver(syncThemeColor).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
 
-if ("serviceWorker" in navigator && location.protocol !== "file:") {
-  navigator.serviceWorker.register("sw.js").catch(() => {});
-}
-
+setUpServiceWorker();
 start();

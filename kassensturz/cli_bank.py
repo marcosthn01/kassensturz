@@ -217,14 +217,14 @@ class _Setup:
         return self.app_id_and_test([connection_id])
 
     def unlock(self) -> None:
+        """Open the vault in this process through the public API (`Security.unlock`: one password check,
+        then the key in memory, only for the moment of storing the bank key)."""
         for _attempt in range(3):
             password = self.ask("Kassensturz-Passwort: ")
             try:
-                self.security.verify_password(password, "terminal")
-                # The vault key is needed only in this process, for the moment of storing the key.
-                self.security._vault_key = self.security._unwrap_vault_key(password)
+                self.security.unlock(password, "terminal")
                 return
-            except AuthError as exc:
+            except (AuthError, VaultLocked) as exc:
                 self.say(str(exc))
         raise Abort("Abgebrochen.")
 

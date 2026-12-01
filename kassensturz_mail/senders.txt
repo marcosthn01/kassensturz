@@ -1,0 +1,34 @@
+# Absender, deren Belege der Yahoo-Abholer lesen darf (docs/build-plan.md §4).
+#
+# Nur Mails von diesen Absendern sucht und liest der Abholer; alles andere in deinem Postfach
+# fasst er nicht an. Eine Zeile pro Absender: zuerst die Domain der Absender-Adresse, dann der
+# Name, den Kassensturz anzeigt. Unter-Domains zählen mit (apple.com gilt auch für email.apple.com).
+# Zeilen mit # sind Kommentare. Eine kaputte Zeile hält den Abholer an (lieber gar nichts lesen
+# als zu viel). Änderst du die Liste, zeigt dir das nächste Update das als Einrichtungs-Änderung.
+
+amazon.de Amazon
+amazon.com Amazon
+paypal.de PayPal
+paypal.com PayPal
+apple.com Apple
+lieferando.de Lieferando
+zalando.de Zalando
+bahn.de Deutsche Bahn
+uber.com Uber
+spotify.com Spotify
+netflix.com Netflix
+otto.de Otto
+ebay.de eBay
+ebay.com eBay
+wolt.com Wolt
+flixbus.de FlixBus
+mediamarkt.de MediaMarkt
+ikea.de IKEA
+decathlon.de Decathlon
+aboutyou.de About You
+thalia.de Thalia
+klarna.com Klarna
+booking.com Booking.com
+airbnb.com Airbnb
+dm.de dm
+rossmann.de Rossmann

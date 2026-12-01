@@ -59,9 +59,9 @@ BANK_APP_SCHEME = re.compile(r"(?<![A-Za-z0-9+.-])(dkb|dkbbanking|dkb-banking|tr
 APP_OPEN = "-App öffnen"
 APP_OPEN_ALLOWED = {"kassensturz/web/pages/verbindungen.js"}  # the consent sheet: "DKB-App öffnen" for the AIS consent
 WEB_SUFFIXES = {".js", ".mjs", ".html", ".css", ".json", ".webmanifest", ".svg", ".txt"}
-# The prompt renderer in web/lib/jobs.js belongs to the web lane (item `remove-prompt-ui`). It is
-# exempt here until that lane deletes it; the strict xfail below then fails and the entry must go.
-PENDING_WEB_CLEANUP = {"kassensturz/web/lib/jobs.js"}
+# Web files exempt from the prompt scan. Empty: the job prompt renderer in web/lib/jobs.js is gone
+# (web item `remove-prompt-ui`), so every web file is scanned.
+PENDING_WEB_CLEANUP: set[str] = set()
 
 EB_ROUTES = {
     ("GET", "/aspsps"), ("POST", "/auth"), ("POST", "/sessions"), ("GET", "/sessions/{id}"), ("DELETE", "/sessions/{id}"),
@@ -361,12 +361,6 @@ def test_no_prompt_ui_in_the_backend():
 
 def test_no_prompt_ui():
     assert prompt_violations_web() == []
-
-
-@pytest.mark.xfail(strict=True, reason="web lane item remove-prompt-ui: delete the prompt branch in web/lib/jobs.js, "
-                                       "then remove it from PENDING_WEB_CLEANUP and this xfail")
-def test_no_prompt_ui_in_the_job_renderer():
-    assert prompt_violations_web(skip=set()) == []
 
 
 def test_no_payment_or_prompt_routes():

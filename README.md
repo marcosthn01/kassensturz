@@ -51,7 +51,8 @@ Das gilt durch den Aufbau des Programms, nicht durch eine Einstellung:
   bestätigen. Die einzige Ausnahme ist die Bankfreigabe, die du selbst startest. Dann zeigt die DKB-App nur einen
   **Zugriff auf Kontoinformationen**, nie einen Betrag und nie einen Empfänger.
 - **Keinen Schlüssel speichern, mit dem man Geld bewegen könnte:** keine DKB-PIN, kein Online-Banking-Passwort,
-  keine Trade-Republic-PIN oder -Sitzung, kein E-Mail-Passwort.
+  keine Trade-Republic-PIN oder -Sitzung. Kassensturz selbst bekommt auch kein E-Mail-Passwort: Dein Yahoo-Postfach
+  liest nur ein eigener, abgeschotteter Abholer, und der kann nur lesen (siehe [E-Mail-Belege](#e-mail-belege-aus-deinem-yahoo-postfach)).
 - **Keinen Bankzugang über das Netz anlegen oder ändern.** Das geht nur am Mac im Terminal (`kassensturz bank`).
 - **Nicht aus dem Internet oder dem WLAN erreichbar sein.** Nur die Geräte, die du am Mac freigibst (normalerweise
   dein iPhone), kommen über Tailscale heran, und auch nur mit deinem Kassensturz-Passwort.
@@ -73,10 +74,12 @@ Die einzige echte Installation ist **Kassensturz auf deinem Mac, das iPhone übe
 jedem Klick steht in **[docs/mac-einrichtung.md](docs/mac-einrichtung.md)**. Kurzfassung:
 
 1. Am Mac FileVault einschalten. Tailscale auf Mac und iPhone installieren, beide mit demselben Konto. In der
-   Tailscale-Verwaltung HTTPS und Tailnet Lock einschalten.
+   Tailscale-Verwaltung HTTPS und Tailnet Lock einschalten. (Gibt es Tailnet Lock in deinem Tarif nicht, fragt dich
+   die Einrichtung einmal, ob es ohne weitergehen soll; die Selbstprüfung zeigt das dann gelb an.)
 2. `install-mac.command` herunterladen und im Terminal starten. Es installiert Kassensturz nach
    `~/Kassensturz-Programm` und führt dich durch die Einrichtung (Geräte, Passwort, Hintergrunddienst).
-3. In einem neuen Terminal-Fenster `kassensturz check`: Am Ende soll „Alles in Ordnung.“ stehen.
+3. In einem neuen Terminal-Fenster `kassensturz check`: Am Ende soll „Alles in Ordnung.“ stehen. Eine Zeile mit
+   „…“ wird gerade noch geprüft (direkt nach dem Start); dann ein paar Minuten später noch einmal.
 4. Auf dem iPhone die angezeigte Adresse in Safari öffnen und zum Home-Bildschirm hinzufügen.
 5. DKB verbinden: am Mac `kassensturz bank` (siehe unten).
 
@@ -160,11 +163,33 @@ Der Link kann nur Zahlungen eintragen, nichts lesen. Das iPhone muss den Mac daf
 frühere Textdatei in iCloud Drive gibt es nicht mehr. Einen direkten Zugriff auf Wallet-Daten (FinanceKit) gibt Apple
 für deutsche Bankkarten nicht frei.
 
-### E-Mail-Belege
+### E-Mail-Belege aus deinem Yahoo-Postfach
 
-Diese Version liest kein Postfach und speichert kein Mail-Passwort. Bereits erkannte Belege bleiben an ihren
-Buchungen. Geplant ist ein eigener, abgeschotteter Abholer für dein Yahoo-Postfach, der nur lesen kann und das
-Postfach nie verändert ([docs/build-plan.md](docs/build-plan.md) §4). Er ist noch nicht enthalten.
+Kaufbelege von Shops wie Amazon, PayPal, Apple, Lieferando, Zalando, der Bahn, Uber, Spotify oder Netflix ordnet
+Kassensturz deinen Buchungen zu. Bei einer PayPal-Zahlung steht dann zum Beispiel der Händler statt „PayPal“ da.
+
+So ist es gebaut ([docs/build-plan.md](docs/build-plan.md) §4, [Sicherheitsmodell §3.24](docs/security-model.md)):
+
+- Ein **eigener Abholer** schaut alle 30 Minuten in dein Yahoo-Postfach. Er ist ein getrenntes Programm in einer
+  eigenen Sandbox: Er darf nur mit Yahoo sprechen und nur in seinen Beleg-Ordner schreiben. An deine
+  Kassensturz-Daten kommt er nicht heran.
+- Er **kann nur lesen.** Er öffnet das Postfach nur zum Lesen, sendet keine Mail, löscht und verschiebt nichts und
+  markiert nichts als gelesen. Er liest nur Mails der Absender auf seiner Liste (`kassensturz_mail/senders.txt`) und
+  nur solche, die Yahoo als echt bestätigt hat.
+- Er **speichert nur das Nötigste:** Händler, Betrag, Datum, Bestellnummer, die Absender-Domain (z. B. `amazon.de`)
+  und den Betreff. Nie die ganze Mail, nie deine Adresse.
+- Dafür braucht er ein **App-Passwort von Yahoo** (nicht dein normales Yahoo-Passwort). Du gibst es nur am Mac im
+  Terminal ein: `kassensturz yahoo einrichten`. Es liegt dann im Schlüsselbund deines Macs; nur der Abholer liest es
+  dort. Kassensturz selbst bekommt es nie, und in der App gibt es kein Feld dafür. Wie du das App-Passwort bei Yahoo
+  bekommst, steht Schritt für Schritt in [docs/mac-einrichtung.md](docs/mac-einrichtung.md) (Schritt 18).
+- Ehrlich: Mit dem App-Passwort selbst könnte man bei Yahoo Mails lesen und senden. Der Abholer nutzt es nur zum
+  Lesen. Wer deinen entsperrten Mac in der Hand hat, könnte es aus dem Schlüsselbund holen – wie bei jedem
+  Mail-Programm auf dem Mac. Widerrufen kannst du es jederzeit bei Yahoo.
+
+In der App siehst du unter den Belegen einer Buchung die Absender-Domain und den Betreff als „Text des Absenders“.
+Kündigt eine Mail eine Preisänderung an und passt der Absender zu einem deiner Verträge, öffnet der Hinweis diesen
+Vertrag. Ob der Abholer läuft, zeigt `kassensturz yahoo status` (und die Selbstprüfung). Entfernen:
+`kassensturz yahoo entfernen`, danach das App-Passwort bei Yahoo widerrufen.
 
 ## Befehle am Mac
 
@@ -186,6 +211,9 @@ Kassensturz immer verdeckt ab; beim Tippen erscheint nichts. `kassensturz --help
 | `kassensturz sicherung` | jetzt eine verschlüsselte Sicherung schreiben |
 | `kassensturz wiederherstellen <datei>` | eine Sicherung (`.kbak`) zurückspielen; ersetzt die jetzigen Daten |
 | `kassensturz export [datei] [--jahr 2026]` | alle Umsätze als CSV-Datei, **unverschlüsselt** |
+| `kassensturz yahoo einrichten` | Belege aus deinem Yahoo-Postfach: App-Passwort eingeben (nur hier), Abholer starten |
+| `kassensturz yahoo status` | zeigen, wann der Abholer zuletzt abgerufen hat; `yahoo jetzt` ruft sofort ab |
+| `kassensturz yahoo entfernen` | Abholer, App-Passwort im Schlüsselbund und wartende Belege löschen |
 | `kassensturz update` | neue Version holen, prüfen und nach deinem `ja` installieren; `update --zurueck` geht zur vorherigen |
 | `kassensturz alte-kopien` | alte Kassensturz-Kopien suchen und in den Papierkorb legen |
 | `kassensturz deinstallieren` | Kassensturz entfernen; Daten bleiben, außer du tippst `löschen` |
@@ -246,9 +274,12 @@ Die ganze Tabelle steht im [Sicherheitsmodell, Abschnitt 1.5](docs/security-mode
   „Text des Absenders“ da.
 - Kassensturz läuft am Mac in einer Sandbox und kommt nicht an deine übrigen Dateien heran. Klappt die Sandbox auf
   deinem Mac nicht, fragt dich die Einrichtung einmal, ob es ohne weitergehen soll; die Selbstprüfung zeigt das dann
-  gelb an.
+  gelb an. Genauso bei Tailnet Lock, wenn es bei dir nicht geht.
+- Auch die Befehle im Terminal schreiben ihre Meldungen nur ohne IBANs, Schlüssel und Links ins Protokoll
+  (`~/Kassensturz-Daten/logs/terminal.log`) und ins Terminal-Fenster.
 - Der laufende Kassensturz spricht ins Internet nur mit Enable Banking und den Mitteilungsdiensten von Apple, Google,
-  Mozilla und Microsoft. Neue Versionen holen nur `install-mac.command` und `update-mac.command` von GitHub.
+  Mozilla und Microsoft. Neue Versionen holen nur `install-mac.command` und `update-mac.command` von GitHub. Der
+  Abholer für Yahoo-Belege (falls eingerichtet) spricht nur mit `imap.mail.yahoo.com` und kann dort nur lesen.
 - Der CSV-Export (`kassensturz export`) ist unverschlüsselt. Lösch die Datei, wenn du sie nicht mehr brauchst.
 
 ## Testversion und Docker (nur Beispieldaten)
@@ -282,8 +313,9 @@ uv run kassensturz serve     # http://localhost:8484, nur auf diesem Rechner
 uv run pytest
 ```
 
-`KASSENSTURZ_MODE=dev` ist auf einem Mac Pflicht, sonst startet Kassensturz im Mac-Modus der echten Installation. Ein
-eigener `KASSENSTURZ_DATA`-Ordner verhindert, dass du aus Versehen mit deinen echten Daten arbeitest. Beim ersten
+`KASSENSTURZ_MODE=dev` ist auf einem Mac Pflicht, sonst startet Kassensturz im Mac-Modus der echten Installation.
+Einen eigenen `KASSENSTURZ_DATA`-Ordner brauchst du dort auch: Mit dem echten Datenordner (`~/Kassensturz-Daten`,
+auch über eine Verknüpfung) verweigert der Entwicklungsmodus jeden Befehl. Beim ersten
 Öffnen legst du im Browser ein Passwort fest (das geht nur im Entwicklungsmodus). `start.command` (Linux) und
 `start.bat` (Windows) starten Kassensturz zum Ausprobieren, nur auf diesem Rechner (127.0.0.1:8484). Echte Bankdaten
 gehören auf den eingerichteten Mac.

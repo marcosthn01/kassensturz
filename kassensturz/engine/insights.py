@@ -44,6 +44,75 @@ NEW_CREDITOR_DAYS = 14
 NEW_CREDITOR_HISTORY_DAYS = 45
 MINI_TRANSFER_CENTS = 100
 MONTH = re.compile(r"\d{4}-\d{2}")
+DOMAIN = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+", re.ASCII)
+# Words in a sender's display name that say nothing about who it is.
+SENDER_NOISE = re.compile(r"(?i)\b(kundenservice|kundenbetreuung|kundendienst|service|team|support|no-?reply|info|"
+                          r"newsletter|shop|online|kontakt|mail|e-?mail|gmbh|ag|se|kg|co|ohg|ug|mbh|deutschland|germany)\b")
+# Domain labels that are not a company name (mail.example.de → example).
+GENERIC_LABELS = {"mail", "email", "e-mail", "info", "service", "news", "newsletter", "noreply", "no-reply", "kontakt",
+                  "kunden", "kundenservice", "online", "web", "www", "post", "rechnung", "rechnungen", "billing"}
+SECOND_LEVEL = {"co", "com", "net", "org", "gv", "ac"}  # example.co.uk, example.com.au
+
+
+def sender_domain(address: Any) -> str:
+    """The domain of a sender's mail address, lower-case (`amazon.de`); '' when it does not look like one.
+    Never the part before the @ (it can hold a customer number or a name, security-model §3.23)."""
+    text = str(address or "").strip().lower()
+    if "@" not in text:
+        return ""
+    domain = text.rsplit("@", 1)[1].strip(" <>.")
+    return domain if len(domain) <= 80 and DOMAIN.fullmatch(domain) else ""
+
+
+def sender_label(email: dict) -> str:
+    """Who a mail is from, for a Hinweis `subject`: the display name, or the domain when the name is empty or
+    holds an address. Never the address itself."""
+    name = " ".join(str(email.get("sender_name") or "").split())
+    if name and "@" not in name:
+        return name
+    return sender_domain(email.get("sender_addr"))
+
+
+def _sender_keys(email: dict) -> set:
+    """Comparable keys for the sender of a mail: its display name and merchant hint without noise words,
+    and the company label of its domain (`swm` for `service@swm.de`)."""
+    keys = set()
+    for text in (email.get("sender_name"), email.get("merchant_hint")):
+        key = alnum_key(SENDER_NOISE.sub(" ", str(text or "")))
+        if len(key) >= 2:
+            keys.add(key)
+    labels = sender_domain(email.get("sender_addr")).split(".")
+    if len(labels) >= 2:
+        label = labels[-3] if len(labels) >= 3 and labels[-2] in SECOND_LEVEL else labels[-2]
+        key = alnum_key(label)
+        if len(key) >= 2 and label not in GENERIC_LABELS:
+            keys.add(key)
+    return keys
+
+
+def _contract_keys(contract: dict) -> set:
+    return {k for k in (contract.get("merchant_key") or "", alnum_key(contract.get("name")),
+                        alnum_key(contract.get("user_name"))) if len(k) >= 2}
+
+
+def _same_company(a: str, b: str) -> bool:
+    """Equal, or the shorter key (at least 5 characters) inside the longer one („netflix“ / „netflixcom“)."""
+    if a == b:
+        return True
+    short, long_ = sorted((a, b), key=len)
+    return len(short) >= 5 and short in long_
+
+
+def mail_contract(email: dict, contracts: list) -> Optional[dict]:
+    """The contract a price-change mail is about: the one outgoing, not ended contract whose merchant or name
+    matches the sender. None when none matches or several do (then the Hinweis keeps its general link)."""
+    keys = _sender_keys(email)
+    if not keys:
+        return None
+    found = {c["id"]: c for c in contracts
+             if c.get("direction") == "out" and c.get("status") != "ended" and c.get("user_state") != "ignored"
+             and any(_same_company(s, k) for s in keys for k in _contract_keys(c))}
+    return next(iter(found.values())) if len(found) == 1 else None
 
 
 def _pct(new: int, old: int) -> str:
@@ -309,11 +378,18 @@ def generate(db: Database, today: Optional[date] = None) -> list[dict]:
                 add(f"review:{previous.label_month}", "review", "info", f"Dein {month_name_de(previous.label_month)} im Rückblick",
                     body, today, month=previous.label_month)
 
-    # Price change announcements found in e-mails (the sender's own words are never shown).
+    # Price change announcements found in e-mails (the sender's own words are never shown). When the sender is
+    # one of the contracts, the Hinweis is about that contract and opens it; otherwise it opens the Hinweise.
     for email in db.all("SELECT * FROM emails WHERE kind='price_change' AND date>=?", ((today - timedelta(days=45)).isoformat(),)):
-        add(f"mailprice:{email['id']}", "price", "warn", "Preisänderung angekündigt",
-            "Ein Anbieter hat per E-Mail eine Preisänderung angekündigt. Danach darfst du meist sofort kündigen.",
-            to_date(email["date"]), subject=email["sender_name"] or email["sender_addr"], email_id=email["id"])
+        contract = mail_contract(email, contracts)
+        if contract is not None:
+            add(f"mailprice:{email['id']}", "price", "warn", "Preisänderung angekündigt",
+                "Für diesen Vertrag wurde per E-Mail eine Preisänderung angekündigt. Danach darfst du meist sofort kündigen.",
+                to_date(email["date"]), subject=contract["name"], contract_id=contract["id"], email_id=email["id"])
+        else:
+            add(f"mailprice:{email['id']}", "price", "warn", "Preisänderung angekündigt",
+                "Ein Anbieter hat per E-Mail eine Preisänderung angekündigt. Danach darfst du meist sofort kündigen.",
+                to_date(email["date"]), subject=sender_label(email), email_id=email["id"])
 
     # Sparziele reached.
     for goal in list_goals(db, today):
@@ -421,4 +497,4 @@ def count_insights(db: Database) -> int:
 
 
 __all__ = ["generate", "refresh_insights", "list_insights", "count_insights", "public_insight", "insight_kind",
-           "insight_url", "INSIGHT_KINDS", "SECURITY_KINDS", "add_months"]
+           "insight_url", "INSIGHT_KINDS", "SECURITY_KINDS", "add_months", "mail_contract", "sender_domain", "sender_label"]

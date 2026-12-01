@@ -89,6 +89,8 @@ def eb_redirect_url(db: Database, *, mac_mode: bool, port: int = 8484) -> str:
 
 
 class SyncService:
+    mail_receipts = True  # off on a test copy: it never takes real data (security-model §3.20)
+
     def __init__(self, db: Database, security: Security, jobs: JobManager, data_dir=None,
                  blocked: Optional[Callable[[], Optional[str]]] = None, backup_dir=None):
         self.db = db
@@ -410,6 +412,22 @@ class SyncService:
         except Exception:
             log.exception("Tägliche Sicherung fehlgeschlagen")
 
+    def import_mail_receipts(self) -> dict:
+        """Receipts the separate Yahoo fetcher left in <data>/mail-spool/ (build-plan §4): import, delete,
+        then link them to bookings with the existing matching. Called by `tick`, so never in blocked mode."""
+        if self.data_dir is None or not self.mail_receipts:
+            return {"imported": 0, "duplicates": 0, "refused": 0}
+        try:
+            from . import mail_import
+
+            stats = mail_import.import_spool(self.db, self.data_dir)
+            if stats["imported"]:
+                refresh(self.db)
+            return stats
+        except Exception:
+            log.exception("Belege aus dem Postfach konnten nicht übernommen werden")
+            return {"imported": 0, "duplicates": 0, "refused": 0}
+
     def tick(self) -> None:
         reason = self.blocked()
         if reason:
@@ -429,6 +447,7 @@ class SyncService:
             wallet.import_file(self.db, self.data_dir)
         except Exception:
             log.exception("Apple-Pay-Datei konnte nicht gelesen werden")
+        self.import_mail_receipts()
         if self.security.unlocked:
             for connection_id in self.due():
                 job = self.start_sync(connection_id, interactive=False)

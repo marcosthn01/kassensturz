@@ -7,7 +7,8 @@ so ``update-mac.command`` can run the installed copy with ``python -I`` from an 
 Findings have three levels:
 - ``verboten``: the update is refused (money-moving or prompt code, banking libraries, code that would
   run without being checked such as ``.pyc`` files, native modules, ``.pth`` files, foreign package
-  sources, a version that is not newer, an unreadable file);
+  sources, a version that is not newer, an unreadable file; ``imaplib`` outside the Yahoo fetcher
+  ``kassensturz_mail/``, the server loading that fetcher, or a write command inside it, build plan §4);
 - ``achtung``: shown prominently; the owner decides with ``ja`` (changed setup scripts, sandbox profile,
   build system, new or changed packages, new internet addresses, new network or exec imports);
 - ``info``: counts of changed files.
@@ -99,7 +100,30 @@ SETUP_FILES = {
     "kassensturz/update_scan.py": "diese Update-Prüfung selbst",
     "kassensturz/cli_setup.py": "die Einrichtungs-Befehle im Terminal",
 }
-SETUP_PREFIXES = {"macos/": "die Sandbox oder den Hintergrunddienst"}
+SETUP_PREFIXES = {"macos/": "die Sandbox oder den Hintergrunddienst",
+                  "kassensturz_mail/": "den Abholer für Yahoo-Belege (er liest dein Postfach)"}
+SETUP_FILES["kassensturz/cli_yahoo.py"] = "die Einrichtung des Abholers für Yahoo-Belege"
+# The Yahoo receipts fetcher (build plan §4): the only package that may talk IMAP, and only to read.
+MAIL_PACKAGE = "kassensturz_mail"
+MAIL_ONLY_MODULES = frozenset({_j("imap", "lib")})
+# IMAP commands that change a mailbox or open it for writing; in the fetcher's code they may not appear at all.
+MAIL_WRITE_WORDS = re.compile(r"\b(?:STORE|APPEND|COPY|MOVE|EXPUNGE|DELETE|SELECT)\b")
+MAIL_WRITE_TEXT = (".select(", "uid('store'", 'uid("store"', _j("smtp", "lib"))
+# imaplib methods (and mail-sending ones) that write; the fetcher's code avoids these names altogether.
+MAIL_WRITE_METHODS = frozenset({
+    "select", "store", "append", "copy", "move", "expunge", "delete", "rename", "create", "subscribe",
+    "unsubscribe", "setacl", "deleteacl", "setquota", "setannotation", "xatom", "proxyauth", "enable",
+    "authenticate", "starttls", "sendmail", "send_message",
+})
+MAIL_NET_MODULES = frozenset({"http", "urllib", "urllib3", "requests", "httpx", "aiohttp", "ftplib", "telnetlib",
+                              "xmlrpc", _j("smtp", "lib"), _j("pop", "lib"), "websocket", "websockets", "nntplib"})
+MAIL_KASSENSTURZ_HELPERS = ("kassensturz.engine.receipts", "kassensturz.engine.text")
+
+
+def _mail_helper_import(name: str) -> bool:
+    """From Kassensturz the fetcher may load only the pure text helpers (never the database or the vault)."""
+    return name in ("kassensturz", "kassensturz.engine") or any(
+        name == helper or name.startswith(helper + ".") for helper in MAIL_KASSENSTURZ_HELPERS)
 NATIVE_SUFFIXES = (".so", ".dylib", ".pyd", ".dll", ".bundle", ".node")
 BYTECODE_SUFFIXES = (".pyc", ".pyo")
 TEXT_SUFFIXES = (".py", ".js", ".mjs", ".html", ".css", ".json", ".webmanifest", ".txt", ".md", ".svg", ".toml")
@@ -301,9 +325,54 @@ def _read_bytes(entry: Entry) -> Optional[bytes]:
 
 
 def _in_scope_code(rel: str) -> bool:
-    """Python that can run on the Mac: the package, root scripts, macos/. Not tests/ or docs/."""
+    """Python that can run on the Mac: the package, the Yahoo fetcher, root scripts, macos/. Not tests/ or docs/."""
     parts = rel.split("/")
-    return rel.endswith(".py") and (parts[0] in ("kassensturz", "macos") or len(parts) == 1)
+    return rel.endswith(".py") and (parts[0] in ("kassensturz", MAIL_PACKAGE, "macos") or len(parts) == 1)
+
+
+def mail_rule_findings(source: str, tree: ast.AST) -> list:
+    """The read-only rules for a file of the Yahoo fetcher (build plan §4.3). German texts, empty = fine."""
+    out = []
+    found = sorted(set(MAIL_WRITE_WORDS.findall(source)))
+    if found:
+        out.append("IMAP-Befehl, der das Postfach ändert oder zum Schreiben öffnet: " + ", ".join(found))
+    squeezed = re.sub(r"\s+", "", source).lower()
+    for token in MAIL_WRITE_TEXT:
+        if token in squeezed:
+            out.append(f"Enthält „{token}“ (Schreiben oder Senden von Mail).")
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif node.level == 0 and node.module:
+                names = [node.module] + [f"{node.module}.{a.name}" for a in node.names]
+            else:
+                names = []
+            for name in names:
+                top = name.split(".")[0]
+                if top in MAIL_NET_MODULES:
+                    out.append(f"Lädt „{name}“ – der Abholer darf nur lesend IMAP sprechen.")
+                if top == "kassensturz" and not _mail_helper_import(name):
+                    out.append(f"Lädt „{name}“ – der Abholer darf von Kassensturz nur reine Text-Hilfen nutzen.")
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+        first = node.args[0] if node.args else None
+        literal = first.value if isinstance(first, ast.Constant) and isinstance(first.value, str) else None
+        if isinstance(func, ast.Attribute) and name.lower() in MAIL_WRITE_METHODS:
+            out.append(f"Ruft „.{name}()“ auf – so heißt ein Schreib-Befehl für Mail.")
+        if isinstance(func, ast.Attribute) and name == "uid" and literal not in ("SEARCH", "FETCH"):
+            out.append("UID-Befehl außer SEARCH oder FETCH.")
+        if name in ("_simple_command", "_command") and literal != "EXAMINE":
+            out.append("Eigener IMAP-Befehl außer EXAMINE.")
+        if (isinstance(func, ast.Name) and name in ("exec", "eval", "compile", "__import__")) or name == "import_module":
+            out.append(f"Ruft „{name}()“ auf (führt Text als Code aus).")
+        if name in ("getattr", "setattr") and len(node.args) >= 2 and not (
+                isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)
+                and node.args[1].value.lower() not in MAIL_WRITE_METHODS):
+            out.append(f"„{name}()“ mit einem berechneten Namen.")
+    return out
 
 
 def check_structure(entries: dict, report: ScanReport, root: Path) -> None:
@@ -421,8 +490,18 @@ def check_python(entries: dict, report: ScanReport, installed: Optional[dict]) -
             report.add(VERBOTEN, "py_syntax", "Python-Datei lässt sich nicht lesen und damit nicht prüfen.", rel)
             continue
         tops, full, calls = python_imports(tree)
+        in_mail = rel.startswith(MAIL_PACKAGE + "/")
         for module in sorted(tops & FORBIDDEN_MODULES):
+            if in_mail and module in MAIL_ONLY_MODULES:
+                continue  # only the read-only Yahoo fetcher may talk IMAP (build plan §4)
             report.add(VERBOTEN, "forbidden_import", f"Lädt „{module}“ – eine Bibliothek für Bank- oder Mail-Zugänge.", rel)
+        if not in_mail and MAIL_PACKAGE in tops:
+            report.add(VERBOTEN, "imports_mail_fetcher", (
+                "Lädt den Yahoo-Abholer in Kassensturz selbst – er muss ein eigener, abgeschotteter Prozess bleiben."
+            ), rel)
+        if in_mail:
+            for text in mail_rule_findings(source, tree):
+                report.add(VERBOTEN, "mail_write", text, rel)
         if rel.startswith("kassensturz/") and "tests" in tops:
             report.add(VERBOTEN, "imports_tests", "Programmcode lädt Testcode, der nicht geprüft wird.", rel)
         for token in FORBIDDEN_TOKENS:
@@ -477,7 +556,7 @@ def hosts_in(entries: dict) -> dict:
     """Internet host names mentioned in program files → first file that mentions them."""
     found: dict = {}
     for rel, entry in entries.items():
-        if entry.kind != "file" or not rel.startswith("kassensturz/") or not rel.endswith(TEXT_SUFFIXES):
+        if entry.kind != "file" or not rel.startswith(("kassensturz/", MAIL_PACKAGE + "/")) or not rel.endswith(TEXT_SUFFIXES):
             continue
         raw = _read_bytes(entry)
         if raw is None:
@@ -676,6 +755,7 @@ def scan(new_root: os.PathLike, installed_root: Optional[os.PathLike] = None,
 
 
 GUARD_RAILS = "tests/test_security_model.py"
+MAIL_GUARD_RAILS = "tests/test_mail_guard.py"
 
 
 class _PytestStandIn:
@@ -693,8 +773,10 @@ class _PytestStandIn:
         return self
 
 
-def installed_guard_rails(installed_root: os.PathLike, new_root: os.PathLike, *, force_stand_in: bool = False) -> Optional[list]:
-    """Run ``violations(new_root)`` of the INSTALLED tests/test_security_model.py (security model §3.17).
+def installed_guard_rails(installed_root: os.PathLike, new_root: os.PathLike, *, force_stand_in: bool = False,
+                          rails: str = GUARD_RAILS, module_name: str = "_kassensturz_installed_guard_rails") -> Optional[list]:
+    """Run ``violations(new_root)`` of the INSTALLED tests/test_security_model.py (security model §3.17), or of
+    another installed guard-rail file named by ``rails`` (tests/test_mail_guard.py for the Yahoo fetcher).
 
     The installed copy is trusted code; it reads the new tree as text only. On the Mac pytest is not
     installed (``--no-dev``), so a stand-in replaces it while the module is imported. Returns the list
@@ -702,7 +784,7 @@ def installed_guard_rails(installed_root: os.PathLike, new_root: os.PathLike, *,
     """
     import importlib.util
 
-    path = Path(installed_root) / GUARD_RAILS
+    path = Path(installed_root) / rails
     if not path.is_file():
         return None
     stand_in = force_stand_in or importlib.util.find_spec("pytest") is None
@@ -710,7 +792,7 @@ def installed_guard_rails(installed_root: os.PathLike, new_root: os.PathLike, *,
     if stand_in:
         sys.modules["pytest"] = _PytestStandIn()  # type: ignore[assignment]
     try:
-        spec = importlib.util.spec_from_file_location("_kassensturz_installed_guard_rails", path)
+        spec = importlib.util.spec_from_file_location(module_name, path)
         if spec is None or spec.loader is None:
             return None
         module = importlib.util.module_from_spec(spec)
@@ -740,17 +822,52 @@ def add_installed_guard_rails(report: ScanReport, installed_root: os.PathLike, n
         return
     if found is None:
         report.add(INFO, "guard_rails_missing", f"Die installierte Version hat keine zweite Prüfung ({GUARD_RAILS}).")
+    else:
+        for item in found:
+            report.add(VERBOTEN, "guard_rail", f"Leitplanken-Test: {item}")
+    # The Yahoo fetcher's own guard rails (build plan §4), when the installed version has them. An older
+    # installed version without them adds nothing here; the built-in mail rules above apply anyway.
+    try:
+        mail = installed_guard_rails(installed_root, new_root, force_stand_in=force_stand_in, rails=MAIL_GUARD_RAILS,
+                                     module_name="_kassensturz_installed_mail_guard")
+    except Exception as exc:  # noqa: BLE001 - a broken check must not look like a pass
+        report.add(ACHTUNG, "guard_rails_failed", (
+            f"Die Prüfung des Yahoo-Abholers ({MAIL_GUARD_RAILS}) ließ sich nicht ausführen ({type(exc).__name__}). "
+            "Die erste Prüfung oben gilt trotzdem."
+        ))
         return
-    for item in found:
-        report.add(VERBOTEN, "guard_rail", f"Leitplanken-Test: {item}")
+    for item in mail or []:
+        report.add(VERBOTEN, "guard_rail", f"Leitplanken-Test (Yahoo-Abholer): {item}")
+
+
+class _GermanFormatter(argparse.HelpFormatter):
+    def add_usage(self, usage, actions, groups, prefix=None):
+        return super().add_usage(usage, actions, groups, prefix="Aufruf: " if prefix is None else prefix)
+
+
+class _GermanParser(argparse.ArgumentParser):
+    """German headings, help and errors. A copy of ``kassensturz/cli_parser.py``: this file runs on its own
+    with ``python -I`` and imports nothing from the package."""
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("formatter_class", _GermanFormatter)
+        kwargs["add_help"] = False
+        super().__init__(*args, **kwargs)
+        self._positionals.title = "Angaben"
+        self._optionals.title = "Optionen"
+        self.add_argument("-h", "--help", "--hilfe", action="help", default=argparse.SUPPRESS, help="Diese Hilfe zeigen")
+
+    def error(self, message):  # noqa: D401 - argparse API
+        self.print_usage(sys.stderr)
+        self.exit(2, f"{self.prog}: Das habe ich nicht verstanden (unbekannte oder fehlende Angabe). Hilfe: --help\n")
 
 
 def main(argv: Optional[list] = None) -> int:
-    parser = argparse.ArgumentParser(prog="update_scan", description="Prüft eine neue Kassensturz-Version, ohne sie auszuführen.")
-    parser.add_argument("--neu", required=True, help="Ordner der neuen Version")
-    parser.add_argument("--installiert", help="Ordner der installierten Version (zum Vergleich)")
-    parser.add_argument("--version-neu")
-    parser.add_argument("--version-installiert")
+    parser = _GermanParser(prog="update_scan", description="Prüft eine neue Kassensturz-Version, ohne sie auszuführen.")
+    parser.add_argument("--neu", required=True, metavar="ORDNER", help="Ordner der neuen Version")
+    parser.add_argument("--installiert", metavar="ORDNER", help="Ordner der installierten Version (zum Vergleich)")
+    parser.add_argument("--version-neu", metavar="VERSION", help="Versionsnummer der neuen Version, z. B. v1.4.0")
+    parser.add_argument("--version-installiert", metavar="VERSION", help="Versionsnummer der installierten Version")
     parser.add_argument("--json", action="store_true", help="Ergebnis als JSON")
     parser.add_argument("--nur-verboten", action="store_true", help="Nur Verbotenes zählt (Erstinstallation)")
     args = parser.parse_args(argv)

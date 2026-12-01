@@ -182,12 +182,52 @@ def test_the_sandbox(mac, monkeypatch):
     assert service.results["sandbox"].status == "warn" and service.blocked() is None
 
 
-def test_tailnet_lock_unavailable_on_the_plan_is_a_warning(mac):
+def _accept_without_tailnet_lock(home):
+    from kassensturz import setup_mac
+
+    setup_mac.save_state(setup_mac.Paths(home), {"tailnet_lock": {"owner_accepted_without": "2026-12-01T10:00:00+00:00",
+                                                                  "reason": "Tailnet Lock ist aus."}})
+
+
+def test_tailnet_lock_off_blocks_until_the_owner_decides_in_setup(mac):
+    """V13: off (or unreadable) blocks; the owner's stored "ohne Tailnet Lock" from `kassensturz setup`
+    (setup.json, which the sandboxed server cannot change) makes it yellow. A database value does not count."""
     mac.responses[(TS, "lock", "status", "--json")] = json.dumps({"Enabled": False})
     mac.db.set_setting("tailnet", {**mac.db.get_setting("tailnet"), "tailnet_lock_optional": True})
     service = mac.service()
     service.run_full()
+    result = service.results["tailnet_lock"]
+    assert result.status == "fail" and service.blocked() == "tailnet_lock"
+    assert "kassensturz setup" in result.fix  # the way out is named
+    _accept_without_tailnet_lock(mac.home)
+    service.run_full()
+    result = service.results["tailnet_lock"]
+    assert result.status == "warn" and service.blocked() is None
+    assert "01.12.2026" in result.detail and result.fix
+    # Unreadable output with the decision: yellow too.
+    mac.responses[(TS, "lock", "status", "--json")] = "§§§"
+    mac.responses[(TS, "lock", "status")] = "§§§"
+    service = mac.service()
+    service.run_full()
     assert service.results["tailnet_lock"].status == "warn" and service.blocked() is None
+    # Locked out (lock on, this Mac not signed) stays red: the fix is the signature, not a waiver.
+    mac.responses[(TS, "lock", "status", "--json")] = json.dumps({"Enabled": True, "NodeKeySigned": False})
+    service = mac.service()
+    service.run_full()
+    assert service.results["tailnet_lock"].status == "fail" and service.blocked() == "tailnet_lock"
+    # On: green, whatever was decided.
+    mac.responses[(TS, "lock", "status", "--json")] = json.dumps({"Enabled": True, "NodeKeySigned": True})
+    service = mac.service()
+    service.run_full()
+    assert service.results["tailnet_lock"].status == "ok" and service.blocked() is None
+
+
+def test_unreadable_tailnet_lock_without_a_decision_blocks(mac):
+    mac.responses[(TS, "lock", "status", "--json")] = "§§§"
+    mac.responses[(TS, "lock", "status")] = "§§§"
+    service = mac.service()
+    service.run_full()
+    assert service.results["tailnet_lock"].status == "unknown" and service.blocked() == "tailnet_lock"
 
 
 def test_a_new_device_of_the_owner_is_a_warning(mac):
@@ -429,6 +469,46 @@ def test_the_terminal_sees_a_server_without_sandbox_or_without_report(mac):
     env = selfcheck.Env(config=mac.config, db=mac.db, tools=tools(mac.responses), home=mac.home, terminal=True,
                         server_pid=4242, report=selfcheck.read_report(mac.config.data_dir))
     assert selfcheck.check_sandbox(env).status == "unknown"
+
+
+def test_right_after_a_start_the_sandbox_is_pending_not_a_failure(mac):
+    """`kassensturz setup` runs `kassensturz check` right after starting the agent: before the server's first
+    report the sandbox line says „wird noch geprüft“ (…) and the exit code is 1, not 2."""
+    terminal_setup(mac)
+    report = mac.config.data_dir / "run" / "selfcheck.json"
+    for content in (None, {"pid": 1, "at": time.time(), "results": []}):  # none yet / from the previous server
+        if content is None:
+            report.unlink()
+        else:
+            report.write_text(json.dumps(content))
+        lines = []
+        code = selfcheck.terminal(mac.config, say=lines.append, tools=tools(mac.responses), home=mac.home, db=mac.db, me="max")
+        text = "\n".join(lines)
+        assert code == 1, text
+        assert "… Sandbox: Wird noch geprüft" in text and "noch einmal nach: kassensturz check" in text
+        assert "✗" not in text and "? Sandbox" not in text
+    # A report of this very server that is merely old is not "pending": the server stopped checking itself.
+    report.write_text(json.dumps({"pid": 4242, "at": time.time() - 3600, "results": []}))
+    env = selfcheck.Env(config=mac.config, db=mac.db, tools=tools(mac.responses), home=mac.home, terminal=True,
+                        server_pid=4242, report=selfcheck.read_report(mac.config.data_dir))
+    result = selfcheck.check_sandbox(env)
+    assert result.status == "unknown" and not result.pending and result.blocks
+    # Without a running agent nothing is pending either.
+    env = selfcheck.Env(config=mac.config, db=mac.db, tools=tools(mac.responses), home=mac.home, terminal=True,
+                        server_pid=None, report=None)
+    assert selfcheck.check_sandbox(env).blocks
+
+
+def test_report_ready_needs_the_agents_own_fresh_report(mac):
+    run_dir = mac.config.data_dir / "run"
+    run_dir.mkdir(mode=0o700)
+    assert not selfcheck.report_ready(mac.config.data_dir, 42)
+    (run_dir / "selfcheck.json").write_text(json.dumps({"pid": 41, "at": time.time(), "results": []}))
+    assert not selfcheck.report_ready(mac.config.data_dir, 42) and not selfcheck.report_ready(mac.config.data_dir, None)
+    (run_dir / "selfcheck.json").write_text(json.dumps({"pid": 42, "at": time.time() - 7200, "results": []}))
+    assert not selfcheck.report_ready(mac.config.data_dir, 42)
+    (run_dir / "selfcheck.json").write_text(json.dumps({"pid": 42, "at": time.time(), "results": []}))
+    assert selfcheck.report_ready(mac.config.data_dir, 42)
 
 
 def test_kassensturz_check_outside_the_mac(tmp_path):

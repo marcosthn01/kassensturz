@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from . import setup_mac
+from .cli_parser import GermanParser
 
 ATTR = "_kassensturz_setup_command"
 
@@ -53,7 +54,8 @@ def register(subparsers: Any) -> list:
         setup.add_argument("--archiv-sha256", dest="quelle_sha256", help=argparse.SUPPRESS)
     devices = add("geraete", help="Geräte, die Kassensturz öffnen dürfen: zeigen, hinzufügen, entfernen")
     if devices is not None:
-        devices.add_argument("aktion", nargs="?", choices=["hinzufuegen", "entfernen"])
+        devices.add_argument("aktion", nargs="?", choices=["hinzufuegen", "entfernen"],
+                             help="„hinzufuegen“ oder „entfernen“; ohne Angabe: die Liste zeigen")
         devices.add_argument("name", nargs="?", help="Name des Geräts (bei „entfernen“)")
     update = add("update", help="Neue Version holen, prüfen und nach deinem „ja“ installieren")
     if update is not None:
@@ -127,10 +129,14 @@ def dispatch(args: argparse.Namespace, ctx: Optional[setup_mac.Context] = None) 
     return None
 
 
+def build_parser() -> GermanParser:
+    parser = GermanParser(prog="kassensturz", description="Kassensturz am Mac einrichten")
+    register(parser.add_subparsers(dest="command"))
+    return parser
+
+
 def main(argv: Optional[list] = None) -> int:
-    parser = argparse.ArgumentParser(prog="kassensturz", description="Kassensturz am Mac einrichten")
-    sub = parser.add_subparsers(dest="command")
-    register(sub)
+    parser = build_parser()
     args = parser.parse_args(argv)
     if getattr(args, ATTR, None) is None:
         parser.print_help()
@@ -139,5 +145,19 @@ def main(argv: Optional[list] = None) -> int:
     return 2 if result is None else result
 
 
+def entry(argv: Optional[list] = None) -> int:
+    """The installer's entry (`python -m kassensturz.cli_setup setup`): like `kassensturz.__main__.entry`, the
+    commands log through the redacting handlers (security-model §3.14). ``main()`` changes no global state."""
+    argv = sys.argv[1:] if argv is None else list(argv)
+    build_parser().parse_args(argv)  # --help and errors end here
+    from . import logsetup
+
+    try:
+        logsetup.setup_terminal(setup_mac.Paths(Path.home()).data)
+    except OSError:
+        logsetup.setup_terminal(None)
+    return main(argv)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(entry())

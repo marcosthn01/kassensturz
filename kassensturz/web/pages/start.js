@@ -1,312 +1,558 @@
-// Übersicht: how much is free until the next salary, will it last, what is coming up.
+// Übersicht `#/start` (design-spec §1.2, §5.2): „Wie viel kann ich bis zum Gehalt noch ausgeben?"
+//
+// One call, GET /api/overview; the caps of §1.2 come from the server. Fixed section order:
+// security banner (overview.security.red), attention rows, hero, Prognose card, „Diese Woche",
+// „Hinweise", „Einrichten", „Budgets", „Konten", trust line.
+//
+// One source of truth for dates: `forecast.period` (salary day = `period.salary_date`), see
+// prognose.js. Third-party text (contract, counterparty and merchant names, Hinweis subjects) is only
+// ever shown as data in its own row or as „Betrifft: …", never inside a sentence.
+// Read-only: nothing here moves money. The only writes are settings, „Ist das dein Gehalt?",
+// hiding a Hinweis and loading the sample data.
 
 import { api } from "../lib/api.js";
-import { meter, lineChart } from "../lib/charts.js";
-import { $, avatar, busy, confirmDialog, html, icon, mount, on, sheet, showError, skeleton, toast } from "../lib/dom.js";
-import { dateDE, dateShort, eur, eurParts, parseISO, relativeDays, timeAgo } from "../lib/format.js";
-import { followJob } from "../lib/jobs.js";
-import { disablePush, enablePush, PUSH_HELP, pushStatus } from "../lib/push.js";
-import { openTransaction } from "../lib/shared.js";
+import { lineChart, meter } from "../lib/charts.js";
+import {
+  avatar, busy, CHEVRON, dateTile, disclosure, emptyState, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section,
+  setHeroExplain, sheet, showError, skeleton, tag, toast,
+} from "../lib/dom.js";
+import { ACCOUNT_TYPES, agoShort, dateShortDE, eur, eurWhole, isoDate, relDay, timeHM, todayISO, weekdayShort } from "../lib/format.js";
+import { showHomeScreenHelp } from "../lib/onboarding.js";
+import { enablePush, pushStatus } from "../lib/push.js";
+import { collapse, hintRow, validHint, wireHints } from "./hinweise.js";
+import { dayWord, errorNotice, heroStatus, openCalcSheet, periodText } from "./prognose.js";
 
-export const css = true;
+export const css = "start";
+export const shell = 2;
 
-const SEVERITY = { alert: ["alert", "alert"], warn: ["warn", "alert"], good: ["good", "check"], info: ["info", "info"] };
+const ISO = /^\d{4}-\d{2}-\d{2}$/;
+const isCents = (value) => typeof value === "number" && Number.isFinite(value);
+const idOk = (value) => /^\d{1,9}$/.test(String(value ?? ""));
+const list = (value) => (Array.isArray(value) ? value : []);
+const wholeNumber = (cents) => eurWhole(cents).replace(/\s?€$/, "");
 
-function insightItem(item) {
-  const [tone, iconName] = SEVERITY[item.severity] || SEVERITY.info;
-  const target = item.data?.contract_id ? `#/vertraege/${item.data.contract_id}` : item.data?.category_id ? "#/budgets" : item.data?.month ? `#/analyse?month=${item.data.month}` : "";
-  return html`<div class="insight ${tone}" data-insight="${item.id}">
-    <span class="insight-icon">${icon(iconName)}</span>
-    <div class="body">
-      <div class="title">${item.title}</div>
-      <div class="text">${item.body}</div>
-      ${target ? html`<a class="small" href="${target}">Ansehen</a>` : item.data?.transaction_ids?.length ? html`<button class="linklike small" data-open-tx="${item.data.transaction_ids[0]}">Buchung ansehen</button>` : ""}
-    </div>
-    <button class="btn ghost icon small" data-dismiss="${item.id}" aria-label="Hinweis ausblenden">${icon("close")}</button>
+// ---------------------------------------------------------------------------- top: banner, attention
+
+/** Red self-check results (api-contract §3.2 `security.red`, §3.19): not dismissible in the app. */
+function securityBanners(red) {
+  const items = list(red).filter((c) => c && typeof c.title === "string");
+  if (!items.length) return "";
+  return html`<div class="st-banners" role="region" aria-label="Sicherheit">${items.map((c) => html`
+    <div class="callout alert st-banner">${icon("exclamation-circle")}<div>
+      <div class="title">${c.title}</div>
+      ${c.detail ? html`<div class="text">${c.detail}</div>` : ""}
+      ${c.fix ? html`<div class="text st-fix">Lösung: ${c.fix}</div>` : ""}
+      <a class="btn small st-banner-link" href="#/einstellungen/sicherheit">Ansehen</a>
+    </div></div>`)}</div>`;
+}
+
+const ATTENTION = {
+  auth_needed: "Freigabe nötig",
+  error: "Abruf fehlgeschlagen",
+  setup: "Einrichtung fehlt",
+};
+
+/**
+ * Attention rows (§4.22), one per connection whose `status_kind` is auth_needed, error or setup
+ * (api-contract §3.2). Built here from the shared classes because lib/shared.js attentionRows()
+ * still filters by the old `status` and says „Anmelden" (see the report). „Ansehen" only opens the
+ * Bankverbindungen; nothing here asks for a login.
+ */
+function attentionGroup(attention) {
+  const items = list(attention).filter((c) => c && idOk(c.id) && ATTENTION[c.status_kind]);
+  if (!items.length) return "";
+  return html`<div class="group attention" role="region" aria-label="Bankverbindungen mit Problemen">${items.map((c) => html`
+    <div class="item">
+      ${iconTile("triangle", { tone: "warning" })}
+      <span class="body"><span class="title">${c.name || c.bank || "Bankverbindung"}: ${ATTENTION[c.status_kind]}</span>
+        ${c.error ? html`<span class="meta">${c.error}</span>` : ""}</span>
+      <a class="btn small" href="#/konten/verbindungen?login=${Number(c.id)}">Ansehen</a>
+    </div>`)}</div>`;
+}
+
+// ---------------------------------------------------------------------------- hero and Prognose card
+
+function heroBlock(f, words) {
+  return hero({
+    label: words.heroLabel,
+    cents: f.free,
+    size: "lg",
+    status: heroStatus(f, words),
+    explain: "Miete, Abos und Sparraten bis dahin sind schon abgezogen.",
+    link: { label: "Wie rechnet Kassensturz das?", action: "explain" },
+  });
+}
+
+function curvePoints(f, days) {
+  return list(f.curve)
+    .filter((p) => p && ISO.test(p.date || "") && isCents(p.balance))
+    .slice(0, days + 1)
+    .map((p) => ({ x: p.date, y: p.balance }));
+}
+
+function forecastCard(f) {
+  if (!list(f.accounts).length) return "";
+  const days = Math.max(1, Math.min(60, curvePoints(f, 60).length - 1));
+  return html`<div class="card st-forecast">
+    <a class="card-link" href="#/start/prognose"><span><span class="t">Prognose</span><span class="s"> · Alltagskonten, ${days} Tage</span></span>${CHEVRON}</a>
+    <div class="st-chart" data-forecast></div>
   </div>`;
 }
 
-function statusLine(f) {
-  const end = dateDE(f.period.end);
-  if (f.status === "short") {
-    return html`<div class="callout alert mt-2">${icon("alert")}<div><div class="title">Es wird knapp</div>
-      <div class="text">Wenn du so weitermachst wie bisher, fehlen bis ${end} etwa <b>${eur(f.shortfall)}</b>. Tiefster Stand voraussichtlich ${eur(f.period_lowest.balance)} am ${dateDE(f.period_lowest.date)}.</div></div></div>`;
-  }
-  if (f.status === "tight") {
-    return html`<div class="callout warn mt-2">${icon("alert")}<div><div class="title">Wenig Spielraum</div>
-      <div class="text">Bei deinem üblichen Tempo bleiben bis ${end} nur etwa <b>${eur(f.projected_end)}</b> übrig.</div></div></div>`;
-  }
-  return html`<div class="callout good mt-2">${icon("check")}<div><div class="title">Das reicht ${f.period.mode === "salary" ? "bis zum nächsten Gehalt" : `bis ${end}`}</div>
-    <div class="text">Wenn du so weitermachst wie bisher, bleiben voraussichtlich <b>${eur(f.projected_end)}</b> übrig.</div></div></div>`;
+function drawForecast(view, f, words, app) {
+  const host = view.querySelector("[data-forecast]");
+  if (!host) return;
+  const points = curvePoints(f, 60);
+  if (points.length < 2) return;
+  const markers = [];
+  const salaryIndex = words.salaryDate ? points.findIndex((p) => p.x === words.salaryDate) : -1;
+  if (salaryIndex >= 0) markers.push({ index: salaryIndex, label: `Gehalt ${dayWord(words.salaryDate)}` });
+  const low = f.period_lowest;
+  const lowIndex = low && ISO.test(low.date || "") ? points.findIndex((p) => p.x === low.date) : -1;
+  if (lowIndex >= 0) markers.push({ index: lowIndex, label: `Tiefster Stand ${eurWhole(low.balance)} · ${dayWord(low.date)}` });
+  const parts = [];
+  if (lowIndex >= 0) parts.push(`tiefster Stand ${eurWhole(low.balance)} am ${dateShortDE(low.date)}`);
+  if (words.salaryDate) parts.push(`Gehalt am ${dateShortDE(words.salaryDate)}`);
+  const wide = window.matchMedia?.("(min-width: 1000px)").matches;
+  lineChart(host, {
+    points,
+    height: wide ? 120 : 96,
+    axis: "none",
+    markers,
+    format: (v) => eurWhole(v),
+    ariaLabel: `${`Prognose${parts.length ? `: ${parts.join(", ")}` : ""}`.replace(/\.?$/, ".")} Antippen öffnet die Prognose.`,
+    onScrub: (point) => setHeroExplain(view, point ? `${weekdayShort(point.x)}, ${dateShortDE(point.x)}: ${eurWhole(point.y)} auf den Alltagskonten` : null),
+    onTap: () => app.navigate("#/start/prognose"),
+  });
 }
 
-function runwayLine(f) {
-  if (f.runway.date) {
-    return html`<span>Wenn du so weitermachst, reicht dein Geld bis <b>${dateDE(f.runway.date)}</b> (${relativeDays(f.runway.date)}).</span>`;
-  }
-  if (f.monthly_net >= 0) {
-    return html`<span>Auf Dauer reicht es: Im Schnitt bleiben dir <b>${eur(f.monthly_net)}</b> pro Monat übrig.</span>`;
-  }
-  return html`<span>Dein Geld reicht über ein Jahr. Im Schnitt gibst du aber <b>${eur(-f.monthly_net)}</b> pro Monat mehr aus, als reinkommt.</span>`;
+// ---------------------------------------------------------------------------- Diese Woche, Hinweise
+
+function weekSection(data) {
+  const items = list(data.upcoming_week).filter((e) => e && ISO.test(e.date || "") && isCents(e.amount));
+  const rows = items.map((e) => row({
+    lead: dateTile(e.date),
+    title: e.name || "Vertrag",
+    meta: `${relDay(e.date)} · ${e.is_salary ? "Gehalt" : e.category || "Ohne Kategorie"}`,
+    amount: e.amount,
+    href: idOk(e.contract_id) ? `#/vertraege/${Number(e.contract_id)}` : undefined,
+  }));
+  return section({
+    title: "Diese Woche",
+    link: { label: "Alle", href: "#/start/prognose" },
+    body: group(rows.length ? rows : [row({ title: "Diese Woche wird nichts Festes abgebucht.", kind: "plain", cls: "st-quiet" })]),
+  });
 }
 
-function heroCard(f) {
-  const [whole, cents] = eurParts(f.free);
-  const periodLabel = f.period.mode === "salary"
-    ? html`bis zum nächsten Gehalt <span class="nowrap">(${dateShort(f.period.end)})</span>`
-    : html`bis <span class="nowrap">${dateShort(f.period.end)}</span>`;
-  return html`<section class="card hero">
-    <div class="row between wrap"><span class="hero-label">Frei verfügbar ${periodLabel}</span>
-      <button class="btn ghost small" data-action="explain">${icon("info")} So rechne ich</button></div>
-    <div class="hero-value num ${f.free < 0 ? "neg" : ""}">${whole}<span class="cents">${cents}</span></div>
-    <div class="muted">${f.days_left === 1 ? "für heute" : html`<b class="num">${eur(f.per_day)}</b> pro Tag für noch ${f.period.days_left} Tage`}
-      · Bisher in dieser Periode ausgegeben: <span class="num">${eur(f.spent_variable)}</span></div>
-    ${statusLine(f)}
-    <div class="chart-wrap mt-3">
-      <div class="st-chart-head"><h3>Kontostand-Prognose</h3><span class="small faint">Alltagskonten · nächste ${Math.min(60, f.curve.length - 1)} Tage</span></div>
-      <div id="forecast-chart" class="mt-1"></div>
-      <p class="small muted mt-1">${runwayLine(f)}</p>
-    </div>
+function hintsSection(data) {
+  const count = Number(data.hints_count) || 0;
+  const hints = list(data.hints).filter(validHint).slice(0, 2);
+  if (count <= 0 || !hints.length) return "";
+  return section({
+    title: "Hinweise",
+    link: count > 2 ? { label: `Alle ${count}`, href: "#/start/hinweise" } : undefined,
+    body: group(hints.map((item) => hintRow(item)), { cls: "hints" }),
+    id: "st-hints",
+  });
+}
+
+// ---------------------------------------------------------------------------- Einrichten (§4.24)
+
+function pushStep(status) {
+  const base = { key: "push", title: "Mitteilungen einschalten" };
+  if (status === "on") return { ...base, done: true, meta: "Erledigt" };
+  if (status === "unsupported" || status === "denied") return { ...base, done: true, meta: "Auf diesem Gerät nicht möglich" };
+  if (status === "needs-install") return { ...base, done: false, meta: "Erst Kassensturz zum Home-Bildschirm hinzufügen.", button: "So geht’s", action: "homescreen" };
+  return { ...base, done: false, meta: "Gehalt da, Preiserhöhung, Fristen – direkt aufs Handy.", button: "Einschalten", action: "push" };
+}
+
+async function setupSteps(data) {
+  const s = data.setup || {};
+  if (data.test_instance || s.dismissed) return null;
+  let status = "unsupported";
+  try {
+    status = await pushStatus();
+  } catch {
+    status = "unsupported";
+  }
+  const candidate = s.salary_candidate && isCents(s.salary_candidate.amount) ? s.salary_candidate : null;
+  const day = candidate && Number.isInteger(candidate.day) && candidate.day >= 1 && candidate.day <= 31 ? candidate.day : null;
+  const steps = [
+    {
+      key: "connect", title: "Konto verbinden", done: Boolean(s.has_real_account),
+      meta: "DKB, Trade Republic & Co. – Kassensturz kann nur lesen.", button: "Verbinden", href: "#/konten/verbinden",
+    },
+    {
+      key: "salary", title: "Gehalt bestätigen", done: Boolean(s.salary_confirmed),
+      // The payer's name is third-party text: it is shown in the sheet as a row, not in this sentence.
+      meta: candidate ? `Erkannt: ${eurWhole(candidate.amount)}${day ? ` jeden Monat am ${day}.` : " jeden Monat"}` : "Noch kein Gehalt erkannt.",
+      button: candidate ? "Ansehen" : "Festlegen", action: "salary",
+    },
+    pushStep(status),
+  ];
+  for (const step of steps) if (step.done && step.key !== "push") step.meta = "Erledigt";
+  return steps.some((step) => !step.done) ? steps : null;
+}
+
+function stepRow(step, current) {
+  const lead = html`<span class="check-circle ${step.done ? "done" : ""}" aria-hidden="true">${icon("check", { stroke: 3 })}</span>`;
+  const body = html`<span class="body"><span class="title">${step.title}</span><span class="meta wrap">${step.meta}</span></span>`;
+  if (step.done) return html`<div class="item done">${lead}${body}</div>`;
+  if (current) {
+    const button = step.href
+      ? html`<a class="btn small" href="${step.href}">${step.button}</a>`
+      : html`<button type="button" class="btn small" data-step="${step.action}">${step.button}</button>`;
+    return html`<div class="item is-next">${lead}${body}${button}</div>`;
+  }
+  if (step.href) return html`<a class="item" href="${step.href}">${lead}${body}${CHEVRON}</a>`;
+  return html`<button type="button" class="item" data-step="${step.action}">${lead}${body}</button>`;
+}
+
+function setupSection(steps) {
+  if (!steps) return "";
+  const done = steps.filter((s) => s.done).length;
+  const currentKey = steps.find((s) => !s.done)?.key;
+  // „Ausblenden" sits where every other section has its link, so the block stays one row shorter.
+  return html`<section class="section st-setup" data-setup aria-labelledby="st-setup-title">
+    <div class="section-head"><h2 id="st-setup-title">Einrichten <span class="section-count">${done} von ${steps.length}</span></h2>
+      <button type="button" class="section-link" data-setup-hide>Ausblenden</button></div>
+    <div class="group checklist">${steps.map((s) => stepRow(s, s.key === currentKey))}</div>
   </section>`;
 }
 
-function explain(f) {
-  sheet("So rechne ich", html`
-    <p class="muted">Frei verfügbar ist, was von deinen Alltagskonten übrig bleibt, wenn alle erwarteten Verträge und Einnahmen bis ${dateDE(f.period.end)} gebucht sind.</p>
-    <table class="data">
-      <tr><td>Kontostand Alltagskonten</td><td class="r">${eur(f.balance)}</td></tr>
-      <tr><td>Vorgemerkte Zahlungen (z. B. Apple Pay)</td><td class="r">${eur(f.pending)}</td></tr>
-      <tr><td>Erwartete Einnahmen</td><td class="r">${eur(f.income_in, { sign: true })}</td></tr>
-      <tr><td>Noch fällige Verträge und Sparraten</td><td class="r">${eur(-f.fixed_out)}</td></tr>
-      ${f.buffer ? html`<tr><td>Puffer (Einstellungen)</td><td class="r">${eur(-f.buffer)}</td></tr>` : ""}
-      <tr class="total-row"><td>Frei verfügbar</td><td class="r num">${eur(f.free)}</td></tr>
-    </table>
-    <p class="small muted mt-2">Dein übliches Tempo außerhalb von Verträgen liegt bei <b>${eur(f.pace)}</b> pro Tag (Durchschnitt der letzten 90 Tage). Damit ergibt sich der voraussichtliche Rest von ${eur(f.projected_end)}.</p>
-    <p class="small muted">Konten, die mitzählen: ${f.accounts.map((a) => a.name).join(", ") || "–"}. Welche Konten zählen, stellst du unter Mehr → Konten ein.</p>`);
+// ---------------------------------------------------------------------------- Gehalt sheet (§5.2)
+
+function incomeRow(contract) {
+  const amount = isCents(contract.amount_cents) ? contract.amount_cents : contract.amount;
+  return html`<button type="button" class="item" data-salary-pick="${contract.id}">
+    ${avatar("einnahmen", "income")}
+    <span class="body"><span class="title">${contract.name || "Einnahme"}</span>
+      <span class="meta">${contract.meta || ""}</span></span>
+    <span class="end"><span class="amount pos">${eur(amount, { sign: true })}</span></span>
+  </button>`;
 }
 
-function accountsCard(accounts) {
-  const visible = accounts.filter((a) => !a.hidden);
-  const liquid = visible.filter((a) => a.include_liquid).reduce((s, a) => s + (a.balance_cents || 0), 0);
-  return html`<section class="card tight">
-    <div class="card-head"><h2>Konten</h2><a class="link" href="#/mehr/konten">Verwalten</a></div>
-    <div class="list">${visible.map((a) => html`<a class="item" href="#/buchungen?account=${a.id}">
-      <span class="avatar sm">${icon(a.type === "depot" ? "wealth" : a.type === "credit" ? "card" : a.type === "savings" ? "landmark" : a.type === "cash" ? "banknote" : a.shared ? "shared" : "bank")}</span>
-      <span class="body"><span class="title">${a.name}</span>
-        <span class="meta">${a.shared ? "Gemeinschaftskonto · " : ""}${a.connection_status === "needs_login" ? "Anmeldung nötig" : a.balance_date ? `Stand ${dateShort(a.balance_date)}` : "manuell"}</span></span>
-      <span class="end"><span class="amount ${(a.balance_cents || 0) < 0 ? "neg" : ""}">${eur(a.balance_cents)}</span>
-        ${a.pending ? html`<span class="meta">${eur(a.pending)} vorgemerkt</span>` : ""}</span></a>`)}</div>
-    <div class="row between total"><span class="muted">Alltagskonten zusammen</span><b class="num">${eur(liquid)}</b></div>
-  </section>`;
-}
+function openSalarySheet(found, { onDone }) {
+  const FOOTER = "Kassensturz rechnet ‚Noch frei‘ bis zum nächsten Gehalt. Ohne festes Gehalt rechnet es bis zum Monatsende.";
+  const candidate = found && idOk(found.contract_id) && isCents(found.amount) ? found : null;
+  const day = candidate && Number.isInteger(candidate.day) && candidate.day >= 1 && candidate.day <= 31 ? candidate.day : null;
+  const top = candidate
+    ? html`<div class="group"><div class="item">${avatar("einnahmen", "income")}<span class="body"><span class="title">${candidate.name || "Einnahme"}</span>
+        <span class="meta">${eur(candidate.amount)}${day ? ` · jeden Monat am ${day}.` : ""}</span></span></div></div>
+      <p class="st-question">Ist das dein Gehalt?</p>`
+    : html`<p class="sheet-sub">Kassensturz hat noch kein Gehalt erkannt. Wähle deine regelmäßige Einnahme aus der Liste.</p>`;
+  const s = sheet("Dein Gehalt", html`
+    ${top}
+    <div class="st-salary-list" data-salary-list ${candidate ? "hidden" : ""}></div>
+    <p class="section-foot">${FOOTER}</p>`, {
+    detent: "auto",
+    foot: html`
+      ${candidate ? html`<button type="button" class="btn primary block" data-salary-yes>Ja, das ist mein Gehalt</button>
+        <button type="button" class="btn plain" data-salary-other>Anderes wählen</button>` : ""}
+      <button type="button" class="btn plain" data-salary-none>Ich bekomme kein festes Gehalt</button>`,
+  });
+  const box = s.element.querySelector("[data-salary-list]");
+  let saving = false;
 
-function upcomingCard(f) {
-  const items = f.upcoming.filter((e) => e.date <= f.period.end).slice(0, 8);
-  return html`<section class="card tight">
-    <div class="card-head"><h2>Demnächst</h2><a class="link" href="#/vertraege">Alle Verträge</a></div>
-    ${items.length ? html`<div class="list">${items.map((e) => html`<a class="item" href="#/vertraege/${e.contract_id}">
-        <span class="date-chip"><b>${new Date(e.date).getDate()}.</b><span>${dateShort(e.date).split(" ")[1] || ""}</span></span>
-        <span class="body"><span class="title">${e.name}</span><span class="meta">${relativeDays(e.date)} · ${e.category}${e.overdue ? " · überfällig" : ""}${e.variable ? " · Betrag schwankt" : ""}</span></span>
-        <span class="end amount ${e.amount > 0 ? "pos" : ""}">${eur(e.amount, { sign: true })}</span></a>`)}</div>`
-      : html`<p class="muted small" style="padding:0 16px 14px">Bis ${dateDE(f.period.end)} ist nichts mehr fällig.</p>`}
-  </section>`;
-}
-
-function periodCard(summary, f) {
-  if (!summary) return "";
-  return html`<section class="card">
-    <div class="card-head"><h2>Diese Periode</h2><a class="link" href="#/analyse">Analyse</a></div>
-    <div class="kpis st-kpis3">
-      <div class="kpi"><div class="label">Eingenommen</div><div class="value num pos">${eur(summary.income)}</div></div>
-      <div class="kpi"><div class="label">Ausgegeben</div><div class="value num">${eur(summary.expenses)}</div></div>
-      <div class="kpi"><div class="label">Gespart</div><div class="value num">${eur(summary.saved)}</div></div>
-    </div>
-    ${summary.groups.length ? html`<div class="list mt-2">${summary.groups.slice(0, 4).map((g) => html`<a class="item p-0" style="padding:8px 0;border-top:0" href="#/analyse/kategorie/${g.id}">
-      ${avatar(g.key, g.icon, true)}<span class="body"><span class="title">${g.name}</span></span><span class="amount">${eur(g.total)}</span></a>`)}</div>` : ""}
-    <p class="small faint mt-1">${dateShort(f.period.start)} bis heute</p>
-  </section>`;
-}
-
-/** Share of the budget period that is over, for the "today" tick in the meters. */
-function elapsed(period) {
-  if (!period) return null;
-  const start = parseISO(period.start), end = parseISO(period.end);
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const total = Math.max(1, Math.round((end - start) / 86400000) + 1);
-  return Math.min(1, Math.max(0, (Math.round((today - start) / 86400000) + 1) / total));
-}
-
-function budgetsCard(budgets, period) {
-  if (!budgets.length) {
-    return html`<section class="card"><div class="card-head"><h2>Budgets</h2></div>
-      <p class="muted small">Setze dir Grenzen für Lebensmittel, Essen gehen oder Shopping und sieh sofort, wie viel noch übrig ist.</p>
-      <a class="btn small" href="#/budgets">${icon("plus")} Budget anlegen</a></section>`;
-  }
-  return html`<section class="card">
-    <div class="card-head"><h2>Budgets</h2><a class="link" href="#/budgets">Alle</a></div>
-    <div class="stack" style="gap:12px">${budgets.slice(0, 4).map((b) => html`<div>
-      <div class="row between small"><b>${b.name}</b><span class="num ${b.state === "over" ? "neg" : ""}">${b.left >= 0 ? `${eur(b.left)} übrig` : `${eur(-b.left)} drüber`}</span></div>
-      ${meter(b.available > 0 ? b.spent / b.available : 1, b.state, elapsed(period))}
-      ${b.state === "warn" ? html`<div class="tiny st-warn mt-1">${icon("alert")} wird knapp: bei deinem Tempo ${eur(b.projected, { round: true })} von ${eur(b.available, { round: true })}</div>` : ""}
-    </div>`)}</div></section>`;
-}
-
-function onboarding() {
-  return html`<section class="card onboarding">
-    <h2>Los geht's</h2>
-    <p class="muted">Verbinde deine Konten, damit Kassensturz Ausgaben, Verträge und deinen Spielraum bis zum nächsten Gehalt berechnet.</p>
-    <div class="grid cols-3 mt-2">
-      <a class="choice" href="#/mehr/verbindungen">${icon("bank")}<b>Konten verbinden</b><span>DKB, Gemeinschaftskonto, Trade Republic, E-Mail-Belege</span></a>
-      <a class="choice" href="#/mehr/import">${icon("upload")}<b>CSV importieren</b><span>Umsätze aus dem Online-Banking hochladen</span></a>
-      <button class="choice" data-action="demo">${icon("sparkle")}<b>Beispieldaten ansehen</b><span>Alles ausprobieren, bevor echte Daten drin sind</span></button>
-    </div>
-  </section>`;
-}
-
-async function pushSheet() {
-  const status = await pushStatus().catch(() => "unsupported");
-  const texts = {
-    on: "Mitteilungen sind auf diesem Gerät eingeschaltet.",
-    off: "Bekomme wichtige Hinweise als Mitteilung: Gehalt ist da, es wird knapp, ein Vertrag wird teurer, doppelte Abbuchung. Freitags dazu, was fürs Wochenende noch frei ist.",
+  const save = async (button, request, message) => {
+    if (saving) return;
+    saving = true;
+    try {
+      await busy(button, request);
+      s.close();
+      toast(message);
+      onDone?.();
+    } catch (error) {
+      if (!error?.cancelled) showError(error);
+    } finally {
+      saving = false;
+    }
   };
-  const s = sheet("Mitteilungen", html`
-    <p class="muted">${texts[status] || PUSH_HELP[status]}</p>
-    ${status === "needs-install" ? html`<ol class="steps small"><li>Kassensturz über https öffnen, z. B. über Tailscale (siehe Anleitung).</li>
-      <li>In Safari: Teilen → „Zum Home-Bildschirm“.</li><li>Kassensturz vom Home-Bildschirm öffnen und hier „Einschalten“ tippen.</li></ol>` : ""}
-    <div class="sheet-actions">
-      ${status === "off" ? html`<button class="btn primary" data-push="on">${icon("bell")} Einschalten</button>` : ""}
-      ${status === "on" ? html`<button class="btn" data-push="test">Testmitteilung</button><button class="btn danger" data-push="off">Ausschalten</button>` : ""}
-      <button class="btn ghost" data-close>Schließen</button>
-    </div>`);
-  on(s.element, "click", "[data-push]", (_e, button) =>
-    busy(button, async () => {
-      try {
-        if (button.dataset.push === "on") {
-          await enablePush();
-          toast("Mitteilungen sind an.");
-        } else if (button.dataset.push === "off") {
-          await disablePush();
-          toast("Mitteilungen sind aus.");
-        } else {
-          await api.post("/api/push/test");
-          toast("Testmitteilung gesendet.");
-          return;
-        }
-        s.close();
-      } catch (error) {
-        showError(error);
-      }
-    }),
-  );
+  const confirmSalary = (button, id) => idOk(id) && save(button, () => api.patch(`/api/contracts/${Number(id)}`, { is_salary: true }), "Gehalt bestätigt.");
+
+  const showList = async () => {
+    box.hidden = false;
+    mount(box, skeleton(2));
+    let items = [];
+    try {
+      const data = await api.get("/api/contracts");
+      items = list(data?.items).filter((c) => c && idOk(c.id) && c.direction === "in" && c.status !== "ended" && c.user_state !== "ignored");
+    } catch (error) {
+      if (!error?.cancelled) showError(error);
+      box.hidden = true;
+      return;
+    }
+    mount(box, items.length
+      ? html`<div class="group-head"><span>Regelmäßige Einnahmen</span></div>
+        <div class="group">${items.map((c) => incomeRow({ ...c, meta: c.interval_label || "" }))}</div>`
+      : html`<p class="sheet-sub">Kassensturz hat noch keine regelmäßige Einnahme erkannt.</p>`);
+    s.setDetent("large");
+  };
+
+  on(s.element, "click", "[data-salary-yes]", (_e, button) => confirmSalary(button, candidate?.contract_id));
+  on(s.element, "click", "[data-salary-other]", (_e, button) => {
+    button.hidden = true;
+    showList();
+  });
+  on(s.element, "click", "[data-salary-pick]", (_e, button) => confirmSalary(button, button.dataset.salaryPick));
+  on(s.element, "click", "[data-salary-none]", (_e, button) => save(button,
+    () => api.patch("/api/settings", { period_mode: "calendar", salary_confirmed: true }),
+    "Ab jetzt rechnet Kassensturz bis zum Monatsende."));
+  if (!candidate) showList();
+  return s;
 }
+
+// ---------------------------------------------------------------------------- Budgets, Konten
+
+function budgetsSection(data, f) {
+  const count = Number(data.budgets_count) || 0;
+  if (count <= 0) return "";
+  const period = f?.period || {};
+  const tick = period.days_total > 0 ? Math.min(1, Math.max(0, (Number(period.days_elapsed) || 0) / period.days_total)) : null;
+  const risk = list(data.budgets_at_risk).filter((b) => b && (b.state === "over" || b.state === "warn") && isCents(b.available)).slice(0, 2);
+  const rows = risk.map((b) => {
+    const left = Number(b.left) || 0;
+    const spent = Number(b.spent) || 0;
+    const ratio = b.available > 0 ? spent / b.available : 1;
+    const leftText = left >= 0 ? `noch ${eur(left)} übrig` : `${eur(-left)} drüber`;
+    const over = b.state === "over";
+    // The state tag sits on the title line, so the meter and its text get the full width.
+    return html`<a class="item st-budget" href="#/ausgaben/budgets">
+      ${avatar(b.group_key, b.icon)}
+      <span class="body"><span class="st-budget-head"><span class="title">${b.name || "Budget"}</span>${over ? tag("critical", "überschritten") : tag("warning", "wird knapp")}</span>
+        ${meter(ratio, over ? "over" : "warn", tick, { dense: true, valuetext: `${wholeNumber(spent)} von ${eurWhole(b.available)}, ${leftText}` })}
+        <span class="meta">${leftText} · ${wholeNumber(spent)} von ${eurWhole(b.available)}</span></span>
+      ${CHEVRON}</a>`;
+  });
+  const rest = count - risk.length;
+  const okCount = Number(data.budgets_ok_count) || 0;
+  if (!risk.length) {
+    rows.push(html`<a class="item no-lead st-budget-sum" href="#/ausgaben/budgets">
+      <span class="body"><span class="title">${count === 1 ? "Dein Budget" : `Alle ${count} Budgets`}</span>
+        ${isCents(data.budgets_left) ? html`<span class="meta">${count === 1 ? "noch" : "zusammen noch"} ${eurWhole(data.budgets_left)} übrig</span>` : ""}</span>
+      <span class="end">${tag("good", "im Plan")}</span>${CHEVRON}</a>`);
+  } else if (rest > 0) {
+    const allOk = okCount >= rest;
+    const text = allOk
+      ? `${rest} ${rest === 1 ? "weiteres Budget" : "weitere Budgets"} im Plan`
+      : `${rest} ${rest === 1 ? "weiteres Budget" : "weitere Budgets"}`;
+    rows.push(row({ title: text, href: "#/ausgaben/budgets" }));
+  }
+  return section({
+    title: "Budgets",
+    link: { label: "Alle", href: "#/ausgaben/budgets" },
+    body: group(rows),
+    foot: risk.length && tick !== null ? "Der Strich zeigt, wo du heute stehen dürftest." : "",
+  });
+}
+
+function accountRow(a) {
+  const balance = isCents(a.balance) ? a.balance : null;
+  const minus = balance !== null && balance < 0 && a.type !== "credit";
+  const meta = [ACCOUNT_TYPES[a.type] || "Konto"];
+  if (a.connection_last_sync_at) meta.push(agoShort(a.connection_last_sync_at));
+  return row({
+    title: a.name || "Konto",
+    titleGlyph: a.shared ? html`<span class="shared-glyph" role="img" aria-label="Gemeinschaftskonto">${icon("shared", { size: 14 })}</span>` : null,
+    meta: meta.join(" · "),
+    amount: balance === null ? "–" : eur(balance),
+    amountTone: minus ? "alert" : "",
+    href: idOk(a.id) ? `#/konten/${Number(a.id)}` : undefined,
+  });
+}
+
+function goalRow(goal) {
+  if (goal && idOk(goal.id) && isCents(goal.target) && goal.target > 0) {
+    const saved = isCents(goal.saved) ? goal.saved : 0;
+    const progress = Math.max(0, Math.min(1, saved / goal.target));
+    const tick = goal.deadline && isCents(goal.expected_now) ? Math.max(0, Math.min(1, goal.expected_now / goal.target)) : null;
+    const meta = [`${wholeNumber(saved)} von ${eurWhole(goal.target)}`];
+    if (isCents(goal.per_month_needed) && goal.per_month_needed > 0) meta.push(`noch ${eurWhole(goal.per_month_needed)} im Monat`);
+    return html`<a class="item st-goal" href="#/konten/ziel/${Number(goal.id)}">
+      ${avatar("", goal.icon || "target")}
+      <span class="body"><span class="title">${goal.name || "Sparziel"}</span>
+        ${meter(progress, "ok", tick, { dense: true, valuetext: `${wholeNumber(saved)} von ${eurWhole(goal.target)}` })}
+        <span class="meta">${meta.join(" · ")}</span></span>
+      ${CHEVRON}</a>`;
+  }
+  return row({
+    lead: iconTile("target"),
+    title: "Sparziel anlegen",
+    meta: "Urlaub, Umzug, neues Rad – Kassensturz rechnet, wie viel du pro Monat brauchst.",
+    href: "#/konten/ziel/neu",
+    cls: "st-goal-new",
+  });
+}
+
+function accountsSection(data) {
+  const liquid = data.liquid || {};
+  const accounts = list(liquid.accounts).filter((a) => a && idOk(a.id));
+  const total = isCents(liquid.total) ? liquid.total : 0;
+  const rows = [];
+  if (accounts.length) {
+    rows.push(disclosure({
+      lead: iconTile("bank"),
+      title: "Alltagskonten",
+      meta: `${accounts.length} ${accounts.length === 1 ? "Konto" : "Konten"}`,
+      amount: eur(total),
+      body: html`${accounts.map(accountRow)}${row({ title: "Alle Konten", href: "#/konten", cls: "st-all" })}`,
+      id: "st-liquid",
+    }));
+  }
+  rows.push(goalRow(data.goal_top));
+  return section({ title: "Konten", link: { label: "Alle", href: "#/konten" }, body: group(rows, { cls: "st-accounts" }) });
+}
+
+// ---------------------------------------------------------------------------- trust line (§4.25)
+
+function localDay(isoUtc) {
+  const text = String(isoUtc || "");
+  const date = new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(text) ? text : `${text}Z`);
+  return Number.isNaN(date.getTime()) ? null : { date, day: isoDate(date) };
+}
+
+function trustLine(data) {
+  if (list(data.attention).length) return "";
+  if (data.demo) return html`<p class="trust-line">Beispieldaten</p>`;
+  if (list(data.jobs).length) return html`<p class="trust-line" role="status"><span class="spinner" aria-hidden="true"></span><span>Wird aktualisiert …</span></p>`;
+  if (!(Number(data.connections_count) > 0)) return "";
+  const button = html`<button type="button" class="btn plain" data-sync>Aktualisieren</button>`;
+  const last = data.last_sync_at ? localDay(data.last_sync_at) : null;
+  if (!last) return html`<p class="trust-line"><span>Noch nicht abgerufen</span>${button}</p>`;
+  const hours = (Date.now() - last.date.getTime()) / 3600000;
+  if (hours > 48) return html`<p class="trust-line"><span>Stand: ${agoShort(data.last_sync_at)}</span>${button}</p>`;
+  const yesterday = new Date();
+  yesterday.setDate(yesterday.getDate() - 1);
+  const word = last.day === todayISO() ? "heute" : last.day === isoDate(yesterday) ? "gestern" : dateShortDE(last.day);
+  return html`<p class="trust-line"><span>Stand: ${word}, ${timeHM(data.last_sync_at)} · alle Konten aktuell</span>${button}</p>`;
+}
+
+// ---------------------------------------------------------------------------- states
+
+function noData(data) {
+  const actions = data.test_instance
+    ? html`<button type="button" class="btn primary block" data-demo>Erst mit Beispieldaten ansehen</button>`
+    : html`<a class="btn primary block" href="#/konten/verbinden">Konto verbinden</a>
+      <button type="button" class="btn plain" data-demo>Erst mit Beispieldaten ansehen</button>`;
+  return html`<div class="st-empty">${emptyState({
+    icon: "wallet",
+    title: "Noch keine Konten",
+    text: data.test_instance
+      ? "In der Testversion probierst du Kassensturz mit Beispieldaten aus. Bankverbindungen sind hier aus."
+      : "Verbinde dein erstes Konto. Dann zeigt dir Kassensturz hier, wie viel bis zum Gehalt noch frei ist.",
+    action: html`<div class="st-empty-actions">${actions}</div>`,
+  })}</div>`;
+}
+
+// ---------------------------------------------------------------------------- render
 
 export async function render(view, _route, app) {
-  mount(view, skeleton(4));
-  const data = await api.get("/api/overview");
-  const f = data.forecast;
-  const syncing = data.jobs?.length > 0;
-  mount(view, html`
-    <div class="page-head">
-      <div><h1>Übersicht</h1><div class="sub">${f ? (f.period.mode === "salary" ? `Gehaltsmonat ${dateShort(f.period.start)} – ${dateShort(f.period.end)}` : `${dateShort(f.period.start)} – ${dateShort(f.period.end)}`) : "Noch keine Daten"}</div></div>
-      <div class="actions">${data.has_data && !data.demo ? html`<button class="btn" data-action="sync" ${syncing ? "disabled" : ""}>${icon("refresh")} Aktualisieren</button>` : ""}</div>
-    </div>
-    ${data.test_instance ? html`<div class="callout warn mb-2">${icon("alert")}<div><div class="title">Testversion im Internet</div>
-      <div class="text">Zum Ausprobieren: Nach etwa 15 Minuten ohne Nutzung wird alles zurückgesetzt, und Bank-Verbindungen sind aus. Für deine echten Konten startest du Kassensturz auf deinem Rechner.</div></div></div>` : ""}
-    ${data.demo ? html`<div class="callout info mb-2">${icon("sparkle")}<div><div class="title">Du siehst Beispieldaten</div>
-      <div class="text">Ein ausgedachter Haushalt mit DKB-Konto, Gemeinschaftskonto, Kreditkarte, Tagesgeld und Trade Republic. <a href="#/mehr/verbindungen">Eigene Konten verbinden</a> · <button class="linklike" data-action="remove-demo">Beispieldaten entfernen</button></div></div></div>` : ""}
-    ${data.attention.map((c) => html`<div class="callout ${c.status === "error" ? "alert" : "warn"} mb-2">${icon("alert")}<div><div class="title">${c.name}: ${c.status === "needs_login" ? "Anmeldung nötig" : "Fehler beim Abruf"}</div>
-      <div class="text">${c.error || ""} <a href="#/mehr/verbindungen">Zu den Verbindungen</a></div></div></div>`)}
-    ${!data.has_data ? onboarding() : html`
-      <div class="overview-grid">
-        <div class="stack">
-          ${heroCard(f)}
-          ${data.insights.length ? html`<section class="card">
-            <div class="card-head"><h2>${icon("bell")} Hinweise</h2>
-              <div class="row" style="gap:12px"><button class="linklike link" data-action="push">Mitteilungen</button>
-              ${data.insights.length > 3 ? html`<button class="linklike link" data-action="all-insights">Alle ${data.insights.length}</button>` : ""}</div></div>
-            <div class="stack" style="gap:10px" data-insights>${data.insights.slice(0, 3).map(insightItem)}</div></section>` : ""}
-          ${upcomingCard(f)}
-        </div>
-        <div class="stack">
-          ${accountsCard(data.accounts)}
-          ${periodCard(data.summary, f)}
-          ${budgetsCard(data.budgets, f.period)}
-          ${data.emergency?.months !== null && data.emergency ? html`<a class="card link-card" href="#/vermoegen">
-            <div class="row between"><h3>Notgroschen</h3>${icon("right")}</div>
-            <div class="muted small mt-1">Deine Rücklagen decken <b>${String(data.emergency.months).replace(".", ",")} Monate</b> deiner üblichen Ausgaben (Ziel: ${data.emergency.target_months}).</div>
-            ${meter(Math.min(1, data.emergency.months / data.emergency.target_months), data.emergency.months >= data.emergency.target_months ? "ok" : "warn")}</a>` : ""}
-        </div>
-      </div>`}
-  `);
-
-  if (f) {
-    const end = f.period.end;
-    const limit = Math.min(f.curve.length, 61);
-    const points = f.curve.slice(0, limit).map((p) => ({ x: p.date, y: p.balance, title: dateDE(p.date), label: "Voraussichtlicher Stand" }));
-    const markers = [];
-    const periodEndIndex = points.findIndex((p) => p.x >= end);
-    if (periodEndIndex > 0) markers.push({ index: periodEndIndex, label: f.period.mode === "salary" ? "Gehalt" : "Ende" });
-    lineChart($("#forecast-chart", view), {
-      points,
-      markers,
-      height: 170,
-      threshold: 0,
-      xLabel: (p) => dateShort(p.x),
-    });
+  mount(view, skeleton("start"));
+  view.classList.add("wide", "st-page");
+  let data;
+  try {
+    data = await api.get("/api/overview");
+  } catch (error) {
+    if (error?.cancelled) return null;
+    mount(view, html`${pageHeader({ title: "Übersicht" })}${errorNotice("Die Übersicht konnte nicht geladen werden.", error)}`);
+    on(view, "click", "[data-retry]", () => app.refresh());
+    return null;
   }
+  data = data && typeof data === "object" ? data : {};
+  const attention = list(data.attention).filter((c) => c && ATTENTION[c.status_kind]);
+  const f = data.has_data ? data.forecast : null;
+  const words = periodText(f?.period);
+  const header = pageHeader({
+    title: "Übersicht",
+    subtitle: f ? { key: "start", explain: words.explain, context: words.context } : { key: "start", explain: "So viel Geld ist bis zum nächsten Gehalt noch frei." },
+    // The gear dot means „a connection needs a login" (§2.2): only auth_needed counts for it.
+    attention: attention.filter((c) => c.status_kind === "auth_needed").length,
+  });
+  const top = html`${securityBanners(data.security?.red)}${attentionGroup(attention)}`;
 
-  const reload = () => app.refresh();
-  on(view, "click", "[data-action=explain]", () => explain(f));
-  on(view, "click", "[data-open-tx]", (_e, target) => openTransaction(Number(target.dataset.openTx), { onChange: reload }));
-  on(view, "click", "[data-dismiss]", async (_e, target) => {
-    try {
-      await api.post(`/api/insights/${target.dataset.dismiss}/dismiss`);
-      target.closest("[data-insight]")?.remove();
-    } catch (error) {
-      showError(error);
-    }
-  });
-  on(view, "click", "[data-action=all-insights]", () => {
-    const s = sheet("Alle Hinweise", html`<div class="stack" style="gap:10px">${data.insights.map(insightItem)}</div>`);
-    on(s.element, "click", "[data-dismiss]", async (_e, target) => {
-      await api.post(`/api/insights/${target.dataset.dismiss}/dismiss`).catch(showError);
-      target.closest("[data-insight]")?.remove();
-    });
-    on(s.element, "click", "a", () => s.close());
-  });
-  on(view, "click", "[data-action=push]", () => pushSheet());
-  on(view, "click", "[data-action=demo]", (_e, target) =>
-    busy(target, async () => {
+  if (!data.has_data || !f) {
+    mount(view, html`${header}${top}${data.has_data ? errorNotice("Die Übersicht konnte nicht geladen werden.") : noData(data)}`);
+    on(view, "click", "[data-retry]", () => app.refresh());
+    on(view, "click", "[data-demo]", (_e, button) => busy(button, async () => {
       try {
         await api.post("/api/demo/load");
         toast("Beispieldaten geladen.");
-        reload();
+        await app.refresh();
       } catch (error) {
-        showError(error);
+        if (!error?.cancelled) showError(error);
       }
-    }),
-  );
-  on(view, "click", "[data-action=remove-demo]", async () => {
-    if (!(await confirmDialog("Beispieldaten entfernen?", "Alle Beispielkonten und -buchungen werden gelöscht. Echte Daten bleiben unberührt.", { confirm: "Entfernen", danger: true }))) return;
-    try {
-      await api.post("/api/demo/remove");
-      reload();
-    } catch (error) {
-      showError(error);
+    }));
+    return null;
+  }
+
+  const steps = await setupSteps(data);
+  mount(view, html`
+    ${header}
+    ${top}
+    <div class="st-grid">
+      <div class="st-main">
+        ${heroBlock(f, words)}
+        ${forecastCard(f)}
+        ${weekSection(data)}
+      </div>
+      <div class="st-side">
+        ${hintsSection(data)}
+        ${setupSection(steps)}
+        ${budgetsSection(data, f)}
+        ${accountsSection(data)}
+        ${trustLine({ ...data, attention })}
+      </div>
+    </div>
+  `);
+
+  drawForecast(view, f, words, app);
+  wireHints(view, { items: list(data.hints), onChange: () => app.refresh() });
+  on(view, "click", "[data-action=explain]", () => openCalcSheet(f, app));
+
+  // Einrichten: finishing the last open step collapses the section and says so.
+  const finish = async (key) => {
+    const open = (steps || []).filter((s) => !s.done);
+    if (open.length === 1 && open[0].key === key) {
+      await collapse(view.querySelector("[data-setup]"));
+      toast("Alles eingerichtet");
     }
+    await app.refresh();
+  };
+  on(view, "click", "[data-step=salary]", () => openSalarySheet(data.setup?.salary_candidate || null, { onDone: () => finish("salary") }));
+  on(view, "click", "[data-step=homescreen]", () => showHomeScreenHelp());
+  on(view, "click", "[data-step=push]", (_e, button) => {
+    // enablePush() asks the browser for permission: it has to run right inside this tap.
+    const work = enablePush();
+    busy(button.classList.contains("btn") ? button : null, () => work)
+      .then(() => {
+        toast("Mitteilungen sind an.");
+        return finish("push");
+      })
+      .catch((error) => {
+        if (!error?.cancelled) showError(error);
+      });
   });
-  on(view, "click", "[data-action=sync]", async (_e, target) => {
+  on(view, "click", "[data-setup-hide]", (_e, button) => busy(button, async () => {
     try {
-      const result = await api.post("/api/sync-all");
-      target.disabled = true;
-      await Promise.all(result.jobs.map((job) => followJob(job)));
-      reload();
+      await api.patch("/api/settings", { setup_dismissed: true });
     } catch (error) {
-      showError(error);
+      if (!error?.cancelled) showError(error);
+      return;
     }
-  });
+    await collapse(view.querySelector("[data-setup]"));
+    toast("Einrichten ausgeblendet", {
+      action: {
+        label: "Rückgängig",
+        onClick: async () => {
+          try {
+            await api.patch("/api/settings", { setup_dismissed: false });
+            await app.refresh();
+          } catch (error) {
+            if (!error?.cancelled) showError(error);
+          }
+        },
+      },
+    });
+  }));
   return null;
 }
-
-export { timeAgo };

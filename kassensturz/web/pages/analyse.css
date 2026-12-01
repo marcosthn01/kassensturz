@@ -1,101 +1,119 @@
-/* Analyse page (#/analyse, #/analyse/kategorie/:id) */
+/* Ausgaben, Kategorie and Rückblick (design-spec §5.6–§5.8).
+   Tokens only, no hex colours, no px font sizes: this file only places the shared components.
+   Everything is scoped to .an-page (the view of these pages), because a page stylesheet stays
+   loaded after you leave the page. */
 
-.an-page { transition: opacity 0.15s; }
-.an-page.an-loading { opacity: 0.55; pointer-events: none; }
-.an-page .empty { padding: 28px 16px; }
-
-/* month navigator + scope switch */
-.an-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin: -4px 0 var(--gap); }
-.an-monthnav {
-  display: flex; align-items: center; gap: 4px; padding: 4px; min-width: 0; flex: 0 1 340px;
-  background: var(--surface); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow);
+/* ---------------- filter row: period stepper + account menu (§5.6) ---------------- */
+.an-page .ausgaben-filter { display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; margin-top: 8px; min-width: 0; }
+.an-page .ausgaben-filter > .menu-btn { margin: 4px 0 4px auto; }
+/* The stepper grows to the free width (at most 22rem); when the account menu does not fit next to
+   it (long account names, larger text), the menu wraps to its own line under a full-width stepper. */
+.an-page .stepper {
+  display: flex; flex: 1 1 auto; align-items: center; min-width: 0; max-width: min(100%, 22rem); min-height: 36px; margin: 4px 0;
+  border-radius: var(--r-pill); background: var(--fill);
 }
-.an-monthnav .btn.icon { min-height: 38px; min-width: 38px; padding: 6px; }
-.an-monthlabel { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; text-align: center; line-height: 1.25; }
-.an-monthlabel b { font-size: 1.02rem; white-space: nowrap; }
-.an-scope button { min-height: 34px; }
-@media (max-width: 699px) {
-  .an-monthnav { flex: 1 1 100%; }
-  .an-scope { display: flex; width: 100%; }
-  .an-scope button { flex: 1; }
+.an-page .stepper-btn {
+  position: relative; flex: none; width: 40px; height: 36px; padding: 0; border: 0; border-radius: var(--r-pill);
+  display: grid; place-items: center; background: none; color: var(--tint); cursor: pointer;
+  transition: transform var(--dur-press), opacity var(--dur-fast);
 }
-
-/* summary tiles */
-.an-summary .card-head { flex-wrap: wrap; row-gap: 2px; }
-.an-summary .kpi .hint { line-height: 1.35; margin-top: 3px; color: var(--ink-2); }
-
-/* two-column layout on desktop; on mobile the cards are ordered by .an-o1 … .an-o4 */
-.an-grid { display: flex; flex-direction: column; gap: var(--gap); margin-top: var(--gap); }
-.an-col { display: contents; }
-.an-o1 { order: 1; }
-.an-o2 { order: 2; }
-.an-o3 { order: 3; }
-.an-o4 { order: 4; }
-.an-o5 { order: 5; }
-@media (min-width: 1000px) {
-  .an-grid { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); align-items: start; }
-  .an-col { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
+.an-page .stepper-btn::after { content: ""; position: absolute; inset: -4px -2px; }
+.an-page .stepper-btn svg { width: 17px; height: 17px; }
+.an-page .stepper-btn:active:not(:disabled) { transform: scale(var(--press-scale)); }
+.an-page .stepper-btn:disabled { color: var(--ink-3); opacity: 0.55; cursor: default; }
+.an-page .stepper-label {
+  flex: 1 1 auto; min-width: 0; padding: 0 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: center;
+  font: var(--t-subhead); font-weight: 600; letter-spacing: var(--ls-subhead); font-variant-numeric: tabular-nums; color: var(--ink);
+}
+.an-page .an-scope { flex: none; margin-left: auto; min-width: 0; max-width: 100%; padding: 0 12px; }
+.an-page .an-scope > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+@media (hover: hover) {
+  .an-page .stepper-btn:hover:not(:disabled) { background: var(--fill-pressed); }
 }
 
-/* charts */
-.an-chart { margin-top: 10px; }
-.an-hint { margin: 6px 0 0; }
-.an-table { overflow-x: auto; }
-.an-table table.data th, .an-table table.data td { padding: 6px; white-space: nowrap; }
+/* „Alle" is short: the shared .section-link has no minimum width (44 × 44 target) */
+.an-page .section-link { min-width: 44px; justify-content: flex-end; }
 
-/* fixed vs variable */
-.an-split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 12px; }
-.an-split > div { display: flex; flex-direction: column; min-width: 0; }
-.an-split b { font-size: 1.12rem; white-space: nowrap; }
+/* the content keeps its place while the next period loads (§5.6, §4.13 refetch) */
+.an-page .is-stale { opacity: 0.5; transition: opacity var(--dur-fast); }
 
-/* ranked groups */
-.an-segbar { padding: 0 16px 14px; }
-.an-segbar .legend { margin-top: 10px; }
-.an-groups { border-top: 1px solid var(--line); }
-.an-groups .an-group:first-child > .item { border-top: 0; }
-.an-grow { align-items: flex-start; }
-.an-line { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; min-width: 0; }
-.an-line .title { flex: 1; min-width: 0; }
-.an-bar { display: block; height: 6px; border-radius: 999px; background: var(--surface-3); margin: 6px 0 5px; overflow: hidden; }
-.an-bar > span { display: block; height: 100%; min-width: 3px; border-radius: 999px; background: var(--accent); }
-.item svg.an-chev { width: 18px; height: 18px; margin-top: 10px; color: var(--ink-3); transition: transform 0.15s; }
-.an-grow[aria-expanded="true"] { background: var(--surface-2); }
-.an-grow[aria-expanded="true"] .an-chev { transform: rotate(180deg); }
-.an-panel { padding: 2px 16px 14px 66px; background: var(--surface-2); container-type: inline-size; }
-.an-panel-cols { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); }
-@container (min-width: 380px) {
-  .an-panel-cols { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 22px; }
+/* ---------------- Ausgaben: Rückblick row, hero, tiles ---------------- */
+.an-page .an-review-row { margin-top: 16px; }
+.an-page .an-review-row .title, .an-page .an-review-row .meta { white-space: normal; }
+.an-page .an-tiles { margin-top: 16px; }
+.an-page .an-tiles .tile .delta { overflow-wrap: anywhere; }
+
+/* ---------------- ranked rows (§4.13 ranked bars) ---------------- */
+.an-page .an-line { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; min-width: 0; }
+.an-page .an-line > .title { flex: 1 1 auto; min-width: 0; }
+.an-page .an-line > .amount { flex: none; }
+.an-page .an-line.an-sub { align-items: center; gap: 8px; }
+.an-page .an-line.an-sub > .meta { flex: 1 1 auto; white-space: normal; }
+.an-page .an-line > .tag { flex: none; }
+.an-page .an-rank .body > .rank-bar { margin: 6px 0 5px; }
+.an-page .an-rank.no-lead { min-height: 56px; }
+/* rows inside „Alle n Kategorien" start their separator where the text starts */
+.an-page .an-ranked .disclosure-inner > .item.an-rank::before,
+.an-page .an-ranked .disclosure-inner > .item.an-rank + .item.an-rank::before { left: var(--row-inset); }
+/* tooltip (desktop hover / keyboard focus): above the row, so the row itself stays readable */
+.an-page .an-ranked { overflow: visible; }
+.an-page .an-tip { display: none; top: auto; bottom: calc(100% - 8px); right: 36px; left: auto; min-width: 0; }
+.an-page .an-rank:focus-visible .an-tip { display: block; }
+@media (hover: hover) { .an-page .an-rank:hover .an-tip { display: block; } }
+
+/* quiet one-line rows („In diesem Zeitraum gab es keine Ausgaben.") */
+.an-page .an-quiet { min-height: 52px; }
+.an-page .an-quiet .title { font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); white-space: normal; }
+
+/* ---------------- Budgets block ---------------- */
+.an-page .an-cta .title { color: var(--tint); }
+.an-page .an-cta .meta, .an-page .an-budget .body > .meta { white-space: normal; }
+.an-page .an-budget-sum .title { white-space: normal; }
+.an-page .an-budget .an-line { align-items: center; }
+
+/* ---------------- Verlauf (emphasis columns) ---------------- */
+.an-page .an-chart { margin-top: 4px; }
+
+/* ---------------- Feste und flexible Kosten ---------------- */
+.an-page .an-split-head { padding: 14px 16px 16px; }
+.an-page .an-sentence { margin: 0 0 12px; font: var(--t-body); letter-spacing: var(--ls-body); color: var(--ink); }
+.an-page .an-split-head + .item::before {
+  content: ""; position: absolute; top: 0; right: 0; left: 16px; border-top: 0.5px solid var(--separator);
 }
-.an-mini-title { font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-3); margin: 6px 0 2px; }
-.an-subrow { display: flex; justify-content: space-between; gap: 10px; padding: 6px 0; font-size: 0.88rem; color: var(--ink); border-top: 1px solid var(--line); min-width: 0; }
-.an-mini-title + .an-subrow { border-top: 0; }
-a.an-subrow:hover { text-decoration: none; color: var(--accent-text); }
-.an-subrow .num { flex: none; color: var(--ink-2); }
-.an-panel-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; margin-top: 10px; }
+.an-page .an-split .item .amount { font-weight: 400; color: var(--ink-2); }
 
-/* incomes: the partner line explains itself, so let it wrap */
-.an-incomes .item .meta { white-space: normal; }
+/* ---------------- states ---------------- */
+.an-page .an-empty .empty { padding-top: 48px; }
+.an-page .an-error { margin-top: 20px; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.an-page .an-error-title { margin: 0; font: var(--t-headline); letter-spacing: var(--ls-headline); color: var(--ink); }
+.an-page .an-error-text { margin: 0 0 6px; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); }
 
-/* small inline empty state inside list cards */
-.an-empty-small { display: flex; align-items: center; gap: 10px; padding: 6px 16px 16px; color: var(--ink-2); font-size: 0.9rem; }
-.an-empty-small svg { width: 20px; height: 20px; color: var(--ink-3); flex: none; }
+/* ---------------- Kategorie (§5.7) ---------------- */
+.an-page .titlebar.an-has-lead { justify-content: flex-start; }
+.an-page .titlebar.an-has-lead > .avatar { margin-top: 2px; }
+.an-page .an-cat-budget { margin-top: 16px; }
+.an-page .an-cat-budget > .btn { margin-top: 0; }
+.an-page .an-cat-empty { margin-top: 16px; }
+.an-page .an-all .title { color: var(--ink); }
+.an-page .item + .item.an-all::before { left: 16px; }
+.an-page .an-wrap .meta { white-space: normal; }
 
-/* category detail */
-.an-back { display: inline-flex; align-items: center; gap: 4px; font-weight: 600; font-size: 0.9rem; margin-top: 2px; }
-.an-back svg { width: 18px; height: 18px; }
-.an-cathead { align-items: center; }
-.an-cattitle { display: flex; align-items: center; gap: 12px; min-width: 0; }
-.an-cattitle h1 { overflow-wrap: anywhere; }
-.an-cattitle .avatar { width: 46px; height: 46px; border-radius: 14px; }
-.an-cattitle .avatar svg { width: 24px; height: 24px; }
-.an-tx:first-child > .item { border-top: 0; }
-.an-more { padding: 10px 16px 14px; border-top: 1px solid var(--line); }
-@media (max-width: 699px) {
-  .an-cathead .actions { width: 100%; }
-  .an-cathead .actions .btn { flex: 1; padding: 8px 10px; gap: 6px; }
+/* ---------------- Rückblick (§5.8) ---------------- */
+.an-page .an-review-tiles { margin-top: 16px; }
+.an-page .an-review-tiles .tile { padding: 14px 12px; }
+.an-page .an-review-tiles .tile .delta { overflow-wrap: anywhere; hyphens: auto; -webkit-hyphens: auto; }
+.an-page .an-review-all { margin-top: var(--section-gap); }
+
+/* ---------------- desktop (§2.7): two columns from 1200 px, one 680 px column below ---------------- */
+@media (min-width: 1000px) and (max-width: 1199px) {
+  .page.an-wide { max-width: var(--content-max); }
 }
-.an-budget { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; }
-.an-budget-head { row-gap: 4px; }
-.an-budget-head .badge { margin-left: 4px; }
-.an-budget-foot { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
-.an-warn { color: var(--ink); font-weight: 600; }
+@media (min-width: 1200px) {
+  .an-page .an-grid { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 0 24px; align-items: start; }
+  .an-page .an-side > .section:first-child { margin-top: 20px; }
+}
+
+/* forced colours: the stepper and the account menu lose their fill, so they get an outline */
+@media (forced-colors: active) {
+  .an-page .stepper, .an-page .an-scope { border: 1px solid CanvasText; }
+}

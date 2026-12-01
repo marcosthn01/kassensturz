@@ -1,0 +1,278 @@
+// Prognose `#/start/prognose` (design-spec §5.3): how the everyday accounts develop until the
+// salary and afterwards. Also home of the pieces the Übersicht shares with it: the period words,
+// the hero status, the „So rechne ich" group and its sheet.
+//
+// One source of truth for dates: `forecast.period` from GET /api/overview. The salary day is
+// always `period.salary_date` (the day after the period ends), never `period.end` and never a
+// date computed here, so the hero, the chart marker and every sentence name the same day.
+
+import { api } from "../lib/api.js";
+import { lineChart, tableView } from "../lib/charts.js";
+import {
+  dateTile, emptyState, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section, segmented, sheet, skeleton,
+} from "../lib/dom.js";
+import { dateShortDE, eur, eurWhole, MONTHS, relDay, todayISO, weekdayShort } from "../lib/format.js";
+
+export const css = "start";
+export const shell = 2;
+
+const BACK = { label: "Übersicht", href: "#/start" };
+const RANGES = [30, 60, 120];
+const ISO = /^\d{4}-\d{2}-\d{2}$/;
+const isCents = (value) => typeof value === "number" && Number.isFinite(value);
+const idOk = (value) => /^\d{1,9}$/.test(String(value ?? ""));
+
+/** „heute", „morgen" or „23. Dez." – for captions and sentences that name one day. */
+export function dayWord(iso) {
+  if (iso === todayISO()) return "heute";
+  const word = relDay(iso);
+  return word === "morgen" ? word : dateShortDE(iso);
+}
+
+/**
+ * Everything that depends on the period mode, built only from `forecast.period`:
+ * until (sentence part), heroLabel, ok (status word), lowest (Prognose hero label), due (section),
+ * explain (subtitle of the Übersicht), context (its later subtitle).
+ */
+export function periodText(period) {
+  const p = period || {};
+  const total = Number(p.days_total) || 0;
+  const elapsed = Math.min(total, Math.max(0, Number(p.days_elapsed) || 0));
+  const day = total ? ` · Tag ${elapsed} von ${total}` : "";
+  const range = ISO.test(p.start || "") && ISO.test(p.end || "") ? `${dateShortDE(p.start)} – ${dateShortDE(p.end)}` : "";
+  if (p.mode === "salary" && ISO.test(p.salary_date || "")) {
+    const salary = dateShortDE(p.salary_date);
+    return {
+      mode: "salary", salaryDate: p.salary_date, until: "bis zum Gehalt",
+      heroLabel: `Noch frei bis zum Gehalt am ${salary}`, ok: "Reicht bis zum Gehalt",
+      lowest: "Tiefster Stand bis zum Gehalt", due: "Bis zum Gehalt fällig",
+      explain: "So viel Geld ist bis zum nächsten Gehalt noch frei.",
+      context: range ? `Gehaltsmonat ${range}${day}` : "",
+    };
+  }
+  if ((p.mode === "day" || p.mode === "salary") && ISO.test(p.end || "")) {
+    const end = dateShortDE(p.end);
+    return {
+      mode: "day", salaryDate: null, until: `bis zum ${end}`,
+      heroLabel: `Noch frei bis zum ${end}`, ok: `Reicht bis zum ${end}`,
+      lowest: `Tiefster Stand bis zum ${end}`, due: `Bis zum ${end} fällig`,
+      explain: `So viel Geld ist bis zum ${end} noch frei.`,
+      context: range ? `Zeitraum ${range}${day}` : "",
+    };
+  }
+  const month = /^\d{4}-(\d{2})$/.exec(p.label_month || "");
+  const name = month ? MONTHS[Number(month[1]) - 1] || "" : "";
+  return {
+    mode: "calendar", salaryDate: null, until: "bis Monatsende",
+    heroLabel: "Noch frei bis Monatsende", ok: "Reicht bis Monatsende",
+    lowest: "Tiefster Stand bis Monatsende", due: "Bis Monatsende fällig",
+    explain: "So viel Geld ist bis zum Monatsende noch frei.",
+    context: name ? `${name}${day}` : "",
+  };
+}
+
+/** Hero status line (§5.2): ok / tight / short, always glyph + word. */
+export function heroStatus(f, words) {
+  const days = Number(f.period?.days_left) || 0;
+  let extra = "";
+  if (isCents(f.per_day) && f.per_day > 0) extra = days === 1 ? `${eurWhole(f.per_day)} für heute` : `etwa ${eurWhole(f.per_day)} pro Tag`;
+  if (f.status === "short") return { tone: "critical", text: `Es fehlen ${eurWhole(Math.max(0, Number(f.shortfall) || 0))}` };
+  if (f.status === "tight") return { tone: "warning", text: "Wenig Spielraum", extra };
+  return { tone: "good", text: words.ok, extra };
+}
+
+/** The „So rechne ich" group (§5.3): label left, amount right; it is also the hero's table view. */
+export function calcGroup(f, words) {
+  const rows = [
+    { label: "Kontostand Alltagskonten", cents: f.balance },
+    { label: "Vorgemerkte Zahlungen", cents: f.pending },
+    { label: `Erwartete Einnahmen ${words.until}`, cents: f.income_in, income: true },
+    { label: "Noch fällige Verträge und Sparraten", cents: -(Number(f.fixed_out) || 0) },
+  ];
+  if (f.buffer > 0) rows.push({ label: "Puffer", cents: -f.buffer });
+  if (f.reserve > 0) rows.push({ label: "Rücklage für Jahresverträge", cents: -f.reserve });
+  const amount = (r) => html`<span class="amount ${r.income && r.cents > 0 ? "pos" : ""}" role="cell">${eur(r.cents, { sign: Boolean(r.income) })}</span>`;
+  return html`<div class="group calc" role="table" aria-label="So rechne ich">
+    ${rows.map((r) => html`<div class="form-row" role="row"><span class="label" role="rowheader">${r.label}</span>${amount(r)}</div>`)}
+    <div class="form-row total" role="row"><span class="label" role="rowheader">Noch frei</span><span class="amount ${f.free < 0 ? "alert" : ""}" role="cell">${eur(f.free)}</span></div>
+  </div>`;
+}
+
+const CALC_FOOT = "Puffer und Rücklage stellst du unter Einstellungen › Berechnung ein. Welche Konten mitzählen, unter Einstellungen › Konten.";
+
+function paceSentence(f, words) {
+  if (!isCents(f.pace) || f.pace <= 0) return "";
+  return `Ob es ${words.until} reicht, schätzt Kassensturz mit deinen üblichen Ausgaben außerhalb von Verträgen: etwa ${eurWhole(f.pace)} pro Tag.`;
+}
+
+/** „So rechne ich" sheet (§5.3): medium, read-only, close circle; foot „Prognose ansehen". */
+export function openCalcSheet(f, app) {
+  const words = periodText(f.period);
+  const pace = paceSentence(f, words);
+  const s = sheet("So rechne ich", html`
+    <p class="sheet-sub">‚Noch frei‘ ist, was auf deinen Alltagskonten übrig bleibt, wenn ${words.until} alle erwarteten Zahlungen gebucht sind.</p>
+    ${calcGroup(f, words)}
+    ${pace ? html`<p class="section-foot">${pace}</p>` : ""}
+    <p class="section-foot">${CALC_FOOT}</p>`, {
+    detent: "auto",
+    foot: html`<button type="button" class="btn plain" data-go-prognose>Prognose ansehen</button>`,
+  });
+  s.element.querySelector("[data-go-prognose]")?.addEventListener("click", () => {
+    s.close();
+    app.navigate("#/start/prognose");
+  });
+  return s;
+}
+
+// ---------------------------------------------------------------------------- the page
+
+function longRun(f) {
+  const runway = f.runway || {};
+  if (ISO.test(runway.date || "")) {
+    const days = Number(runway.days);
+    const when = days === 1 ? "morgen" : days > 1 ? `in ${days} Tagen` : relDay(runway.date);
+    return `Wenn du so weitermachst, reicht dein Geld bis zum ${dateShortDE(runway.date)} (${when}).`;
+  }
+  if (!isCents(f.monthly_net)) return "";
+  if (f.monthly_net >= 0) return `Auf Dauer reicht es: Im Schnitt bleiben dir ${eurWhole(f.monthly_net)} pro Monat übrig.`;
+  return `Dein Geld reicht über ein Jahr. Im Schnitt gibst du aber ${eurWhole(-f.monthly_net)} pro Monat mehr aus, als reinkommt.`;
+}
+
+function dueRows(f, words) {
+  const end = f.period?.end || "";
+  const items = (Array.isArray(f.upcoming) ? f.upcoming : []).filter((e) => ISO.test(e?.date || "") && e.date <= end && isCents(e.amount));
+  const rows = items.map((e) => row({
+    lead: dateTile(e.date),
+    title: e.name || "Vertrag",
+    meta: `${relDay(e.date)} · ${e.is_salary ? "Gehalt" : e.category || "Ohne Kategorie"}`,
+    amount: e.amount,
+    href: idOk(e.contract_id) ? `#/vertraege/${Number(e.contract_id)}` : undefined,
+  }));
+  return { count: items.length, body: rows.length ? group(rows) : group([row({ title: `${words.until.replace(/^bis/, "Bis")} ist nichts Festes mehr fällig.`, kind: "plain", cls: "st-quiet" })]) };
+}
+
+// Axis labels without the year: at 120 days and 390 px „30. Jan. 2027" and „31. März 2027" would collide.
+const AXIS_DAY = new Intl.DateTimeFormat("de-DE", { day: "numeric", month: "short" });
+function axisDay(point, index) {
+  if (index === 0 && point.x === todayISO()) return "heute";
+  const [y, m, d] = point.x.split("-").map(Number);
+  return AXIS_DAY.format(new Date(y, m - 1, d));
+}
+
+function chartPoints(f) {
+  return (Array.isArray(f.curve) ? f.curve : [])
+    .filter((p) => p && ISO.test(p.date || "") && isCents(p.balance))
+    .map((p) => ({ x: p.date, y: p.balance, events: Array.isArray(p.events) ? p.events.filter((e) => e && isCents(e.amount)) : [] }));
+}
+
+function drawChart(host, f, words, days) {
+  const all = chartPoints(f);
+  const points = all.slice(0, Math.min(all.length, days + 1));
+  const wide = window.matchMedia?.("(min-width: 1000px)").matches;
+  const markers = [];
+  const salaryIndex = words.salaryDate ? points.findIndex((p) => p.x === words.salaryDate) : -1;
+  const lowDate = f.period_lowest?.date;
+  const lowIndex = ISO.test(lowDate || "") ? points.findIndex((p) => p.x === lowDate) : -1;
+  if (salaryIndex > 0) markers.push({ index: salaryIndex, label: "Gehalt" });
+  if (lowIndex >= 0 && lowIndex !== salaryIndex) markers.push({ index: lowIndex, label: "Tiefster Stand" });
+  const last = points.length - 1;
+  if (last > 0 && last !== salaryIndex && last !== lowIndex) markers.push({ index: last, label: eurWhole(points[last].y) });
+  const buffer = Number(f.buffer) || 0;
+  const threshold = buffer > 0 ? { value: buffer, label: `Puffer ${eurWhole(buffer)}` } : { value: 0, label: "0 €" };
+  const answer = lowIndex >= 0
+    ? `Tiefster Stand ${eurWhole(f.period_lowest.balance)} am ${dateShortDE(lowDate)}${words.salaryDate ? `, Gehalt am ${dateShortDE(words.salaryDate)}` : ""}`.replace(/\.?$/, ".")
+    : "Verlauf deiner Alltagskonten.";
+  const chart = document.createElement("div");
+  chart.className = "chart";
+  host.replaceChildren(chart);
+  lineChart(chart, { points, height: wide ? 260 : 200, axis: "right", markers, threshold, format: (v) => eur(v), ariaLabel: answer, xLabel: axisDay });
+  const table = host.parentElement?.querySelector("[data-table]");
+  if (!table) return;
+  // „Als Tabelle": the rows (up to 121) are filled in only when it is opened.
+  const rows = points.map((p) => [
+    `${weekdayShort(p.x)} ${dateShortDE(p.x)}`,
+    eur(p.y),
+    p.events.length ? p.events.map((e) => `${e.name || "Vertrag"} ${eur(e.amount, { sign: true })}`).join(", ") : "–",
+  ]);
+  mount(table, tableView(["Datum", "Stand", "Buchungen an dem Tag"], [], [1]));
+  const details = table.querySelector("details");
+  details?.addEventListener("toggle", () => {
+    const body = details.querySelector("tbody");
+    if (!details.open || !body || body.childElementCount) return;
+    mount(body, html`${rows.map((r) => html`<tr><td>${r[0]}</td><td class="r">${r[1]}</td><td>${r[2]}</td></tr>`)}`);
+  });
+}
+
+/** Notice card for a failed load: fixed title, the German reason from lib/api.js, „Erneut versuchen" (data-retry). */
+export function errorNotice(text, error) {
+  const reason = typeof error?.message === "string" && error.status !== undefined ? error.message : "";
+  return html`<div class="callout alert st-error" role="alert">${icon("exclamation-circle")}<div>
+    <div class="title">${text}</div>${reason ? html`<div class="text">${reason}</div>` : ""}<div class="st-error-actions"><button type="button" class="btn small" data-retry>Erneut versuchen</button></div></div></div>`;
+}
+
+export async function render(view, route, app) {
+  mount(view, skeleton("hero"));
+  view.classList.add("st-prognose");
+  const back = route.parent || BACK;
+  let data;
+  try {
+    data = await api.get("/api/overview");
+  } catch (error) {
+    if (error?.cancelled) return null;
+    mount(view, html`${pageHeader({ title: "Prognose", back })}${errorNotice("Die Prognose konnte nicht geladen werden.", error)}`);
+    on(view, "click", "[data-retry]", () => app.refresh());
+    return null;
+  }
+  const f = data?.forecast;
+  const liquid = Array.isArray(f?.accounts) ? f.accounts : [];
+  if (!f || !liquid.length || !chartPoints(f).length) {
+    mount(view, html`${pageHeader({ title: "Prognose", back })}
+      ${emptyState({
+        icon: "trend", title: "Noch keine Prognose",
+        text: "Sobald ein Alltagskonto verbunden ist, rechnet Kassensturz hier Tag für Tag voraus.",
+        action: data?.test_instance ? "" : { label: "Konto verbinden", href: "#/konten/verbinden", primary: true },
+      })}`);
+    return null;
+  }
+
+  const words = periodText(f.period);
+  const n = liquid.length;
+  const lowDate = f.period_lowest?.date;
+  const explain = ISO.test(lowDate || "")
+    ? `${lowDate === todayISO() ? "Heute" : `Am ${dateShortDE(lowDate)}`}${words.mode === "salary" ? " – danach kommt dein Gehalt." : "."}`
+    : "";
+  const due = dueRows(f, words);
+  const run = longRun(f);
+  const initial = Math.min(60, Math.max(1, chartPoints(f).length - 1));
+  const rangeValue = RANGES.includes(initial) ? initial : 60;
+
+  mount(view, html`
+    ${pageHeader({
+      title: "Prognose", back,
+      subtitle: { key: "prognose", explain: "So entwickeln sich deine Alltagskonten, wenn du so weitermachst wie bisher.", context: `Alltagskonten · ${n} ${n === 1 ? "Konto" : "Konten"}` },
+    })}
+    ${hero({ id: "pg-hero", size: "md", label: words.lowest, cents: f.period_lowest?.balance, status: heroStatus(f, words), explain })}
+    <div class="pg-range">${segmented({ name: "pg-range", label: "Zeitraum der Prognose", value: rangeValue, options: RANGES.map((d) => ({ value: d, label: `${d} Tage` })) })}</div>
+    <div class="card pg-chart-card">
+      <figure class="chart-card">
+        <figcaption><span class="chart-title">Kontostand Alltagskonten</span><span class="chart-sub">ab heute, Tag für Tag</span></figcaption>
+        <div data-chart></div>
+        <div data-table></div>
+      </figure>
+    </div>
+    <div class="pg-pair">
+      ${section({ title: "So rechne ich", body: calcGroup(f, words), foot: CALC_FOOT })}
+      ${section({ title: words.due, count: String(due.count), body: due.body })}
+    </div>
+    ${run ? section({ title: "Auf Dauer", body: html`<div class="card"><p class="pg-sentence">${run}</p></div>` }) : ""}
+    <div class="section">${group([row({ lead: iconTile("wallet"), title: "Welche Konten zählen?", href: "#/einstellungen/konten", kind: "setting" })])}</div>
+  `);
+
+  const host = view.querySelector("[data-chart]");
+  drawChart(host, f, words, rangeValue);
+  view.querySelector("[data-seg=pg-range]")?.addEventListener("change", (event) => {
+    const days = Number(event.detail?.value);
+    if (RANGES.includes(days)) drawChart(host, f, words, days);
+  });
+  return null;
+}

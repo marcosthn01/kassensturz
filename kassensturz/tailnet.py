@@ -51,9 +51,10 @@ class Pins:
     serve_target: Optional[str] = None
     socket: Optional[str] = None
     port: Optional[int] = None
-    # Decisions recorded on the real devices (security-model §6). Both default to the strict behaviour.
-    tailnet_lock_optional: bool = False  # V13: Tailnet Lock unavailable on the plan → warn instead of block
-    self_identity_optional: bool = False  # V1: the Mac's own browser arrives without an identity header
+    # The owner's decision to run without Tailnet Lock (V13) is not a pin: it lives in setup.json
+    # (setup_mac.tailnet_lock_waiver), where the sandboxed server cannot write. The Mac's own browser
+    # (V1) needs no switch either: netgate.check lets the pinned Mac's own addresses pass without an
+    # identity header (an identity that is present must still be the owner's).
     extra: dict = field(default_factory=dict, compare=False)
 
     def allowed_ips(self) -> set:
@@ -146,8 +147,6 @@ def parse_pins(raw: Any) -> Optional[Pins]:
         serve_target=raw.get("serve_target") if isinstance(raw.get("serve_target"), str) else None,
         socket=raw.get("socket") if isinstance(raw.get("socket"), str) else None,
         port=port,
-        tailnet_lock_optional=raw.get("tailnet_lock_optional") is True,
-        self_identity_optional=raw.get("self_identity_optional") is True,
     )
 
 

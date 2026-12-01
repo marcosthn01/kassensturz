@@ -8,7 +8,8 @@ A request is served only if all of these hold, otherwise 403 with an empty body:
 4. ``X-Forwarded-For`` holds exactly one address, and it belongs to a pinned device (or to the Mac's own
    addresses if the Mac is pinned);
 5. there is no ``Tailscale-Funnel-Request`` header (any casing, ``_`` variants included);
-6. ``Tailscale-User-Login`` (RFC 2047 decoded) is the pinned owner login.
+6. ``Tailscale-User-Login`` (RFC 2047 decoded) is the pinned owner login. Only a request from the Mac's
+   own addresses, when the owner pinned the Mac, may come without it (V1, see ``own_mac_address``).
 
 Conditions 7 and 8 (a serve check younger than 2 minutes; not in blocked mode) are blocked-mode
 reasons that the app answers with 503/423 and a German text (see ``AppState.blocked_reason``).
@@ -119,18 +120,27 @@ def check(scope: dict, pins: Optional[tailnet.Pins], transport: str, socket_path
     device = pins.device_for(parts[0])
     if device is None:
         return False, "device"
-    # 6. The owner's identity.
+    # 6. The owner's identity. An identity header that is present must always be the owner's.
     login = headers.get(IDENTITY) or []
     if len(login) > 1:
         return False, "identity"
     if login:
         if not tailnet.same_login(login[0].decode("utf-8", "replace"), pins.owner_login):
             return False, "identity"
-    else:
-        own_mac = pins.mac_pinned and tailnet._ip(parts[0]) in set(pins.self_ips)
-        if not (own_mac and pins.self_identity_optional):
-            return False, "identity"
+    elif not own_mac_address(pins, parts[0]):
+        return False, "identity"
     return True, Verdict.ALLOW
+
+
+def own_mac_address(pins: tailnet.Pins, address: str) -> bool:
+    """Security-model §6 V1: the only request that may lack `Tailscale-User-Login` is one from the Mac
+    itself, and only when the owner pinned the Mac (`kassensturz geraete hinzufuegen`).
+
+    Why this is safe: `tailscale serve` derives the identity from the source address. A source address of
+    the Mac's own node can only come from software on this Mac, and Tailscale would name the Mac's owner for
+    it (the node belongs to him) or nobody, so the header adds no information there. Every other device
+    still needs the owner's identity; condition 4 (pinned devices only) is unchanged."""
+    return bool(pins.mac_pinned) and tailnet._ip(address) in set(pins.self_ips)
 
 
 class NetGate:

@@ -305,6 +305,8 @@ MIGRATIONS: list[str] = [
 # user_version once the read-only migration has run. Below it the database may still hold the
 # credentials of removed connectors, and the server serves no data (blocked mode `migration`).
 SECURITY_VERSION = 4
+# Seconds a statement on a shared-cache in-memory database (tests) waits for a table lock, like busy_timeout.
+MEMORY_LOCK_WAIT = 30
 # Connection types that survive the switch to read-only.
 KEPT_CONNECTION_TYPES = ("enablebanking", "demo")
 
@@ -434,10 +436,11 @@ class Database:
 
     def _retry(self, fn):
         """Shared-cache in-memory databases (tests) report a table lock at once instead of waiting
-        like busy_timeout does for files; wait a little there. File databases are unaffected."""
+        like busy_timeout does for files; wait there as long as busy_timeout would (30 s). File databases
+        are unaffected."""
         if not self._memory_uri:
             return fn()
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + MEMORY_LOCK_WAIT
         while True:
             try:
                 return fn()
@@ -474,15 +477,22 @@ class Database:
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        """Group statements into one commit. Nested blocks join the outer one."""
+        """Group statements into one commit. Nested blocks join the outer one.
+
+        Shared-cache in-memory databases (tests) lock per table and never wait; two transactions that each
+        hold a lock the other needs would both give up. There a block therefore takes the single write
+        transaction up front (BEGIN IMMEDIATE, waiting while another block holds it), so it never waits while
+        holding something. File databases keep SQLite's WAL behaviour (busy_timeout)."""
         con = self.conn()
         if getattr(self._local, "in_tx", False):
             yield con
             return
+        if self._memory_uri and not con.in_transaction:
+            self._retry(lambda: con.execute("BEGIN IMMEDIATE"))
         self._local.in_tx = True
         try:
             yield con
-            con.commit()
+            self._retry(con.commit)
         except BaseException:
             con.rollback()
             raise

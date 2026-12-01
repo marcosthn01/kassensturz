@@ -8,7 +8,10 @@ types), the error codes, and the push kinds.
   login, sessions, idle lock, step-up, the Notfall-Sperre, push devices and the security headers (§1.1, §1.5,
   §3.1, §3.17); **B4** (data & ops) added the network gate, blocked mode of the self-check, backups and the
   Terminal export, the Apple-Pay link hardening, the test-copy refusals and the Sicherheit status (§1.1, §1.4,
-  §3.15, §3.18, §3.19). No entry is „planned" any more.
+  §3.15, §3.18, §3.19); **X1** (follow-ups) changed the receipts in the booking detail (§3.4), the strict
+  Sparer-Pauschbetrag (§3.16), the contract link of „Preisänderung angekündigt" (§2.10), the Tailnet-Lock
+  decision of the self-check (§3.19) and the pins (§7); **M1** (Yahoo receipts) added `GET /api/mail/status` (§3.20),
+  the self-check row `mail` (§3.19) and the Yahoo receipts in `emails` (§7). No entry is „planned" any more.
 - Ground truth is `kassensturz/api/app.py`; the shapes here are covered by tests
   (`tests/test_redesign.py`, `tests/test_api.py`).
 - Precedence: `docs/build-plan.md` > `docs/security-model.md` > `docs/design-spec.md`. Every place where
@@ -376,10 +379,25 @@ The raw purpose field `purpose`, `raw` and full IBANs are never part of a bookin
 | `body` | string | One or two German sentences |
 | `date` | date | |
 | `dismissed` | bool | |
-| `data` | object | Ids and numbers only: `contract_id`, `transaction_ids`, `account_id`, `goal_id`, `connection_id`, `category_id`, `email_id`, `month`, `amount_cents`, `salary` (any subset) |
+| `data` | object | Ids and numbers only: `contract_id`, `transaction_ids`, `account_id`, `goal_id`, `connection_id`, `category_id`, `email_id`, `month`, `amount_cents`, `salary` (any subset). „Preisänderung angekündigt" (from a receipt mail) has `email_id`, plus `contract_id` when the mail's sender is one of the contracts (see below) |
 | `url` | string | The app route it opens (§2.3 of the design spec): `#/vertraege/{id}` (price: `?focus=preis`), `#/buchungen?tx={id}`, `#/ausgaben/budgets`, `#/ausgaben/rueckblick/{YYYY-MM}`, `#/konten/{id}`, `#/konten/ziel/{id}`, `#/konten/verbindungen?edit={id}`, `#/start/prognose`, or `#/start/hinweise` |
 
 Order: newest first, then by severity (alert, warn, good, info).
+
+**„Preisänderung angekündigt"** (`type` `price`, `kind` `price`, from a stored receipt mail of kind `price_change`):
+when exactly one outgoing, not ended contract matches the mail's sender (its display name, merchant hint or the
+company part of its domain against the contract's merchant key, name or the owner's name for it), the Hinweis is
+about that contract: `subject` = the contract's name, `data` = `{contract_id, email_id}`, `url` =
+`#/vertraege/{id}?focus=preis`, `body` „Für diesen Vertrag wurde per E-Mail eine Preisänderung angekündigt. …".
+Otherwise (no match, or several contracts match) it keeps the general form: `subject` = the sender's display name
+or, when that is empty or an address, only its domain (never the address), `data` = `{email_id}`, `url` =
+`#/start/hinweise`.
+
+**„Bankfreigabe bald erneuern"** (`type`/`kind` `consent_expiry`, security-model §3.4): appears when an Enable
+Banking consent (`connections.consent_until`) ends within 14 days — exactly the window in which the connection
+reports `renewal_allowed: true` — and becomes „Bankfreigabe abgelaufen" (`severity` `alert`) after the end.
+`subject` = the connection's name, `data` = `{connection_id}`, `url` = `#/konten/verbindungen?edit={id}`. It is
+pushed once with the always-on kind `consent_expiry` (§4) and disappears by itself after the renewal.
 
 ### 2.11 Goal (Sparziel)
 
@@ -548,7 +566,9 @@ auto-entsperren an|aus` (vault key in the login keychain for unattended syncing 
 `kassensturz check` (self-check), `kassensturz export [datei] [--jahr 2026]` (CSV, unencrypted), `kassensturz sicherung`
 (encrypted backup now), `kassensturz wiederherstellen <datei>` (restore a backup), `kassensturz setup`, `kassensturz geraete
 [hinzufuegen | entfernen <name>]` (devices that may open Kassensturz), `kassensturz bank` (bank access),
-`kassensturz umstieg erledigt` (tick off the migration to-dos). `kassensturz --help` lists them all.
+`kassensturz umstieg erledigt` (tick off the migration to-dos), `kassensturz yahoo einrichten` (Yahoo receipts: the app
+password only here, §3.20), `kassensturz yahoo status`, `kassensturz yahoo jetzt`, `kassensturz yahoo entfernen`.
+`kassensturz --help` lists them all.
 
 ### 3.2 Übersicht
 
@@ -649,12 +669,23 @@ Query (all optional):
 | `creditor_id`, `mandate_ref` | string\|null |
 | `merchant_override` | string\|null |
 | `transfer_peer_id`, `transfer_account_id` | int\|null |
-| `emails` | `[{id, date, sender_name, subject, amounts: int[], kind}]` linked receipts (third-party text; the sender's mail address is not sent, security-model §3.23) |
+| `emails` | `[{id, date, sender_domain, subject_text, amounts: int[], kind}]` linked receipts, oldest first (see below) |
 | `wallet` | `{ts, merchant, card}`\|null (Apple Pay) |
 | `contract` | `{id, name, user_name, interval}`\|null |
 | `peer` | `{id, account_name}`\|null (other side of a transfer) |
 | `similar` | `[{id, booking_date, amount_cents}]` (≤ 8, same merchant) |
 | `similar_count` | int |
+
+Linked receipts (security-model §3.23, data minimisation):
+
+| Field | Type | Notes |
+|---|---|---|
+| `id` | int | |
+| `date` | date | The mail's date |
+| `sender_domain` | string | Only the domain of the sender's address, lower-case (`"amazon.de"`); `""` when it is not a plain domain. The address itself (its part before the @ can hold a customer number or a name) and the sender's free display name are **never** sent. |
+| `subject_text` | string | The mail's subject as **third-party text**: one line, at most 120 characters (cut with „…"), invisible and direction-changing characters removed. Show it only under the label „Betreff (Text des Absenders)", never inside a sentence of the app. |
+| `amounts` | int[] | Amounts found in the mail, in cents (≤ 6) |
+| `kind` | `receipt`\|`invoice`\|`paypal` | |
 
 Errors: 404 `"Buchung nicht gefunden."`.
 
@@ -1065,7 +1096,7 @@ Terminal → kassensturz export"). `old_password_count` > 0: backups that only t
 | `reserve_in_free` | bool | false | Rücklage für Jahresverträge von „Noch frei" abziehen |
 | `low_balance_cents` | int ≥ 0\|null | null | Kontowecker for all Alltagskonten (null or 0 = off) |
 | `push_types` | `{kind: bool}` | every switchable kind with its default | Mitteilungen per kind (§4). Always all 16 switchable kinds. |
-| `saver_allowance_cents` | int ≥ 0 | 100000 | Sparer-Pauschbetrag (100000 or 200000) |
+| `saver_allowance_cents` | `100000`\|`200000` | 100000 | Sparer-Pauschbetrag: 1.000 € or 2.000 € (Zusammenveranlagung). Used by `GET /api/wealth` (`saver_allowance`). A stored value that is neither (older versions) is reported as 100000. |
 | `intro_seen` | bool | false | Welcome sheet seen |
 | `setup_dismissed` | bool | false | „Einrichten" hidden |
 | `salary_confirmed` | bool | false | Gehalt answered |
@@ -1086,7 +1117,13 @@ Body: any subset of the keys above except `data_dir`, `auto_unlock` and `auto_un
 Step-up (403 `{step_up: true}`, nothing stored): `push_details: true` while it is off; `idle_lock_minutes` above the current value.
 Each value is validated (400 with a German `detail`): booleans must be JSON booleans, amounts integer cents,
 `push_types` a dict of known switchable kinds to booleans (security kinds cannot be switched off). `push_types` merges:
-send one switch at a time (`{push_types: {price: false}}`). → `{ok: true}`.
+send one switch at a time (`{push_types: {price: false}}`). `saver_allowance_cents` must be the JSON integer `100000`
+or `200000` (no string, no float, no `null`), else 400 `"Sparer-Pauschbetrag: bitte 1.000 € oder 2.000 € wählen."`
+and nothing is stored. → `{ok: true}`.
+
+Einstellungen › Berechnung (design-spec „Sparer-Pauschbetrag": segmented [1.000 € | 2.000 €], footer „2.000 € bei
+Zusammenveranlagung."): `PATCH /api/settings {saver_allowance_cents: 100000|200000}`; the current value comes from
+`GET /api/settings`.
 
 ### 3.17 Push notifications
 
@@ -1175,7 +1212,7 @@ on the test instance only the checks without a Mac tool appear, and `mode` is `w
 | `devices` | Freigegebene Geräte | block (a new, unpinned device of the owner: warn) |
 | `serve` | Tailscale-Freigabe | block |
 | `peers` | Fremde Geräte im Tailscale-Netz | warn |
-| `tailnet_lock` | Tailnet Lock | block (warn if unavailable on the plan) |
+| `tailnet_lock` | Tailnet Lock | block; warn when the owner decided in `kassensturz setup` to run without it (stored on the Mac, not in the database). A Mac that is „locked out" (lock on, Mac not signed) stays `fail`. |
 | `node_key` | Tailscale-Schlüssel des Macs | warn |
 | `local_users` | Andere Benutzer und Programme | warn |
 | `connectors` | Nur lesende Bankzugänge | block |
@@ -1188,12 +1225,45 @@ on the test instance only the checks without a Mac tool appear, and `mode` is `w
 | `macos` | Mac-Einstellungen | warn |
 | `packages` | Programmversionen | warn |
 | `push` | Mitteilungen | warn |
+| `mail` | Belege aus dem Yahoo-Postfach | warn: an error of the fetcher, no run for 2 hours, or running without its sandbox. Not set up: `ok` with the detail „Nicht eingerichtet (freiwillig). Einrichten am Mac: kassensturz yahoo einrichten" (a neutral note, nothing to do); outside the Mac installation `ok` „Gibt es nur in der Installation auf deinem Mac." |
 | `emergency` | Notfall-Sperre | red |
 | `migration` | Umstiegs-Liste | red |
 
 Show a symbol per status (ok ✓, warn !, fail ✗, unknown ?), `title`, `detail` and, unless `ok`, `fix`. There is no
 button to dismiss or change anything here; every fix happens on the Mac. A blocking failure never reaches this page
 (the server is in blocked mode, §1.4).
+
+### 3.20 Belege aus dem Yahoo-Postfach (status only)
+
+Receipts from the owner's Yahoo mailbox are fetched by a separate, read-only helper on the Mac (build-plan §4,
+security-model §3.24); the server never holds a mail credential. The app has **no form** for the mailbox: no address
+field, no password field, no switch. It shows only this status and the Terminal command. Matched receipts appear in
+the booking detail as before (`GET /api/transactions/{id}` → `emails[]`, §3.4).
+
+#### `GET /api/mail/status`
+Login required. No state change.
+→ `{available: bool, configured: bool, address: string|null, state: "off"|"waiting"|"ok"|"warn", last_run: string|null,
+count: int|null, imported: int, error: string|null, stale: bool, text: string, command: string|null}`
+
+| Field | Meaning |
+|---|---|
+| `available` | `false` outside the Mac installation (dev, test copy): then `configured` is `false`, `command` is `null` and `text` is „Belege aus deinem Yahoo-Postfach gibt es nur in der Installation auf deinem Mac." |
+| `configured` | The owner ran `kassensturz yahoo einrichten` (and not `… entfernen`). |
+| `address` | Masked, e.g. `"m…@yahoo.de"` (first character and domain only); `null` when not configured. Never the full address. |
+| `state` | `off` not set up · `waiting` set up, first run still pending (less than 2 hours) · `ok` last run fine · `warn` an error, or no run for more than 2 hours. |
+| `last_run` | ISO time (UTC) of the fetcher's last run, or `null`. |
+| `count` | Receipts the last run found, or `null` before the first run. |
+| `imported` | Receipts from the mailbox stored in Kassensturz so far. |
+| `error` | A fixed German sentence when the last run failed (e.g. „Yahoo hat die Anmeldung abgelehnt. Wurde das App-Passwort widerrufen? Richte den Abholer mit einem neuen App-Passwort neu ein."), else `null`. Never text from Yahoo or a mail. |
+| `stale` | `true` when the fetcher has not run for more than 2 hours (Mac asleep, logged out, agent gone). |
+| `text` | One German line to show as it is, e.g. „Letzter Abruf: 01.12.2026, 10:30 Uhr · 3 neue Belege." or „Nicht eingerichtet. Am Mac im Terminal: kassensturz yahoo einrichten". |
+| `command` | The Terminal command to show (copyable, never a button that runs anything): `"kassensturz yahoo einrichten"` when not set up or when the app password was refused, else `"kassensturz yahoo status"`; `null` outside the Mac. |
+
+Page (Konten › Bankverbindungen › „E-Mail-Belege", and the connect assistant's „E-Mail-Belege" row): a status sheet with
+`text`, the masked `address` when set, `error` when present, and `command` as monospace text with the hint
+„Am Mac im Terminal eingeben". Explain in one line: „Ein eigener Abholer liest nur Kaufbelege aus deinem
+Yahoo-Postfach – er kann nur lesen. Das App-Passwort gibst du nur am Mac ein." Never ask for a mail address or a
+password anywhere in the app.
 
 ---
 
@@ -1217,14 +1287,14 @@ The server sends **kinds, never texts** (security-model §3.11). Each push paylo
 | `duplicate` | „Doppelt abgebucht?" | yes | on | „Doppelt abgebucht?" |
 | `refund` | „Geld zurück" | yes | on | „Geld zurück" |
 | `contract_new` | „Neuer Vertrag erkannt" | yes | **off** | „Neuer Vertrag erkannt" |
-| `price` | „Teurer geworden" / „Preisänderung angekündigt" | yes | on | „Ein Vertrag wird teurer" |
+| `price` | „Teurer geworden" / „Preisänderung angekündigt" (opens the contract when the mail's sender matches one, §2.10) | yes | on | „Ein Vertrag wird teurer" |
 | `overdue` | „Nicht abgebucht" / „Noch nicht eingegangen" | yes | **off** | „Eine erwartete Zahlung fehlt" |
 | `notice` | „Kündigungsfrist läuft ab" | yes | on | „Eine Kündigungsfrist läuft ab" |
 | `review` | „Dein {Monat} im Rückblick" | yes | on | „Dein Monatsrückblick ist da" |
 | `budget` | „Budget überschritten" (only this one is pushed; „wird knapp" is not) | yes | on | „Ein Budget ist überschritten" |
 | `goal` | „Sparziel erreicht" | yes | on | „Sparziel erreicht" |
 | `weekend` | Friday note (not a Hinweis) | yes | on | „Deine Wochenend-Übersicht ist da" |
-| `consent_expiry` | „Bankfreigabe bald erneuern" / „abgelaufen" | no, always | — | „Bankfreigabe bald erneuern" |
+| `consent_expiry` | „Bankfreigabe bald erneuern" / „abgelaufen" (14 days before the end, §2.10) | no, always | — | „Bankfreigabe bald erneuern" |
 | `new_creditor` | „Neue Lastschrift von einem unbekannten Gläubiger" | no, always | — | „Neue Lastschrift von einem unbekannten Gläubiger" |
 | `mini_transfer` | „Mini-Überweisung mit Text" | no, always | — | „Mini-Überweisung mit Text – Vorsicht" |
 | `test` | `POST /api/push/test` | — | — | „So sehen Mitteilungen aus" |
@@ -1314,6 +1384,9 @@ disappear on their own when the condition no longer holds.
 | „Komplette Sicherung" download; Apple-Pay text file in iCloud; Apple-Pay link always visible | Encrypted backups on the Mac with a status line (`GET /api/backup/status`); no file path setting; link shown once | security-model §3.13, §3.15 |
 | §7.8 `net_rank` | Ranks by `left = income − expenses` (what the Rückblick hero shows) | consistency with the page |
 | Budgets of a past period | `per_day = 0`, `projected = spent` | the period is over |
+| §5.5 booking sheet „Belege aus dem Postfach": row „subject", meta „sender · date" | `emails[]` has `sender_domain` (no sender name, no address) and `subject_text`; the row shows `subject_text` under the label „Betreff (Text des Absenders)", the meta „{sender_domain} · {date}" | security-model §3.23 (data minimisation, third-party text) |
+| §5.12.2 assistant step „E-Mail-Belege" with „E-Mail-Adresse" and „App-Passwort"; „Bankverbindungen › E-Mail-Belege" | No fields: a status sheet from `GET /api/mail/status` with the Terminal command `kassensturz yahoo einrichten`; Yahoo only | build-plan §4, security-model §3.21, §3.24 (the server never holds a mail credential) |
+| §7.1 `saver_allowance_cents` int ≥ 0 | Only `100000` or `200000` | the two legal values (design-spec Einstellungen: segmented [1.000 € \| 2.000 €]) |
 
 ---
 
@@ -1342,8 +1415,16 @@ Settings of B4 (never sent to the client as stored; no schema migration):
   last_auto_day}`.
 - `security_check_push` `{red_at, block_at, block_id}` · `start_failure_push_at`.
 - `tailnet` (written by `kassensturz setup`): `{host, owner_login, owner_user_id, self_stable_id, self_ips, devices:
-  [{stable_id, name, label, os, ips}], mac_pinned, transport, serve_target, socket, port, pinned_at}`, optional
-  `tailnet_lock_optional` (V13) and `self_identity_optional` (V1).
+  [{stable_id, name, label, os, ips}], mac_pinned, transport, serve_target, socket, port, pinned_at}`. The former
+  optional keys `tailnet_lock_optional` and `self_identity_optional` are ignored: the owner's decision to run without
+  Tailnet Lock (V13) lives in `~/.config/kassensturz/setup.json` (`tailnet_lock.owner_accepted_without`, next to
+  `sandbox.owner_accepted_without`), which the sandboxed server can read but not change; the Mac's own browser (V1)
+  passes the gate without an identity header only when the owner pinned the Mac (security-model §8).
+- Receipts of the Yahoo fetcher (M1, security-model §3.24; no schema migration): `emails` rows with `message_id`
+  `yahoo:<32 hex>`, `connection_id` NULL, `sender_name` = the merchant name from the fetcher's sender list,
+  `sender_addr` = `@<domain>` (never an address), `snippet` = the order number or `''`. Files:
+  `~/Kassensturz-Daten/mail-spool/` (0700; `beleg-*.json` waiting for import, the fetcher's `status.json` and
+  `state.json`) and `~/.config/kassensturz/yahoo.json` (masked address, date, sandbox decision).
 - The plain `wallet_token` of older versions is hashed into `wallet_token_hash` at start and deleted; `wallet_file`
   is ignored. Files: encrypted backups `~/Kassensturz-Sicherungen/kassensturz-YYYY-MM-DD.kbak` (0600), the server's
   self-check report `~/Kassensturz-Daten/run/selfcheck.json` (0600).

@@ -1,7 +1,8 @@
 """Logging with redaction (security-model §3.14).
 
 - ``data_dir/logs/kassensturz.log``, rotating 1 MB × 3, mode 0600, level WARNING, plus stderr (which
-  launchd writes to ``logs/launchd.log``).
+  launchd writes to ``logs/launchd.log``). The Terminal commands use the same redacting handlers
+  (``setup_terminal``): their own ``logs/terminal.log`` and the plain message on the owner's Terminal.
 - The redaction filter sits on **every handler**, not on the root logger: a filter on a logger is
   skipped for records that child loggers such as ``kassensturz.sync`` propagate up. uvicorn runs with
   ``log_config=None`` so its loggers propagate into these handlers; there is no access log.
@@ -19,6 +20,7 @@ import logging
 import logging.handlers
 import os
 import re
+import stat
 import sys
 import threading
 from pathlib import Path
@@ -138,7 +140,7 @@ def _thread_excepthook(args: threading.ExceptHookArgs) -> None:
 
 
 def setup(data_dir: Optional[Path | str] = None, *, level: int = logging.WARNING,
-          stream: Optional[TextIO] = None) -> list[logging.Handler]:
+          stream: Optional[TextIO] = None, log_file: str = LOG_FILE, stream_format: str = FORMAT) -> list[logging.Handler]:
     """Install the handlers (file when `data_dir` is given, and stderr). Idempotent: a second call
     replaces the handlers of the first."""
     root = logging.getLogger()
@@ -146,7 +148,6 @@ def setup(data_dir: Optional[Path | str] = None, *, level: int = logging.WARNING
         if getattr(handler, _MARK, False):
             root.removeHandler(handler)
             handler.close()
-    formatter = logging.Formatter(FORMAT)
     handlers: list[logging.Handler] = []
     if data_dir is not None:
         folder = Path(data_dir) / "logs"
@@ -155,12 +156,15 @@ def setup(data_dir: Optional[Path | str] = None, *, level: int = logging.WARNING
             os.chmod(folder, 0o700)
         except OSError:
             pass
-        handlers.append(PrivateRotatingFileHandler(folder / LOG_FILE, maxBytes=MAX_BYTES, backupCount=BACKUPS,
-                                                   encoding="utf-8"))
-    handlers.append(logging.StreamHandler(stream if stream is not None else sys.stderr))
+        file_handler = PrivateRotatingFileHandler(folder / log_file, maxBytes=MAX_BYTES, backupCount=BACKUPS,
+                                                  encoding="utf-8")
+        file_handler.setFormatter(logging.Formatter(FORMAT))
+        handlers.append(file_handler)
+    stream_handler = logging.StreamHandler(stream if stream is not None else sys.stderr)
+    stream_handler.setFormatter(logging.Formatter(stream_format))
+    handlers.append(stream_handler)
     for handler in handlers:
         handler.setLevel(level)
-        handler.setFormatter(formatter)
         handler.addFilter(RedactingFilter())
         setattr(handler, _MARK, True)
         root.addHandler(handler)
@@ -179,3 +183,30 @@ def setup(data_dir: Optional[Path | str] = None, *, level: int = logging.WARNING
     sys.excepthook = _excepthook
     threading.excepthook = _thread_excepthook
     return handlers
+
+
+TERMINAL_LOG_FILE = "terminal.log"
+TERMINAL_FORMAT = "%(message)s"
+
+
+def _own_folder(path: Path) -> bool:
+    """An existing, real folder of this user (never a link): only then may a Terminal command write into it."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and (not hasattr(os, "getuid") or info.st_uid == os.getuid())
+
+
+def setup_terminal(data_dir: Optional[Path | str] = None, *, stream: Optional[TextIO] = None) -> list[logging.Handler]:
+    """The Terminal commands (everything but `serve`, security-model §3.14): the same redacting handlers.
+
+    The owner's Terminal gets the plain (redacted) message; the file `logs/terminal.log` (rotating, 0600, next
+    to the server's own log, so two processes never rotate the same file) only when the data folder already
+    exists as the owner's own folder: a command never creates it and never writes through a link. Called only
+    from the real program entry (`kassensturz.__main__.entry`, `kassensturz.cli_setup.entry`), never inside a
+    test process, because it replaces the global hooks of the interpreter."""
+    folder = Path(data_dir) if data_dir is not None and _own_folder(Path(data_dir)) else None
+    if folder is not None and (folder / "logs").exists() and not _own_folder(folder / "logs"):
+        folder = None
+    return setup(folder, stream=stream, log_file=TERMINAL_LOG_FILE, stream_format=TERMINAL_FORMAT)

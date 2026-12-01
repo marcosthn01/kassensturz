@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template for the LaunchAgent of the Yahoo receipts fetcher (docs/build-plan.md §4,
+  docs/security-model.md §3.24). `kassensturz yahoo einrichten` (kassensturz/setup_mac.py) parses this
+  file, replaces the {PLACEHOLDERS} inside the parsed strings (never as text, so no value can break the
+  XML) and writes the result to ~/Library/LaunchAgents/de.kassensturz.mail.plist.
+  Every 30 minutes and at login: one run of at most 60 seconds, then the process ends.
+  Only if the owner accepted running the fetcher without its sandbox, setup_mac.py drops everything
+  before {VENV_PYTHON} from ProgramArguments.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>{LABEL}</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/bin/sandbox-exec</string>
+		<string>-D</string>
+		<string>PROGRAM={PROGRAM}</string>
+		<string>-D</string>
+		<string>SPOOL={SPOOL}</string>
+		<string>-D</string>
+		<string>KEYCHAINS={KEYCHAINS}</string>
+		<string>-D</string>
+		<string>PYTHON={PYTHON}</string>
+		<string>-D</string>
+		<string>PYTHON_PREFIX={PYTHON_PREFIX}</string>
+		<string>-D</string>
+		<string>VENV_PYTHON={VENV_PYTHON}</string>
+		<string>-f</string>
+		<string>{PROFILE}</string>
+		<string>{VENV_PYTHON}</string>
+		<string>-I</string>
+		<string>-B</string>
+		<string>-c</string>
+		<string>{START}</string>
+		<string>{PROGRAM_DIR}</string>
+		<string>abholen</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>KASSENSTURZ_YAHOO_ADDRESS</key>
+		<string>{ADDRESS}</string>
+		<key>KASSENSTURZ_MAIL_SPOOL</key>
+		<string>{SPOOL}</string>
+		<key>PATH</key>
+		<string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+	<key>WorkingDirectory</key>
+	<string>{SPOOL}</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StartInterval</key>
+	<integer>1800</integer>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>LowPriorityIO</key>
+	<true/>
+	<key>Umask</key>
+	<integer>63</integer>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>StandardOutPath</key>
+	<string>{LOG}</string>
+	<key>StandardErrorPath</key>
+	<string>{LOG}</string>
+</dict>
+</plist>

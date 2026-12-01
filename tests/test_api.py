@@ -415,7 +415,8 @@ def test_a_running_sync_never_undoes_a_new_consent(owner, fake_eb):
     TestClient(owner.app).get(f"/api/eb/callback?state={token}&code=abc")  # the new consent arrives (sess-1 again in the fake)
     running = ks.jobs.running_for(connection_id)  # the callback starts a sync; the direct _save below takes no lock
     if running is not None:
-        wait_for(owner, running.id)
+        # On a busy machine the sync can take a while: it must be over before the test writes on its own.
+        assert wait_for(owner, running.id, seconds=120).finished_at is not None
     secrets, current = ks.sync._vault(ks.db.one("SELECT * FROM connections WHERE id=?", (connection_id,)))
     current["session_id"] = "sess-2"
     ks.sync._save(connection_id, secrets, current)

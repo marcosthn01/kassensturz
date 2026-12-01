@@ -48,6 +48,7 @@ EB_APP_INTERVAL = 6 * 3600
 REPORT_NAME = "selfcheck.json"
 REPORT_FRESH = 20 * 60
 LABEL = "de.kassensturz.server"
+MAIL_LABEL = "de.kassensturz.mail"
 PUSH_SETTING = "security_check_push"
 RED_PUSH_DAYS = 7
 BLOCK_PUSH_HOURS = 24
@@ -90,6 +91,7 @@ SPECS = (
     Spec("macos", "Mac-Einstellungen", "warn"),
     Spec("packages", "Programmversionen", "warn", system=False),
     Spec("push", "Mitteilungen", "warn", system=False),
+    Spec("mail", "Belege aus dem Yahoo-Postfach", "warn", system=False),  # reads only its status files
     Spec("emergency", "Notfall-Sperre", "red", system=False),
     Spec("migration", "Umstiegs-Liste", "red", system=False),
     Spec("old_copies", "Alte Kassensturz-Kopien", "warn", terminal_only=True),
@@ -104,6 +106,11 @@ class Result:
     status: str
     detail: str
     fix: str = ""
+    # Terminal only: the server has just started and not written its first report yet („wird noch geprüft“).
+    # Shown as pending, counted like a warning (exit 1); the server itself blocks on its own result.
+    pending: bool = False
+    # Terminal only: a neutral note (e.g. an optional part that is not set up), shown with „–“; its status is ok.
+    neutral: bool = False
 
     @property
     def spec(self) -> Spec:
@@ -119,7 +126,7 @@ class Result:
 
     @property
     def blocks(self) -> bool:
-        if self.effect != "block":
+        if self.effect != "block" or self.pending:
             return False
         return self.status == "fail" or (self.status == "unknown" and self.spec.unknown_blocks)
 
@@ -229,6 +236,10 @@ def check_sandbox(env: Env) -> Result:
             return _r("sandbox", "fail", "Der Hintergrunddienst startet Kassensturz ohne Sandbox.", SETUP)
         server = _report_result(env, "sandbox")
         if server is None:
+            if report_pending(env):
+                return Result("sandbox", "unknown", "Wird noch geprüft: Kassensturz ist gerade gestartet und hat sich noch "
+                                                    "nicht selbst geprüft.",
+                              "In ein paar Minuten noch einmal: kassensturz check", pending=True)
             return _r("sandbox", "unknown", "Der Hintergrunddienst hat sich noch nicht selbst geprüft (läuft er?).",
                       "Ein paar Minuten warten und erneut prüfen; sonst: kassensturz setup")
         return server
@@ -395,16 +406,44 @@ def check_peers(env: Env) -> Result:
     return _r("peers", "ok", "Im Tailscale-Netz sind nur deine eigenen Geräte.")
 
 
+def _lock_waiver(env: Env) -> Optional[dict]:
+    try:
+        from .setup_mac import tailnet_lock_waiver
+
+        return tailnet_lock_waiver(env.home)
+    except Exception:  # noqa: BLE001 - no recorded decision
+        return None
+
+
+LOCK_FIX = "login.tailscale.com → Settings → Device management → Tailnet lock (Anleitung: tailscale.com/kb/1226)"
+
+
 def check_tailnet_lock(env: Env) -> Result:
-    pins = env.pins()
+    """Tailnet Lock on (security-model §4.2). Off or unreadable blocks, unless the owner decided in
+    `kassensturz setup` to run without it (V13; stored in setup.json like the sandbox decision): then
+    yellow. A Mac that is locked out (lock on, Mac not signed) stays red either way."""
     probe = env.tools.lock_status()
     if probe.state == "on":
         return _r("tailnet_lock", "ok", probe.detail)
-    optional = pins is not None and pins.tailnet_lock_optional
-    if probe.state in ("off", "locked_out"):
-        return _r("tailnet_lock", "warn" if optional else "fail", probe.detail,
-                  "login.tailscale.com → Settings → Device management → Tailnet lock (Anleitung: tailscale.com/kb/1226)")
-    return _r("tailnet_lock", "warn" if optional else "unknown", probe.detail, "Tailscale öffnen und verbinden")
+    if probe.state == "locked_out":
+        return _r("tailnet_lock", "fail", probe.detail,
+                  "Den Befehl „tailscale lock sign …“, den login.tailscale.com bei diesem Mac zeigt, auf einem Gerät "
+                  "ausführen, dem Tailnet Lock schon vertraut (Anleitung: tailscale.com/kb/1226)")
+    waiver = _lock_waiver(env)
+    if waiver:
+        from .setup_mac import german_date
+
+        state = "Tailnet Lock ist aus." if probe.state == "off" else "Ob Tailnet Lock an ist, ließ sich nicht prüfen."
+        return _r("tailnet_lock", "warn", f"{state} Du hast am {german_date(waiver['since'])} bei der Einrichtung "
+                                          "entschieden, ohne Tailnet Lock weiterzumachen. Schütze dein Tailscale-Konto mit "
+                                          "Zwei-Faktor.",
+                  "Wenn möglich einschalten: " + LOCK_FIX)
+    if probe.state == "off":
+        return _r("tailnet_lock", "fail", probe.detail,
+                  f"Einschalten: {LOCK_FIX}. Gibt es das in deinem Tarif nicht: kassensturz setup (fragt, ob du ohne "
+                  "weitermachen möchtest)")
+    return _r("tailnet_lock", "unknown", probe.detail,
+              "Tailscale öffnen und verbinden; lässt es sich weiterhin nicht prüfen: kassensturz setup")
 
 
 def check_node_key(env: Env) -> Result:
@@ -781,13 +820,38 @@ def check_old_copies(env: Env) -> Result:
     return _r("old_copies", "ok", "Keine alten Kassensturz-Kopien gefunden.")
 
 
+def check_mail(env: Env) -> Result:
+    """The Yahoo receipts fetcher (build-plan §4): yellow on an error or when it has not run for 2 hours;
+    not set up is a neutral note (it is optional). Reads only its status files, never mail or a password."""
+    from . import mail_import
+
+    if env.config.mode != "mac":
+        return Result("mail", "ok", "Gibt es nur in der Installation auf deinem Mac.", neutral=True)
+    info = mail_import.status(env.config.data_dir, home=env.home, now=env.now())
+    if not info["configured"]:
+        return Result("mail", "ok", "Nicht eingerichtet (freiwillig). Einrichten am Mac: kassensturz yahoo einrichten",
+                      neutral=True)
+    notes = [info["text"]]
+    status = "warn" if info["state"] == "warn" else "ok"
+    fix = "Am Mac: " + (info["command"] or mail_import.STATUS_COMMAND)
+    if info["sandbox"] is False:
+        notes.append("Der Abholer läuft ohne Sandbox (deine Entscheidung bei der Einrichtung).")
+        status = "warn"
+    if env.terminal and not (env.home / "Library" / "LaunchAgents" / f"{MAIL_LABEL}.plist").is_file():
+        notes.append("Sein Hintergrunddienst fehlt.")
+        status = "warn"
+        fix = "Am Mac: " + mail_import.SETUP_COMMAND
+    return _r("mail", status, " ".join(notes), fix if status != "ok" else "")
+
+
 CHECKS: dict[str, Callable[[Env], Result]] = {
     "mode": check_mode, "sandbox": check_sandbox, "filevault": check_filevault, "bind": check_bind,
     "tailscale": check_tailscale, "devices": check_devices, "serve": check_serve, "peers": check_peers,
     "tailnet_lock": check_tailnet_lock, "node_key": check_node_key, "local_users": check_local_users,
     "connectors": check_connectors, "eb_consent": check_eb_consent, "eb_app": check_eb_app, "vault": check_vault,
     "files": check_files, "timemachine": check_timemachine, "backup": check_backup, "macos": check_macos,
-    "packages": check_packages, "push": check_push, "emergency": check_emergency, "migration": check_migration,
+    "packages": check_packages, "push": check_push, "mail": check_mail, "emergency": check_emergency,
+    "migration": check_migration,
     "old_copies": check_old_copies,
 }
 
@@ -834,6 +898,27 @@ def _report_result(env: Env, check_id: str) -> Optional[Result]:
         if isinstance(item, dict) and item.get("id") == check_id and item.get("status") in STATUSES:
             return _r(check_id, item["status"], str(item.get("detail") or "")[:400], str(item.get("fix") or "")[:200])
     return None
+
+
+def report_pending(env: Env) -> bool:
+    """Terminal: the LaunchAgent runs (its PID is known) but its server has not written a report yet, or the
+    report on disk is from an earlier server process (right after a start or restart). A report of this very
+    process that is merely old is not pending: then the server stopped checking itself."""
+    if env.server_pid is None:
+        return False
+    report = env.report
+    if not isinstance(report, dict):
+        return True
+    return report.get("pid") != env.server_pid
+
+
+def report_ready(data_dir: Path, pid: Optional[int]) -> bool:
+    """A fresh report written by the server process `pid` (for `kassensturz setup`, which waits for it)."""
+    report = read_report(data_dir)
+    if not isinstance(report, dict) or pid is None or report.get("pid") != pid:
+        return False
+    at = report.get("at")
+    return isinstance(at, (int, float)) and time.time() - at <= REPORT_FRESH
 
 
 def read_report(data_dir: Path) -> Optional[dict]:
@@ -1039,6 +1124,8 @@ class SelfCheckService:
 # -- `kassensturz check` ------------------------------------------------------------------------------------
 
 SYMBOLS = {"ok": "✓", "warn": "!", "fail": "✗", "unknown": "?"}
+PENDING_SYMBOL = "…"
+NEUTRAL_SYMBOL = "–"
 
 
 def exit_code(results: list[Result]) -> int:
@@ -1082,10 +1169,13 @@ def terminal(config: Config, *, say: Callable[[str], Any] = print, tools: Option
             db.close()
     say("Kassensturz – Selbstprüfung")
     for result in results:
-        say(f" {SYMBOLS[result.status]} {result.title}: {result.detail}")
+        symbol = PENDING_SYMBOL if result.pending else NEUTRAL_SYMBOL if result.neutral else SYMBOLS[result.status]
+        say(f" {symbol} {result.title}: {result.detail}")
         if result.fix and result.status != "ok":
             say(f"     → {result.fix}")
     code = exit_code(results)
     say({0: "Alles in Ordnung.", 1: "Kassensturz läuft; die Hinweise oben solltest du dir ansehen.",
          2: "Kassensturz zeigt keine Daten, bis die mit ✗ (oder ?) markierten Punkte erledigt sind."}[code])
+    if code < 2 and any(r.pending for r in results):
+        say("Ein Punkt wird noch geprüft (…). Schau in ein paar Minuten noch einmal nach: kassensturz check")
     return code

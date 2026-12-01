@@ -43,10 +43,10 @@ from ..engine import analysis, budgets, categorize, goals, recurring, reports, w
 from ..engine.forecast import (build_forecast, current_period, emergency_fund, first_offset, period_at, period_for_month,
                                period_list)
 from ..engine.importer import ensure_account, set_balance, upsert_transactions
-from ..engine.insights import SECURITY_KINDS, count_insights, list_insights, public_insight, refresh_insights
+from ..engine.insights import SECURITY_KINDS, count_insights, list_insights, public_insight, refresh_insights, sender_domain
 from ..engine.pipeline import refresh
 from ..engine.taxonomy import Categories, seed_categories
-from ..engine.text import format_date_de, mask_iban, normalize_iban, parse_amount, parse_date
+from ..engine.text import format_date_de, mask_iban, normalize_iban, parse_amount, parse_date, subject_text
 from ..jobs import Job, JobManager, NeedsUser
 from ..net import NetError
 from ..security import (DEMO_PASSWORD, SESSION_MAX, STEP_UP_SECONDS, AuthError, PasswordPolicyError, Security,
@@ -128,6 +128,8 @@ TX_PATCH_KEYS = {"note", "tags", "excluded", "merchant", "transfer", "category_i
 CONTRACT_PATCH_KEYS = {"user_state", "user_name", "user_category_id", "note", "notice_kind", "cancel_notice_days", "term_end",
                        "provider_email", "provider_address", "is_salary"}
 MAX_CENTS = 100_000_000_00
+SAVER_ALLOWANCES = (100000, 200000)  # Sparer-Pauschbetrag in cents: single, joint assessment
+RECEIPT_SUBJECT_LIMIT = 120  # a linked receipt's subject: one labelled line of third-party text
 MAILTO_MAX_BODY = 1800
 PRICE_SENTENCE = ("Wegen der Preiserhöhung mache ich von meinem Sonderkündigungsrecht Gebrauch und kündige zum "
                   "frühestmöglichen Zeitpunkt, spätestens zum Inkrafttreten der neuen Preise.")
@@ -370,6 +372,7 @@ class AppState:
         self.jobs = JobManager()
         self.sync = SyncService(db, self.security, self.jobs, config.data_dir, blocked=self.blocked_reason,
                                 backup_dir=config.backups)
+        self.sync.mail_receipts = getattr(config, "mode", None) != "test-instance"
         # Self-check (security-model §4.7): in mac mode its failures put the server into blocked mode.
         self.checks = checks if checks is not None else selfcheck.SelfCheckService(
             config, db, security=self.security, sync=self.sync, keychain=self.keychain, push_send=self._push_security)
@@ -1190,15 +1193,24 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             "transfer_account_id": row["transfer_account_id"],
         })
         tx["emails"] = []
-        # Linked receipts: the sender's name and the subject (third-party text, shown labelled); never the
-        # sender's address (security-model §3.23: what the page does not need does not leave the Mac).
-        for email in db.all("SELECT id, date, sender_name, subject, amounts, kind FROM emails WHERE tx_id=?", (tx_id,)):
+        # Linked receipts (security-model §3.23, data minimisation): only the sender's domain (never the address,
+        # whose local part can hold a customer number or a name, and not the free display name), and the subject
+        # only as clearly labelled third-party text: one line, at most 120 characters, no invisible or
+        # direction-changing characters. The page shows it under „Betreff (Text des Absenders)“.
+        for email in db.all("SELECT id, date, sender_addr, subject, amounts, kind FROM emails WHERE tx_id=? ORDER BY date, id",
+                            (tx_id,)):
             try:
                 amounts = json.loads(email["amounts"] or "[]")
             except ValueError:
                 amounts = []
-            email["amounts"] = [a for a in amounts if isinstance(a, int) and not isinstance(a, bool)] if isinstance(amounts, list) else []
-            tx["emails"].append(email)
+            tx["emails"].append({
+                "id": email["id"],
+                "date": email["date"],
+                "sender_domain": sender_domain(email["sender_addr"]),
+                "subject_text": subject_text(email["subject"], RECEIPT_SUBJECT_LIMIT),
+                "amounts": [a for a in amounts if isinstance(a, int) and not isinstance(a, bool)][:6] if isinstance(amounts, list) else [],
+                "kind": email["kind"],
+            })
         tx["wallet"] = db.one("SELECT ts, merchant, card FROM wallet_events WHERE tx_id=? OR pending_tx_id=?", (tx_id, tx_id))
         tx["contract"] = db.one("SELECT id, name, user_name, interval FROM contracts WHERE id=?", (tx["contract_id"],)) if tx["contract_id"] else None
         tx["peer"] = db.one("SELECT t.id, a.name AS account_name FROM transactions t JOIN accounts a ON a.id=t.account_id WHERE t.id=?", (tx["transfer_peer_id"],)) if tx["transfer_peer_id"] else None
@@ -2044,6 +2056,17 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
                 "old_password_count": len(info["old_key_files"]), "text": text,
                 "export_text": "Export am Mac: Terminal → kassensturz export"}
 
+    @app.get("/api/mail/status")
+    def mail_status():
+        """Belege aus dem Yahoo-Postfach (build-plan §4): status only. The app has no form for it; the app
+        password is entered only in the Mac's Terminal (`kassensturz yahoo einrichten`) and never reaches
+        this server. No address beyond a masked one, no mail text."""
+        from .. import mail_import
+
+        info = mail_import.status(state.config.data_dir, mac=state.mac_mode, db=db)
+        return {key: info[key] for key in ("available", "configured", "address", "state", "last_run", "count",
+                                           "imported", "error", "stale", "text", "command")}
+
     @app.get("/api/security/status")
     def security_status():
         """Einstellungen › Sicherheit: the self-check (security-model §4.7), in table order."""
@@ -2077,7 +2100,12 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             if not (value in ("salary", "calendar") or (match and 1 <= int(match.group(1)) <= 28)):
                 raise ValueError("Unbekannter Zeitraum.")
             return value
-        if key in ("buffer_cents", "saver_allowance_cents"):
+        if key == "saver_allowance_cents":
+            # Sparer-Pauschbetrag: 1.000 € alone, 2.000 € for a joint assessment. Nothing else (a JSON integer).
+            if isinstance(value, bool) or not isinstance(value, int) or value not in SAVER_ALLOWANCES:
+                raise ValueError("Sparer-Pauschbetrag: bitte 1.000 € oder 2.000 € wählen.")
+            return value
+        if key == "buffer_cents":
             if value in (None, ""):
                 value = 0
             if isinstance(value, bool) or not isinstance(value, (int, float, str)) or not str(value).strip().lstrip("-").isdigit():

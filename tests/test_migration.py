@@ -313,3 +313,30 @@ def test_stale_backups_only_in_direct_subfolders_and_never_through_links(tmp_pat
         os.utime(f, (0, 0))
     assert sm.delete_stale_backups(base) == 0
     assert deep.exists() and (target / "kassensturz-backup-2.sqlite").exists()
+
+
+def test_reset_works_on_the_migrated_schema(old):
+    """`kassensturz reset-password` (Security.reset) on a database that went through the read-only switch:
+    no `secrets`/`state` columns any more, the EB blob and consent date are wiped, and a new start works."""
+    db, data_dir, path, temp, *_ = old
+    report = sm.prepare(db, data_dir, OLD_PASSWORD, tempdir=temp)
+    sm.finish(db, NEW_PASSWORD, old_vault_key=report.vault_key)
+    assert "secrets" not in db.columns("connections") and "state" not in db.columns("connections")
+    assert db.scalar("SELECT consent_until FROM connections") is not None
+    db.set_setting("vapid", {"public": "p", "private_blob": "x"})
+    db.set_setting("push_subscriptions", [{"id": "abcdefabcdef", "subscription": {"endpoint": "https://web.push.apple.com/x"}}])
+    db.set_setting("auto_unlock", True)
+    security = Security(db)
+    security.unlock(NEW_PASSWORD)
+    security.reset()
+    row = db.one("SELECT vault_blob, consent_until, status FROM connections")
+    assert row == {"vault_blob": None, "consent_until": None, "status": "new"}
+    for key in ("auth", "vault", "sessions", "auto_unlock", "vapid", "push_subscriptions"):
+        assert db.get_setting(key) is None, key
+    assert security.unlocked is False
+    assert db.scalar("SELECT COUNT(*) FROM accounts") == 4 and db.scalar("SELECT COUNT(*) FROM transactions") == 4
+    assert not db.security_migration_pending and sm.completed(db)  # the switch stays done
+    fresh = Security(db)
+    fresh.set_password("noch-ein-neues-passwort-3")
+    fresh.unlock("noch-ein-neues-passwort-3")
+    assert fresh.unlocked

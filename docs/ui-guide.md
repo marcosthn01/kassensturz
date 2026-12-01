@@ -16,8 +16,8 @@ and wins over older notes. Security rules come from `docs/security-model.md` and
 | `lib/format.js` | money, dates, percentages (German rules of §1.5) | foundation |
 | `lib/shared.js` | booking rows, booking sheet, pickers, attention rows, account menu | foundation |
 | `lib/onboarding.js` | welcome sheet, home-screen help | foundation |
-| `app.js` | shell, router, navigation (F2 takes it over for login/security) | foundation → F2 |
-| `lib/api.js`, `lib/jobs.js`, `lib/push.js`, `sw.js` | API client, jobs, push, service worker | F2 |
+| `app.js` | secure shell (login, lock, blocked screens, privacy cover, idle wipe, password sheet), router, navigation | F2 |
+| `lib/api.js`, `lib/jobs.js`, `lib/push.js`, `sw.js` | API client and protective actions, jobs, push, service worker (§4a) | F2 |
 | `pages/<name>.js` + `pages/<name>.css` | one page package each (design-spec §8.1) | page agents |
 
 If a shared helper is missing or buggy, **do not edit it**: work around it in your page and name the
@@ -35,9 +35,16 @@ export async function render(view, route, app) {
   //         e.g. #/ausgaben/kategorie/12?p=-1 -> parts ["ausgaben","kategorie","12"], params.id "12"
   // app   : navigate(hash, {replace}), refresh() (keeps scroll, re-reads app.state), setQuery(obj),
   //         back(), closeModal(), state {demo, test_instance, has_data, intro_seen}
+  //         (refresh/setQuery do nothing while the lock, login or a blocked screen shows)
   return () => {};             // optional cleanup (timers, observers, window listeners)
 }
 ```
+
+- Keep page data inside `render()` (closures, the DOM). The shell wipes the view and calls your cleanup
+  on every idle lock, login, blocked screen and logout. A module that must keep something outside
+  `render()` clears it on `onApi("wipe", fn)` (§4a).
+- A request that ends in the lock, login or blocked screen **never settles**: code after its `await` does
+  not run on a wiped screen. Do not build timeouts around API calls to "rescue" that.
 
 - Routes, parents and redirects are design-spec §2.3/§2.4 (in `app.js`). A route whose module does not
   exist yet shows „Seite nicht gefunden" – create `pages/<module>.js` and it works.
@@ -66,8 +73,16 @@ export async function render(view, route, app) {
   servers. `style="…"` attributes are allowed. Build markup with `` html`…` `` (escapes); use `raw()`
   only for markup you built yourself. Third-party text (merchants, purpose, hint subjects) is data:
   never in a sentence that reads like a system message; the purpose is shown as „Text des Absenders".
-- **Storage** (security-model §3.12): `localStorage` holds only `ks-theme` (and F2's deep link). Pages
-  store nothing; per-session UI state may use `sessionStorage` (wrapped in try/catch).
+- **Storage** (security-model §3.12): `localStorage` holds only `ks-theme` (`ks-intro-seen` is only *read*,
+  for screenshot scripts). No deep link is stored: the address stays in the URL during login and unlock.
+  No IndexedDB, no `caches.open` outside `sw.js`, no `document.cookie`. Pages store nothing; per-session
+  UI state may use `sessionStorage` (wrapped in try/catch; wiped at logout). A test enforces this
+  (`tests/test_web_shell.py`).
+- **Network**: only through `lib/api.js` (`api.get/post/…`). No `fetch()` in pages, no absolute URLs that
+  load anything. Links to other websites are navigations and allowed where the spec wants them.
+- **Raw HTML**: every `raw(…)` with a non-constant argument and every `innerHTML`/`insertAdjacentHTML`
+  line is pinned by hash in `tests/test_web_shell.py`. A page should need none: use `` html`…` `` and
+  `mount()`. If you really need one, report it; the lead reviews and pins it.
 - German copy exactly as in the design spec; no English UI words.
 
 ## 4. Helpers (`lib/dom.js`)
@@ -101,6 +116,100 @@ Unchanged: `html`, `raw`, `esc`, `mount`, `on(root, type, selector, fn)`, `$`, `
 | `copyText(text)` | clipboard + toast „Kopiert." |
 | `emptyState({icon, title, text, action})` | `action` = markup or `{label, href \| action, primary}`; compat positional form |
 | `skeleton("list" \| "hero" \| "start" \| n)` | whole-page shapes; a number = only n rows (inside a page) |
+
+## 4a. API client, security helpers, jobs and push (F2)
+
+The shell enforces security-model §3.6–§3.12 for every page. Pages only use these helpers.
+
+### `lib/api.js`
+
+```js
+import { api, qs, ApiError, onApi, confirmPassword, logout, logoutEverywhere, endSession, emergencyLock } from "../lib/api.js";
+```
+
+| Helper | Does |
+|---|---|
+| `api.get(path, opts)`, `api.post(path, body, opts)`, `api.patch(…)`, `api.put(…)`, `api.del(path, opts)`, `api.upload(path, formData, opts)` | → Promise of the parsed JSON (or `null`). Adds `X-Kassensturz: 1` to every non-GET. Adds `X-Kassensturz-Activity: 1` only if a real (trusted) tap, key, touch or wheel happened in the last 2.5 s, and never on `/api/jobs*`, `/api/auth/state`, `/api/health`, `/api/push/check` |
+| `opts.passive: true` | for anything the person did not start: timers, auto-refresh, prefetch, polling. Never sends the activity header |
+| `opts.stepUp: false` | hand 403 `{step_up}` / 423 `{locked}` to you as an `ApiError` instead of the password sheet |
+| `opts.confirmText` | the sentence the password sheet shows for this action („Neue Geräte für Mitteilungen bestätigst du mit deinem Passwort.") |
+| `ApiError` | `{message (German, show as is), status, data, offline, cancelled, stepUp}`. `status 0` + `offline`: no connection. `cancelled`: the person closed the password sheet, nothing changed (show nothing, or the message) |
+| `qs(params)` | query string, skips empty values |
+| `onApi("wipe", fn)` → unsubscribe | only for module-level caches outside `render()`: clear them in `fn` |
+| `confirmPassword({text})` → Promise<boolean> | opens the shared „Mit Passwort bestätigen" sheet (POST `/api/auth/confirm`, Face ID autofill). Rarely needed: see step-up below |
+| `logout()` | „Abmelden": ends the session, wipes the device, reloads. If the Mac is unreachable: wipes the device and shows the lock screen with an explanation (the cookie can only be removed by the server) |
+| `logoutEverywhere({rotateWallet = true})` | „Überall abmelden" (checkbox „Apple-Pay-Link erneuern", default on). Wipes this device and reloads |
+| `endSession(id)` | „Abmelden" in the session list (id: 16 hex). For this browser's own session (`current: true`) the device is wiped and reloads; otherwise resolves `{ok, current: false}` |
+| `emergencyLock()` | Notfall-Sperre (no step-up; ask with `actionSheet` first). On success the device is wiped and the shell shows the full-screen result with every step and, when the bank step failed, the password form for `POST /api/emergency/bank`. The promise never settles |
+
+What happens by itself (do not build it again in a page):
+- **Step-up**: a request answered 403 `{step_up: true}` opens the password sheet; after the password is
+  confirmed the same request is retried **exactly once**. Concurrent requests share one sheet. Wrong
+  password: the sheet says „Das Passwort stimmt nicht." and stays. A **locked vault** (423 `{locked}`, e.g.
+  sync, test push) opens the same sheet titled „Passwort nötig" and also retries once.
+- **401 `{login}`** → login screen; **401 `{locked}`** → wipe, lock screen; **503/423 `{blocked}`** and an
+  **empty 403** (network gate) → wipe, full-screen explanation. The request never settles.
+- **Logout and wipe**: also a plain `api.post("/api/auth/logout")`, `api.post("/api/logout-everywhere")`,
+  `api.del("/api/sessions/<own id>")` and `api.post("/api/emergency")` wipe the device (DOM, memory, push
+  subscription, Cache Storage, local and session storage, service worker) and reload (the Notfall-Sperre
+  without reload, to show its result).
+- `PATCH /api/settings {idle_lock_minutes}` updates the client idle timer.
+
+### Idle lock, privacy cover, screens (app.js; nothing for pages to do)
+
+- After `idle_lock_minutes` (default 5) without a real tap, key or wheel, and when the app comes back
+  after that time, the shell empties the view and its memory **first**, then shows the lock screen
+  (password with Face ID autofill, „Entsperren", „Abmelden"). The server locks independently.
+- While someone uses the app without causing requests (reading, scrolling), the shell sends one
+  `GET /api/onboarding` with the activity header at most once a minute, so the server's idle timer
+  follows real input. Timers never do.
+- When the app goes to the background an opaque cover with the app mark hides the screen.
+- Blocked screens: `migration`, `remote_lock` (with the Notfall-Sperre result if this device started it),
+  `password_change`, `serve_unverified` (retries every 15 s), every self-check id (finding and „Lösung"
+  from the server's `detail`), the network gate (empty 403: „Von diesem Gerät nicht erreichbar") and
+  an unreachable Mac („Mac nicht erreichbar", last contact time, retries every 30 s).
+- Deep links survive login and unlock only for a known route (else `#/start`).
+- Test copies: the login shows the „Testversion" notice and, when the server reports it, the demo
+  password with „Einsetzen".
+
+### `lib/jobs.js`
+
+```js
+import { followJob, jobSummary, cancelJob } from "../lib/jobs.js";
+```
+
+- `followJob(job, {quiet})` → Promise<final job>: toast „DKB wird aktualisiert …" (not with `quiet`),
+  polls `GET /api/jobs/{id}` every second **passively**, toast „DKB: aktualisiert (3 neue Buchungen)."
+  when done, a sheet with the fixed German error otherwise (sentence per `error_kind`, contract §5.4,
+  and a link to the Bankverbindungen for `consent`). A job never asks anything: there is no prompt.
+- `jobSummary(result)` → „3 neue Buchungen, 2 Konten". `cancelJob(id)` → POST `/api/jobs/{id}/cancel`.
+
+### `lib/push.js`
+
+```js
+import { pushStatus, enablePush, disablePush, pushDevices, confirmPushDevice, removePushDevice, sendTestPush, PUSH_HELP } from "../lib/push.js";
+```
+
+| Helper | Does |
+|---|---|
+| `pushStatus()` | → `"unsupported" \| "needs-install" \| "denied" \| "off" \| "on"` for this device |
+| `enablePush()` | **call directly from a tap.** Permission, then removes any old subscription, subscribes with the server's key and sends it; the step-up sheet comes by itself. Cancelled or failed: the new browser subscription is removed again. Throws `Error`/`ApiError` with a German message |
+| `disablePush()` | removes this device on the server and in the browser |
+| `pushDevices()` | GET `/api/push` → `{available, public_key, amounts, devices: [{id, label, created, host, confirmed, current}]}` |
+| `confirmPushDevice(id)` | „Bestätigen" (this device may show amounts); step-up by itself |
+| `removePushDevice(id)` | „Entfernen" (no step-up) |
+| `sendTestPush()` | „Probe-Mitteilung" → `{sent}` (a locked vault asks for the password by itself) |
+| `PUSH_HELP[status]` | German help text for `needs-install`, `unsupported`, `denied` |
+
+On every start after login or unlock the shell drops a stale subscription (`POST /api/push/check`, key
+comparison) and unregisters every service worker that is not exactly `/sw.js` with scope `/`.
+
+### `sw.js`
+
+Caches only a fixed list of shell files (never `/api/`, never `pages/`), network first. Push
+notifications show only its own fixed text per `kind` (api-contract §4; unknown → „Neuer Hinweis";
+payload `title`/`body` ignored; `amount_cents` formatted here). A tap opens only `<origin>/#/…`
+(`safeTarget`). Node tests: `tests/web/sw.test.mjs`.
 
 ## 5. Charts (`lib/charts.js`, dataviz rules, design-spec §4.13)
 
@@ -164,15 +273,29 @@ Unchanged: `eur(cents, {sign, round})`, `eurParts`, `dateDE`, `dateShort`, `dayL
 ## 9. Testing your page
 
 - Server with demo data on your own port (password `kassensturz-test`):
-  `…/scratchpad/tools/serve-demo.sh <port> <repo-dir>`; stop with `kill $(cat …/tools/run/<port>.pid)`.
+  `…/scratchpad/tools/serve-demo.sh <port> <repo-dir>`. The `.pid` file holds the short-lived start shell,
+  not the server, so `kill $(cat …pid)` does **not** stop it. Stop exactly your own server with
+  `for p in $(pgrep -f "kassensturz serve"); do tr '\0' '\n' < /proc/$p/environ | grep -qx "KASSENSTURZ_PORT=<port>" && kill $p; done`
+  and check with `curl -s localhost:<port>/api/health` (no answer = stopped).
   Start it with output redirected (`> /dev/null 2>&1`), otherwise a pipe keeps the shell waiting.
-- Screenshots + console errors: `NODE_PATH=$(npm root -g) node …/tools/shots.js <port> <outdir> both both <routes…>`.
+- **The gate** (design-spec §8.3), one command per page package:
+  `NODE_PATH=$(npm root -g) node …/scratchpad/tools/gate.js <port> <outdir> <route…>`
+  (routes without `#/`, e.g. `start ausgaben/budgets "buchungen?q=rewe"`). It logs in through the real
+  form, marks onboarding as seen through the API, and per route saves full-page screenshots
+  `<route>-mobile-light|mobile-dark|desktop-light|mobile-text130|mobile-reduced-motion|mobile-forced-colors.png`.
+  It reports console and page errors, CSP violations (the server's real CSP), visible or labelled
+  „NaN"/„undefined"/„null"/„[object", `scrollWidth > 390` and elements sticking out on the right,
+  hit areas below 44 × 44 (own box, its `<label>`, or the `::before`/`::after` extension of the shared
+  classes; links inside running text are exempt), and content hidden under the tab bar at the end of
+  the page. Exit code 0 = clean, 1 = findings (listed in German), 2 = the gate could not run. **Look at
+  every image yourself** – the gate cannot judge design. It presses Shift once per page, because the
+  server locks a session after 5 minutes without real input.
+- Plain screenshots: `NODE_PATH=$(npm root -g) node …/tools/shots.js <port> <outdir> both both <routes…>`.
   Your own Playwright scripts must skip the welcome sheet:
-  `context.addInitScript(() => localStorage.setItem("ks-intro-seen", "1"))` (§6.8).
-- Gates (design-spec §8.3): mobile 390 light + dark and desktop 1360; zero console errors; no
-  „NaN/undefined/null"; `scrollWidth <= 390`; 44 px targets; one shot with `html { font-size: 130% }`,
-  one with reduced motion, one with `forcedColors: "active"`; every chart with „Als Tabelle", an
-  answer-sentence `aria-label` and a hover/focus tooltip.
+  `context.addInitScript(() => localStorage.setItem("ks-intro-seen", "1"))` (§6.8), and press a key now
+  and then (`page.keyboard.press("Shift")`) if they run longer than 5 minutes.
+- Not covered by the gate: every chart with „Als Tabelle", an answer-sentence `aria-label` and a
+  hover/focus tooltip; copy exactly as in the spec; tokens only in page CSS.
 
 ## 10. Open decisions (for the lead)
 
@@ -182,4 +305,6 @@ Unchanged: `eur(cents, {sign, round})`, `eurParts`, `dateDE`, `dateShort`, `dayL
   session, then context) and relies on the server flag `intro_seen` for the welcome. Allowing the two
   keys (no financial data in them) is a one-line change in `lib/dom.js` / `lib/onboarding.js`.
 - Per-tab stacks are kept in memory (not `sessionStorage["ks-tabs"]`): they may contain search
-  queries, and they survive everything except a reload.
+  queries; the idle lock and every logout clear them.
+- F2 stores no deep link (the URL keeps it through login and unlock), so `ks-theme` is the only
+  `localStorage` key that is ever written.

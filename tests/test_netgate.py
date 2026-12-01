@@ -168,19 +168,33 @@ def test_health_from_a_bare_local_connection_only(mac):
         assert refused(c.get("/api/health"))
 
 
-def test_the_mac_itself_only_when_pinned_and_with_identity(tmp_path):
+def test_the_mac_itself_only_when_pinned(tmp_path):
+    """V1 (security-model §6): the pinned Mac's own address may arrive without an identity header (Tailscale
+    could only ever name the Mac's owner for it); an identity that is present must still be the owner's, and
+    every other device still needs it. Nothing in the database can widen this."""
     config = Config(data_dir=tmp_path, mode="mac")
-    db = mac_db(mac_pinned=True)
+    db = mac_db()
     app = create_app(config, db=db, scheduler=False, checks=AllClear())
+    for login in (OWNER, None):
+        with gate_client(app, address="100.64.0.1", login=login) as c:
+            assert refused(c.get("/api/auth/state")), login  # the Mac is not pinned
+    db.set_setting("tailnet", pins(mac_pinned=True))
     with gate_client(app, address="100.64.0.1") as c:
         assert c.get("/api/auth/state").status_code == 200
     with gate_client(app, address="100.64.0.1", login=None) as c:
-        assert refused(c.get("/api/auth/state"))  # V1 not confirmed: identity required
-    db.set_setting("tailnet", pins(mac_pinned=True, self_identity_optional=True))
-    with gate_client(app, address="100.64.0.1", login=None) as c:
         assert c.get("/api/auth/state").status_code == 200
+    with gate_client(app, address="100.64.0.1", login="fremd@example.com") as c:
+        assert refused(c.get("/api/auth/state"))  # a present identity must be the owner's
     with gate_client(app, login=None) as c:
         assert refused(c.get("/api/auth/state"))  # the exception is only for the Mac's own address
+    with gate_client(app, IPAD, login=None) as c:
+        assert refused(c.get("/api/auth/state"))
+    # The old optional pins are ignored: they can neither let an unpinned Mac in nor drop the identity elsewhere.
+    db.set_setting("tailnet", pins(mac_pinned=False, self_identity_optional=True, tailnet_lock_optional=True))
+    with gate_client(app, address="100.64.0.1", login=None) as c:
+        assert refused(c.get("/api/auth/state"))
+    with gate_client(app, login=None) as c:
+        assert refused(c.get("/api/auth/state"))
     db.close()
 
 

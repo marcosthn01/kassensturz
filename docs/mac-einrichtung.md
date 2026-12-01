@@ -9,7 +9,8 @@ im Hintergrund. Rechne mit etwa einer Stunde, vieles davon ist Warten.
 - deinen DKB-Zugang und die DKB-App,
 - ein **neues Kassensturz-Passwort**: mindestens 12 Zeichen, nirgends sonst benutzt, auch nicht in der Testversion.
   Schreib es vorerst auf Papier; am iPhone speicherst du es später im Schlüsselbund,
-- nur wenn du Kassensturz schon benutzt hast: dein **bisheriges** Kassensturz-Passwort.
+- nur wenn du Kassensturz schon benutzt hast: dein **bisheriges** Kassensturz-Passwort,
+- nur wenn Kassensturz Belege aus deinem Yahoo-Postfach zuordnen soll: deinen Yahoo-Zugang (Schritt 18).
 
 **So liest du die Schritte:** Tun = was du machst. ✓ = was du dann siehst. ✗ = was du tust, wenn es anders aussieht.
 
@@ -55,7 +56,7 @@ Passwörter erscheinen beim Tippen nicht, auch keine Punkte; das ist richtig so.
 - ✓ In login.tailscale.com unter Machines stehen dein Mac und dein iPhone.
 - ✗ Das iPhone fehlt: In der Tailscale-App prüfen, ob das richtige Konto angemeldet und die Verbindung an ist.
 
-### 5. Tailnet Lock einschalten (Pflicht)
+### 5. Tailnet Lock einschalten (dringend empfohlen)
 
 Tailnet Lock sorgt dafür, dass niemand ein fremdes Gerät in dein Tailscale-Netz schmuggeln kann, auch Tailscale
 selbst nicht.
@@ -69,8 +70,8 @@ selbst nicht.
   `/Applications/Tailscale.app/Contents/MacOS/Tailscale` schreiben.
 - ✗ Ein Gerät steht auf „Locked out“: Die Verwaltung zeigt beim Gerät einen Befehl (`tailscale lock sign …`). Den im
   Terminal des Macs ausführen.
-- ✗ Tailnet Lock lässt sich nicht einschalten: trotzdem weitermachen. Kassensturz zeigt dann keine Daten, und
-  `kassensturz check` sagt dir, was fehlt.
+- ✗ Tailnet Lock lässt sich nicht einschalten (zum Beispiel, weil es dein Tailscale-Tarif nicht hat): trotzdem
+  weitermachen. Die Installation fragt dich dann einmal, ob es ohne gehen soll (Schritt 7).
 
 ---
 
@@ -101,10 +102,12 @@ selbst nicht.
 | „Automatisch weiter abrufen? (ja/nein) [ja]“ | Enter (= ja). Dann ruft Kassensturz auch nach einem Neustart des Macs weiter ab. |
 | „Lokale Schnappschüsse jetzt löschen?“ (nur bei alten Daten) | Enter (= ja), dann dein **Mac-Passwort** (das zum Anmelden am Mac). |
 | „Ohne Sandbox weitermachen?“ (nur wenn die Sandbox nicht klappt) | Im Zweifel `nein`, siehe „Wenn etwas nicht klappt“. |
+| „Ohne Tailnet Lock weitermachen?“ (nur wenn Tailnet Lock aus ist) | Geht Tailnet Lock bei dir nicht: `ja`, die Selbstprüfung zeigt das dann gelb. Sonst `nein`, Tailnet Lock einschalten (Schritt 5), fertig. |
 | „Alle Tailscale-Freigaben auf diesem Mac zurücksetzen?“ (nur wenn dort schon etwas freigegeben ist) | `ja`, wenn du auf diesem Mac sonst nichts über Tailscale teilst. |
 
-- ✓ Am Ende steht „== Fertig ==“ mit der Adresse fürs iPhone, etwa `https://mbp-7f3a.tail1234.ts.net`, und
-  „Fertig. Kassensturz läuft im Hintergrund, auch nach einem Neustart.“ **Schreib dir die Adresse auf.**
+- ✓ Kurz vor Schluss steht „Kassensturz prüft sich jetzt selbst (bis zu einer Minute) …“. Am Ende steht „== Fertig ==“
+  mit der Adresse fürs iPhone, etwa `https://mbp-7f3a.tail1234.ts.net`, und „Fertig. Kassensturz läuft im
+  Hintergrund, auch nach einem Neustart.“ **Schreib dir die Adresse auf.**
 - ✗ Siehe „Wenn etwas nicht klappt“ unten. Du kannst Schritt 7 jederzeit wiederholen; was schon erledigt ist, wird
   übersprungen.
 
@@ -113,8 +116,9 @@ selbst nicht.
 - **Tun:** ein **neues** Terminal-Fenster öffnen (⌘ + N) und `kassensturz check` eingeben.
 - ✓ Jede Zeile beginnt mit ✓ und am Ende steht „Alles in Ordnung.“ Zeilen mit `!` sind Hinweise; Kassensturz läuft
   trotzdem.
-- ✗ Eine Zeile mit ✗ oder `?`: Darunter steht nach dem Pfeil (→), was du tun musst. Gleich nach der Installation kann
-  „hat sich noch nicht selbst geprüft“ stehen: ein paar Minuten warten und erneut prüfen.
+- ✗ Eine Zeile mit ✗ oder `?`: Darunter steht nach dem Pfeil (→), was du tun musst.
+- Eine Zeile mit `…` („Wird noch geprüft“) ist kein Fehler: Kassensturz ist gerade erst gestartet. Ein paar Minuten
+  warten und `kassensturz check` noch einmal.
 
 ---
 
@@ -226,6 +230,49 @@ selbst nicht.
 - ✓ „Alle Punkte erledigt.“ Bis dahin ist die Selbstprüfung rot, die App zeigt einen Hinweis und erinnert dich einmal
   pro Woche.
 
+### 18. Belege aus deinem Yahoo-Postfach (etwa 10 Minuten)
+
+Kassensturz ordnet dann Kaufbelege von Amazon, PayPal, Apple & Co. deinen Buchungen zu. Ein eigener Abholer schaut
+dafür alle 30 Minuten in dein Postfach. Er **kann nur lesen**: Er sendet nichts, löscht und verschiebt nichts und
+markiert nichts als gelesen. Er braucht ein **App-Passwort** von Yahoo. Das ist ein zweites Passwort nur für ihn,
+nicht dein normales Yahoo-Passwort, und du kannst es jederzeit wieder löschen.
+
+**Tun – das App-Passwort bei Yahoo holen (Mac, Safari):**
+
+1. `login.yahoo.com` öffnen und mit deinem Yahoo-Konto anmelden.
+2. Oben rechts auf deinen Namen oder dein Bild → **Kontoinformationen**.
+3. Links **Kontosicherheit** wählen. Fragt Yahoo noch einmal nach deinem Passwort oder einem Code: eingeben.
+4. Weiter unten **„App-Passwort generieren“** wählen (bei manchen Konten heißt es „App-Passwörter verwalten“ und
+   steht unter „Weitere Möglichkeiten zum Anmelden“).
+5. Als Namen `Kassensturz` eintippen → **Passwort generieren**.
+6. Yahoo zeigt 16 Buchstaben. **Kopieren** (⌘ + C) und das Fenster offen lassen. Yahoo zeigt sie nur dieses eine Mal.
+
+- ✗ Yahoo bietet kein App-Passwort an: zuerst unter Kontosicherheit die **Bestätigung in zwei Schritten** einschalten,
+  dann noch einmal Schritt 4.
+
+**Tun – im Terminal (Mac):**
+
+7. `kassensturz yahoo einrichten` eintippen, Enter.
+8. Bei „Deine Yahoo-Adresse“: deine Adresse, z. B. `max.muster@yahoo.de`, Enter.
+9. Bei „App-Passwort von Yahoo“: einfügen (⌘ + V), Enter. Es erscheint beim Einfügen nicht; das ist richtig so.
+
+- ✓ „Die Anmeldung klappt, und Yahoo hat das Postfach nur zum Lesen geöffnet.“ Danach „Das App-Passwort liegt jetzt
+  im Schlüsselbund deines Macs.“ und nach höchstens einer Minute der erste Abruf, z. B. „Letzter Abruf: … · 3 neue
+  Belege.“
+- ✓ Danach das Yahoo-Fenster schließen. Das App-Passwort musst du dir nicht merken und nirgends aufschreiben.
+- ✗ „Yahoo hat die Anmeldung abgelehnt“: Adresse vertippt oder beim Kopieren etwas vergessen. Bei Yahoo ein neues
+  App-Passwort generieren (das alte dort löschen) und Schritt 7 wiederholen.
+- ✗ „Den Abholer ohne Sandbox einrichten?“: Die Sandbox lässt den Abholer nur mit Yahoo sprechen und nur in seinen
+  Beleg-Ordner schreiben. Sie hat auf deinem Mac nicht geklappt. Mit `nein` passiert nichts; mit `ja` läuft er ohne
+  sie (er kann trotzdem nur lesen), die Selbstprüfung zeigt das gelb an.
+
+**Wichtig:** Das App-Passwort gibst du **nur hier im Terminal** ein. Kassensturz in der App fragt nie danach; es gibt
+dort kein Feld dafür. Fragt dich eine Seite oder eine Mail nach diesem Passwort, ist das Betrug.
+
+**Später:** `kassensturz yahoo status` zeigt, wann der Abholer zuletzt abgerufen hat; `kassensturz yahoo jetzt` ruft
+sofort ab. **Entfernen:** `kassensturz yahoo entfernen`, dann bei Yahoo unter Kontosicherheit → App-Passwörter den
+Eintrag „Kassensturz“ löschen.
+
 ---
 
 ## Wenn etwas nicht klappt
@@ -242,9 +289,11 @@ kannst du Schritt 7 einfach wiederholen.
 | „Es gibt noch keine freigegebene Version von Kassensturz“ | Auf GitHub ist noch keine Version freigegeben. Erst danach geht es weiter. |
 | Git fragt nach „Username“ und „Password“ für github.com | Das Projekt ist auf GitHub privat. Benutzername: dein GitHub-Name. Passwort: **nicht** dein GitHub-Passwort, sondern ein Zugangs-Token: github.com → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token → nur das Repository `kassensturz`, Berechtigung Contents: Read-only. Den Token einfügen (er bleibt unsichtbar), Enter. |
 | „Ohne Sandbox weitermachen?“ | Die Sandbox ist eine Schutzhülle: Kassensturz kommt dann nicht an deine übrigen Dateien (Browser-Anmeldungen, SSH-Schlüssel). Sie hat auf deinem Mac nicht geklappt; den Grund nennt die Zeile darüber. Mit `nein` bricht die Einrichtung ab, nichts ist kaputt. Mit `ja` läuft Kassensturz ohne, die Selbstprüfung zeigt das gelb an; bleib dann auf diesem Mac nicht dauerhaft im Browser bei Broker oder PayPal angemeldet. |
+| ✗ Tailnet Lock in `kassensturz check` | Tailnet Lock einschalten (Schritt 5); danach wird es von selbst grün. Geht das bei dir nicht: `kassensturz setup` und bei „Ohne Tailnet Lock weitermachen?“ `ja`. |
 | „Kassensturz antwortet noch nicht“ | Ein paar Minuten warten, dann `kassensturz check`. Hilft das nicht: Schritt 7 wiederholen. Was schiefging, steht in `~/Kassensturz-Daten/logs/launchd.log` (ohne Passwörter und IBANs). |
 | Das iPhone erreicht Kassensturz unterwegs nicht | Tailscale am iPhone an? Der Mac muss wach und angemeldet sein (Tabelle unten: Ruhezustand). |
 | Die Selbstprüfung meldet „Neues Gerät in deinem Tailscale“ | Ist es deins und soll es Kassensturz öffnen: `kassensturz geraete hinzufuegen`. Sonst in login.tailscale.com entfernen. |
+| „Belege aus dem Yahoo-Postfach“ ist gelb | `kassensturz yahoo status` zeigt den Grund. Hat Yahoo das App-Passwort abgelehnt (z. B. weil du es dort gelöscht hast): neues App-Passwort generieren und `kassensturz yahoo einrichten` (Schritt 18). „Seit über 2 Stunden kein Abruf“ heißt meist: Der Mac hat geschlafen oder du warst abgemeldet. |
 
 **Was die Einrichtung mit `[ändern]` markiert:**
 
@@ -276,4 +325,8 @@ kannst du Schritt 7 einfach wiederholen.
   Schritte 9 und 10.
 - **Passwort vergessen:** am Mac `kassensturz reset-password`. Danach `kassensturz auto-entsperren an`,
   `kassensturz bank --neuer-schluessel` und die Schritte 12 bis 14 mit einer neuen Application.
-- **Entfernen:** `uninstall-mac.command` im Programmordner. Deine Daten bleiben, außer du tippst `löschen`.
+- **Yahoo-Belege:** Der Abholer schaut alle 30 Minuten nach, solange der Mac wach ist und du angemeldet bist. Ein
+  neues App-Passwort (z. B. nach dem Löschen bei Yahoo): `kassensturz yahoo einrichten`.
+- **Entfernen:** `uninstall-mac.command` im Programmordner. Deine Daten bleiben, außer du tippst `löschen`. Der
+  Abholer für Yahoo-Belege und sein App-Passwort im Schlüsselbund gehen mit; das App-Passwort löschst du dann noch bei
+  Yahoo.
