@@ -1,238 +1,439 @@
-// Vermögen: net worth today and over the last 12 months, composition, accounts, depot, emergency fund.
+// Konten `#/konten` (design-spec §5.11): „Was habe ich wo – und ist alles verbunden?"
+//
+// Data: GET /api/wealth (Vermögen, Verlauf, Notgroschen, Kapitalerträge), GET /api/accounts (every
+// account, also hidden ones, so nothing becomes unreachable), GET /api/goals?archived=all (Sparziele)
+// and GET /api/connections (counts and the attention rows). Order on the phone: attention rows,
+// hero, chart, Wallet, Konto verbinden / Bankverbindungen, Sparziele, Rücklagen. At >= 1200 px two
+// columns (§2.7): hero, chart, Wallet | Sparziele, Rücklagen, Verbindungen.
+//
+// Read-only: nothing here moves money. The only writes happen in the goal sheet (ziele.js).
+// Account and connection names come from the bank: they are shown as data (row titles, strip names),
+// never inside a sentence.
 
 import { api } from "../lib/api.js";
-import { lineChart, meter, segmentedBar, seriesColor, tableView } from "../lib/charts.js";
-import { $, emptyState, html, icon, mount, skeleton } from "../lib/dom.js";
-import { dateDE, dateShort, eur, eurParts, isoDate, monthLabel, MONTHS, parseISO, pct } from "../lib/format.js";
+import { lineChart, meter, tableView } from "../lib/charts.js";
+import {
+  avatar, busy, emptyState, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section, sheet, showError, skeleton, tag, toast,
+} from "../lib/dom.js";
+import { ACCOUNT_TYPES, agoShort, eur, eurWhole, isoDate, MONTHS, parseEuro, relDay, todayISO } from "../lib/format.js";
+import { goalRow, openGoalSheet } from "./ziele.js";
 
-export const css = true;
+export const css = "vermoegen";
+export const shell = 2;
 
-// Fixed order of account types: decides the composition order and each type's series color.
-const TYPE_ORDER = ["giro", "savings", "depot", "cash", "other", "credit"];
-const ACCOUNT_ICON = { depot: "wealth", credit: "card", savings: "landmark", cash: "banknote" };
-const quantityFormat = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 4 });
+// ---------------------------------------------------------------------------- shared with konto.js and ziele.js
 
-const typeRank = (type) => {
-  const i = TYPE_ORDER.indexOf(type);
-  return i < 0 ? TYPE_ORDER.length : i;
-};
-const accountIcon = (a) => ACCOUNT_ICON[a.type] || (a.shared ? "shared" : "bank");
-const signClass = (cents) => (cents > 0 ? "pos" : cents < 0 ? "neg" : "");
+export const isCents = (value) => typeof value === "number" && Number.isFinite(value);
+export const idOk = (value) => /^\d{1,9}$/.test(String(value ?? ""));
+export const list = (value) => (Array.isArray(value) ? value : []);
+const flag = (value) => value === true || value === 1;
 
-function monthsText(value) {
-  const text = value.toLocaleString("de-DE", { maximumFractionDigits: 1 });
-  return `${text} ${value === 1 ? "Monat" : "Monate"}`;
+const ACCOUNT_GLYPH = { giro: "bank", credit: "card", savings: "piggy", depot: "trend", cash: "banknote", other: "wallet" };
+const ACCOUNT_COLOR = { credit: "var(--acct-card)", savings: "var(--acct-savings)", depot: "var(--acct-depot)" };
+
+/** Wallet colour per account type (§4.20); the joint account gets its own blue. */
+export function accountColor(a) {
+  if (a.type === "giro") return flag(a.shared) ? "var(--acct-shared)" : "var(--acct-giro)";
+  return ACCOUNT_COLOR[a.type] || "var(--acct-cash)";
 }
 
-function signedPct(value) {
-  if (value === null || !Number.isFinite(value)) return "–";
-  return `${value > 0 ? "+" : value < 0 ? "−" : ""}${pct(Math.abs(value), 1)}`;
+export function accountGlyph(a) {
+  return flag(a.shared) ? "shared" : ACCOUNT_GLYPH[a.type] || "wallet";
 }
 
-// ---------------------------------------------------------------------------- cards
-
-function heroCard(data) {
-  const [whole, cents] = eurParts(data.total);
-  const first = data.history[0];
-  // The server compares only accounts that existed back then: a newly added account is no gain.
-  const sinceStart = data.history.length > 1 ? (data.change_since_start ?? data.total - first.value) : null;
-  return html`<section class="card wl-hero">
-    <span class="hero-label">Gesamtvermögen</span>
-    <div class="hero-value num ${data.total < 0 ? "neg" : ""}">${whole}<span class="cents">${cents}</span></div>
-    <div class="wl-changes">
-      ${data.change_30 !== null && data.change_30 !== undefined
-        ? html`<span><b class="num ${signClass(data.change_30)}">${eur(data.change_30, { sign: true })}</b> in 30 Tagen</span>`
-        : html`<span class="faint">Noch kein Vergleich zum Vormonat</span>`}
-      ${sinceStart !== null ? html`<span><b class="num ${signClass(sinceStart)}">${eur(sinceStart, { sign: true })}</b> seit Ende ${MONTHS[parseISO(first.date).getMonth()]} ${parseISO(first.date).getFullYear()}</span>` : ""}
-    </div>
-    <div class="mt-3">
-      <div class="row between wrap" style="gap:4px 10px"><h3>Verlauf</h3><span class="small faint">Stand am Monatsende</span></div>
-      ${data.history.length > 1
-        ? html`<div id="wealth-chart" class="mt-1"></div>
-          ${tableView(["Monat", "Vermögen"], data.history.map((h) => [pointTitle(h), eur(h.value)]), [1])}`
-        : html`<p class="small muted mt-1">Für einen Verlauf braucht es Kontostände aus mindestens zwei Monaten.</p>`}
-    </div>
-  </section>`;
+export function typeLabel(a) {
+  return flag(a.shared) ? "Gemeinschaftskonto" : ACCOUNT_TYPES[a.type] || "Konto";
 }
 
-function pointTitle(point) {
-  if (point.date === isoDate(new Date())) return `Heute, ${dateDE(point.date)}`;
-  return `Ende ${monthLabel(point.date.slice(0, 7))}`;
+/** UTC timestamp → local „YYYY-MM-DD" (null when unreadable). */
+export function localDay(isoUtc) {
+  const text = String(isoUtc || "");
+  if (!text) return null;
+  const date = new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(text) ? text : `${text}Z`);
+  return Number.isNaN(date.getTime()) ? null : isoDate(date);
 }
 
-function compositionCard(groups) {
-  const assets = groups.filter((g) => g.total > 0).sort((a, b) => typeRank(a.type) - typeRank(b.type));
-  const debts = groups.filter((g) => g.total < 0).sort((a, b) => typeRank(a.type) - typeRank(b.type));
-  const assetSum = assets.reduce((s, g) => s + g.total, 0);
-  const total = groups.reduce((s, g) => s + g.total, 0);
-  const parts = assets.map((g) => ({ name: g.label, value: g.total, color: seriesColor(typeRank(g.type)) }));
-  return html`<section class="card wl-comp">
-    <div class="card-head"><h2>Zusammensetzung</h2></div>
-    ${parts.length ? segmentedBar(parts) : html`<p class="small muted">Kein Guthaben vorhanden.</p>`}
-    <table class="data mt-2 wl-balance">
-      <tbody>
-        <tr><td>Guthaben und Depots</td><td class="r">${eur(assetSum)}</td></tr>
-        ${debts.map((g) => html`<tr><td>${g.label}<span class="faint"> · offener Betrag</span></td><td class="r neg">${eur(g.total)}</td></tr>`)}
-        <tr class="wl-sum"><th>Vermögen</th><th class="r">${eur(total)}</th></tr>
-      </tbody>
-    </table>
-    ${debts.length ? html`<p class="tiny faint mt-1" style="margin-bottom:0">Schulden wie offene Kreditkartenbeträge ziehe ich vom Guthaben ab.</p>` : ""}
-  </section>`;
+/**
+ * The state line of a strip or card: a connection problem (shown with a triangle), else
+ * „{Kontoart} · vor 2 Std." / „Kreditkarte · offen" / „Sparkonto · Stand heute" (accounts without a
+ * connection: their balance is as old as the last import or entry).
+ */
+export function accountState(a) {
+  if (a.connection_status === "needs_login") return { problem: "Freigabe nötig" };
+  if (a.connection_status === "error") return { problem: "Abruf fehlgeschlagen" };
+  const parts = [typeLabel(a)];
+  if (a.type === "credit" && isCents(a.balance_cents) && a.balance_cents < 0) parts.push("offen");
+  else if (a.manual || !a.connection_id) parts.push(a.balance_date ? `Stand ${relDay(a.balance_date)}` : "von Hand");
+  else if (a.connection_last_sync_at) parts.push(agoShort(a.connection_last_sync_at));
+  return { text: parts.join(" · ") };
 }
 
-function accountItem(a) {
-  const institution = a.institution && !a.name.toLowerCase().includes(a.institution.toLowerCase()) ? a.institution : "";
-  const meta = [institution, a.balance_date ? `Stand ${dateShort(a.balance_date)}` : "ohne Kontostand"].filter(Boolean).join(" · ");
-  const inner = html`
-    <span class="avatar sm">${icon(accountIcon(a))}</span>
-    <span class="body">
-      <span class="title">${a.name}</span>
-      <span class="wl-meta">${a.shared ? html`<span class="badge">${icon("shared")} Gemeinschaftskonto</span>` : ""}<span>${meta}</span></span>
-    </span>
-    <span class="end"><span class="amount ${(a.balance_cents || 0) < 0 ? "neg" : ""}">${eur(a.balance_cents)}</span></span>`;
-  if (a.type === "depot") return html`<div class="item">${inner}</div>`;
-  return html`<a class="item" href="#/buchungen?account=${a.id}">${inner}</a>`;
+/** „1.240,00" in an amount field, the same look amountInput() starts with. */
+export function formatEuroInput(input, cents) {
+  input.value = (Math.abs(cents) / 100).toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
-function accountsCard(groups) {
-  const sorted = [...groups].sort((a, b) => typeRank(a.type) - typeRank(b.type));
-  return html`<section class="card tight wl-accounts">
-    <div class="card-head"><h2>Konten</h2><a class="link" href="#/mehr/konten">Verwalten</a></div>
-    ${sorted.map((g) => html`<div class="wl-group"><span>${g.label}</span><span class="num">${eur(g.total)}</span></div>
-      <div class="list">${g.accounts.map(accountItem)}</div>`)}
-    <p class="tiny faint wl-foot">Welche Konten zum Vermögen zählen, stellst du unter Mehr → Konten ein.</p>
-  </section>`;
-}
-
-function positionsCard(positions) {
-  if (!positions.length) return "";
-  const multi = new Set(positions.map((p) => p.account_id)).size > 1;
-  const rows = positions.map((p) => {
-    const gain = p.cost_cents !== null && p.cost_cents !== undefined ? p.value_cents - p.cost_cents : null;
-    const gainPct = gain !== null && p.cost_cents > 0 ? (gain / p.cost_cents) * 100 : null;
-    return { ...p, gain, gainPct, price_cents: p.price !== null && p.price !== undefined ? Math.round(p.price * 100) : null };
+/** An amount typed as „1200" or „1200,5" reads „1.200,00" once the field is left. */
+export function euroField(input) {
+  if (!input) return;
+  input.addEventListener("blur", () => {
+    const value = parseEuro(input.value);
+    if (value !== null && input.value.trim()) formatEuroInput(input, value);
   });
-  const value = rows.reduce((s, r) => s + r.value_cents, 0);
-  const known = rows.filter((r) => r.gain !== null);
-  const gain = known.reduce((s, r) => s + r.gain, 0);
-  const cost = known.reduce((s, r) => s + r.cost_cents, 0);
-  const gainPct = cost > 0 ? (gain / cost) * 100 : null;
-  const gainText = (r) => (r.gain === null ? "–" : `${eur(r.gain, { sign: true })}`);
-
-  return html`<section class="card tight wl-positions">
-    <div class="card-head"><h2>Depot</h2><span class="small muted">${rows.length} ${rows.length === 1 ? "Position" : "Positionen"}</span></div>
-    <div class="list wl-pos-list">${rows.map((r) => html`<div class="item">
-      <span class="body">
-        <span class="title">${r.name}</span>
-        <span class="meta mono">${r.isin}${multi ? ` · ${r.account_name}` : ""}</span>
-        <span class="meta num">${quantityFormat.format(r.quantity)} Stück × ${eur(r.price_cents)}</span>
-      </span>
-      <span class="end">
-        <span class="amount">${eur(r.value_cents)}</span>
-        <span class="small num ${signClass(r.gain || 0)}">${gainText(r)}</span>
-        <span class="tiny num ${signClass(r.gain || 0)}">${signedPct(r.gainPct)}</span>
-      </span>
-    </div>`)}</div>
-    <div class="wl-pos-table">
-      <table class="data">
-        <thead><tr><th>Name</th><th class="r">Stück</th><th class="r">Kurs</th><th class="r">Wert</th><th class="r">Gewinn/Verlust</th></tr></thead>
-        <tbody>${rows.map((r) => html`<tr>
-          <td><div class="wl-pos-name">${r.name}</div><div class="tiny faint mono">${r.isin}${multi ? ` · ${r.account_name}` : ""}</div></td>
-          <td class="r">${quantityFormat.format(r.quantity)}</td>
-          <td class="r">${eur(r.price_cents)}</td>
-          <td class="r"><b>${eur(r.value_cents)}</b></td>
-          <td class="r"><span class="${signClass(r.gain || 0)}">${gainText(r)}</span><div class="tiny ${signClass(r.gain || 0)}">${signedPct(r.gainPct)}</div></td>
-        </tr>`)}</tbody>
-      </table>
-    </div>
-    <div class="wl-pos-total">
-      <span class="muted">Depotwert</span><b class="num">${eur(value)}</b>
-      ${known.length ? html`<span class="muted">Gewinn/Verlust</span><b class="num ${signClass(gain)}">${eur(gain, { sign: true })} <span class="small">(${signedPct(gainPct)})</span></b>` : ""}
-    </div>
-  </section>`;
 }
 
-function emergencyCard(e) {
-  const header = (badge) => html`<div class="card-head"><h2>${icon("shield")} Notgroschen</h2>${badge}</div>`;
-  const link = html`<a class="small wl-em-link" href="#/mehr/einstellungen">${icon("settings")} Ziel ändern (aktuell ${monthsText(e.target_months)})</a>`;
-  if (e.months === null || e.months === undefined) {
-    return html`<section class="card wl-emergency">${header("")}
-      <p class="muted">Sobald Ausgaben aus mindestens einem ganzen Monat da sind, rechne ich aus, wie lange deine Rücklagen reichen.</p>
-      ${link}</section>`;
+/** „3,9 Monate", „1 Monat". */
+export function monthsText(value) {
+  const text = Number(value).toLocaleString("de-DE", { maximumFractionDigits: 1 });
+  return `${text} ${Number(value) === 1 ? "Monat" : "Monate"}`;
+}
+
+/** Error card with „Erneut versuchen" (data-retry). */
+export function errorCard(title, error) {
+  const text = typeof error?.message === "string" && error.status !== undefined && error.message ? error.message : "Bitte versuch es gleich noch einmal.";
+  return html`<div class="card kt-error" role="alert">
+    <p class="kt-error-title">${title}</p>
+    <p class="kt-error-text">${text}</p>
+    <button type="button" class="btn small" data-retry>${icon("refresh", { size: 16 })}Erneut versuchen</button>
+  </div>`;
+}
+
+// ---------------------------------------------------------------------------- attention rows (§4.22)
+
+const ATTENTION = { auth_needed: "Freigabe nötig", error: "Abruf fehlgeschlagen", setup: "Einrichtung fehlt" };
+
+/** One row per connection that needs the owner (same rows as on the Übersicht). „Ansehen" only opens the list. */
+function attentionGroup(connections) {
+  const items = connections.filter((c) => c && idOk(c.id) && ATTENTION[c.status_kind]);
+  if (!items.length) return "";
+  return html`<div class="group attention" role="region" aria-label="Bankverbindungen mit Problemen">${items.map((c) => html`
+    <div class="item">
+      ${iconTile("triangle", { tone: "warning" })}
+      <span class="body"><span class="title">${c.name || c.bank || "Bankverbindung"}: ${ATTENTION[c.status_kind]}</span>
+        ${c.error_text ? html`<span class="meta">${c.error_text}</span>` : ""}</span>
+      <a class="btn small" href="#/konten/verbindungen?login=${Number(c.id)}">Ansehen</a>
+    </div>`)}</div>`;
+}
+
+// ---------------------------------------------------------------------------- hero and chart
+
+const monthShort = new Intl.DateTimeFormat("de-DE", { month: "short" });
+
+function pointDate(iso) {
+  const [y, m] = String(iso).split("-").map(Number);
+  return { y, m };
+}
+
+/** „Ende Juni", „Ende Dez. 2025" for month ends, „Heute" for today. */
+function pointTitle(point) {
+  if (point.date === todayISO()) return "Heute";
+  const { y, m } = pointDate(point.date);
+  return `Ende ${MONTHS[m - 1]}${y !== new Date().getFullYear() ? ` ${y}` : ""}`;
+}
+
+function axisLabel(point) {
+  if (point.x === todayISO()) return "heute";
+  const { y, m } = pointDate(point.x);
+  const text = monthShort.format(new Date(y, m - 1, 1));
+  return y !== new Date().getFullYear() ? `${text} ${String(y).slice(2)}` : text;
+}
+
+function heroBlock(w) {
+  const change = isCents(w.change_30) ? w.change_30 : null;
+  let delta;
+  if (change !== null && change !== 0) {
+    delta = change > 0
+      ? { dir: "up", good: true, text: `${eur(change)} in 30 Tagen` }
+      : { dir: "down", good: null, text: `${eur(-change)} in 30 Tagen` };
+  } else if (change === 0) {
+    delta = { dir: "flat", good: null, text: "Unverändert in 30 Tagen" };
   }
-  const target = e.target_months || 0;
-  const reached = e.months >= target;
-  const state = reached ? "ok" : e.months >= 1 ? "warn" : "over";
-  const badge = reached
-    ? html`<span class="badge good">${icon("check")} Ziel erreicht</span>`
-    : e.months >= 1
-      ? html`<span class="badge warn">${icon("alert")} unter dem Ziel</span>`
-      : html`<span class="badge alert">${icon("alert")} unter 1 Monat</span>`;
-  const goal = target * e.monthly_expenses;
-  const diff = e.reserves - goal;
-  return html`<section class="card wl-emergency">
-    ${header(badge)}
-    <p class="wl-em-lead">Deine Rücklagen decken <b>${monthsText(e.months)}</b> deiner üblichen Ausgaben.</p>
-    ${meter(target > 0 ? Math.min(1, e.months / target) : 1, state)}
-    <div class="row between tiny faint mt-1"><span>0</span><span>Ziel: ${monthsText(target)}</span></div>
-    <p class="small mt-2" style="margin-bottom:0">${reached
-      ? html`Du hast <b class="num">${eur(diff)}</b> mehr als dein Ziel von ${eur(goal, { round: true })}.`
-      : html`Bis zum Ziel von ${eur(goal, { round: true })} fehlen noch <b class="num">${eur(-diff)}</b>.`}</p>
-    <table class="data mt-2 wl-em-table"><tbody>
-      <tr><td>Rücklagen<div class="tiny faint">Giro-, Spar- und Bargeldkonten, abzüglich offener Kreditkartenbeträge</div></td><td class="r">${eur(e.reserves)}</td></tr>
-      <tr><td>Ausgaben pro Monat<div class="tiny faint">${(e.basis_months ?? 6) === 1 ? "Der letzte abgeschlossene Monat" : `Durchschnitt der letzten ${e.basis_months ?? 6} abgeschlossenen Monate`}</div></td><td class="r">${eur(e.monthly_expenses)}</td></tr>
-      <tr class="wl-sum"><th>Reicht für</th><th class="r">${monthsText(e.months)}</th></tr>
-    </tbody></table>
-    <p class="tiny faint mt-1">Depots zählen nicht mit, weil sich Kurse schnell ändern und Verkäufe dauern.</p>
-    ${link}
+  return hero({
+    label: "Vermögen",
+    cents: isCents(w.total) ? w.total : 0,
+    size: "md",
+    delta,
+    explain: "Alles, was du hast: Konten, Tagesgeld und Depot, minus offene Kreditkarte.",
+  });
+}
+
+function historyPoints(w) {
+  return list(w.history).filter((h) => h && /^\d{4}-\d{2}-\d{2}$/.test(h.date || "") && isCents(h.value));
+}
+
+function chartCard(points) {
+  if (points.length < 2) return "";
+  const sub = points.length >= 12 ? "letzte 12 Monate" : `seit ${pointTitle(points[0])}`;
+  return html`<div class="card kt-chart-card"><figure class="chart-card">
+    <figcaption><span class="chart-title">Vermögen</span><span class="chart-sub">${sub}</span></figcaption>
+    <div class="chart" data-kt-chart></div>
+    ${tableView(["Monat", "Vermögen"], points.map((p) => [pointTitle(p), eur(p.value)]), [1])}
+  </figure></div>`;
+}
+
+function drawChart(view, points) {
+  const host = view.querySelector("[data-kt-chart]");
+  if (!host || points.length < 2) return;
+  const first = points[0];
+  const last = points[points.length - 1];
+  const diff = last.value - first.value;
+  const compare = diff === 0 ? `genauso viel wie ${pointTitle(first)}` : `${eurWhole(Math.abs(diff))} ${diff > 0 ? "mehr" : "weniger"} als ${pointTitle(first)}`;
+  lineChart(host, {
+    points: points.map((p) => ({ x: p.date, y: p.value, title: pointTitle(p) })),
+    height: 140,
+    axis: "right",
+    markers: [{ index: points.length - 1 }],
+    format: (v) => eurWhole(v),
+    xLabel: axisLabel,
+    ariaLabel: `Vermögen ${last.date === todayISO() ? "heute" : pointTitle(last)} ${eurWhole(last.value)}, ${compare}.`,
+  });
+}
+
+// ---------------------------------------------------------------------------- Wallet (§4.20)
+
+function strip(a, index) {
+  const state = accountState(a);
+  return html`<a class="wallet-strip" role="listitem" href="#/konten/${Number(a.id)}" style="--acct: ${accountColor(a)}; z-index: ${index + 1}">
+    <span class="ws-top">${icon(accountGlyph(a))}<span class="ws-name">${a.name || "Konto"}</span><span class="ws-balance">${eur(a.balance_cents)}</span></span>
+    <span class="ws-sub">${state.problem
+      ? html`${icon("triangle", { size: 13, cls: "warn-glyph" })}<span>${state.problem}</span>`
+      : html`<span class="ws-sub-text">${state.text}</span>`}</span>
+  </a>`;
+}
+
+function bucket(title, accounts, total) {
+  if (!accounts.length) return "";
+  const sum = accounts.reduce((s, a) => s + (isCents(a.balance_cents) ? a.balance_cents : 0), 0);
+  return html`<div class="group-head kt-bucket-head"><span>${title}</span><span>${eur(sum)}</span></div>
+    <div class="wallet" role="list" aria-label="${title}">${accounts.slice(0, 6).map(strip)}</div>
+    ${accounts.length > 6 ? html`<div class="kt-more">${group([row({ title: `Alle ${total} Konten`, href: "#/einstellungen/konten", kind: "setting" })])}</div>` : ""}`;
+}
+
+/** Hidden accounts and those that count nowhere: plain rows, so their settings stay reachable. */
+function otherAccounts(items) {
+  if (!items.length) return "";
+  return html`<div class="group-head"><span>Weitere Konten</span></div>
+    ${group(items.map((a) => row({
+      lead: iconTile(accountGlyph(a)),
+      title: a.name || "Konto",
+      meta: flag(a.hidden) ? "Ausgeblendet" : "Zählt nirgends mit",
+      amount: eur(a.balance_cents),
+      amountTone: "muted",
+      href: `#/konten/${Number(a.id)}`,
+      kind: "setting",
+      cls: "kt-other",
+    })), { cls: "kt-others" })}`;
+}
+
+function walletBlock(accounts) {
+  const visible = accounts.filter((a) => !flag(a.hidden));
+  const daily = visible.filter((a) => flag(a.include_liquid));
+  const reserves = visible.filter((a) => !flag(a.include_liquid) && flag(a.include_networth));
+  const others = accounts.filter((a) => flag(a.hidden) || (!flag(a.include_liquid) && !flag(a.include_networth)));
+  return html`<div class="kt-wallet">
+    ${bucket("Alltagskonten", daily, visible.length)}
+    ${bucket("Rücklagen & Depots", reserves, visible.length)}
+    ${otherAccounts(others)}
+    <p class="section-foot kt-wallet-foot">Geld, das zwischen deinen Konten wandert, zählt weder als Ausgabe noch als Einnahme.</p>
+  </div>`;
+}
+
+// ---------------------------------------------------------------------------- Konto verbinden / Bankverbindungen
+
+function connectionsGroup(connections, failed) {
+  const real = connections.filter((c) => c && idOk(c.id));
+  const login = real.filter((c) => c.status_kind === "auth_needed").length;
+  const broken = real.filter((c) => c.status_kind === "error").length;
+  const setup = real.filter((c) => c.status_kind === "setup").length;
+  let meta = "";
+  let value = "";
+  if (failed) value = "";
+  else if (login) meta = tag("warning", `${login} Freigabe nötig`);
+  else if (broken) meta = tag("warning", broken === 1 ? "1 Abruf fehlgeschlagen" : `${broken} Abrufe fehlgeschlagen`);
+  else if (setup) meta = tag("warning", "Einrichtung fehlt");
+  else value = real.length ? `${real.length} aktiv` : "Noch keine";
+  return section({
+    cls: "kt-conn",
+    body: group([
+      row({ lead: iconTile("plus", { tint: true }), title: "Konto verbinden", href: "#/konten/verbinden", kind: "setting", chevron: false, cls: "kt-connect" }),
+      row({ lead: iconTile("bank"), title: "Bankverbindungen", meta: meta || undefined, value, href: "#/konten/verbindungen", kind: "setting" }),
+    ]),
+  });
+}
+
+// ---------------------------------------------------------------------------- Sparziele
+
+function goalsSection(goals, failed) {
+  const active = goals.filter((g) => !g.archived);
+  const archived = goals.filter((g) => g.archived);
+  let rows;
+  if (failed) {
+    rows = [html`<div class="item no-lead kt-goals-error"><span class="body"><span class="title">Die Sparziele konnten nicht geladen werden.</span></span>
+      <button type="button" class="btn small" data-retry>Erneut versuchen</button></div>`];
+  } else if (active.length) {
+    rows = active.map(goalRow);
+  } else {
+    rows = [html`<div class="item no-lead kt-goal-empty"><span class="body"><span class="meta wrap">Spar auf etwas hin – Urlaub, Umzug, neues Rad. Kassensturz zeigt dir, wie viel du pro Monat zurücklegen musst.</span></span>
+      <button type="button" class="btn small" data-goal-new>Sparziel anlegen</button></div>`];
+  }
+  if (archived.length) {
+    rows.push(row({ lead: iconTile("check"), title: "Archiviert", value: String(archived.length), action: "kt-archived", kind: "setting" }));
+  }
+  return html`<section class="section kt-goals" aria-labelledby="kt-goals-title">
+    <div class="section-head"><h2 id="kt-goals-title">Sparziele</h2>
+      <button type="button" class="section-link kt-new" data-goal-new aria-label="Neues Sparziel">${icon("plus", { size: 17, stroke: 2.2 })}<span>Neu</span></button></div>
+    ${group(rows, { cls: "kt-goal-list" })}
   </section>`;
 }
 
-// ---------------------------------------------------------------------------- page
+function openArchived(goals) {
+  const items = goals.filter((g) => g.archived && idOk(g.id));
+  sheet("Archivierte Sparziele", html`
+    <p class="sheet-sub">Erreichte Ziele, die du weggelegt hast. Tippe eins an, um es anzusehen oder zurückzuholen.</p>
+    ${group(items.map((g) => row({
+      lead: avatar("", g.icon || "target"),
+      title: g.name || "Sparziel",
+      meta: `${eurWhole(g.saved)} von ${eurWhole(g.target)}`,
+      href: `#/konten/ziel/${Number(g.id)}`,
+    })))}`, { detent: "auto", className: "kt-sheet" });
+}
 
-export async function render(view) {
-  mount(view, skeleton(4));
-  const data = await api.get("/api/wealth");
-  const accountCount = data.groups.reduce((s, g) => s + g.accounts.length, 0);
-  const latest = data.groups.flatMap((g) => g.accounts.map((a) => a.balance_date)).filter(Boolean).sort().pop();
+// ---------------------------------------------------------------------------- Rücklagen
 
-  if (!accountCount) {
-    mount(view, html`
-      <div class="page-head"><div><h1>Vermögen</h1><div class="sub">Noch keine Konten</div></div></div>
-      <section class="card wl-empty">${emptyState(
-        "wealth",
-        "Noch keine Konten",
-        "Sobald du Konten verbindest oder Umsätze importierst, siehst du hier dein Vermögen, wie es sich entwickelt und wie lange deine Rücklagen reichen.",
-        html`<a class="btn primary" href="#/mehr/verbindungen">${icon("bank")} Konten verbinden</a>`,
-      )}</section>`);
+function emergencyRow(e) {
+  const months = isCents(e?.months) ? e.months : null;
+  const target = isCents(e?.target_months) && e.target_months > 0 ? e.target_months : 0;
+  if (months === null) {
+    return html`<div class="item no-lead kt-reserve"><span class="body">
+      <span class="kt-head"><span class="title">Notgroschen</span></span>
+      <span class="meta wrap">Sobald es Ausgaben aus einem ganzen Monat gibt, rechnet Kassensturz aus, wie lange deine Rücklagen reichen.</span>
+    </span></div>`;
+  }
+  const enough = target ? months >= target : true;
+  const reserves = isCents(e.reserves) ? e.reserves : 0;
+  const meta = `${eurWhole(reserves)} decken ${monthsText(months)} deiner üblichen Ausgaben${target ? ` · Ziel ${monthsText(target)}` : ""}`;
+  return html`<div class="item no-lead kt-reserve"><span class="body">
+    <span class="kt-head"><span class="title">Notgroschen</span>${tag(enough ? "good" : "warning", `reicht ${monthsText(months)}`)}</span>
+    ${target ? meter(Math.min(1, months / target), enough ? "ok" : "warn", null, { valuetext: `reicht ${monthsText(months)}, Ziel ${monthsText(target)}` }) : ""}
+    <span class="meta wrap">${meta}</span>
+  </span></div>`;
+}
+
+function capitalRow(w) {
+  const ytd = isCents(w.capital_income_ytd) ? w.capital_income_ytd : 0;
+  const allowance = isCents(w.saver_allowance) && w.saver_allowance > 0 ? w.saver_allowance : 0;
+  const year = Number.isInteger(w.capital_income_year) ? w.capital_income_year : new Date().getFullYear();
+  const over = allowance > 0 && ytd > allowance;
+  return html`<div class="item no-lead kt-reserve"><span class="body">
+    <span class="kt-head"><span class="title">Kapitalerträge ${year}</span>${over ? tag("warning", "über dem Freibetrag") : html`<span class="kt-head-value">${eurWhole(ytd)}</span>`}</span>
+    ${allowance ? meter(Math.max(0, ytd) / allowance, "neutral", null, { valuetext: `${eurWhole(ytd)} von ${eurWhole(allowance)}` }) : ""}
+    <span class="meta wrap">${allowance ? `${eurWhole(ytd)} von ${eurWhole(allowance)} steuerfrei (Sparer-Pauschbetrag)` : `${eurWhole(ytd)} Zinsen und Dividenden`}</span>
+  </span></div>`;
+}
+
+function reservesSection(w) {
+  return html`<section class="section kt-reserves" aria-labelledby="kt-reserves-title">
+    <div class="section-head"><h2 id="kt-reserves-title">Rücklagen</h2></div>
+    ${group([emergencyRow(w.emergency), capitalRow(w)])}
+    <p class="section-foot">Notgroschen = Alltagskonten und Rücklagen geteilt durch deine üblichen Ausgaben pro Monat.
+      Ziel und Freibetrag stellst du unter <a href="#/einstellungen/berechnung">Einstellungen › Berechnung</a> ein.</p>
+  </section>`;
+}
+
+// ---------------------------------------------------------------------------- states
+
+function emptyBlock(state) {
+  const action = state.test_instance
+    ? html`<button type="button" class="btn primary" data-demo>Erst mit Beispieldaten ansehen</button>`
+    : html`<a class="btn primary" href="#/konten/verbinden">Konto verbinden</a>`;
+  return html`<div class="kt-empty">${emptyState({
+    icon: "wallet",
+    title: "Noch keine Konten",
+    text: state.test_instance
+      ? "In der Testversion probierst du Kassensturz mit Beispieldaten aus. Bankverbindungen sind hier aus."
+      : "Verbinde DKB, Trade Republic und Co. Kassensturz kann nur lesen, nie Geld bewegen.",
+    action,
+  })}</div>`;
+}
+
+function subtitle(accounts, connections) {
+  const n = accounts.filter((a) => !flag(a.hidden)).length;
+  const c = connections.length;
+  const parts = [`${n} ${n === 1 ? "Konto" : "Konten"}`];
+  if (c) parts.push(`${c} ${c === 1 ? "Bankverbindung" : "Bankverbindungen"}`);
+  return { key: "konten", explain: "Alle Konten, Depot und Sparziele – und was du insgesamt besitzt.", context: parts.join(" · ") };
+}
+
+// ---------------------------------------------------------------------------- render
+
+export async function render(view, _route, app) {
+  mount(view, skeleton("hero"));
+  view.classList.add("kt-page");
+  const settle = (promise) => promise.then((value) => ({ value }), (error) => ({ error }));
+  let wealth;
+  let accounts;
+  const [goalsResult, connResult] = [settle(api.get("/api/goals?archived=all")), settle(api.get("/api/connections"))];
+  try {
+    [wealth, accounts] = await Promise.all([api.get("/api/wealth"), api.get("/api/accounts")]);
+  } catch (error) {
+    if (error?.cancelled) return null;
+    mount(view, html`${pageHeader({ title: "Konten", actions: [{ icon: "plus", label: "Konto verbinden", href: "#/konten/verbinden" }] })}
+      ${errorCard("Die Konten konnten nicht geladen werden.", error)}`);
+    on(view, "click", "[data-retry]", () => app.refresh());
     return null;
   }
+  const [goalsOut, connOut] = await Promise.all([goalsResult, connResult]);
+  if (goalsOut.error?.cancelled || connOut.error?.cancelled) return null;
+  wealth = wealth && typeof wealth === "object" ? wealth : {};
+  accounts = list(accounts).filter((a) => a && idOk(a.id));
+  const goals = list(goalsOut.value).filter((g) => g && idOk(g.id) && isCents(g.target) && g.target > 0);
+  const connections = list(connOut.value).filter((c) => c && idOk(c.id));
+  const attention = connections.filter((c) => c.status_kind === "auth_needed").length;
 
-  mount(view, html`
-    <div class="page-head">
-      <div><h1>Vermögen</h1><div class="sub">${accountCount} ${accountCount === 1 ? "Konto" : "Konten"}${latest ? ` · Stand ${dateDE(latest)}` : ""}</div></div>
-      <div class="actions wl-head-actions"><a class="btn" href="#/mehr/konten">${icon("settings")} Konten verwalten</a></div>
-    </div>
-    <div class="wl-grid">
-      <div class="wl-col">
-        ${heroCard(data)}
-        ${accountsCard(data.groups)}
-      </div>
-      <div class="wl-col">
-        ${compositionCard(data.groups)}
-        ${emergencyCard(data.emergency)}
-        ${positionsCard(data.positions)}
-      </div>
-    </div>`);
+  const header = pageHeader({
+    title: "Konten",
+    subtitle: subtitle(accounts, connections),
+    actions: [{ icon: "plus", label: "Konto verbinden", href: "#/konten/verbinden" }],
+    attention: connOut.error ? undefined : attention,
+  });
 
-  const chart = $("#wealth-chart", view);
-  if (chart) {
-    lineChart(chart, {
-      points: data.history.map((h) => ({ x: h.date, y: h.value, title: pointTitle(h), label: "Vermögen" })),
-      height: 190,
-      zero: false,
-      xLabel: (p) => monthLabel(p.x.slice(0, 7), true),
-    });
+  if (!accounts.length) {
+    mount(view, html`${header}${attentionGroup(connections)}${emptyBlock(app.state)}
+      ${goals.length ? goalsSection(goals, Boolean(goalsOut.error)) : ""}`);
+  } else {
+    const points = historyPoints(wealth);
+    mount(view, html`
+      ${header}
+      ${attentionGroup(connections)}
+      <div class="kt-grid">
+        <div class="kt-main">
+          ${heroBlock(wealth)}
+          ${chartCard(points)}
+          ${walletBlock(accounts)}
+        </div>
+        ${connectionsGroup(connections, Boolean(connOut.error))}
+        ${goalsSection(goals, Boolean(goalsOut.error))}
+        ${reservesSection(wealth)}
+      </div>`);
+    drawChart(view, points);
   }
+
+  on(view, "click", "[data-retry]", () => app.refresh());
+  on(view, "click", "[data-goal-new]", () => openGoalSheet(null, {
+    onSaved: () => {
+      toast("Sparziel angelegt.");
+      app.refresh();
+    },
+  }));
+  on(view, "click", "[data-action=kt-archived]", () => openArchived(goals));
+  on(view, "click", "[data-demo]", (_e, button) => busy(button, async () => {
+    try {
+      await api.post("/api/demo/load");
+      toast("Beispieldaten geladen.");
+      await app.refresh();
+    } catch (error) {
+      if (!error?.cancelled) showError(error);
+    }
+  }));
   return null;
 }

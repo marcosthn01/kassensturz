@@ -9,6 +9,7 @@ import { api, ApiError, qs } from "../lib/api.js";
 import { avatar, busy, emptyState, group, hero, html, mount, on, pageHeader, row, section, skeleton, tag } from "../lib/dom.js";
 import { dateShortDE, eur, eurWhole, pct, periodLabel } from "../lib/format.js";
 import { amountVsTypical, compareDelta, errorCard, idOk, isCents, list, MONTH_RE, monthName, tile, wholeNumber } from "./analyse.js";
+import { accounts } from "../lib/shared.js";
 
 export const css = "analyse";
 export const shell = 2;
@@ -42,7 +43,7 @@ function heroBlock(d, name) {
   // „Davon" only when the savings fit into what was left; otherwise they came from the balance.
   if (saved > 0) explain += saved <= left ? ` Davon hast du ${eurWhole(saved)} auf Rücklagen gelegt.` : ` Auf Rücklagen hast du ${eurWhole(saved)} gelegt.`;
   return hero({
-    label: d.period.running ? `Bisher übrig im ${name}` : `Übrig im ${name}`,
+    label: `Übrig im ${name}`,
     cents: left,
     size: "md",
     delta: reviewDelta(left, d.typical, d.net_rank),
@@ -103,17 +104,13 @@ function changesSection(d) {
 function budgetsSection(d) {
   const items = list(d.budgets).filter((b) => b && isCents(b.available) && isCents(b.spent));
   if (!items.length) return "";
-  const running = Boolean(d.period.running);
   return section({
     title: "Budgets",
     body: group(items.map((b) => {
       const left = isCents(b.left) ? b.left : b.available - b.spent;
       const over = b.state === "over" || left < 0;
       const ofText = `${wholeNumber(b.spent)} von ${eurWhole(b.available)}`;
-      let state;
-      if (over) state = tag("critical", "überschritten");
-      else if (running && b.state === "warn") state = tag("warning", "wird knapp");
-      else state = tag("good", running ? "im Plan" : "eingehalten");
+      const state = over ? tag("critical", "überschritten") : tag("good", "eingehalten");
       return row({
         lead: avatar(b.group_key, b.icon),
         title: b.name || "Budget",
@@ -141,6 +138,12 @@ export async function render(view, route, app) {
   const fallbackName = monthName(month);
   let d;
   try {
+    // Without any account there is nothing to look back on (and no need to ask the server).
+    const visible = list(await accounts()).filter((a) => a && !a.hidden);
+    if (!visible.length) {
+      mount(view, html`${pageHeader({ title: `Dein ${fallbackName}`, back: BACK })}${emptyBlock(`Für ${fallbackName} gibt es noch keine Daten.`)}`);
+      return null;
+    }
     d = await api.get(`/api/review${qs({ month })}`);
   } catch (error) {
     if (error?.cancelled) return null;
@@ -161,7 +164,19 @@ export async function render(view, route, app) {
   d.period = period;
   const labelMonth = MONTH_RE.test(period.label_month || "") ? period.label_month : month;
   const name = monthName(labelMonth);
-  const subtitle = `${periodLabel(period.start, period.end)}${period.running ? " · läuft noch" : ""}`;
+  const subtitle = periodLabel(period.start, period.end);
+  if (period.running) {
+    // A look back needs a finished period: halfway through, every comparison with whole earlier
+    // periods would be wrong. The running period lives on the Ausgaben page.
+    mount(view, html`${pageHeader({ title: `Dein ${name}`, subtitle, back: BACK })}
+      <div class="an-empty">${emptyState({
+        icon: "calendar",
+        title: `Dein ${name} läuft noch`,
+        text: "Den Rückblick gibt es, sobald er vorbei ist. Was bisher rein- und rausging, siehst du unter Ausgaben.",
+        action: { label: "Zu den Ausgaben", href: "#/ausgaben" },
+      })}</div>`);
+    return null;
+  }
   mount(view, html`
     ${pageHeader({ title: `Dein ${name}`, subtitle, back: BACK })}
     ${heroBlock(d, name)}

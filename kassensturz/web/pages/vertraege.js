@@ -1,900 +1,1527 @@
-// Verträge & Abos: regular payments and incomes (detected from bookings or added by hand),
-// and one contract in detail with status, notice period and a cancellation letter.
+// Verträge `#/vertraege` and Vertrag `#/vertraege/:id` (design-spec §5.10, §7.10–§7.12):
+// „Welche Verträge habe ich – und was kosten sie mich?"
+//
+// List: hero „Feste Kosten pro Monat", the Rücklage and Abos rows, „Jetzt wichtig" (computed here
+// from cancel_by, price_increase.date and status, api-contract §3.7), the segmented control
+// [Ausgaben | Einnahmen | Beendet] with the sort menu, the list, and „So erkennt Kassensturz Verträge".
+// Query: seg=out|in|ended, sort=kategorie|datum|preis, filter=abos (anything else is ignored).
+// Detail: the centred block, the price card (`id="preis"`, `?focus=preis` scrolls to it), „Kündigung"
+// with the preset chips (§7.11), the letter button, „Demnächst", „Zahlungen", „Details" (saves on
+// blur) and „Das ist kein Vertrag". Sheets: Kündigungsschreiben (§5.10.2), Rücklage (§5.10.3),
+// Vertrag hinzufügen (§5.10.4).
+//
+// Security (security-model §3.8, §3.12, §3.21, §3.23): every string goes through html`` (escaped) and
+// mount(); no raw(), no storage, network only through lib/api.js. Contract names, booking texts and
+// the letter are third-party text: they are shown as data (a row title, the letter preview), never
+// inside a sentence of the app. The owner's own address is never asked for or stored: the letter keeps
+// „[Straße Hausnummer]" and „[PLZ Ort]". Nothing here moves money: the letter is a text the owner sends
+// himself, by mail or by sharing it. The Sonderkündigungsrecht is always worded with „meist".
 
-import { api } from "../lib/api.js";
-import { columnChart, GROUP_COLORS, OTHER_COLOR, segmentedBar, seriesColor, tableView } from "../lib/charts.js";
-import { $, $$, avatar, busy, confirmDialog, copyText, emptyState, formData, html, icon, mount, on, sheet, showError, skeleton, toast } from "../lib/dom.js";
-import { centsToInput, dateDE, dateShort, dayLabel, eur, eurParts, INTERVALS, isoDate, monthLabel, parseEuro, parseISO, relativeDays, WEEKDAYS } from "../lib/format.js";
-import { accounts, categories, invalidateCaches, openTransaction, pickCategory } from "../lib/shared.js";
+import { api, ApiError } from "../lib/api.js";
+import {
+  $, actionSheet, amountInput, avatar, busy, CHEVRON, chips, dateTile, disclosure, emptyState, group, hero, html, icon, iconTile,
+  menu, mount, on, pageHeader, row, section, segmented, sheet, showError, skeleton, switchRow, tag, toast,
+} from "../lib/dom.js";
+import {
+  centsToInput, dateShortDE, eur, eurParts, eurSpoken, eurWhole, INTERVALS, isoDate, MONTHS, parseEuro, parseISO, relDay, relativeDays,
+  todayISO,
+} from "../lib/format.js";
+import { accounts as loadAccounts, categories as loadCategories, invalidateCaches, openTransaction, pickAccount, pickCategory } from "../lib/shared.js";
 
 export const css = true;
+export const shell = 2;
 
-const TABS = [
-  { key: "out", label: "Ausgaben" },
-  { key: "in", label: "Einnahmen" },
-  { key: "ended", label: "Beendet & ignoriert" },
+const ISO = /^\d{4}-\d{2}-\d{2}$/;
+const ID = /^\d{1,9}$/;
+const SEGS = ["out", "in", "ended"];
+const SORTS = ["kategorie", "datum", "preis"];
+const SORT_LABELS = { kategorie: "Kategorie", datum: "Nächste Zahlung", preis: "Preis" };
+const MAX_CENTS = 10_000_000_000; // 100 Mio. €, the server's limit
+const MAILTO_MAX = 1800; // api-contract §3.7: longer letters have no mailto
+// The server's rule for provider_email (kassensturz/api/app.py EMAIL), anchored.
+const EMAIL = /^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63})*\.[A-Za-z]{2,24}$/;
+const SUBTITLE_EXPLAIN = "Alles, was regelmäßig abgebucht wird – automatisch erkannt.";
+const BACK = { label: "Verträge", href: "#/vertraege" };
+const NOW_DAYS = 30; // „Jetzt wichtig": Kündigungsfrist within 30 days
+const PRICE_DAYS = 60; // „Jetzt wichtig": price increase at most 60 days ago
+
+const PRESETS = [
+  { value: "monthly", label: "Monatlich kündbar" },
+  { value: "term30", label: "1 Monat zum Laufzeitende" },
+  { value: "term90", label: "3 Monate zum Laufzeitende" },
+  { value: "custom", label: "Eigene …" },
 ];
 
-// ---------------------------------------------------------------------------- helpers
+let seq = 0;
 
-function today() {
-  const d = new Date();
-  d.setHours(0, 0, 0, 0);
-  return d;
+// ---------------------------------------------------------------------------- small helpers
+
+const list = (value) => (Array.isArray(value) ? value : []);
+const isCents = (value) => typeof value === "number" && Number.isFinite(value);
+const cents = (value) => (isCents(value) ? Math.round(value) : 0);
+const validISO = (value) => typeof value === "string" && ISO.test(value) && isoDate(parseISO(value)) === value;
+const text = (value, fallback = "") => (typeof value === "string" && value.trim() ? value.trim() : fallback);
+const reducedMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+/** Keep „12. Dez." and „in 11 Tagen" on one line. */
+const nb = (value) => String(value ?? "").replace(/ /g, "\u00a0");
+
+/** Whole days from today to an ISO date (negative = past); null for anything else. */
+function daysUntil(iso) {
+  if (!validISO(iso)) return null;
+  const today = parseISO(todayISO());
+  return Math.round((parseISO(iso) - today) / 86400000);
 }
 
-/** Whole days from today to an ISO date (negative = in the past). */
-function daysFrom(iso) {
-  return Math.round((parseISO(iso) - today()) / 86400000);
-}
-
-function addDays(iso, days) {
+/** „November", or „November 2027" when it is not this year. */
+function monthName(iso) {
+  if (!validISO(iso)) return "";
   const d = parseISO(iso);
-  d.setDate(d.getDate() + days);
-  return isoDate(d);
+  return `${MONTHS[d.getMonth()]}${d.getFullYear() === new Date().getFullYear() ? "" : ` ${d.getFullYear()}`}`;
 }
 
-const isInactive = (c) => c.status === "ended" || c.user_state === "ignored" || c.user_state === "cancelled";
-const tabOf = (c) => (isInactive(c) ? "ended" : c.direction === "in" ? "in" : "out");
+/** Only well-formed contracts reach the page (fail closed on anything odd). */
+function clean(c) {
+  if (!c || typeof c !== "object" || !ID.test(String(c.id))) return null;
+  return {
+    ...c,
+    id: Number(c.id),
+    name: text(c.name, "Ohne Namen"),
+    direction: c.direction === "in" ? "in" : "out",
+    amount_cents: cents(c.amount_cents),
+    monthly: Math.abs(cents(c.monthly)),
+    yearly: Math.abs(cents(c.yearly)),
+    user_state: ["confirmed", "ignored", "cancelled"].includes(c.user_state) ? c.user_state : "",
+    status: ["active", "overdue", "ended"].includes(c.status) ? c.status : "active",
+    interval_label: text(c.interval_label, "regelmäßig"),
+    category: text(c.category, "Ohne Kategorie"),
+    group: text(c.group, text(c.category, "Ohne Kategorie")),
+    group_key: text(c.group_key, "ohne"),
+    next_date: validISO(c.next_date) ? c.next_date : null,
+    last_date: validISO(c.last_date) ? c.last_date : null,
+    cancel_by: validISO(c.cancel_by) ? c.cancel_by : null,
+    price_increase: c.price_increase && isCents(c.price_increase.old) && isCents(c.price_increase.new) && validISO(c.price_increase.date)
+      ? c.price_increase : null,
+  };
+}
 
-/** The last price change if it is an increase within the last ~90 days. */
+const isIgnored = (c) => c.user_state === "ignored";
+const isCancelled = (c) => c.user_state === "cancelled";
+const isInactive = (c) => c.status === "ended" || isIgnored(c) || isCancelled(c);
+const isSaving = (c) => c.category_kind === "neutral";
+const segOf = (c) => (isInactive(c) ? "ended" : c.direction === "in" ? "in" : "out");
+
+/**
+ * The price per payment. After a price increase the detected amount can still be the old one (the
+ * median of the bookings, see the report): the newer price from `price_increase` wins then.
+ */
+function perPayment(c) {
+  const amount = Math.abs(c.amount_cents);
+  const pi = c.price_increase;
+  return pi && pi.new > amount && (daysUntil(pi.date) ?? 1) <= 0 ? pi.new : amount;
+}
+
+/** The price increase when it happened at most 60 days ago (and the contract still runs). */
 function recentIncrease(c) {
-  const last = c.price_history?.[c.price_history.length - 1];
-  if (!last || Math.abs(last.new) <= Math.abs(last.old)) return null;
-  return daysFrom(last.date) >= -90 ? last : null;
+  if (c.direction !== "out" || isInactive(c) || !c.price_increase) return null;
+  const days = daysUntil(c.price_increase.date);
+  return days !== null && days <= 0 && days >= -PRICE_DAYS ? c.price_increase : null;
 }
 
-/** Last day to cancel: contract end minus notice period. */
-function deadlineOf(c) {
-  if (!c.term_end) return null;
-  return addDays(c.term_end, -(Number(c.cancel_notice_days) || 0));
+/** The Kündigungsfrist ends within 30 days. */
+function deadlineSoon(c) {
+  if (c.direction !== "out" || isInactive(c) || !c.cancel_by) return false;
+  const days = daysUntil(c.cancel_by);
+  return days !== null && days >= 0 && days <= NOW_DAYS;
 }
 
-function percentChange(oldCents, newCents) {
-  const before = Math.abs(oldCents);
-  if (!before) return null;
-  return ((Math.abs(newCents) - before) / before) * 100;
+const isOverdue = (c) => c.status === "overdue" && !isIgnored(c) && !isCancelled(c);
+
+const SHARED_GLYPH = () => html`<span class="shared-glyph" role="img" aria-label="Gemeinschaftskonto">${icon("shared", { size: 14 })}</span>`;
+
+/** The name as a row title; on the joint account the glyph sticks to the last word when it wraps. */
+function rowTitle(c) {
+  if (!c.account_shared) return c.name;
+  // A short last word moves to the next line together with the glyph; a long one may still be
+  // hyphenated, only its last letter stays with the glyph.
+  const chars = [...c.name];
+  const space = c.name.lastIndexOf(" ");
+  const word = [...c.name.slice(space + 1)];
+  const keep = word.length <= 10 ? word.length : 1;
+  return html`${chars.slice(0, chars.length - keep).join("")}<span class="vt-tail">${chars.slice(chars.length - keep).join("")}${SHARED_GLYPH()}</span>`;
 }
 
-function signedPercent(value) {
-  if (value === null) return "";
-  const text = Math.abs(value).toLocaleString("de-DE", { maximumFractionDigits: 1 });
-  return `${value > 0 ? "+" : value < 0 ? "−" : "±"}${text} %`;
+const DAY_MONTH = new Intl.DateTimeFormat("de-DE", { day: "numeric", month: "short" });
+
+/**
+ * A coming date in a list row: relative within 7 days, else „4. Jan."; the year only when the date
+ * is more than 300 days away (a next payment within a year is never ambiguous, and rows are narrow).
+ */
+function comingDate(iso) {
+  const days = daysUntil(iso);
+  if (days === null) return "";
+  if (days >= 0 && days <= 7) return relDay(iso);
+  return days > 0 && days <= 300 ? DAY_MONTH.format(parseISO(iso)) : dateShortDE(iso);
 }
 
-/** "in 5 Tagen" up to two months ahead, a date after that. */
-function whenText(iso) {
-  const diff = daysFrom(iso);
-  return diff >= 0 && diff <= 60 ? relativeDays(iso) : `am ${dateShort(iso)}`;
+/** „nächste am 4. Jan.", „nächste morgen", „nächste in 3 Tagen". */
+function nextText(iso) {
+  if (!validISO(iso)) return "";
+  const days = daysUntil(iso);
+  if (days < 0) return `erwartet am ${nb(dateShortDE(iso))}`;
+  const when = nb(comingDate(iso));
+  return /^\d/.test(when) ? `nächste am ${when}` : `nächste ${when}`;
 }
 
-function scheduleText(c) {
-  if (c.user_state === "cancelled") {
-    if (!c.term_end) return c.direction === "in" ? "beendet" : "gekündigt";
-    return daysFrom(c.term_end) >= 0 ? `läuft bis ${dateShort(c.term_end)}` : `beendet am ${dateShort(c.term_end)}`;
+function amountText(c) {
+  return `${c.variable ? "≈ " : ""}${c.direction === "in" ? "+" : ""}${eur(perPayment(c))}`;
+}
+
+/** The state tag of a list row (§5.10 point 6), or "". */
+function rowTag(c) {
+  if (isCancelled(c)) return tag("neutral", c.direction === "in" || isSaving(c) ? "beendet" : "gekündigt", "close-circle");
+  if (isIgnored(c)) return tag("neutral", "kein Vertrag", "eye-off");
+  if (c.status === "ended") return tag("neutral", "beendet", "close-circle");
+  if (deadlineSoon(c)) return tag("warning", "Frist läuft ab", "clock");
+  if (recentIncrease(c)) return tag("warning", "teurer", "arrow-up-right");
+  if (isOverdue(c)) return tag("neutral", "nicht abgebucht", "pause");
+  return "";
+}
+
+function errorState(textLine, error) {
+  const reason = error instanceof ApiError && typeof error.message === "string" ? error.message : "";
+  return emptyState({ icon: "exclamation-circle", title: textLine, text: reason || "Bitte versuch es gleich noch einmal.", action: { label: "Erneut versuchen", action: "vt-retry" } });
+}
+
+/** Clipboard with a fallback; true when it worked (copyText() in dom.js always says „Kopiert."). */
+async function writeClipboard(value) {
+  try {
+    await navigator.clipboard.writeText(value);
+    return true;
+  } catch {
+    const area = document.createElement("textarea");
+    area.value = value;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.append(area);
+    area.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    }
+    area.remove();
+    return ok;
   }
-  if (c.status === "ended" || c.user_state === "ignored") return c.last_date ? `zuletzt ${dateShort(c.last_date)}` : "";
-  if (!c.next_date) return "";
-  if (daysFrom(c.next_date) < 0) return `erwartet seit ${dateShort(c.next_date)}`;
-  return `nächste Zahlung ${whenText(c.next_date)}`;
 }
 
-function amountText(c, cents = c.amount_cents) {
-  const value = eur(Math.abs(cents));
-  return `${c.variable ? "≈ " : ""}${c.direction === "in" ? "+" : ""}${value}`;
-}
-
-function badges(c, { detail = false } = {}) {
-  const out = [];
-  if (c.direction === "out" && !isInactive(c) && recentIncrease(c)) out.push(html`<span class="badge warn">${icon("up")} teurer</span>`);
-  if (c.status === "overdue" && !["cancelled", "ignored"].includes(c.user_state)) out.push(html`<span class="badge info">überfällig</span>`);
-  if (c.user_state === "cancelled") out.push(html`<span class="badge">${c.direction === "in" ? "beendet" : "gekündigt"}</span>`);
-  else if (c.status === "ended") out.push(html`<span class="badge">beendet</span>`);
-  if (c.user_state === "ignored") out.push(html`<span class="badge">kein Vertrag</span>`);
-  if (detail && c.user_state === "confirmed") out.push(html`<span class="badge good">${icon("check")} bestätigt</span>`);
-  if (c.variable) out.push(html`<span class="badge">schwankt</span>`);
-  if (c.account_shared) out.push(html`<span class="badge">${icon("shared")} Gemeinsam</span>`);
-  if (c.manual) out.push(html`<span class="badge">manuell</span>`);
-  return out;
-}
-
-function chartColor(c) {
-  return GROUP_COLORS[c.group_key] || seriesColor(0);
+/** Mark a contract as cancelled (or back), with „Rückgängig". */
+async function setState(c, state, { after, quiet = false } = {}) {
+  try {
+    await api.patch(`/api/contracts/${c.id}`, { user_state: state });
+  } catch (error) {
+    if (!error?.cancelled) showError(error);
+    return false;
+  }
+  invalidateCaches();
+  const income = c.direction === "in" || isSaving(c);
+  const messages = {
+    cancelled: income ? "Als beendet markiert." : "Als gekündigt markiert.",
+    ignored: "Zählt nicht mehr als Vertrag.",
+    "": "Zurückgesetzt.",
+  };
+  if (!quiet) {
+    const previous = c.user_state;
+    toast(messages[state] || "Gespeichert.", {
+      action: state !== previous ? {
+        label: "Rückgängig",
+        onClick: async () => {
+          try {
+            await api.patch(`/api/contracts/${c.id}`, { user_state: previous });
+            invalidateCaches();
+            await after?.();
+          } catch (error) {
+            if (!error?.cancelled) showError(error);
+          }
+        },
+      } : null,
+    });
+  }
+  await after?.();
+  return true;
 }
 
 // ---------------------------------------------------------------------------- list page
 
-function contractRow(c) {
-  const list = badges(c);
-  const meta = [c.interval_label, scheduleText(c)].filter(Boolean).join(" · ");
-  return html`<a class="item vt-row ${isInactive(c) ? "vt-inactive" : ""}" href="#/vertraege/${c.id}">
-    ${avatar(c.group_key, c.icon)}
-    <span class="body">
-      <span class="title">${c.name}</span>
-      <span class="meta">${meta}</span>
-      ${list.length ? html`<span class="vt-badges">${list}</span>` : ""}
-    </span>
-    <span class="end">
-      <span class="amount ${c.direction === "in" && !isInactive(c) ? "pos" : ""}">${amountText(c)}</span>
-      ${c.interval !== "monthly" && c.monthly ? html`<span class="meta">${eur(c.monthly)} / Monat</span>` : ""}
-    </span>
-  </a>`;
-}
-
-function groupSection(title, sum, items, { positive = false } = {}) {
-  return html`<section class="vt-group">
-    <div class="vt-group-head"><h2>${title}</h2><span class="num ${positive ? "pos" : ""}">${positive ? "+" : ""}${eur(sum)} / Monat</span></div>
-    <div class="card tight"><div class="list">${items.map(contractRow)}</div></div>
-  </section>`;
-}
-
-function byMonthly(a, b) {
-  return (b.monthly || 0) - (a.monthly || 0);
-}
-
-function tabContent(data, tab) {
-  const items = data.items.filter((c) => tabOf(c) === tab);
-  if (tab === "out") {
-    if (!items.length) {
-      return html`<div class="card">${emptyState("contract", "Noch keine Verträge", "Sobald ein Betrag zwei-, dreimal im gleichen Rhythmus abgebucht wird, erkenne ich ihn als Vertrag. Du kannst Verträge auch selbst anlegen.", html`<button class="btn primary" data-action="create">${icon("plus")} Vertrag anlegen</button>`)}</div>`;
-    }
-    const groups = new Map();
-    for (const c of items) {
-      const key = c.group_key || "ohne";
-      if (!groups.has(key)) groups.set(key, { name: c.group || "Ohne Kategorie", items: [], sum: 0 });
-      const group = groups.get(key);
-      group.items.push(c);
-      group.sum += c.monthly || 0;
-    }
-    return [...groups.values()].sort((a, b) => b.sum - a.sum).map((g) => groupSection(g.name, g.sum, g.items.sort(byMonthly)));
-  }
-  if (tab === "in") {
-    if (!items.length) {
-      return html`<div class="card">${emptyState("income", "Keine regelmäßigen Einnahmen", "Gehalt, Kindergeld oder der Beitrag deiner Partnerin tauchen hier auf, sobald sie zwei-, dreimal im gleichen Rhythmus eingegangen sind.")}</div>`;
-    }
-    return groupSection("Regelmäßige Einnahmen", items.reduce((s, c) => s + (c.monthly || 0), 0), items.sort(byMonthly), { positive: true });
-  }
-  if (!items.length) {
-    return html`<div class="card">${emptyState("check", "Nichts beendet oder ignoriert", "Hier landen Verträge, die du gekündigt oder als „Kein Vertrag“ markiert hast, und Zahlungen, die nicht mehr kommen.")}</div>`;
-  }
-  const sorted = items.sort((a, b) => String(b.last_date || b.term_end || "").localeCompare(String(a.last_date || a.term_end || "")));
-  return html`<p class="small muted vt-hint">Zählt nicht mehr zu deinen Fixkosten. Gekündigte Verträge rechnet die Prognose nur noch bis zum Vertragsende mit.</p>
-    <div class="card tight"><div class="list">${sorted.map(contractRow)}</div></div>`;
-}
-
-function tabsMarkup(data, active) {
-  const counts = { out: 0, in: 0, ended: 0 };
-  data.items.forEach((c) => counts[tabOf(c)]++);
-  return html`<div class="segmented vt-tabs" role="tablist" aria-label="Verträge filtern">${TABS.map(
-    (t) => html`<button type="button" role="tab" data-tab="${t.key}" class="${t.key === active ? "active" : ""}" aria-selected="${t.key === active ? "true" : "false"}">
-      ${t.label}<span class="vt-count">${counts[t.key]}</span></button>`,
-  )}</div>`;
-}
-
-function summaryCard(data) {
-  const active = data.items.filter((c) => !isInactive(c));
-  const outCount = active.filter((c) => c.direction === "out" && c.category_kind !== "neutral").length;
-  const inCount = active.filter((c) => c.direction === "in").length;
-  const share = data.monthly_in > 0 ? Math.round((data.monthly_out / data.monthly_in) * 100) : null;
-  const left = data.monthly_in - data.monthly_out;
-  return html`<section class="card vt-summary">
-    <div class="vt-kpis">
-      <div class="kpi main"><div class="label">Fixkosten pro Monat</div><div class="value num">${eur(data.monthly_out)}</div>
-        <div class="hint">${outCount === 0 ? "noch keine erkannt" : outCount === 1 ? "aus 1 Vertrag" : `aus ${outCount} Verträgen und Abos`}${data.monthly_savings ? ` · dazu ${eur(data.monthly_savings)} Sparraten` : ""}</div></div>
-      <div class="kpi"><div class="label">Fixkosten pro Jahr</div><div class="value num">${eur(data.yearly_out)}</div>
-        <div class="hint">${share !== null ? `${share} % deiner Einnahmen` : " "}</div></div>
-      <div class="kpi"><div class="label">Regelmäßige Einnahmen pro Monat</div><div class="value num ${data.monthly_in > 0 ? "pos" : ""}">${eur(data.monthly_in)}</div>
-        <div class="hint">${inCount ? `nach Fixkosten ${left >= 0 ? "bleiben" : "fehlen"} ${eur(Math.abs(left), { round: true })}` : "keine erkannt"}</div></div>
-    </div>
-    ${data.subscriptions_yearly > 0 ? html`<div class="callout info mt-2">${icon("ticket")}<div>
-      <div class="title">Deine Abos kosten ${eur(data.subscriptions_yearly, { round: true })} im Jahr</div>
-      <div class="text">Das sind ${eur(Math.round(data.subscriptions_yearly / 12))} im Monat für Streaming, Sport und Co. Nutzt du etwas nicht mehr? Öffne es und lass dir das Kündigungsschreiben erstellen.</div></div></div>` : ""}
-  </section>`;
-}
-
-/** Contracts whose last day to cancel is within the next 30 days. */
-function urgentDeadlines(data) {
-  return data.items
-    .filter((c) => c.direction === "out" && !isInactive(c) && c.term_end)
-    .map((c) => ({ c, deadline: deadlineOf(c) }))
-    .filter(({ deadline }) => daysFrom(deadline) >= 0 && daysFrom(deadline) <= 30)
-    .sort((a, b) => a.deadline.localeCompare(b.deadline));
-}
-
-function deadlineCallouts(data) {
-  return urgentDeadlines(data).map(({ c, deadline }) => html`<div class="callout warn mt-2">${icon("clock")}<div>
-    <div class="title">Kündigungsfrist für ${c.name} läuft ab</div>
-    <div class="text">Wer kündigen will, muss das bis <b>${dateDE(deadline)}</b> tun (${relativeDays(deadline)}). <a href="#/vertraege/${c.id}">Zum Vertrag</a></div></div></div>`);
-}
-
-function breakdownCard(data) {
-  // Savings plans are no costs (see the summary): they stay out of this breakdown too.
-  const active = data.items.filter((c) => c.direction === "out" && c.category_kind !== "neutral" && !isInactive(c));
-  if (!active.length) return "";
-  const sums = new Map();
-  for (const c of active) {
-    const key = c.group_key || "ohne";
-    if (!sums.has(key)) sums.set(key, { key, name: c.group || "Ohne Kategorie", value: 0 });
-    sums.get(key).value += c.monthly || 0;
-  }
-  const sorted = [...sums.values()].sort((a, b) => b.value - a.value);
-  const colored = sorted.filter((g) => GROUP_COLORS[g.key]).map((g) => ({ name: g.name, value: g.value, color: GROUP_COLORS[g.key] }));
-  const rest = sorted.filter((g) => !GROUP_COLORS[g.key]);
-  const parts = rest.length ? [...colored, { name: rest.length === 1 ? rest[0].name : "Weitere", value: rest.reduce((s, g) => s + g.value, 0), color: OTHER_COLOR }] : colored;
-  const total = sorted.reduce((s, g) => s + g.value, 0) || 1;
-  return html`<section class="card">
-    <div class="card-head"><h2>Fixkosten nach Bereich</h2></div>
-    ${segmentedBar(parts)}
-    ${tableView(["Bereich", "pro Monat", "Anteil"], sorted.map((g) => [g.name, eur(g.value), `${Math.round((g.value / total) * 100)} %`]), [1, 2])}
-  </section>`;
-}
-
-function deadlinesCard(data) {
-  const rows = data.items
-    .filter((c) => c.direction === "out" && c.term_end && c.status !== "ended" && c.user_state !== "ignored")
-    .map((c) => ({ c, deadline: deadlineOf(c) }))
-    .sort((a, b) => a.deadline.localeCompare(b.deadline));
-  return html`<section class="card tight">
-    <div class="card-head"><h2>Kündigungsfristen</h2></div>
-    ${rows.length ? html`<div class="list">${rows.map(({ c, deadline }) => {
-      const cancelled = c.user_state === "cancelled";
-      const diff = daysFrom(deadline);
-      return html`<a class="item" href="#/vertraege/${c.id}">
-        ${avatar(c.group_key, c.icon, true)}
-        <span class="body"><span class="title">${c.name}</span>
-          <span class="meta">${cancelled ? `gekündigt zum ${dateDE(c.term_end)}` : diff >= 0 ? `kündigen bis ${dateDE(deadline)}` : `Frist abgelaufen am ${dateDE(deadline)}`}</span></span>
-        <span class="end">${cancelled ? html`<span class="badge good">${icon("check")} erledigt</span>`
-          : diff >= 0 && diff <= 30 ? html`<span class="badge warn">${relativeDays(deadline)}</span>`
-          : diff >= 0 ? html`<span class="meta">${relativeDays(deadline)}</span>` : html`<span class="badge">verpasst</span>`}</span>
-      </a>`;
-    })}</div>`
-      : html`<p class="small muted vt-pad">Trag bei einem Vertrag Laufzeit und Kündigungsfrist ein. Dann siehst du hier, bis wann du spätestens kündigen musst.</p>`}
-  </section>`;
-}
-
-function howCard() {
-  return html`<section class="card vt-how">
-    <h3>${icon("info")} So erkenne ich Verträge</h3>
-    <p class="small muted mt-1">Kommt ein ähnlicher Betrag vom gleichen Empfänger mindestens zweimal im festen Rhythmus, zähle ich ihn als Vertrag. Liege ich falsch, öffne den Eintrag und tippe auf „Kein Vertrag“.</p>
-  </section>`;
-}
-
-async function renderList(view, route, app, listeners) {
-  mount(view, skeleton(5));
-  let data = await api.get("/api/contracts");
-  let tab = TABS.some((t) => t.key === route.query.tab) ? route.query.tab : "out";
-
-  const draw = () => {
-    mount(view, html`
-      <div class="page-head vt-page-head">
-        <div><h1>Verträge &amp; Abos</h1>
-          <div class="sub">${data.items.some((c) => !c.manual) ? "Automatisch aus deinen Buchungen erkannt" : "Abos, Versicherungen und feste Einnahmen"}</div></div>
-        <div class="actions"><button class="btn primary" data-action="create">${icon("plus")} Vertrag</button></div>
-      </div>
-      ${summaryCard(data)}
-      ${deadlineCallouts(data)}
-      <div class="vt-layout">
-        <div class="vt-main">
-          ${tabsMarkup(data, tab)}
-          <div data-tab-content>${tabContent(data, tab)}</div>
-        </div>
-        <aside class="vt-aside stack">
-          ${breakdownCard(data)}
-          ${deadlinesCard(data)}
-          ${howCard()}
-        </aside>
-      </div>`);
+function readListState(query = {}) {
+  return {
+    seg: SEGS.includes(query.seg) ? query.seg : "out",
+    sort: SORTS.includes(query.sort) ? query.sort : "kategorie",
+    filter: query.filter === "abos" ? "abos" : "",
   };
-  draw();
-
-  listeners.push(
-    on(view, "click", "[data-tab]", (_e, button) => {
-      tab = button.dataset.tab;
-      app.setQuery({ tab: tab === "out" ? "" : tab });
-      $$("[data-tab]", view).forEach((b) => {
-        b.classList.toggle("active", b === button);
-        b.setAttribute("aria-selected", b === button ? "true" : "false");
-      });
-      mount($("[data-tab-content]", view), tabContent(data, tab));
-    }),
-    on(view, "click", "[data-action=create]", () =>
-      createContract(async (direction) => {
-        data = await api.get("/api/contracts");
-        tab = direction === "in" ? "in" : "out";
-        app.setQuery({ tab: tab === "out" ? "" : tab });
-        draw();
-      }),
-    ),
-  );
 }
 
-// ---------------------------------------------------------------------------- create sheet
+/**
+ * One list row (§5.10 point 6): title = name (+ shared glyph), meta = the next payment or a state tag,
+ * end = the amount per payment over its rhythm (every row the same, so the columns line up).
+ */
+function contractRow(c, { dateLead = false } = {}) {
+  const t = rowTag(c);
+  const dated = dateLead && c.next_date && !isInactive(c);
+  let meta;
+  if (dated) meta = t || nb(comingDate(c.next_date));
+  else if (isInactive(c)) {
+    const last = c.last_date ? `zuletzt am ${nb(dateShortDE(c.last_date))}` : "";
+    meta = t && last ? html`${last} · ${t}` : t || last;
+  } else meta = t || nextText(c.next_date) || "";
+  return row({
+    lead: dated ? dateTile(c.next_date) : avatar(c.group_key, c.icon),
+    title: rowTitle(c),
+    meta,
+    amount: amountText(c),
+    amountTone: isInactive(c) ? "muted" : c.direction === "in" ? "pos" : "",
+    endMeta: c.interval_label,
+    href: `#/vertraege/${c.id}`,
+  });
+}
 
-async function categoryInfo(id) {
-  if (!id) return null;
-  const groups = await categories();
-  for (const group of groups) {
-    const child = group.children.find((c) => c.id === id);
-    if (child) return { name: child.name, group: group.name, key: group.key, icon: group.icon, kind: group.kind };
+function quiet(line) {
+  return group([row({ title: line, kind: "plain", cls: "vt-quiet" })]);
+}
+
+/** The list for the chosen segment, sort and filter. */
+function listMarkup(items, state) {
+  let shown = items.filter((c) => segOf(c) === state.seg || (state.seg === "ended" && isIgnored(c)));
+  if (state.filter === "abos") shown = shown.filter((c) => c.group_key === "freizeit");
+  if (!shown.length) {
+    if (state.filter === "abos") return quiet("Hier gibt es keine Abos.");
+    if (state.seg === "in") return quiet("Keine regelmäßigen Einnahmen erkannt.");
+    if (state.seg === "ended") return quiet("Hier landen Verträge, die du gekündigt hast oder die nicht mehr abgebucht werden.");
+    return quiet("Keine laufenden Verträge.");
   }
-  return null;
+
+  if (state.seg === "ended") {
+    const ended = shown.filter((c) => !isIgnored(c)).sort((a, b) => String(b.last_date || "").localeCompare(String(a.last_date || "")));
+    const ignored = shown.filter(isIgnored).sort((a, b) => a.name.localeCompare(b.name, "de"));
+    const rows = ended.map((c) => contractRow(c));
+    if (ignored.length) {
+      rows.push(disclosure({ title: `Kein Vertrag (${ignored.length})`, body: ignored.map((c) => contractRow(c)), id: "vt-ignored" }));
+    }
+    return html`${group(rows, { cls: "vt-list-group" })}
+      ${ignored.length ? html`<p class="section-foot">„Kein Vertrag“ zählt nicht bei den festen Kosten. Die Zahlungen bleiben in Buchungen.</p>` : ""}`;
+  }
+
+  if (state.sort === "datum") {
+    const dated = shown.filter((c) => c.next_date).sort((a, b) => a.next_date.localeCompare(b.next_date) || b.monthly - a.monthly);
+    const rest = shown.filter((c) => !c.next_date);
+    return group([...dated.map((c) => contractRow(c, { dateLead: true })), ...rest.map((c) => contractRow(c))], { cls: "vt-list-group" });
+  }
+  if (state.sort === "preis") {
+    return group(shown.slice().sort((a, b) => b.monthly - a.monthly || a.name.localeCompare(b.name, "de")).map((c) => contractRow(c)), { cls: "vt-list-group" });
+  }
+
+  // „Kategorie": one group per main category, largest first; savings last (they are no costs).
+  const groups = new Map();
+  for (const c of shown) {
+    const key = c.group_key;
+    if (!groups.has(key)) groups.set(key, { key, name: c.group, items: [], sum: 0, saving: isSaving(c) });
+    const g = groups.get(key);
+    g.items.push(c);
+    g.sum += c.monthly;
+  }
+  const ordered = [...groups.values()].sort((a, b) => Number(a.saving) - Number(b.saving) || b.sum - a.sum);
+  return html`${ordered.map((g) => html`
+    <div class="group-head vt-group-head"><span>${g.name}</span><span>${eurWhole(g.sum)} pro Monat</span></div>
+    ${group(g.items.sort((a, b) => b.monthly - a.monthly || a.name.localeCompare(b.name, "de")).map((c) => contractRow(c)), {
+      cls: "vt-list-group",
+      footer: g.saving ? "Sparraten zählen nicht zu den festen Kosten." : null,
+    })}`)}`;
 }
 
-async function createContract(onCreated) {
+/** „Jetzt wichtig" (§5.10 point 4): at most 3 rows, one per contract, the most urgent case first. */
+function urgentRows(items) {
+  const found = [];
+  for (const c of items) {
+    if (c.direction !== "out" || isSaving(c)) continue;
+    if (deadlineSoon(c)) found.push({ c, rank: 0, order: daysUntil(c.cancel_by) });
+    else if (recentIncrease(c)) found.push({ c, rank: 1, order: -daysUntil(c.price_increase.date) });
+    else if (isOverdue(c) && c.next_date) found.push({ c, rank: 2, order: daysUntil(c.next_date) });
+  }
+  found.sort((a, b) => a.rank - b.rank || a.order - b.order);
+  return found.slice(0, 3).map(({ c, rank }) => {
+    if (rank === 0) {
+      return row({
+        lead: iconTile("clock", { tone: "warning" }), title: rowTitle(c),
+        meta: `Spätestens kündigen am ${nb(dateShortDE(c.cancel_by))} · ${nb(relativeDays(c.cancel_by))}`, href: `#/vertraege/${c.id}`,
+      });
+    }
+    if (rank === 1) {
+      return row({
+        lead: iconTile("arrow-up-right", { tone: "warning" }), title: rowTitle(c),
+        meta: `${eur(cents(c.price_increase.per_month) || cents(c.price_increase.diff))} teurer im Monat · Sonderkündigung meist möglich`,
+        href: `#/vertraege/${c.id}?focus=preis`,
+      });
+    }
+    return row({
+      lead: iconTile("pause"), title: rowTitle(c),
+      meta: `Nicht abgebucht, erwartet am ${nb(dateShortDE(c.next_date))} – gekündigt?`, href: `#/vertraege/${c.id}`,
+    });
+  });
+}
+
+function sortButton(sort) {
+  return html`<button type="button" class="menu-btn vt-sort" data-action="vt-sort" aria-haspopup="menu" aria-expanded="false" aria-label="Sortieren: ${SORT_LABELS[sort]}">
+    ${icon("sort", { cls: "vt-sort-glyph" })}<span>${SORT_LABELS[sort]}</span>${icon("chevron-down")}</button>`;
+}
+
+async function renderList(view, route, app) {
+  view.classList.add("vt-page", "vt-list");
+  mount(view, skeleton("hero"));
+  let data;
+  try {
+    data = await api.get("/api/contracts");
+  } catch (error) {
+    if (error?.cancelled) return null;
+    mount(view, html`${pageHeader({ title: "Verträge", subtitle: SUBTITLE_EXPLAIN })}${errorState("Die Verträge konnten nicht geladen werden.", error)}`);
+    const off = on(view, "click", "[data-action=vt-retry]", () => app.refresh());
+    return off;
+  }
+  data = data && typeof data === "object" ? data : {};
+  const items = list(data.items).map(clean).filter(Boolean);
+  const offs = [];
+  // One sheet per tap: the sheets load data first, a second tap meanwhile does nothing.
+  let opening = false;
+  const once = (fn) => async () => {
+    if (opening) return;
+    opening = true;
+    try {
+      await fn();
+    } finally {
+      opening = false;
+    }
+  };
+  const add = once(() => addContract(app));
+  const header = (context) => pageHeader({
+    title: "Verträge",
+    subtitle: context ? { key: "vertraege", explain: SUBTITLE_EXPLAIN, context } : SUBTITLE_EXPLAIN,
+    actions: [{ icon: "plus", label: "Vertrag hinzufügen", action: "vt-add" }],
+  });
+
+  // ------------------------------------------------------------------ nothing detected yet (§5.10 Empty, §6.5)
+  if (!items.length) {
+    mount(view, html`${header("")}
+      <div class="vt-empty">${emptyState({
+        icon: "doc",
+        title: "Noch keine Verträge",
+        text: "Sobald eine Zahlung zweimal im gleichen Abstand kommt, erkennt Kassensturz sie hier – meist gleich nach dem ersten Kontoabruf.",
+        action: { label: "Vertrag selbst anlegen", action: "vt-add", primary: true },
+      })}</div>`);
+    offs.push(on(view, "click", "[data-action=vt-add]", add));
+    return () => offs.forEach((off) => off());
+  }
+
+  const state = readListState(route.query);
+  const counts = { out: 0, in: 0, ended: 0 };
+  items.forEach((c) => (counts[segOf(c)] += 1));
+  const running = counts.out;
+  const context = running ? `${running} ${running === 1 ? "Vertrag" : "Verträge und Abos"}` : "";
+  const reserve = data.reserve && typeof data.reserve === "object" ? data.reserve : { monthly: 0, items: [] };
+  const reserveItems = list(reserve.items).filter((r) => r && ID.test(String(r.id)));
+  const reserveMonthly = Math.max(0, cents(reserve.monthly));
+  const abosYearly = Math.max(0, cents(data.subscriptions_yearly));
+
+  const extras = [];
+  if (reserveMonthly > 0 && reserveItems.length) {
+    extras.push(row({
+      lead: iconTile("piggy"),
+      title: "Rücklage für Jahresverträge",
+      meta: `${eurWhole(reserveMonthly)} im Monat für ${reserveItems.length} ${reserveItems.length === 1 ? "Vertrag" : "Verträge"}`,
+      action: "vt-reserve",
+    }));
+  }
+  if (abosYearly > 0) {
+    extras.push(row({ lead: iconTile("repeat"), title: "Abos", amount: `${eurWhole(abosYearly)} im Jahr`, href: "#/vertraege?filter=abos", data: { "vt-abos": true } }));
+  }
+  const urgent = urgentRows(items);
+  const segOptions = [
+    { value: "out", label: html`Ausgaben <span class="vt-count">${counts.out}</span>` },
+    { value: "in", label: html`Einnahmen <span class="vt-count">${counts.in}</span>` },
+    { value: "ended", label: html`Beendet <span class="vt-count">${counts.ended}</span>` },
+  ];
+
+  mount(view, html`
+    ${header(context)}
+    ${hero({
+      label: "Feste Kosten pro Monat",
+      cents: Math.max(0, cents(data.monthly_out)),
+      size: "md",
+      explain: `${eurWhole(Math.max(0, cents(data.yearly_out)))} im Jahr. Kassensturz erkennt sie automatisch aus deinen Buchungen.`,
+      id: "vt-hero",
+    })}
+    ${extras.length ? html`<div class="vt-extras">${group(extras)}</div>` : ""}
+    ${urgent.length ? section({ title: "Jetzt wichtig", body: group(urgent, { cls: "vt-now" }), cls: "vt-now-section" }) : ""}
+    <div class="vt-controls" id="vt-liste" data-vt-controls>
+      ${segmented({ name: "vt-seg", label: "Welche Verträge", value: state.seg, options: segOptions })}
+      <div class="vt-tools" data-vt-tools></div>
+    </div>
+    <div class="vt-results" data-vt-list></div>
+    <div class="vt-how">${group([disclosure({
+      title: "So erkennt Kassensturz Verträge",
+      body: html`<p class="vt-how-text">Kommt eine Zahlung mindestens zweimal im gleichen Abstand vom gleichen Empfänger, gilt sie als Vertrag. Fehlt einer? Leg ihn mit + selbst an.</p>`,
+      id: "vt-how",
+    })])}</div>`);
+
+  const results = $("[data-vt-list]", view);
+
+  const syncQuery = () => app.setQuery({
+    seg: state.seg === "out" ? "" : state.seg,
+    sort: state.sort === "kategorie" ? "" : state.sort,
+    filter: state.filter,
+  });
+  /** The filter chip (left) and the sort menu (right) above the list. */
+  const paintTools = () => {
+    const tools = $("[data-vt-tools]", view);
+    if (!tools) return;
+    const filterChip = state.filter === "abos"
+      ? chips([{ label: "Nur Abos", value: "abos", removable: true }], { name: "vt-filter", label: "Aktiver Filter" })
+      : html`<span></span>`;
+    mount(tools, html`${filterChip}${state.seg === "ended" ? "" : sortButton(state.sort)}`);
+    tools.hidden = state.filter !== "abos" && state.seg === "ended";
+  };
+  const paintList = () => mount(results, listMarkup(items, state));
+  paintTools();
+  paintList();
+
+  offs.push(
+    on(view, "click", "[data-action=vt-add]", add),
+    on(view, "change", "[data-seg=vt-seg]", (event) => {
+      const value = event.detail?.value;
+      if (!SEGS.includes(value)) return;
+      state.seg = value;
+      syncQuery();
+      paintTools();
+      paintList();
+    }),
+    on(view, "click", "[data-action=vt-sort]", async (_event, button) => {
+      const picked = await menu(button, SORTS.map((value) => ({ value, label: SORT_LABELS[value], checked: value === state.sort })), { label: "Sortieren" });
+      if (!SORTS.includes(picked) || picked === state.sort || !view.isConnected) return;
+      state.sort = picked;
+      syncQuery();
+      paintTools();
+      paintList();
+      $("[data-action=vt-sort]", view)?.focus({ preventScroll: true });
+    }),
+    on(view, "click", "[data-chips=vt-filter] [data-remove]", () => {
+      state.filter = "";
+      syncQuery();
+      paintTools();
+      paintList();
+      $("[data-seg=vt-seg] [aria-selected=true]", view)?.focus({ preventScroll: true });
+    }),
+    // „Abos" stays on this page: filter the list and bring it into view instead of a new render at the top.
+    on(view, "click", "[data-vt-abos]", (event) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.button > 0) return;
+      event.preventDefault();
+      state.filter = "abos";
+      state.seg = "out";
+      syncQuery();
+      mount($("[data-vt-controls]", view), html`${segmented({ name: "vt-seg", label: "Welche Verträge", value: "out", options: segOptions })}<div class="vt-tools" data-vt-tools></div>`);
+      paintTools();
+      paintList();
+      $("[data-vt-controls]", view)?.scrollIntoView({ block: "start", behavior: reducedMotion() ? "auto" : "smooth" });
+    }),
+    on(view, "click", "[data-action=vt-reserve]", once(() => openReserve({ reserveMonthly, reserveItems }))),
+  );
+
+  return () => offs.forEach((off) => off());
+}
+
+// ---------------------------------------------------------------------------- Rücklage sheet (§5.10.3)
+
+async function openReserve({ reserveMonthly, reserveItems }) {
+  let settings;
+  try {
+    settings = await api.get("/api/settings");
+  } catch (error) {
+    if (!error?.cancelled) showError(error);
+    return;
+  }
+  const period = settings?.period_mode === "salary" ? "Gehaltsmonat" : "Monat";
+  const amount = eurWhole(reserveMonthly);
+  const rows = reserveItems.map((r) => row({
+    lead: avatar(text(r.group_key, "ohne"), r.icon),
+    title: text(r.name, "Ohne Namen"),
+    meta: `${eurWhole(Math.abs(cents(r.amount)))}${validISO(r.next_date) ? ` im ${monthName(r.next_date)}` : ""} · ${text(r.interval_label, "regelmäßig")}`,
+    amount: `${eurWhole(Math.abs(cents(r.monthly_share)))} / Monat`,
+    href: `#/vertraege/${Number(r.id)}`,
+    cls: "vt-reserve-row",
+  }));
+  const s = sheet("Rücklage für Jahresverträge", html`<div class="vt-reserve">
+      <p class="sheet-amount vt-reserve-amount">${amount} im Monat</p>
+      <p class="vt-reserve-text">Diese Verträge kommen nicht jeden Monat. Leg dafür jeden Monat ${amount} zur Seite, dann trifft dich keine Jahresrechnung unvorbereitet.</p>
+      ${group(rows, { cls: "vt-reserve-list" })}
+      <div class="group vt-reserve-switch">${switchRow({
+        name: "reserve_in_free",
+        label: "Von ‚Noch frei‘ abziehen",
+        help: `Dann zieht Kassensturz jeden ${period} ${amount} von ‚Noch frei‘ ab.`,
+        checked: settings?.reserve_in_free === true,
+      })}</div>
+    </div>`, { detent: "auto", className: "vt-sheet" });
+  const input = $("input[name=reserve_in_free]", s.element);
+  input?.addEventListener("change", async () => {
+    const wanted = input.checked;
+    input.disabled = true;
+    try {
+      await api.patch("/api/settings", { reserve_in_free: wanted });
+      toast(wanted ? "Wird ab jetzt von ‚Noch frei‘ abgezogen." : "Wird nicht mehr von ‚Noch frei‘ abgezogen.");
+    } catch (error) {
+      input.checked = !wanted;
+      if (!error?.cancelled) showError(error);
+    } finally {
+      input.disabled = false;
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------- new contract (§5.10.4)
+
+async function addContract(app) {
+  const id = ++seq;
+  let groups = [];
   let accountList = [];
   try {
-    accountList = (await accounts()).filter((a) => !a.hidden);
-  } catch {
-    /* the account is optional */
+    [groups, accountList] = await Promise.all([loadCategories(), loadAccounts()]);
+  } catch (error) {
+    if (error?.cancelled) return;
+    // The pickers load again on their own; the sheet works without these lists.
   }
-  let direction = "out";
-  let categoryId = null;
-  const s = sheet("Vertrag anlegen", html`<form data-create novalidate>
-    <label class="field"><span>Name</span><input class="input" name="name" required maxlength="80" placeholder="z. B. Fitnessstudio, Zeitung, Kita"></label>
-    <div class="field"><span>Art</span>
-      <div class="segmented vt-dir" role="radiogroup" aria-label="Art">
-        <button type="button" role="radio" aria-checked="true" class="active" data-dir="out">Ausgabe</button>
-        <button type="button" role="radio" aria-checked="false" data-dir="in">Einnahme</button>
-      </div></div>
-    <div class="vt-two">
-      <label class="field"><span>Betrag</span><input class="input" name="amount" inputmode="decimal" autocomplete="off" required placeholder="0,00"></label>
-      <label class="field"><span>Rhythmus</span><select class="input" name="interval">${INTERVALS.map(([key, label]) => html`<option value="${key}" ${key === "monthly" ? "selected" : ""}>${label}</option>`)}</select></label>
-    </div>
-    <label class="field"><span>Nächste Zahlung</span><input class="input" type="date" name="next_date" required value="${isoDate(new Date())}"></label>
-    <div class="field"><span>Kategorie</span>
-      <button type="button" class="input vt-picker" data-action="pick-category"><span data-category-label class="faint">Kategorie wählen</span>${icon("right")}</button></div>
-    ${accountList.length ? html`<label class="field"><span>Konto (optional)</span><select class="input" name="account_id">
-      <option value="">Kein bestimmtes Konto</option>
-      ${accountList.map((a) => html`<option value="${a.id}">${a.name}</option>`)}</select>
-      <span class="help">Bei einem Gemeinschaftskonto wird der Vertrag als gemeinsam markiert.</span></label>` : ""}
-    <p class="small neg hidden" data-error></p>
-    <div class="sheet-actions">
-      <button type="button" class="btn" data-close>Abbrechen</button>
-      <button class="btn primary">Anlegen</button>
-    </div>
-  </form>`);
-  const form = $("[data-create]", s.element);
-  const error = $("[data-error]", form);
-  const fail = (message) => {
-    error.textContent = message;
-    error.classList.remove("hidden");
-  };
-  form.addEventListener("input", () => error.classList.add("hidden"));
-  const showCategory = async () => {
-    const label = $("[data-category-label]", form);
-    const info = await categoryInfo(categoryId);
-    label.textContent = info ? `${info.name} · ${info.group}` : "Kategorie wählen";
-    label.classList.toggle("faint", !info);
-  };
-
-  on(form, "click", "[data-dir]", async (_e, button) => {
-    direction = button.dataset.dir;
-    $$("[data-dir]", form).forEach((b) => {
-      b.classList.toggle("active", b === button);
-      b.setAttribute("aria-checked", b === button ? "true" : "false");
-    });
-    const info = await categoryInfo(categoryId);
-    if (info && info.kind !== "neutral" && info.kind !== (direction === "in" ? "income" : "expense")) {
-      categoryId = null;
-      showCategory();
+  const findCategory = (categoryId) => {
+    for (const g of list(groups)) {
+      const child = list(g.children).find((c) => String(c.id) === String(categoryId));
+      if (child) return { name: child.name, key: g.key, icon: g.icon, kind: g.kind };
     }
-  });
-  on(form, "click", "[data-action=pick-category]", async () => {
-    const picked = await pickCategory({ current: categoryId, kind: direction === "in" ? "income" : "expense" });
-    if (!picked) return;
-    categoryId = picked;
-    showCategory();
-  });
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    error.classList.add("hidden");
-    const data = formData(form);
-    const cents = parseEuro(data.amount);
-    if (!data.name.trim()) return fail("Bitte gib einen Namen ein.");
-    if (!cents) return fail("Bitte gib einen Betrag ein, z. B. 12,99.");
-    if (!data.next_date) return fail("Bitte wähle das Datum der nächsten Zahlung.");
-    const body = {
-      name: data.name.trim(),
-      amount: centsToInput(Math.abs(cents)),
-      direction,
-      interval: data.interval,
-      next_date: data.next_date,
-      category_id: categoryId,
-    };
-    if (data.account_id) body.account_id = Number(data.account_id);
-    await busy(event.submitter, async () => {
-      try {
-        await api.post("/api/contracts", body);
-        invalidateCaches();
-        s.close();
-        toast(`${body.name} angelegt.`);
-        await onCreated(direction);
-      } catch (e) {
-        showError(e);
-      }
-    });
-  });
-}
+    return null;
+  };
+  const form = { direction: "out", categoryId: null, accountId: null };
+  const categoryValue = () => {
+    const category = form.categoryId ? findCategory(form.categoryId) : null;
+    return category ? html`${avatar(category.key, category.icon, { size: 29 })}<span>${category.name}</span>${CHEVRON}` : html`<span>Optional</span>${CHEVRON}`;
+  };
+  const accountValue = () => {
+    const account = list(accountList).find((a) => a.id === form.accountId);
+    return html`<span>${account ? account.name : "Optional"}</span>${CHEVRON}`;
+  };
 
-// ---------------------------------------------------------------------------- detail page
-
-function statusText(c) {
-  const isIn = c.direction === "in";
-  if (c.user_state === "ignored") return "Als „Kein Vertrag“ markiert. Zählt nicht zu deinen Fixkosten und nicht in der Prognose.";
-  if (c.user_state === "cancelled") {
-    if (!c.term_end) return isIn ? "Als beendet markiert." : "Als gekündigt markiert. Zählt nicht mehr zu deinen Fixkosten.";
-    return daysFrom(c.term_end) >= 0
-      ? `${isIn ? "Endet" : "Gekündigt zum"} ${dateDE(c.term_end)}. Bis dahin rechnet die Prognose noch mit den Zahlungen.`
-      : `${isIn ? "Beendet" : "Gekündigt, beendet"} am ${dateDE(c.term_end)}.`;
-  }
-  if (c.status === "ended") return `Seit ${dateDE(c.last_date)} kam keine Zahlung mehr. Ich gehe davon aus, dass ${isIn ? "nichts mehr kommt" : "der Vertrag beendet ist"}.`;
-  if (c.status === "overdue") return `Die Zahlung um den ${dateDE(c.next_date)} ist noch nicht ${isIn ? "eingegangen" : "abgebucht"}. ${isIn ? "Nur verspätet?" : "Gekündigt oder nur verspätet?"}`;
-  if (c.user_state === "confirmed") return "Von dir bestätigt.";
-  if (c.manual) return "Von dir angelegt.";
-  return "Automatisch aus deinen Buchungen erkannt. Stimmt das so?";
-}
-
-function statusCard(c) {
-  const isIn = c.direction === "in";
-  return html`<section class="card" style="order:2">
-    <div class="card-head"><h2>Status</h2></div>
-    <p class="muted small">${statusText(c)}</p>
-    <div class="vt-actions">
-      ${c.user_state !== "confirmed" ? html`<button class="btn small" data-state="confirmed">${icon("check")} Bestätigen</button>` : ""}
-      ${c.user_state !== "ignored" ? html`<button class="btn small" data-state="ignored">${icon("eyeoff")} Kein Vertrag</button>` : ""}
-      ${c.user_state !== "cancelled" ? html`<button class="btn small" data-state="cancelled">${icon("close")} ${isIn ? "Beendet" : "Gekündigt"}</button>` : ""}
-      ${c.user_state ? html`<button class="btn small ghost" data-state="">${icon("refresh")} Zurücksetzen</button>` : ""}
-    </div>
-  </section>`;
-}
-
-function heroCard(c) {
-  const isIn = c.direction === "in";
-  const [whole, cents] = eurParts(Math.abs(c.amount_cents));
-  const paid = c.bookings.reduce((s, b) => s + Math.abs(b.amount_cents), 0);
-  const first = c.bookings.length ? c.bookings[c.bookings.length - 1].booking_date : null;
-  // A cancelled contract still runs until its end date.
-  const expectsMore = Boolean(c.next_date) && c.status !== "ended" && c.user_state !== "ignored"
-    && (c.user_state !== "cancelled" || (c.term_end && c.next_date <= c.term_end));
-  const nextDiff = expectsMore ? daysFrom(c.next_date) : null;
-  return html`<section class="card vt-hero" style="order:1">
-    <div class="hero-label">Betrag ${c.interval_label}${c.variable ? " · schwankt, zuletzt etwa" : ""}</div>
-    <div class="hero-value num ${isIn ? "pos" : ""}">${c.variable ? "≈ " : ""}${isIn ? "+" : ""}${whole}<span class="cents">${cents}</span></div>
-    <div class="muted">${eur(c.yearly)} im Jahr${c.interval !== "monthly" ? html` · ${eur(c.monthly)} im Monat` : ""}</div>
-    <div class="kpis mt-2">
-      <div class="kpi"><div class="label">${isIn ? "Nächster Eingang" : "Nächste Zahlung"}</div>
-        <div class="value">${expectsMore ? dateDE(c.next_date) : "–"}</div>
-        <div class="hint">${expectsMore ? (nextDiff < 0 ? `seit ${-nextDiff} Tagen erwartet` : relativeDays(c.next_date)) : "keine mehr erwartet"}</div></div>
-      <div class="kpi"><div class="label">Bisher ${isIn ? "erhalten" : "bezahlt"}</div>
-        <div class="value num">${c.bookings.length ? eur(paid) : "–"}</div>
-        <div class="hint">${c.bookings.length ? `${c.bookings.length} ${c.bookings.length === 1 ? "Zahlung" : "Zahlungen"} seit ${monthLabel(first.slice(0, 7))}` : "noch keine Buchung"}</div></div>
-    </div>
-  </section>`;
-}
-
-function detailsCard(c) {
-  return html`<section class="card tight" style="order:3">
-    <div class="list">
-      <button class="item" data-action="category">${avatar(c.group_key, c.icon, true)}
-        <span class="body"><span class="meta">Kategorie</span><span class="title">${c.category}${c.group && c.group !== c.category ? html` <span class="faint small">· ${c.group}</span>` : ""}</span></span>
-        <span class="vt-change">Ändern</span></button>
-      <div class="item"><span class="avatar sm">${icon(c.account_shared ? "shared" : "bank")}</span>
-        <span class="body"><span class="meta">Konto</span><span class="title">${c.account_name || "Kein bestimmtes Konto"}</span>
-          ${c.account_shared ? html`<span class="vt-badges"><span class="badge">${icon("shared")} Gemeinschaftskonto</span></span>` : ""}</span></div>
-      <div class="item vt-facts">
-        <div><span class="meta">Rhythmus</span><b>${c.interval_label}</b></div>
-        <div><span class="meta">Erste Buchung</span><b>${c.first_date ? dateDE(c.first_date) : "–"}</b></div>
-        <div><span class="meta">Letzte Buchung</span><b>${c.last_date ? dateDE(c.last_date) : "–"}</b></div>
+  const s = sheet("Vertrag hinzufügen", html`<form class="vt-add" data-vt-add novalidate>
+      ${segmented({ name: `vt-dir-${id}`, label: "Art des Vertrags", value: "out", options: [{ value: "out", label: "Ausgabe" }, { value: "in", label: "Einnahme" }] })}
+      <div class="vt-amount-in">${amountInput("amount", null, { label: "Betrag pro Zahlung" })}</div>
+      <p class="field-error vt-amount-error" id="vt-amount-error-${id}" data-vt-amount-error hidden>${icon("exclamation-circle", { size: 13 })}<span>Bitte einen Betrag eingeben, z. B. 12,99.</span></p>
+      <div class="form-group">
+        <div class="form-row"><label for="vt-name-${id}">Name</label><input id="vt-name-${id}" name="name" maxlength="80" placeholder="z. B. Fitnessstudio" autocomplete="off" enterkeyhint="next"></div>
+        <div class="form-row"><label for="vt-int-${id}">Rhythmus</label><select id="vt-int-${id}" name="interval" class="vt-select">${INTERVALS.map(([value, label]) => html`<option value="${value}" ${value === "monthly" ? "selected" : ""}>${label}</option>`)}</select></div>
+        <div class="form-row"><label for="vt-date-${id}">Nächste Zahlung</label><input type="date" id="vt-date-${id}" name="next_date" value="${todayISO()}" required></div>
+        <button type="button" class="form-row as-button" data-vt-pick="category"><span class="label">Kategorie</span><span class="form-value" data-vt-category>${categoryValue()}</span></button>
+        <button type="button" class="form-row as-button" data-vt-pick="account"><span class="label">Konto</span><span class="form-value" data-vt-account>${accountValue()}</span></button>
       </div>
-    </div>
-  </section>`;
+      <p class="section-foot">Für Verträge, die Kassensturz nicht selbst erkennt, z. B. weil du sie bar bezahlst.</p>
+    </form>`, {
+    detent: "large",
+    className: "vt-sheet",
+    lead: { label: "Abbrechen" },
+    trail: { label: "Sichern", strong: true, disabled: true, action: () => save() },
+  });
+
+  const root = $("[data-vt-add]", s.element);
+  const amount = $("input[name=amount]", root);
+  const name = $("input[name=name]", root);
+  const date = $("input[name=next_date]", root);
+  const interval = $("select[name=interval]", root);
+  const errorLine = $("[data-vt-amount-error]", root);
+  const saveButton = $("[data-sheet-trail]", s.element);
+  amount.setAttribute("aria-describedby", `vt-amount-error-${id}`);
+  let saving = false;
+
+  const amountCents = () => {
+    const value = parseEuro(amount.value);
+    return value && Math.abs(value) <= MAX_CENTS ? Math.abs(value) : null;
+  };
+  const valid = () => Boolean(amountCents() && name.value.trim() && validISO(date.value));
+  const refresh = () => {
+    if (saveButton) saveButton.disabled = saving || !valid();
+  };
+  const showAmountError = (show) => {
+    errorLine.hidden = !show;
+    if (show) amount.setAttribute("aria-invalid", "true");
+    else amount.removeAttribute("aria-invalid");
+  };
+
+  root.addEventListener("submit", (event) => event.preventDefault());
+  root.addEventListener("input", () => {
+    if (!errorLine.hidden && amountCents()) showAmountError(false);
+    refresh();
+  });
+  date.addEventListener("change", refresh);
+  amount.addEventListener("blur", () => showAmountError(Boolean(amount.value.trim()) && !amountCents()));
+  root.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" || !(event.target instanceof HTMLInputElement)) return;
+    event.preventDefault();
+    if (valid()) save();
+    else if (event.target === amount) showAmountError(!amountCents());
+  });
+
+  $(`[data-seg="vt-dir-${id}"]`, root).addEventListener("change", (event) => {
+    form.direction = event.detail?.value === "in" ? "in" : "out";
+    const category = form.categoryId ? findCategory(form.categoryId) : null;
+    if (category && category.kind !== "neutral" && category.kind !== (form.direction === "in" ? "income" : "expense")) {
+      form.categoryId = null;
+      mount($("[data-vt-category]", root), categoryValue());
+    }
+    s.markDirty();
+  });
+
+  on(root, "click", "[data-vt-pick]", async (_event, button) => {
+    const kind = button.dataset.vtPick;
+    if (kind === "category") {
+      const picked = await pickCategory({ current: form.categoryId, kind: form.direction === "in" ? "income" : "expense" });
+      if (!picked) return;
+      form.categoryId = picked;
+      if (!groups.length) groups = await loadCategories().catch(() => []);
+      mount($("[data-vt-category]", root), categoryValue());
+    } else {
+      const picked = await pickAccount({ title: "Konto wählen", current: form.accountId });
+      if (!picked) return;
+      form.accountId = picked;
+      if (!accountList.length) accountList = await loadAccounts().catch(() => []);
+      mount($("[data-vt-account]", root), accountValue());
+    }
+    s.markDirty();
+    refresh();
+    button.focus({ preventScroll: true });
+  });
+
+  async function save() {
+    if (saving) return;
+    if (!valid()) {
+      showAmountError(!amountCents());
+      (amountCents() ? name : amount).focus();
+      return;
+    }
+    saving = true;
+    refresh();
+    const body = {
+      name: name.value.replace(/\s+/g, " ").trim().slice(0, 80),
+      amount: centsToInput(amountCents()),
+      interval: INTERVALS.some(([key]) => key === interval.value) ? interval.value : "monthly",
+      next_date: date.value,
+      direction: form.direction,
+    };
+    if (form.categoryId) body.category_id = Number(form.categoryId);
+    if (form.accountId) body.account_id = Number(form.accountId);
+    try {
+      await busy(saveButton, async () => {
+        const result = await api.post("/api/contracts", body);
+        invalidateCaches();
+        s.markClean();
+        s.close();
+        toast("Vertrag hinzugefügt.");
+        if (ID.test(String(result?.id))) app.navigate(`#/vertraege/${Number(result.id)}`);
+        else app.refresh();
+      });
+    } catch (error) {
+      if (!error?.cancelled) showError(error);
+    } finally {
+      saving = false;
+      if (s.element.isConnected) refresh();
+    }
+  }
 }
 
-function upcomingCard(c) {
-  const amount = amountText(c);
-  let empty = "Keine weiteren Zahlungen erwartet.";
-  if (c.user_state === "ignored") empty = "Als „Kein Vertrag“ markiert, deshalb rechne ich mit keinen Terminen.";
-  else if (c.user_state === "cancelled") empty = "Gekündigt, es kommen keine Zahlungen mehr.";
-  else if (c.status === "ended") empty = "Beendet, es kommen keine Zahlungen mehr.";
-  return html`<section class="card tight" style="order:5">
-    <div class="card-head"><h2>Nächste Termine</h2></div>
-    ${c.upcoming?.length ? html`<div class="list">${c.upcoming.map((iso) => {
-      const d = parseISO(iso);
-      return html`<div class="item">
-        <span class="vt-date"><b>${d.getDate()}.</b><span>${dateShort(iso).split(" ")[1] || ""}</span></span>
-        <span class="body"><span class="title">${daysFrom(iso) <= 1 ? dayLabel(iso) : `${WEEKDAYS[d.getDay()]}, ${dateDE(iso)}`}</span>
-          <span class="meta">${daysFrom(iso) <= 1 ? dateDE(iso) : relativeDays(iso)}</span></span>
-        <span class="end"><span class="amount ${c.direction === "in" ? "pos" : ""}">${amount}</span></span></div>`;
-    })}</div>` : html`<p class="small muted vt-pad">${empty}</p>`}
-  </section>`;
+// ---------------------------------------------------------------------------- detail page (§5.10.1)
+
+function presetOf(c) {
+  if (c.notice_kind === "monthly") return "monthly";
+  if (c.notice_kind === "term_end") return Number(c.cancel_notice_days) === 90 ? "term90" : "term30";
+  if (c.notice_kind === "custom") return "custom";
+  return "";
+}
+
+/** Can this contract be cancelled with a letter? (Outgoing costs that still run; no savings.) */
+const letterable = (c) => c.direction === "out" && !isSaving(c) && !isInactive(c);
+
+function topBlock(c, back) {
+  const pay = perPayment(c);
+  const [euros, rest] = eurParts(pay);
+  const monthly = c.interval === "monthly";
+  const per = monthly ? "im Monat" : c.interval === "yearly" ? "im Jahr" : c.interval_label;
+  const tags = [];
+  if (isCancelled(c)) tags.push(tag("neutral", c.direction === "in" || isSaving(c) ? "beendet" : "gekündigt", "close-circle"));
+  else if (isIgnored(c)) tags.push(tag("neutral", "kein Vertrag", "eye-off"));
+  else if (c.status === "ended") tags.push(tag("neutral", "beendet", "close-circle"));
+  else if (isOverdue(c)) tags.push(tag("neutral", "nicht abgebucht", "pause"));
+  if (c.is_salary === true) tags.push(tag("neutral", "Gehalt", "income"));
+  if (c.account_shared) tags.push(tag("shared", "Gemeinsam"));
+  let when = "";
+  if (!isInactive(c) && c.next_date) {
+    const rel = relDay(c.next_date);
+    when = daysUntil(c.next_date) < 0 ? `Erwartet am ${dateShortDE(c.next_date)}` : `Nächste Zahlung ${rel}`;
+  }
+  else if (c.last_date) when = `Zuletzt am ${dateShortDE(c.last_date)}`;
+  const meta = [when, text(c.account_name)].filter(Boolean).join(" · ");
+  const spoken = `${c.direction === "in" ? "plus " : ""}${eurSpoken(pay)} ${per}`;
+  return html`<div class="vt-top" data-vt-top>
+    <span class="vt-avatar" data-vt-avatar>${avatar(c.group_key, c.icon, { size: 56 })}</span>
+    ${pageHeader({ title: c.name, back, inline: true })}
+    <p class="hero-value vt-amount ${c.direction === "in" ? "is-in" : ""} ${isInactive(c) ? "is-off" : ""}" aria-label="${spoken}">${c.variable ? "≈ " : ""}${c.direction === "in" ? "+" : ""}${euros}<span class="cents">${rest}</span></p>
+    <p class="vt-per" aria-hidden="true">${per}</p>
+    ${!monthly && c.monthly ? html`<p class="vt-per2">≈ ${eur(c.monthly)} im Monat</p>` : ""}
+    ${c.variable ? html`<p class="vt-per2">Der Betrag schwankt, das ist der übliche.</p>` : ""}
+    ${isSaving(c) && c.direction === "out" ? html`<p class="vt-per2">Sparrate: zählt nicht zu den festen Kosten.</p>` : ""}
+    ${meta ? html`<p class="vt-meta">${meta}</p>` : ""}
+    ${tags.length ? html`<div class="tag-row">${tags}</div>` : ""}
+  </div>`;
 }
 
 function priceCard(c) {
-  const isIn = c.direction === "in";
-  const per = c.yearly && c.amount_cents ? c.yearly / Math.abs(c.amount_cents) : 12;
-  const rows = [...(c.price_history || [])].reverse();
-  return html`<section class="card tight" style="order:6">
-    <div class="card-head"><h2>Preisänderungen</h2></div>
-    ${rows.length ? html`<div class="list">${rows.slice(0, 8).map((p) => {
-      const change = percentChange(p.old, p.new);
-      const up = Math.abs(p.new) > Math.abs(p.old);
-      const tone = up === !isIn ? "warn" : "good";
-      const yearly = Math.round((Math.abs(p.new) - Math.abs(p.old)) * per);
-      return html`<div class="item">
-        <span class="avatar sm vt-trend ${tone}">${icon(up ? "up" : "arrowdown")}</span>
-        <span class="body"><span class="title num">${eur(Math.abs(p.old))} → ${eur(Math.abs(p.new))}</span>
-          <span class="meta">seit ${dateDE(p.date)} · ${eur(yearly, { sign: true })} im Jahr</span></span>
-        <span class="end"><span class="badge ${tone}">${signedPercent(change)}</span></span></div>`;
-    })}</div>` : html`<p class="small muted vt-pad">${c.first_date ? `Der Betrag ist seit ${dateDE(c.first_date)} gleich geblieben.` : "Noch keine Änderung."}</p>`}
-  </section>`;
+  const pi = c.price_increase;
+  if (!pi || c.direction !== "out") return "";
+  const recent = recentIncrease(c);
+  const old = eur(Math.abs(cents(pi.old)));
+  return html`<div class="card vt-price" id="preis" tabindex="-1">
+    <p class="vt-price-title">${icon("arrow-up-right", { size: 17 })}<span>${eur(Math.abs(cents(pi.diff)) || Math.abs(pi.new - pi.old))} teurer seit ${monthName(pi.date)}</span></p>
+    <p class="vt-price-text">Vorher ${old}: ${eurWhole(Math.abs(cents(pi.per_year)))} mehr im Jahr.</p>
+    <p class="vt-price-text">${recent
+      ? "Nach einer Preiserhöhung darfst du meist sofort kündigen (Sonderkündigungsrecht)."
+      : "Ein Sonderkündigungsrecht gilt meist nur kurz nach einer Preiserhöhung. Die Frist steht in den Unterlagen des Anbieters."}</p>
+    ${letterable(c) ? html`<button type="button" class="btn small vt-price-btn" data-action="vt-letter">Kündigungsschreiben</button>` : ""}
+  </div>`;
 }
 
-function bookingsCard(c) {
-  const shown = c.bookings.slice(0, 10);
-  return html`<section class="card" style="order:7">
-    <div class="card-head"><h2>Buchungen</h2>${c.bookings.length ? html`<a class="link" href="#/buchungen?contract=${c.id}">Alle ${c.bookings.length} ansehen</a>` : ""}</div>
-    ${c.bookings.length >= 2 ? html`<div id="vt-bookings-chart"></div>
-      ${tableView(["Datum", "Betrag"], c.bookings.slice(0, 24).map((b) => [dateDE(b.booking_date), eur(b.amount_cents, { sign: true })]), [1])}` : ""}
-    ${shown.length ? html`<div class="list vt-bookings mt-2">${shown.map((b) => html`<button class="item" data-tx="${b.id}">
-        <span class="body"><span class="title">${dateDE(b.booking_date)}</span><span class="meta">${b.purpose || "Ohne Verwendungszweck"}</span></span>
-        <span class="end"><span class="amount ${b.amount_cents > 0 ? "pos" : ""}">${eur(b.amount_cents, { sign: true })}</span></span></button>`)}</div>`
-      : html`<p class="small muted">Noch keine Buchung zugeordnet.${c.manual ? " Selbst angelegte Verträge zählen trotzdem in deinen Fixkosten und in der Prognose." : ""}</p>`}
-  </section>`;
-}
-
-function deadlineInfo(c, values = c) {
-  const termEnd = values.term_end || "";
-  const notice = values.cancel_notice_days === "" || values.cancel_notice_days === null || values.cancel_notice_days === undefined ? null : Number(values.cancel_notice_days);
-  if (c.user_state === "cancelled") {
-    return html`<div class="callout good">${icon("check")}<div><div class="title">Gekündigt${c.term_end ? ` zum ${dateDE(c.term_end)}` : ""}</div>
-      <div class="text">Bewahre die Bestätigung des Anbieters gut auf.</div></div></div>`;
-  }
-  if (!termEnd) {
-    return html`<p class="small muted">Trag Vertragsende und Kündigungsfrist aus deinen Unterlagen ein. Dann rechne ich aus, bis wann du spätestens kündigen musst, und erinnere dich rechtzeitig. Monatlich kündbar? Dann lass beides leer.</p>`;
-  }
-  const deadline = addDays(termEnd, -(notice || 0));
-  const diff = daysFrom(deadline);
-  if (daysFrom(termEnd) < 0) {
-    return html`<p class="small muted">Das Vertragsende ${dateDE(termEnd)} liegt in der Vergangenheit. Hat sich der Vertrag verlängert? Dann trag das neue Ende ein.</p>`;
-  }
-  if (diff < 0) {
-    return html`<div class="callout alert">${icon("alert")}<div><div class="title">Frist verpasst</div>
-      <div class="text">Kündigen ging bis ${dateDE(deadline)}. Der Vertrag verlängert sich dann meist. Prüf in deinen Unterlagen, wann du das nächste Mal kündigen kannst.</div></div></div>`;
-  }
-  const line = html`Kündigen bis <b>${dateDE(deadline)}</b> (${relativeDays(deadline)})`;
-  if (diff <= 30) {
-    return html`<div class="callout warn">${icon("clock")}<div><div class="title">Nur noch ${diff === 1 ? "1 Tag" : diff === 0 ? "heute" : `${diff} Tage`}</div>
-      <div class="text">${line}. Sonst verlängert sich der Vertrag womöglich.</div></div></div>`;
-  }
-  return html`<div class="vt-deadline">${icon("calendar")}<span>${line}</span></div>`;
-}
-
-function termCard(c) {
-  if (c.direction === "in") return "";
-  return html`<section class="card" style="order:4">
-    <div class="card-head"><h2>Kündigungsfrist &amp; Laufzeit</h2></div>
-    <form data-form="term">
-      <div class="vt-two">
-        <label class="field"><span>Kündigungsfrist</span>
-          <span class="vt-suffix"><input class="input" type="number" inputmode="numeric" min="0" max="999" name="cancel_notice_days" value="${c.cancel_notice_days ?? ""}" placeholder="z. B. 30"><span>Tage</span></span></label>
-        <label class="field"><span>Vertragsende</span><input class="input" type="date" name="term_end" value="${c.term_end || ""}"></label>
-      </div>
-      <div data-deadline>${deadlineInfo(c)}</div>
-      <div class="vt-term-actions"><button class="btn small primary" data-save-term disabled>Speichern</button></div>
-    </form>
-    <div class="vt-letter-row">
-      <div class="small muted">Vorlage mit den Angaben aus deinen Buchungen, zum Kopieren oder Mailen.</div>
-      <button type="button" class="btn block" data-action="letter">${icon("file")} Kündigungsschreiben erstellen</button>
-    </div>
-  </section>`;
-}
-
-function noteCard(c) {
-  const note = (c.note || "").trim();
-  return html`<section class="card" style="order:8">
-    <div class="card-head"><h2>Notiz</h2></div>
-    <form data-form="note">
-      <textarea class="input vt-notearea" name="note" rows="3" maxlength="2000" placeholder="z. B. Kundennummer, Tarif, wer das Abo nutzt">${note}</textarea>
-      <div class="vt-term-actions"><button class="btn small primary" data-save-note disabled>Notiz speichern</button></div>
-    </form>
-  </section>`;
-}
-
-function detailMarkup(c, backTab) {
-  const list = badges(c, { detail: true });
-  return html`
-    <a class="vt-back" href="#/vertraege${backTab && backTab !== "out" ? `?tab=${backTab}` : ""}">${icon("left")} Verträge &amp; Abos</a>
-    <div class="vt-head">
-      ${avatar(c.group_key, c.icon)}
-      <div class="vt-head-text">
-        <div class="vt-title-row"><h1>${c.name}</h1>
-          <button class="btn ghost icon small" data-action="rename" aria-label="Umbenennen" title="Umbenennen">${icon("edit")}</button></div>
-        <div class="sub">${c.direction === "in" ? "Regelmäßige Einnahme" : "Vertrag"} · ${c.category}</div>
-      </div>
-    </div>
-    ${list.length ? html`<div class="vt-badges vt-head-badges">${list}</div>` : ""}
-    <div class="vt-detail">
-      <div class="vt-col">
-        ${heroCard(c)}
-        ${priceCard(c)}
-        ${bookingsCard(c)}
-      </div>
-      <div class="vt-col">
-        ${statusCard(c)}
-        ${detailsCard(c)}
-        ${termCard(c)}
-        ${upcomingCard(c)}
-        ${noteCard(c)}
-        ${c.manual ? html`<div style="order:9"><button class="btn danger block" data-action="delete">${icon("trash")} Vertrag löschen</button></div>` : ""}
-      </div>
-    </div>`;
-}
-
-function drawBookingChart(view, c) {
-  const element = $("#vt-bookings-chart", view);
-  if (!element) return;
-  const rows = c.bookings.slice(0, 24).reverse();
-  // columnChart always labels the last column as well; blank the stepped label right before it
-  // when the two would overlap (same step logic as the chart).
-  const innerWidth = Math.max(260, element.clientWidth || 320) - 58;
-  const step = Math.ceil(rows.length / Math.max(1, Math.floor(innerWidth / 44)));
-  const band = innerWidth / rows.length;
-  const crowded = (i) => i % step === 0 && i !== rows.length - 1 && (rows.length - 1 - i) * band < 44;
-  columnChart(element, {
-    data: rows.map((b, i) => ({ label: crowded(i) ? "" : monthLabel(b.booking_date.slice(0, 7), true), title: dateDE(b.booking_date), values: { amount: Math.abs(b.amount_cents) } })),
-    series: [{ key: "amount", name: c.direction === "in" ? "Eingang" : "Abbuchung", color: chartColor(c) }],
-    height: 170,
-  });
-}
-
-async function patchContract(id, body, message) {
-  await api.patch(`/api/contracts/${id}`, body);
-  invalidateCaches();
-  if (message) toast(message);
-}
-
-function renameSheet(c, done) {
-  const s = sheet("Umbenennen", html`<form data-rename>
-    <label class="field"><span>Name</span><input class="input" name="user_name" required maxlength="80" value="${c.name}"></label>
-    <p class="small muted">Der Name gilt nur hier in Kassensturz. Die Zuordnung der Buchungen bleibt gleich.</p>
-    <div class="sheet-actions">
-      ${c.user_name ? html`<button type="button" class="btn ghost" data-reset>Erkannten Namen nutzen</button><span class="spacer"></span>` : ""}
-      <button type="button" class="btn" data-close>Abbrechen</button>
-      <button class="btn primary">Speichern</button>
-    </div></form>`);
-  const form = $("[data-rename]", s.element);
-  $("[data-reset]", form)?.addEventListener("click", async (event) => {
-    await busy(event.currentTarget, async () => {
-      try {
-        await patchContract(c.id, { user_name: "" }, "Name zurückgesetzt.");
-        s.close();
-        await done();
-      } catch (error) {
-        showError(error);
-      }
-    });
-  });
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const name = form.user_name.value.trim();
-    if (!name) return;
-    if (name === c.name) return s.close();
-    await busy(event.submitter, async () => {
-      try {
-        await patchContract(c.id, { user_name: name }, "Umbenannt.");
-        s.close();
-        await done();
-      } catch (error) {
-        showError(error);
-      }
-    });
-  });
-}
-
-function cancelSheet(c, done) {
-  const isIn = c.direction === "in";
-  const suggestion = c.term_end || (c.next_date && daysFrom(c.next_date) >= 0 ? c.next_date : isoDate(new Date()));
-  const s = sheet(isIn ? "Als beendet markieren" : "Als gekündigt markieren", html`<form data-cancel>
-    <p class="muted">${isIn ? "Bis wann kommt das Geld noch?" : "Bis wann läuft der Vertrag noch?"} Bis dahin rechnet die Prognose mit den Zahlungen, danach nicht mehr. Aus deinen ${isIn ? "regelmäßigen Einnahmen" : "Fixkosten"} fällt ${c.name} sofort heraus.</p>
-    <label class="field"><span>${isIn ? "Letzte Zahlung bis" : "Vertragsende"}</span><input class="input" type="date" name="term_end" required value="${suggestion}"></label>
-    <div class="sheet-actions">
-      <button type="button" class="btn" data-close>Abbrechen</button>
-      <button class="btn primary">Speichern</button>
-    </div></form>`);
-  const form = $("[data-cancel]", s.element);
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const termEnd = form.term_end.value;
-    if (!termEnd) return;
-    const body = { user_state: "cancelled" };
-    if (termEnd !== (c.term_end || "")) body.term_end = termEnd;
-    await busy(event.submitter, async () => {
-      try {
-        await patchContract(c.id, body, isIn ? "Als beendet markiert." : "Als gekündigt markiert.");
-        s.close();
-        await done();
-      } catch (error) {
-        showError(error);
-      }
-    });
-  });
-}
-
-async function letterSheet(c, { onMarkCancelled }) {
-  let letter;
-  try {
-    letter = await api.get(`/api/contracts/${c.id}/letter`);
-  } catch (error) {
-    return showError(error);
-  }
-  const missingName = letter.text.includes("[Dein Name]");
-  const s = sheet("Kündigungsschreiben", html`
-    <div class="callout info">${icon("edit")}<div class="text">Ersetze die Platzhalter in [eckigen Klammern] durch deine Angaben, bevor du das Schreiben abschickst.${missingName ? html` Deinen Namen trägst du einmal unter <a href="#/mehr/einstellungen" data-close>Einstellungen</a> ein.` : ""}</div></div>
-    <label class="field mt-2"><span>Betreff</span><input class="input" name="subject" value="${letter.subject}"></label>
-    <label class="field"><span>Text</span><textarea class="input vt-letter" name="text" rows="16" spellcheck="false">${letter.text}</textarea></label>
-    <div class="sheet-actions">
-      <button type="button" class="btn" data-action="copy">${icon("copy")} Kopieren</button>
-      <a class="btn primary" data-action="mail" href="mailto:">${icon("mail")} Als E-Mail</a>
-    </div>
-    <p class="small muted mt-2">Online abgeschlossene Verträge kannst du auch über den Kündigungsbutton auf der Website des Anbieters kündigen.
-      ${c.user_state !== "cancelled" ? html`Abgeschickt? <button type="button" class="linklike" data-action="mark-cancelled">Als gekündigt markieren</button>` : ""}</p>`);
-  const subject = $("[name=subject]", s.element);
-  const text = $("[name=text]", s.element);
-  on(s.element, "click", "[data-action=copy]", () => copyText(`${subject.value}\n\n${text.value}`));
-  on(s.element, "click", "[data-action=mail]", (_e, link) => {
-    link.href = `mailto:?subject=${encodeURIComponent(subject.value)}&body=${encodeURIComponent(text.value)}`;
-  });
-  on(s.element, "click", "[data-action=mark-cancelled]", () => {
-    s.close();
-    onMarkCancelled();
-  });
-}
-
-async function renderDetail(view, route, app, listeners) {
-  const id = Number(route.parts[1]);
-  const state = { c: null };
-  mount(view, skeleton(6));
-
-  const load = async () => {
-    let c;
-    try {
-      c = await api.get(`/api/contracts/${id}`);
-    } catch (error) {
-      if (error.status === 404) {
-        mount(view, html`<a class="vt-back" href="#/vertraege">${icon("left")} Verträge &amp; Abos</a>
-          <div class="card">${emptyState("contract", "Vertrag nicht gefunden", "Vielleicht wurde er gelöscht oder neu erkannt.", html`<a class="btn" href="#/vertraege">Zur Übersicht</a>`)}</div>`);
-        state.c = null;
-        return;
-      }
-      throw error;
+/** The computed line and the footer of „Kündigung" (§5.10.1 point 4). */
+function noticeTexts(c, preset) {
+  const saved = presetOf(c);
+  let computed = null;
+  if (saved && saved === preset) {
+    if (c.notice_kind === "monthly") computed = { title: `Kündigen: ${text(c.cancel_text, "jederzeit, mit 1 Monat Frist")}` };
+    else if (c.cancel_by) {
+      const days = daysUntil(c.cancel_by);
+      computed = { title: `Spätestens kündigen am ${nb(dateShortDE(c.cancel_by))}`, meta: days !== null && days >= 0 && days <= 60 ? relativeDays(c.cancel_by) : "", soon: days !== null && days >= 0 && days <= NOW_DAYS };
+    } else if (c.notice_kind === "custom" && Number(c.cancel_notice_days) > 0) {
+      computed = { title: `Kündigungsfrist: ${Number(c.cancel_notice_days)} Tage` };
     }
-    state.c = c;
-    mount(view, detailMarkup(c, tabOf(c)));
-    drawBookingChart(view, c);
+  }
+  let foot = "Wähle, wie der Vertrag gekündigt werden kann. Kassensturz erinnert dich 30 Tage vor der Frist.";
+  if (preset === "term30" || preset === "term90") {
+    foot = saved === preset
+      ? "Läuft die Laufzeit ab, ohne dass du kündigst, verlängert sich der Vertrag meist um 12 Monate."
+      : "Trag ein, bis wann der Vertrag läuft. Das steht in deinen Vertragsunterlagen.";
+  } else if (preset === "custom") {
+    foot = saved === "custom" && c.cancel_by
+      ? "Kassensturz erinnert dich 30 Tage vor der Frist."
+      : "Trag die Frist in Tagen ein. Mit dem Ende der Laufzeit rechnet Kassensturz aus, bis wann du kündigen musst.";
+  } else if (preset === "monthly") {
+    foot = "";
+  }
+  return { computed, foot };
+}
+
+function noticeSection(c, uid) {
+  const preset = presetOf(c);
+  const term = validISO(c.effective_term_end) ? c.effective_term_end : validISO(c.term_end) ? c.term_end : "";
+  const { computed, foot } = noticeTexts(c, preset);
+  const items = PRESETS.map((p) => ({ ...p, active: p.value === preset }));
+  return html`<section class="section vt-notice" id="kuendigung" data-vt-notice>
+    <div class="section-head"><h2>Kündigung</h2></div>
+    <div class="form-group">
+      <div class="form-row vt-chiprow">${chips(items, { name: "vt-preset", radio: true, label: "Wie kann der Vertrag gekündigt werden?", wrap: true })}</div>
+      <div class="form-row" data-vt-term-row ${["term30", "term90", "custom"].includes(preset) ? "" : "hidden"}>
+        <label for="vt-term-${uid}">Laufzeit bis</label><input type="date" id="vt-term-${uid}" name="term_end" value="${term}"></div>
+      <div class="form-row" data-vt-days-row ${preset === "custom" ? "" : "hidden"}>
+        <label for="vt-days-${uid}">Frist in Tagen</label><input type="number" id="vt-days-${uid}" name="cancel_notice_days" inputmode="numeric" min="1" max="730" step="1" placeholder="z. B. 30" value="${preset === "custom" && Number(c.cancel_notice_days) > 0 ? Number(c.cancel_notice_days) : ""}" enterkeyhint="done"></div>
+      <div class="item no-lead vt-computed" data-vt-computed ${computed ? "" : "hidden"}>${computedMarkup(computed)}</div>
+    </div>
+    <p class="field-error" data-vt-notice-error hidden>${icon("exclamation-circle", { size: 13 })}<span data-vt-notice-error-text></span></p>
+    <p class="section-foot" data-vt-notice-foot ${foot ? "" : "hidden"}>${foot}</p>
+  </section>`;
+}
+
+function computedMarkup(computed) {
+  if (!computed) return "";
+  const meta = computed.soon ? tag("warning", nb(computed.meta), "clock") : computed.meta;
+  return html`<span class="body"><span class="title">${computed.title}</span>${meta ? html`<span class="meta">${meta}</span>` : ""}</span>`;
+}
+
+/** The letter button is filled only when it matters now (§5.10.1 point 5). */
+function buttonsMarkup(c) {
+  const urgent = deadlineSoon(c) || Boolean(recentIncrease(c));
+  const income = c.direction === "in" || isSaving(c);
+  if (isIgnored(c)) return "";
+  if (isCancelled(c)) {
+    return html`<div class="vt-buttons"><button type="button" class="btn plain" data-action="vt-uncancel">${income ? "Doch nicht beendet" : "Doch nicht gekündigt"}</button></div>`;
+  }
+  if (c.status === "ended") return "";
+  return html`<div class="vt-buttons">
+    ${letterable(c) ? html`<button type="button" class="btn block ${urgent ? "primary" : ""}" data-action="vt-letter">Kündigungsschreiben</button>` : ""}
+    <button type="button" class="btn plain" data-action="vt-mark">${income ? "Als beendet markieren" : "Als gekündigt markieren"}</button>
+  </div>`;
+}
+
+function upcomingSection(c) {
+  // A cancelled contract only runs until its end (when it is known); afterwards nothing is due.
+  const end = isCancelled(c) ? (validISO(c.effective_term_end) ? c.effective_term_end : validISO(c.term_end) ? c.term_end : "") : null;
+  const dates = list(c.upcoming).filter((d) => validISO(d) && daysUntil(d) >= 0 && (end === null || (end && d <= end))).slice(0, 3);
+  if (!dates.length || isIgnored(c) || c.status === "ended") return "";
+  const signed = c.direction === "in" ? perPayment(c) : -perPayment(c);
+  return section({
+    title: "Demnächst",
+    body: group(dates.map((d) => row({ lead: dateTile(d), title: dateShortDE(d), meta: relativeDays(d), amount: signed }))),
+    cls: "vt-upcoming",
+  });
+}
+
+function paymentsSection(c) {
+  const bookings = list(c.bookings).filter((b) => b && ID.test(String(b.id)) && validISO(b.booking_date) && isCents(b.amount_cents));
+  // The first booking at a new, higher price gets „teurer".
+  const raised = new Set();
+  for (const change of list(c.price_history)) {
+    if (!change || !validISO(change.date) || !isCents(change.old) || !isCents(change.new) || Math.abs(change.new) <= Math.abs(change.old)) continue;
+    const first = bookings.filter((b) => b.booking_date >= change.date).sort((a, b) => a.booking_date.localeCompare(b.booking_date))[0];
+    if (first) raised.add(first.id);
+  }
+  const rows = bookings.slice(0, 6).map((b) => row({
+    title: dateShortDE(b.booking_date),
+    titleGlyph: raised.has(b.id) ? tag("warning", "teurer", "arrow-up-right") : null,
+    amount: b.amount_cents,
+    action: "vt-tx",
+    data: { tx: b.id },
+    cls: "vt-pay",
+  }));
+  if (!rows.length) {
+    return section({
+      title: "Zahlungen",
+      body: quiet(c.manual ? "Selbst angelegt: Kassensturz rechnet mit den Zahlungen, auch ohne Buchung." : "Noch keine Buchung zugeordnet."),
+      cls: "vt-payments",
+    });
+  }
+  rows.push(row({ title: "Alle in Buchungen", href: `#/buchungen?contract=${c.id}`, cls: "vt-all" }));
+  return section({ title: "Zahlungen", body: group(rows), cls: "vt-payments" });
+}
+
+function categoryValue(c) {
+  return html`<span>${c.category}</span>${CHEVRON}`;
+}
+
+function detailsSection(c, uid) {
+  return section({
+    title: "Details",
+    cls: "vt-details",
+    body: html`<div class="form-group" data-vt-details>
+      <div class="form-row"><label for="vt-dname-${uid}">Name</label><input id="vt-dname-${uid}" name="user_name" maxlength="80" value="${c.name}" autocomplete="off" enterkeyhint="done"></div>
+      <button type="button" class="form-row as-button" data-action="vt-category"><span class="label">Kategorie</span><span class="form-value" data-vt-category>${categoryValue(c)}</span></button>
+      <div class="form-row"><span class="label">Konto</span><span class="form-value">${text(c.account_name, "Kein bestimmtes Konto")}</span></div>
+      <div class="form-row"><span class="label">Rhythmus</span><span class="form-value">${c.interval_label}</span></div>
+      ${c.direction === "out" && !isSaving(c) ? html`
+        <div class="form-row"><label for="vt-demail-${uid}">Anbieter-E-Mail</label><input type="email" id="vt-demail-${uid}" name="provider_email" inputmode="email" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="254" placeholder="Optional" value="${text(c.provider_email)}" enterkeyhint="done" aria-describedby="vt-demail-error-${uid}"></div>
+        <div class="form-row vt-stack"><label for="vt-daddr-${uid}">Anbieter-Adresse</label><textarea id="vt-daddr-${uid}" name="provider_address" rows="${rowsFor(c.provider_address)}" maxlength="300" placeholder="Optional, für das Kündigungsschreiben">${text(c.provider_address)}</textarea></div>` : ""}
+      <div class="form-row vt-stack"><label for="vt-dnote-${uid}">Notiz</label><textarea id="vt-dnote-${uid}" name="note" rows="${rowsFor(c.note, 2)}" maxlength="500" placeholder="Optional">${typeof c.note === "string" ? c.note : ""}</textarea></div>
+    </div>
+    <p class="field-error" id="vt-demail-error-${uid}" data-vt-email-error hidden>${icon("exclamation-circle", { size: 13 })}<span>Bitte eine gültige E-Mail-Adresse eingeben, z. B. kuendigung@anbieter.de.</span></p>`,
+  });
+}
+
+function dangerMarkup(c) {
+  if (c.manual) return html`<div class="vt-danger">${group([row({ title: "Vertrag löschen", kind: "danger", action: "vt-delete", cls: "center" })])}</div>`;
+  if (isIgnored(c)) return html`<div class="vt-danger">${group([row({ title: "Doch ein Vertrag", kind: "plain", action: "vt-unignore", cls: "vt-undo" })])}</div>`;
+  return html`<div class="vt-danger">${group([row({ title: "Das ist kein Vertrag", kind: "danger", action: "vt-ignore", cls: "center" })])}</div>`;
+}
+
+const normAddress = (value) => String(value || "").replace(/\r\n?/g, "\n").trim().split("\n").map((line) => line.split(/\s+/).filter(Boolean).join(" ")).join("\n").trim();
+const normName = (value) => String(value || "").replace(/\s+/g, " ").trim();
+/** Enough rows for the stored lines (no inner scrolling for a normal address), at most 6. */
+const rowsFor = (value, min = 3) => Math.min(6, Math.max(min, String(value || "").split("\n").length + 1));
+
+async function renderDetail(view, route, app) {
+  view.classList.add("vt-page", "vt-detail");
+  const back = route.parent || BACK;
+  const id = String(route.params?.id ?? route.parts?.[1] ?? "");
+  mount(view, skeleton("hero"));
+  const notFound = () => html`${pageHeader({ title: "Vertrag", back })}${emptyState({
+    icon: "doc", title: "Vertrag nicht gefunden", text: "Vielleicht wurde er gelöscht oder neu erkannt.", action: { label: "Zu den Verträgen", href: "#/vertraege" },
+  })}`;
+  if (!ID.test(id)) {
+    mount(view, notFound());
+    return null;
+  }
+
+  let c;
+  try {
+    c = clean(await api.get(`/api/contracts/${id}`));
+  } catch (error) {
+    if (error?.cancelled) return null;
+    if (error?.status === 404) {
+      mount(view, notFound());
+      return null;
+    }
+    mount(view, html`${pageHeader({ title: "Vertrag", back })}${errorState("Dieser Vertrag konnte nicht geladen werden.", error)}`);
+    return on(view, "click", "[data-action=vt-retry]", () => app.refresh());
+  }
+  if (!c) {
+    mount(view, notFound());
+    return null;
+  }
+
+  const uid = ++seq;
+  const offs = [];
+  const timers = new Set();
+  let disposed = false;
+  const later = (fn, ms) => {
+    const t = setTimeout(() => {
+      timers.delete(t);
+      if (!disposed) fn();
+    }, ms);
+    timers.add(t);
+    return t;
   };
+
+  mount(view, html`
+    ${topBlock(c, back)}
+    ${priceCard(c)}
+    ${letterable(c) ? noticeSection(c, uid) : ""}
+    <div data-vt-buttons>${buttonsMarkup(c)}</div>
+    ${upcomingSection(c)}
+    ${paymentsSection(c)}
+    ${detailsSection(c, uid)}
+    ${dangerMarkup(c)}`);
+
+  /** Fresh contract data without drawing the page again (fields keep their focus). */
   const reload = async () => {
     try {
-      await load();
+      const next = clean(await api.get(`/api/contracts/${c.id}`));
+      if (next) c = next;
     } catch (error) {
-      showError(error);
+      if (!error?.cancelled) showError(error);
     }
+    return c;
   };
-  await load();
+  const paintButtons = () => mount($("[data-vt-buttons]", view), buttonsMarkup(c));
+  const refreshPage = () => app.refresh();
 
-  const termValues = (form) => ({ cancel_notice_days: form.cancel_notice_days.value.trim(), term_end: form.term_end.value });
-  const termChanges = (form) => {
-    const c = state.c;
-    const values = termValues(form);
-    const body = {};
-    if (values.cancel_notice_days !== String(c.cancel_notice_days ?? "")) body.cancel_notice_days = values.cancel_notice_days === "" ? null : Number(values.cancel_notice_days);
-    if (values.term_end !== (c.term_end || "")) body.term_end = values.term_end || null;
-    return body;
-  };
+  // ------------------------------------------------------------------ Kündigung (§7.11)
 
-  listeners.push(
-    on(view, "click", "[data-state]", async (_e, button) => {
-      const c = state.c;
-      const next = button.dataset.state;
-      if (next === "cancelled") return cancelSheet(c, reload);
-      if (next === "ignored") {
-        const ok = await confirmDialog(
-          "Kein Vertrag?",
-          `${c.name} zählt dann nicht mehr zu deinen ${c.direction === "in" ? "regelmäßigen Einnahmen" : "Fixkosten"}, und die Prognose rechnet nicht mehr mit diesen Zahlungen. Du kannst das jederzeit zurücksetzen.`,
-          { confirm: "Kein Vertrag" },
-        );
-        if (!ok) return;
+  const notice = $("[data-vt-notice]", view);
+  if (notice) {
+    const termRow = $("[data-vt-term-row]", notice);
+    const daysRow = $("[data-vt-days-row]", notice);
+    const termInput = $("input[name=term_end]", notice);
+    const daysInput = $("input[name=cancel_notice_days]", notice);
+    const computedRow = $("[data-vt-computed]", notice);
+    const footLine = $("[data-vt-notice-foot]", notice);
+    const errorLine = $("[data-vt-notice-error]", notice);
+    let preset = presetOf(c);
+    let saving = Promise.resolve();
+
+    const paintNotice = () => {
+      termRow.hidden = !["term30", "term90", "custom"].includes(preset);
+      daysRow.hidden = preset !== "custom";
+      const { computed, foot } = noticeTexts(c, preset);
+      computedRow.hidden = !computed;
+      mount(computedRow, computedMarkup(computed));
+      footLine.hidden = !foot;
+      footLine.textContent = foot;
+    };
+    const showNoticeError = (message) => {
+      errorLine.hidden = !message;
+      $("[data-vt-notice-error-text]", errorLine).textContent = message || "";
+    };
+    const body = () => {
+      if (preset === "monthly") return { notice_kind: "monthly" };
+      if (preset === "term30" || preset === "term90") {
+        if (!validISO(termInput.value)) return null;
+        return { notice_kind: "term_end", cancel_notice_days: preset === "term90" ? 90 : 30, term_end: termInput.value };
       }
-      const messages = { confirmed: "Bestätigt.", ignored: "Als „Kein Vertrag“ markiert.", "": "Zurückgesetzt." };
-      await busy(button, async () => {
-        try {
-          await patchContract(c.id, { user_state: next }, messages[next]);
-          await reload();
-        } catch (error) {
-          showError(error);
+      if (preset === "custom") {
+        const days = Number(daysInput.value);
+        if (!Number.isInteger(days) || days < 1 || days > 730) return null;
+        return { notice_kind: "custom", cancel_notice_days: days, term_end: validISO(termInput.value) ? termInput.value : null };
+      }
+      return null;
+    };
+    const sameAsSaved = (b) => b && presetOf(c) === preset && (b.notice_kind === "monthly"
+      || (b.term_end || null) === (validISO(c.effective_term_end) ? c.effective_term_end : c.term_end || null)
+        && Number(b.cancel_notice_days) === Number(c.cancel_notice_days));
+    // Saves run one after the other; each one looks at the values only when it is its turn, so a
+    // second change event for the same value sends nothing.
+    const saveNotice = () => {
+      saving = saving.then(async () => {
+        const b = body();
+        if (disposed) return;
+        if (!b || sameAsSaved(b)) {
+          paintNotice();
+          return;
         }
-      });
-    }),
-    on(view, "click", "[data-action=rename]", () => renameSheet(state.c, reload)),
-    on(view, "click", "[data-action=category]", async () => {
-      const c = state.c;
-      const picked = await pickCategory({ current: c.category_id, kind: c.direction === "in" ? "income" : "expense", title: "Kategorie für den Vertrag" });
-      if (!picked || picked === c.category_id) return;
-      try {
-        await patchContract(c.id, { user_category_id: picked }, "Kategorie geändert.");
+        showNoticeError("");
+        try {
+          await api.patch(`/api/contracts/${c.id}`, b);
+        } catch (error) {
+          if (!error?.cancelled) showNoticeError(error instanceof ApiError && error.message ? error.message : "Das hat nicht geklappt. Versuch es noch einmal.");
+          return;
+        }
+        invalidateCaches();
         await reload();
-      } catch (error) {
-        showError(error);
+        if (disposed) return;
+        paintNotice();
+        paintButtons();
+        toast("Gespeichert.");
+      });
+      return saving;
+    };
+
+    offs.push(
+      on(notice, "change", "[data-chips=vt-preset]", (event) => {
+        const value = event.detail?.value;
+        if (!PRESETS.some((p) => p.value === value)) return;
+        preset = value;
+        showNoticeError("");
+        paintNotice();
+        if (body()) saveNotice();
+        else later(() => (preset === "custom" ? daysInput : termInput).focus({ preventScroll: false }), 30);
+      }),
+      on(notice, "change", "input[name=term_end], input[name=cancel_notice_days]", (_event, input) => {
+        if (input === daysInput && daysInput.value && body() === null) {
+          showNoticeError("Bitte eine Frist zwischen 1 und 730 Tagen eingeben.");
+          daysInput.setAttribute("aria-invalid", "true");
+          return;
+        }
+        daysInput.removeAttribute("aria-invalid");
+        saveNotice();
+      }),
+      on(notice, "keydown", "input", (event, input) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          input.blur();
+        }
+      }),
+    );
+  }
+
+  // ------------------------------------------------------------------ Details: save on blur (§5.10.1 point 7)
+
+  const details = $("[data-vt-details]", view);
+  const emailError = $("[data-vt-email-error]", view);
+  const saveField = async (key, value) => {
+    try {
+      await api.patch(`/api/contracts/${c.id}`, { [key]: value });
+    } catch (error) {
+      if (!error?.cancelled) showError(error);
+      return false;
+    }
+    invalidateCaches();
+    await reload();
+    toast("Gespeichert.");
+    return true;
+  };
+  const setName = (name) => {
+    const title = $(".inline-title", view);
+    const bar = $(".navbar-title", view);
+    if (title) title.textContent = name;
+    if (bar) bar.textContent = name;
+  };
+  offs.push(
+    on(details, "change", "input, textarea", async (_event, field) => {
+      const key = field.name;
+      if (key === "user_name") {
+        const value = normName(field.value);
+        if (value === c.name) return;
+        if (await saveField("user_name", value) && !disposed) {
+          field.value = c.name;
+          setName(c.name);
+        }
+      } else if (key === "provider_email") {
+        const value = field.value.trim();
+        if (value && !EMAIL.test(value)) {
+          emailError.hidden = false;
+          field.setAttribute("aria-invalid", "true");
+          return;
+        }
+        emailError.hidden = true;
+        field.removeAttribute("aria-invalid");
+        if (value === text(c.provider_email)) return;
+        await saveField("provider_email", value);
+      } else if (key === "provider_address") {
+        const value = normAddress(field.value);
+        if (value === normAddress(c.provider_address)) return;
+        await saveField("provider_address", value);
+      } else if (key === "note") {
+        const value = field.value.trim().slice(0, 500);
+        if (value === (typeof c.note === "string" ? c.note.trim() : "")) return;
+        await saveField("note", value);
       }
     }),
-    on(view, "input", "[data-form=term]", (_e, form) => {
-      const values = termValues(form);
-      mount($("[data-deadline]", form), deadlineInfo(state.c, values));
-      $("[data-save-term]", form).disabled = !Object.keys(termChanges(form)).length;
-    }),
-    on(view, "submit", "[data-form=term]", async (event, form) => {
-      event.preventDefault();
-      const body = termChanges(form);
-      if (!Object.keys(body).length) return;
-      if (body.cancel_notice_days !== undefined && body.cancel_notice_days !== null && (!Number.isInteger(body.cancel_notice_days) || body.cancel_notice_days < 0)) {
-        return toast("Bitte die Frist in ganzen Tagen angeben.", { error: true });
+    on(details, "keydown", "input", (event, input) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        input.blur();
       }
-      await busy(event.submitter, async () => {
-        try {
-          await patchContract(state.c.id, body, "Gespeichert.");
-          await reload();
-        } catch (error) {
-          showError(error);
-        }
-      });
     }),
-    on(view, "click", "[data-action=letter]", (_e, button) =>
-      busy(button, () => letterSheet(state.c, { onMarkCancelled: () => cancelSheet(state.c, reload) })),
-    ),
-    on(view, "input", "[data-form=note]", (_e, form) => {
-      $("[data-save-note]", form).disabled = form.note.value.trim() === (state.c.note || "").trim();
+    on(details, "input", "input[name=provider_email]", (_event, field) => {
+      if (!emailError.hidden && (!field.value.trim() || EMAIL.test(field.value.trim()))) {
+        emailError.hidden = true;
+        field.removeAttribute("aria-invalid");
+      }
     }),
-    on(view, "submit", "[data-form=note]", async (event, form) => {
-      event.preventDefault();
-      const note = form.note.value.trim();
-      await busy(event.submitter, async () => {
-        try {
-          // An empty note is sent as a single space: the API turns "" into NULL, which the column refuses.
-          await patchContract(state.c.id, { note }, note ? "Notiz gespeichert." : "Notiz gelöscht.");
-          await reload();
-        } catch (error) {
-          showError(error);
-        }
-      });
-    }),
-    on(view, "click", "[data-tx]", (_e, row) => openTransaction(Number(row.dataset.tx), { onChange: reload })),
-    on(view, "click", "[data-action=delete]", async (_e, button) => {
-      const c = state.c;
-      if (!(await confirmDialog("Vertrag löschen?", `${c.name} wird aus deinen Verträgen und der Prognose entfernt. Buchungen bleiben erhalten.`, { confirm: "Löschen", danger: true }))) return;
-      await busy(button, async () => {
-        try {
-          await api.del(`/api/contracts/${c.id}`);
-          invalidateCaches();
-          toast("Vertrag gelöscht.");
-          app.navigate(`#/vertraege${c.direction === "in" ? "?tab=in" : ""}`);
-        } catch (error) {
-          showError(error);
-        }
-      });
+    on(view, "click", "[data-action=vt-category]", async (_event, button) => {
+      const picked = await pickCategory({ title: "Kategorie für den Vertrag", current: c.category_id, kind: c.direction === "in" ? "income" : "expense" });
+      if (!picked || picked === c.category_id || disposed) return;
+      if (await saveField("user_category_id", picked) && !disposed) {
+        mount($("[data-vt-category]", view), categoryValue(c));
+        mount($("[data-vt-avatar]", view), avatar(c.group_key, c.icon, { size: 56 }));
+        button.focus({ preventScroll: true });
+      }
     }),
   );
+
+  // ------------------------------------------------------------------ actions
+
+  offs.push(
+    on(view, "click", "[data-action=vt-letter]", (_event, button) => busy(button, () => openLetter({
+      c, view, app, later, alive: () => !disposed, registerOff: (off) => offs.push(off),
+    }))),
+    on(view, "click", "[data-action=vt-mark]", (_event, button) => busy(button, () => setState(c, "cancelled", { after: refreshPage }))),
+    on(view, "click", "[data-action=vt-uncancel]", (_event, button) => busy(button, () => setState(c, "", { after: refreshPage }))),
+    on(view, "click", "[data-action=vt-unignore]", (_event, button) => busy(button, () => setState(c, "", { after: refreshPage }))),
+    on(view, "click", "[data-action=vt-ignore]", async () => {
+      const counted = c.direction === "in" ? "regelmäßige Einnahme" : isSaving(c) ? "Sparrate" : "feste Kosten";
+      const choice = await actionSheet({
+        title: "Kein Vertrag?",
+        message: `Die Zahlungen bleiben in Buchungen, zählen aber nicht mehr als ${counted}.`,
+        actions: [{ label: "Das ist kein Vertrag", value: "ignore", danger: true }],
+      });
+      if (choice !== "ignore" || disposed) return;
+      await setState(c, "ignored", { after: refreshPage });
+    }),
+    on(view, "click", "[data-action=vt-delete]", async () => {
+      const choice = await actionSheet({
+        title: "Vertrag löschen?",
+        message: "Der Vertrag verschwindet aus den Verträgen und der Prognose. Buchungen bleiben erhalten.",
+        actions: [{ label: "Vertrag löschen", value: "delete", danger: true }],
+      });
+      if (choice !== "delete" || disposed) return;
+      try {
+        await api.del(`/api/contracts/${c.id}`);
+      } catch (error) {
+        if (!error?.cancelled) showError(error);
+        return;
+      }
+      invalidateCaches();
+      toast("Vertrag gelöscht.");
+      app.navigate("#/vertraege", { replace: true });
+    }),
+    on(view, "click", "[data-action=vt-tx]", (_event, button) => {
+      const tx = Number(button.dataset.tx);
+      if (ID.test(String(tx))) openTransaction(tx, { onChange: refreshPage });
+    }),
+  );
+
+  // ?focus=preis: scroll to the price card once the page is on screen.
+  if (route.query?.focus === "preis" && $("#preis", view)) {
+    let tries = 0;
+    const go = () => {
+      const card = $("#preis", view);
+      if (!card || !view.isConnected) return;
+      if (view.classList.contains("is-pending") && tries++ < 20) return later(go, 50);
+      card.scrollIntoView({ block: "start", behavior: reducedMotion() ? "auto" : "smooth" });
+      card.focus({ preventScroll: true });
+    };
+    later(go, 80);
+  }
+
+  return () => {
+    disposed = true;
+    timers.forEach((t) => clearTimeout(t));
+    timers.clear();
+    offs.forEach((off) => off());
+  };
+}
+
+// ---------------------------------------------------------------------------- Kündigungsschreiben (§5.10.2, §7.12)
+
+/** The server's mailto, only when it is exactly what we expect (RFC 6068 encoded, our address). */
+function checkedMailto(link, to) {
+  if (typeof link !== "string" || link.length > 20000) return null;
+  const match = /^mailto:([^?#\s]+)\?subject=([A-Za-z0-9%._~-]*)&body=([A-Za-z0-9%._~-]*)$/.exec(link);
+  if (!match) return null;
+  try {
+    return decodeURIComponent(match[1]) === to ? link : null;
+  } catch {
+    return null;
+  }
+}
+
+const addressPart = (to) => encodeURIComponent(to).replace(/%40/g, "@");
+
+/** The preview with the placeholders („[PLZ Ort]") marked. */
+function previewMarkup(letterText) {
+  const parts = String(letterText).split(/(\[[^\]\n]{1,40}\])/);
+  return parts.map((part, i) => (i % 2 ? html`<mark class="vt-ph">${part}</mark>` : part));
+}
+
+async function openLetter({ c, view, app, later, alive, registerOff }) {
+  // The Sonderkündigung sentence only for a recent increase (≤ 60 days); it is on by default then.
+  const recent = recentIncrease(c);
+  let usePrice = Boolean(recent);
+  const path = () => `/api/contracts/${c.id}/letter${usePrice ? "?reason=price" : ""}`;
+  const valid = (l) => l && typeof l.subject === "string" && typeof l.text === "string" && l.text.length > 0;
+  let letter;
+  try {
+    letter = await api.get(path());
+  } catch (error) {
+    if (!error?.cancelled) showError(error);
+    return;
+  }
+  if (!valid(letter)) {
+    toast("Das Kündigungsschreiben konnte nicht geladen werden.", { error: true });
+    return;
+  }
+
+  const id = ++seq;
+  const canShare = typeof navigator.share === "function";
+  let saved = { to: text(c.provider_email), address: normAddress(c.provider_address) };
+  let changed = false;
+  let chain = Promise.resolve(true);
+  let timer = null;
+  let asked = false;
+
+  const s = sheet("Kündigungsschreiben", html`<form class="vt-letter" data-vt-letter novalidate>
+      <div class="form-group">
+        <div class="form-row"><label for="vt-to-${id}">An</label><input type="email" id="vt-to-${id}" name="to" inputmode="email" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="254" placeholder="E-Mail des Anbieters" value="${saved.to}" enterkeyhint="done" aria-describedby="vt-to-error-${id}"></div>
+        <div class="form-row vt-stack"><label for="vt-addr-${id}">Adresse</label><textarea id="vt-addr-${id}" name="address" rows="${rowsFor(c.provider_address)}" maxlength="300" placeholder="Straße, PLZ und Ort (optional)">${text(c.provider_address)}</textarea></div>
+      </div>
+      <p class="field-error" id="vt-to-error-${id}" data-vt-to-error hidden>${icon("exclamation-circle", { size: 13 })}<span>Bitte eine gültige E-Mail-Adresse eingeben, z. B. kuendigung@anbieter.de.</span></p>
+      <p class="section-foot">Wird für diesen Vertrag gespeichert.</p>
+      ${recent ? html`<div class="group vt-gap">${switchRow({ name: "vt-price", label: "Wegen der Preiserhöhung kündigen", checked: usePrice })}</div>` : ""}
+      <div class="group-head vt-preview-head"><span>Vorschau</span></div>
+      <div class="card vt-preview" tabindex="0" role="region" aria-label="Vorschau des Kündigungsschreibens" data-vt-preview>${previewMarkup(letter.text)}</div>
+      <div data-vt-hints></div>
+      <p class="section-foot">Viele Anbieter haben auf ihrer Website einen Kündigungsbutton – oft der schnellste Weg.</p>
+    </form>`, {
+    detent: "large",
+    className: "vt-sheet vt-letter-sheet",
+    foot: html`<button type="button" class="btn primary block" data-vt-mail disabled>${icon("mail")}<span>Per E-Mail senden</span></button>
+      ${canShare ? html`<button type="button" class="btn block" data-vt-share>${icon("share")}<span>Teilen …</span></button>` : ""}
+      <button type="button" class="btn plain" data-vt-copy>Text kopieren</button>`,
+    onClose: () => {
+      clearTimeout(timer);
+      // Not after a lock or logout: the shell closes the sheets after it cleaned up the page.
+      if (changed && alive() && view.isConnected) app.refresh();
+    },
+  });
+
+  const root = $("[data-vt-letter]", s.element);
+  const toInput = $("input[name=to]", root);
+  const addrInput = $("textarea[name=address]", root);
+  const toError = $("[data-vt-to-error]", root);
+  const preview = $("[data-vt-preview]", root);
+  const hints = $("[data-vt-hints]", root);
+  const mailButton = $("[data-vt-mail]", s.element);
+
+  const toValue = () => toInput.value.trim();
+  const paintHints = () => {
+    const lines = [];
+    if (/\[(Straße Hausnummer|PLZ Ort)\]/.test(letter.text)) {
+      lines.push(html`<p class="section-foot">Was in [eckigen Klammern] steht, ergänzt du vor dem Senden. Deine eigene Adresse speichert Kassensturz nicht.</p>`);
+    }
+    if (letter.text.includes("[Dein Name]")) {
+      lines.push(html`<p class="section-foot">Deinen Namen trägst du einmal unter <a href="#/einstellungen/angaben">Einstellungen › Angaben</a> ein.</p>`);
+    }
+    mount(hints, lines);
+  };
+  const paint = () => {
+    mount(preview, previewMarkup(letter.text));
+    paintHints();
+    mailButton.disabled = !EMAIL.test(toValue());
+  };
+  paint();
+
+  const showToError = (show) => {
+    toError.hidden = !show;
+    if (show) toInput.setAttribute("aria-invalid", "true");
+    else toInput.removeAttribute("aria-invalid");
+  };
+
+  const fetchLetter = async () => {
+    try {
+      const next = await api.get(path());
+      if (!valid(next)) throw new Error("ungültig");
+      letter = next;
+      if (s.element.isConnected) paint();
+      return true;
+    } catch (error) {
+      if (!error?.cancelled) toast("Das Kündigungsschreiben konnte nicht neu geladen werden.", { error: true });
+      return false;
+    }
+  };
+
+  /** Saves the address fields (an invalid e-mail stays unsaved) and reloads the letter. */
+  const saveNow = async () => {
+    const now = { to: toValue(), address: normAddress(addrInput.value) };
+    const body = {};
+    if (now.to !== saved.to && (!now.to || EMAIL.test(now.to))) body.provider_email = now.to;
+    if (now.address !== saved.address) body.provider_address = now.address;
+    if (!Object.keys(body).length) return true;
+    try {
+      await api.patch(`/api/contracts/${c.id}`, body);
+    } catch (error) {
+      if (!error?.cancelled) showError(error);
+      return false;
+    }
+    changed = true;
+    saved = { to: "provider_email" in body ? body.provider_email : saved.to, address: "provider_address" in body ? body.provider_address : saved.address };
+    invalidateCaches();
+    return fetchLetter();
+  };
+  const flush = () => {
+    clearTimeout(timer);
+    timer = null;
+    chain = chain.then(saveNow, saveNow);
+    return chain;
+  };
+  const queue = () => {
+    clearTimeout(timer);
+    timer = setTimeout(flush, 700);
+  };
+
+  root.addEventListener("submit", (event) => event.preventDefault());
+  toInput.addEventListener("input", () => {
+    const value = toValue();
+    if (!toError.hidden && (!value || EMAIL.test(value))) showToError(false);
+    mailButton.disabled = !EMAIL.test(value);
+    queue();
+  });
+  toInput.addEventListener("change", () => {
+    const value = toValue();
+    showToError(Boolean(value) && !EMAIL.test(value));
+    flush();
+  });
+  toInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      toInput.blur();
+    }
+  });
+  addrInput.addEventListener("input", queue);
+  addrInput.addEventListener("change", flush);
+  $("input[name=vt-price]", root)?.addEventListener("change", (event) => {
+    usePrice = event.target.checked;
+    chain = chain.then(fetchLetter, fetchLetter);
+  });
+
+  // „Hast du die Kündigung abgeschickt?" once the page is visible again (§5.10.2 „After sending").
+  const ask = () => {
+    if (asked || isCancelled(c) || !alive() || !view.isConnected || document.visibilityState !== "visible") return;
+    asked = true;
+    actionSheet({
+      title: "Hast du die Kündigung abgeschickt?",
+      actions: [{ label: "Als gekündigt markieren", value: "yes", bold: true }],
+      cancel: "Später",
+    }).then(async (choice) => {
+      if (choice !== "yes" || !alive() || !view.isConnected) return;
+      changed = false;
+      s.close();
+      await setState(c, "cancelled", { after: () => app.refresh() });
+    });
+  };
+  const askWhenBack = () => {
+    let wentAway = false;
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") wentAway = true;
+      else if (wentAway) {
+        stop();
+        later(ask, 400);
+      }
+    };
+    const stop = () => document.removeEventListener("visibilitychange", onVisibility);
+    document.addEventListener("visibilitychange", onVisibility);
+    registerOff(stop);
+    // A mail program that opens beside the browser (desktop) does not hide the page.
+    later(() => {
+      if (!wentAway) {
+        stop();
+        ask();
+      }
+    }, 2500);
+  };
+
+  const go = (href) => {
+    window.location.href = href;
+  };
+
+  on(s.element, "click", "[data-vt-mail]", async (_event, button) => {
+    const to = toValue();
+    if (!EMAIL.test(to)) {
+      showToError(true);
+      toInput.focus();
+      return;
+    }
+    await busy(button, async () => {
+      const ok = await flush();
+      if (!ok || letter.to !== to) {
+        if (ok) toast("Die E-Mail-Adresse konnte nicht gespeichert werden.", { error: true });
+        return;
+      }
+      const link = letter.text.length <= MAILTO_MAX ? checkedMailto(letter.mailto, to) : null;
+      if (link) {
+        go(link);
+      } else {
+        const copied = await writeClipboard(letter.text);
+        if (copied) toast("Text kopiert – füge ihn in die E-Mail ein.");
+        else toast("Kopieren hat nicht geklappt. Kopiere den Text aus der Vorschau.", { error: true });
+        go(`mailto:${addressPart(to)}?subject=${encodeURIComponent(letter.subject)}`);
+      }
+      askWhenBack();
+    });
+  });
+
+  on(s.element, "click", "[data-vt-share]", async (_event, button) => {
+    if (timer || toValue() !== saved.to || normAddress(addrInput.value) !== saved.address) await flush();
+    try {
+      await navigator.share({ title: letter.subject, text: letter.text });
+    } catch (error) {
+      if (error?.name === "AbortError") return;
+      toast(error?.name === "NotAllowedError" ? "Tippe noch einmal auf „Teilen …“." : "Teilen hat nicht geklappt. Kopiere den Text stattdessen.", { error: true });
+      return;
+    }
+    if (button.isConnected) ask();
+  });
+
+  on(s.element, "click", "[data-vt-copy]", async () => {
+    if (timer || normAddress(addrInput.value) !== saved.address) await flush();
+    const copied = await writeClipboard(letter.text);
+    if (!copied) {
+      toast("Kopieren hat nicht geklappt. Markiere den Text in der Vorschau.", { error: true });
+      return;
+    }
+    toast("Kopiert.");
+    later(ask, 600);
+  });
 }
 
 // ---------------------------------------------------------------------------- entry
 
-export async function render(view, route, app) {
-  const listeners = [];
-  const cleanup = () => listeners.forEach((off) => off());
-  try {
-    if (route.parts[1] && /^\d+$/.test(route.parts[1])) await renderDetail(view, route, app, listeners);
-    else await renderList(view, route, app, listeners);
-  } catch (error) {
+/**
+ * With a view transition the shell swaps the page in after it stored this page's cleanup, and then
+ * runs that cleanup at once (app.js renderRoute → reveal → swap → runCleanup; see the report). The
+ * cleanup therefore only acts once the page is on screen (#view) or gone, never while it is still
+ * being swapped in.
+ */
+function guardCleanup(view, cleanup) {
+  return () => {
+    if (view.isConnected && view.id !== "view") return;
     cleanup();
-    throw error;
-  }
-  return cleanup;
+  };
+}
+
+export async function render(view, route, app) {
+  const id = route.params?.id ?? (route.parts?.length > 1 ? route.parts[1] : null);
+  const result = id !== null && id !== undefined ? await renderDetail(view, route, app) : await renderList(view, route, app);
+  return typeof result === "function" ? guardCleanup(view, result) : result;
 }

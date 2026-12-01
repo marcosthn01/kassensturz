@@ -1,123 +1,178 @@
-/* Verbindungen + Apple Pay. Everything is prefixed vb- because page styles stay loaded app-wide. */
+/* Bankverbindungen, connect assistant and Apple Pay (design-spec §5.12).
+   Tokens only, no hex colours, no px font sizes: this file only places the shared components. */
 
-.vb-back { display: inline-flex; align-items: center; gap: 2px; margin: 2px 0 -2px -4px; padding: 4px 6px 4px 2px; border-radius: 8px; font-weight: 600; font-size: 0.9rem; }
-.vb-back svg { width: 18px; height: 18px; }
-.vb-back:hover { text-decoration: none; background: var(--surface-2); }
+/* ---------------- page top ---------------- */
+.vb-sub { display: inline; }
+.subtitle:has(> .vb-sub) { text-wrap: balance; }
+.vb-sub > svg { width: 13px; height: 13px; vertical-align: -1px; margin-right: 5px; color: var(--ink-2); stroke-width: 2; }
+.vb-list { margin-top: 20px; }
+.vb-connect { margin-top: 16px; gap: 6px; }
+.vb-connect svg { width: 17px; height: 17px; }
 
-.vb-grid { display: grid; gap: var(--gap); grid-template-columns: minmax(0, 1fr); align-items: start; }
-@media (min-width: 1000px) {
-  .vb-grid { grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); }
+/* ---------------- connection rows: the row opens the sheet, „Erneuern" sits beside it ---------------- */
+/* at large text sizes the button moves under the row text instead of squeezing the status tag */
+.vb-conn { gap: 8px 12px; flex-wrap: wrap; }
+.vb-conn-open {
+  flex: 1 1 12rem; min-width: 0; min-height: 44px; display: flex; align-items: center; gap: 12px;
+  padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+/* the whole row is the target (stretched); the end button lies above it */
+.vb-conn-open::after { content: ""; position: absolute; inset: 0; }
+.vb-conn-open:focus-visible { outline: none; }
+.vb-conn:has(> .vb-conn-open:focus-visible) { outline: 3px solid var(--focus); outline-offset: -3px; border-radius: inherit; }
+.vb-conn:has(> .vb-conn-open:active) { background: var(--fill-pressed); }
+@media (hover: hover) { .vb-conn:has(> .vb-conn-open:hover) { background: var(--surface-2); } }
+.vb-conn-act { position: relative; z-index: 1; flex: none; margin-left: auto; }
+.vb-conn .body { gap: 2px; }
+
+.item .meta .vb-spin, .vb-hero-status .vb-spin { width: 13px; height: 13px; border-width: 2px; flex: none; }
+.vb-ok { display: inline-grid; place-items: center; flex: none; color: var(--good-text); }
+.vb-ok svg { width: 13px; height: 13px; margin: 0; }
+.item .meta.vb-meta-wrap { white-space: normal; flex-wrap: wrap; align-items: flex-start; row-gap: 2px; }
+.vb-meta-wrap .vb-err {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden;
+  flex: 1 1 100%; min-width: 0;
 }
 
-.vb-lock { display: flex; gap: 8px; align-items: flex-start; margin: -6px 0 14px; font-size: 0.87rem; color: var(--ink-2); }
-.vb-lock svg { width: 16px; height: 16px; margin-top: 2px; color: var(--accent-text); flex: none; }
+/* ---------------- empty state inside a group ---------------- */
+.vb-empty .empty { padding: 28px 20px 24px; }
 
-/* ---------- connection cards ---------- */
-.vb-conn-head { display: flex; align-items: center; gap: 12px; }
-.vb-conn-head .avatar { background: var(--accent-soft); color: var(--accent-text); }
-.vb-conn-title { flex: 1; min-width: 0; }
-.vb-conn-title h2 { overflow-wrap: anywhere; }
-.vb-conn-title .small { overflow-wrap: anywhere; }
-.vb-conn-head .badge { align-self: flex-start; margin-top: 2px; }
-.vb-spin { width: 11px; height: 11px; border-width: 2px; }
-.vb-details { margin-top: 6px; font-size: 0.82rem; color: var(--ink-2); }
-.vb-details > summary { cursor: pointer; font-weight: 600; }
-.vb-details code { display: block; margin-top: 4px; overflow-wrap: anywhere; color: var(--ink-2); }
-/* Workaround: the shared job dialog (lib/jobs.js) shows raw error texts with long unbreakable words. */
-.overlay .callout .text { overflow-wrap: anywhere; }
-
-.vb-facts { display: flex; flex-wrap: wrap; gap: 4px 18px; margin-top: 12px; font-size: 0.85rem; color: var(--ink-2); }
-.vb-facts > span { display: inline-flex; align-items: center; gap: 6px; }
-.vb-facts svg { width: 15px; height: 15px; color: var(--ink-3); }
-
-.vb-accounts { margin: 12px -16px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
-.vb-accounts .item { padding: 9px 16px; }
-.vb-accounts .item .title { font-weight: 550; }
-.vb-noacc { margin: 12px 0 0; padding: 10px 12px; border-radius: var(--radius-sm); background: var(--surface-2); }
-
-.vb-auto { margin-top: 10px; }
-.vb-manual { margin: 12px 0 0; }
-
-.vb-actions { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin: 14px -16px 0; padding: 12px 16px 0; border-top: 1px solid var(--line); }
-.vb-actions > div { display: flex; flex-wrap: wrap; gap: 8px; }
-.vb-actions > div:last-child { margin-left: auto; }
-
-.vb-points { margin: 4px 0 12px; padding-left: 1.2em; color: var(--ink-2); }
-.vb-points li { margin-bottom: 4px; }
-.vb-links { gap: 8px; margin-top: 4px; }
-
-/* ---------- add / edit sheets ---------- */
-.vb-intro { margin-top: -6px; }
-.vb-choices { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); }
-@media (min-width: 760px) {
-  .vb-choices { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+/* ---------------- notice card (§4.30 „notice card") ---------------- */
+.vb-notice {
+  display: flex; align-items: flex-start; gap: 12px; padding: 12px 14px; border-radius: var(--r-md);
+  background: var(--tint-soft); color: var(--ink);
 }
-.vb-choice {
-  display: flex; gap: 12px; align-items: flex-start; width: 100%; padding: 14px; text-align: left; cursor: pointer;
-  border: 1px solid var(--line-strong); border-radius: 14px; background: var(--surface-2); color: var(--ink);
+.vb-notice > svg { width: 20px; height: 20px; flex: none; margin-top: 1px; color: var(--tint); }
+.vb-notice.warn { background: var(--warning-soft); }
+.vb-notice.warn > svg { color: var(--warning-text); }
+.vb-notice.alert { background: var(--critical-soft); }
+.vb-notice.alert > svg { color: var(--critical-text); }
+.vb-notice.good { background: var(--good-soft); }
+.vb-notice.good > svg { color: var(--good-text); }
+.vb-notice-body { flex: 1; min-width: 0; }
+.vb-notice-title { margin: 0; font: var(--t-subhead); font-weight: 600; letter-spacing: var(--ls-subhead); color: var(--ink); }
+.vb-notice-text { margin: 0; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); overflow-wrap: anywhere; }
+.vb-notice-title + .vb-notice-text { margin-top: 2px; }
+.vb-notice-link {
+  display: inline-flex; align-items: center; min-height: 44px; margin: 0 0 -10px;
+  font: var(--t-subhead); font-weight: 600; letter-spacing: var(--ls-subhead); color: var(--tint); text-decoration: none;
 }
-.vb-choice:hover:not(:disabled) { border-color: var(--accent); }
-.vb-choice:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.vb-choice .avatar { background: var(--accent-soft); color: var(--accent-text); }
-.vb-choice-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.vb-choice-title { font-weight: 650; }
-.vb-choice:disabled { cursor: not-allowed; background: var(--surface); border-style: dashed; }
-.vb-choice:disabled .avatar { background: var(--surface-3); color: var(--ink-3); }
-.vb-choice:disabled .vb-choice-title { color: var(--ink-2); }
-.vb-unavailable { display: flex; gap: 6px; align-items: flex-start; color: var(--ink-2); }
-.vb-unavailable svg { width: 15px; height: 15px; margin-top: 2px; color: var(--ink-3); }
+.vb-notice-link:active { opacity: 0.5; }
+.vb-test, .vb-mail-error { margin-top: 12px; }
+.sheet-body .vb-test:first-child { margin-top: 0; margin-bottom: 12px; }
+.vb-rule { margin-top: 20px; }
 
-.vb-backlink { display: inline-flex; align-items: center; gap: 2px; margin: -4px 0 12px; }
-.vb-backlink svg { width: 16px; height: 16px; }
-
-.vb-form-grid { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); }
-@media (min-width: 760px) {
-  .vb-form-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
+/* ---------------- Terminal command (copy, never run) ---------------- */
+.vb-cmd { margin-top: 14px; }
+.vb-cmd-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 8px 2px 16px; }
+.vb-cmd-label {
+  display: flex; align-items: center; gap: 6px; margin: 0; min-width: 0;
+  font: var(--t-footnote); font-weight: 600; letter-spacing: var(--ls-footnote); color: var(--ink-2);
 }
-.vb-guide { padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2); font-size: 0.9rem; min-width: 0; }
-.vb-guide h3 { margin-bottom: 10px; }
-.vb-guide ol.steps li { margin-bottom: 10px; }
-.vb-guide .copybox { margin-top: 8px; background: var(--surface); }
-.vb-guide p:last-child { margin-bottom: 0; }
+.vb-cmd-label svg { width: 13px; height: 13px; flex: none; stroke-width: 2; }
+.vb-cmd-box {
+  display: flex; align-items: center; min-height: 52px; padding: 10px 16px;
+  border-radius: var(--r-lg); background: var(--surface); box-shadow: var(--card-ring);
+}
+.sheet .vb-cmd-box { background: var(--surface-sheet-row); }
+.vb-cmd-text {
+  flex: 1; min-width: 0; font-family: var(--font-mono); font-size: 0.94em; letter-spacing: 0; color: var(--ink);
+  overflow-wrap: anywhere; -webkit-user-select: all; user-select: all;
+}
+.vb-copy { flex: none; font-weight: 600; }
 
-.vb-form .field .help, .vb-grid .field .help { font-weight: 400; }
-.vb-empty .empty .btn svg { width: 18px; height: 18px; margin: 0; color: inherit; }
-.vb-form textarea.input { min-height: 0; }
-.vb-file { align-self: flex-start; cursor: pointer; }
-.vb-hint { display: flex; gap: 6px; align-items: flex-start; color: var(--ink-2); }
-.vb-hint svg { width: 15px; height: 15px; margin-top: 2px; flex: none; }
+.vb-inline-cmd {
+  display: flex; align-items: center; gap: 8px; margin-top: 8px; padding: 4px 6px 4px 12px; min-height: 44px;
+  border-radius: var(--r-sm); background: var(--fill);
+}
+.vb-step-text .vb-inline-cmd .vb-cmd-text { font-size: 0.92em; padding: 0; background: none; border-radius: 0; }
+.vb-inline-cmd .vb-copy { margin-left: auto; }
 
-.vb-adv { border: 1px solid var(--line); border-radius: 12px; padding: 0 14px; margin-bottom: 14px; }
-.vb-adv > summary { display: flex; align-items: center; gap: 6px; padding: 11px 0; cursor: pointer; list-style: none; font-size: 0.88rem; font-weight: 600; color: var(--ink-2); }
-.vb-adv > summary::-webkit-details-marker { display: none; }
-.vb-adv > summary svg { width: 16px; height: 16px; transition: transform 0.15s; }
-.vb-adv[open] > summary svg { transform: rotate(180deg); }
-.vb-adv-body { padding-top: 2px; }
+/* ---------------- numbered steps ---------------- */
+.vb-steps .item { align-items: flex-start; min-height: 0; padding-top: 12px; padding-bottom: 12px; }
+.vb-steps .item + .item::before { left: 56px; }
+.vb-num {
+  flex: none; width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center;
+  background: var(--tint-soft); color: var(--tint); font: var(--t-headline); letter-spacing: 0; font-variant-numeric: tabular-nums;
+}
+.vb-steps .body { padding-top: 3px; }
+.vb-step-text { display: block; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink); overflow-wrap: break-word; hyphens: manual; }
+.vb-step-text strong { font-weight: 600; }
+.vb-step-text code { font-size: 0.9em; padding: 1px 5px; border-radius: 6px; background: var(--fill); }
 
-.vb-wait { margin: 4px 0 16px; padding: 10px 12px; border-radius: var(--radius-sm); background: var(--surface-2); }
-.vb-wait .spinner { width: 16px; height: 16px; border-width: 2px; flex: none; }
-.vb-complete { border-top: 1px solid var(--line); padding-top: 14px; }
-.vb-complete h3 { margin-bottom: 4px; }
-.vb-complete textarea.input { min-height: 72px; }
+/* ---------------- sheet top: monogram, name, status ---------------- */
+.vb-hero { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 2px; padding: 4px 0 8px; }
+.vb-hero .avatar { margin-bottom: 8px; }
+.vb-hero-name { margin: 0; font: var(--t-title2); letter-spacing: var(--ls-title2); max-width: 100%; overflow-wrap: anywhere; }
+.vb-hero-status {
+  margin: 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px 6px;
+  font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2);
+}
+.vb-hero-status.is-error .vb-err { flex-basis: 100%; }
+.vb-sheet-hero { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px; padding: 4px 8px 4px; }
+.vb-glyph svg { width: 28px; height: 28px; stroke-width: 1.8; }
+.vb-sheet-lead, .vb-lead { margin: 0; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); }
+.vb-lead { margin: 0 16px 8px; }
+.vb-hero + .vb-lead { margin-top: 12px; }
+.sheet .vb-sheet-hero + .group { margin-top: 20px; }
 
-/* ---------- Apple Pay ---------- */
-.vb-lead { margin: 0; color: var(--ink-2); }
-.vb-lead .badge { vertical-align: 1px; }
-.vb-fields { max-width: 420px; }
-.vb-fields code { font-size: 0.82rem; }
-.vb-map { margin-bottom: 12px; }
-.vb-map label { overflow-wrap: anywhere; }
-.vb-events-head { flex-wrap: wrap; row-gap: 8px; }
-.vb-events { border-top: 1px solid var(--line); margin-top: 6px; }
-.vb-events .item .end { gap: 3px; }
-.vb-notice { margin: 4px 16px 10px; }
-.vb-notice > div { flex: 1; min-width: 0; }
-.vb-notice .btn.icon { min-width: 32px; min-height: 32px; padding: 4px; margin: -4px -6px 0 0; }
-.vb-legend { margin: 0; padding: 10px 16px 14px; border-top: 1px solid var(--line); line-height: 1.5; }
-.vb-legend b { font-weight: 650; color: var(--ink-2); }
+/* ---------------- E-Mail-Belege ---------------- */
+.vb-mail-text { min-height: 0; padding-top: 10px; padding-bottom: 12px; }
+.vb-mail-text p { margin: 0; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); overflow-wrap: anywhere; }
+.vb-mail-head .end { max-width: none; }
 
-/* edit sheet: password must be entered again after changing server, user or number */
-.vb-form .input.vb-needed { border-color: var(--warning); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warning) 25%, transparent); }
-.vb-form [data-vb-rebind] { margin: 4px 0 12px; }
-.vb-form .vb-keep { display: flex; gap: 6px; align-items: flex-start; }
-.vb-form .vb-keep svg { width: 15px; height: 15px; margin-top: 2px; flex: none; }
+/* ---------------- menu rows (value in tint: „you can tap this") ---------------- */
+.vb-pick > .value { color: var(--tint); display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; max-width: 60%; }
+.vb-pick > .value svg { width: 13px; height: 13px; flex: none; }
+
+/* ---------------- loading errors ---------------- */
+.vb-error { margin-top: 20px; display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
+.vb-retry { gap: 6px; }
+
+/* ---------------- connect assistant ---------------- */
+.vb-search { margin: 0 0 4px; }
+/* the whole 52 px band is the target (a label around the field focuses it); the clear button gets 44 px */
+.vb-search-band { display: block; margin: -8px 0; padding: 8px 0; cursor: text; }
+.vb-search .search-clear::after { content: ""; position: absolute; inset: -4px; }
+/* the shared grabber's hit area is 44 × 24: grow it downwards over the title row (see report) */
+.vb-manage .sheet-grabber, .vb-assistant .sheet-grabber, .vb-consent .sheet-grabber { z-index: 3; }
+.vb-manage .sheet-grabber::after, .vb-assistant .sheet-grabber::after, .vb-consent .sheet-grabber::after { top: -10px; bottom: -29px; }
+.vb-bank.vb-off { opacity: 0.4; }
+.vb-none { margin: 16px 16px 0; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); }
+.vb-foot {
+  display: flex; align-items: center; justify-content: center; gap: 6px; margin: 20px 16px 4px;
+  font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--ink-2); text-align: center;
+}
+.vb-foot svg { width: 13px; height: 13px; flex: none; stroke-width: 2; }
+.vb-import { margin-top: 12px; gap: 6px; }
+.vb-import svg { width: 17px; height: 17px; }
+
+/* consent: waiting for the bank */
+.vb-wait { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 6px; padding: 16px 8px 4px; }
+.vb-wait .spinner { width: 28px; height: 28px; border-width: 3px; margin-bottom: 6px; }
+.vb-wait-title { margin: 0; font: var(--t-headline); letter-spacing: var(--ls-headline); color: var(--ink); }
+.vb-wait-text { margin: 0; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); max-width: 34ch; }
+
+/* manage sheet */
+.vb-manage .vb-hero { padding-bottom: 4px; }
+.vb-remove { margin-top: 28px; }
+.vb-name-row > .value { max-width: 60%; }
+.sheet-foot .btn svg { width: 17px; height: 17px; }
+.sheet-foot .btn.block { gap: 6px; }
+
+/* cash and rename sheets */
+.vb-amount { margin-top: 20px; display: flex; flex-direction: column; align-items: center; gap: 4px; }
+.vb-amount-label { margin: 0; font: var(--t-footnote); font-weight: 600; letter-spacing: var(--ls-footnote); color: var(--ink-2); }
+.vb-field-error { margin-top: 10px; }
+
+/* ---------------- Apple Pay ---------------- */
+.vb-renew { margin-top: 16px; gap: 6px; }
+.vb-renew svg { width: 17px; height: 17px; }
+.vb-linkbox { margin-top: 16px; padding: 14px 16px; border-radius: var(--r-lg); background: var(--surface-sheet-row); box-shadow: var(--card-ring); }
+.vb-link {
+  display: block; font-family: var(--font-mono); font-size: 0.88em; letter-spacing: 0; color: var(--ink);
+  overflow-wrap: anywhere; word-break: break-all; -webkit-user-select: all; user-select: all;
+}
+/* a Terminal command never breaks inside a sentence */
+.section-foot .mono, .item .meta .mono { white-space: nowrap; }

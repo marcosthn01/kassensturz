@@ -1,0 +1,511 @@
+// Konto `#/konten/:id` (design-spec §5.11.1): one account. The wallet card is the hero; below it
+// the depot positions, „Umsätze ansehen", what the account counts for, the Kontowecker (§7.6), the
+// connection or the manual balance, and name / hide / delete.
+//
+// Data: GET /api/accounts (find the id), GET /api/connections (the account's Bankverbindung) and,
+// for a depot, GET /api/wealth (positions). Writes: PATCH /api/accounts/{id} (flags, name, Kontowecker,
+// manual balance), DELETE /api/accounts/{id} (manual accounts; step-up when it has bookings, handled
+// by lib/api.js), POST /api/connections/{cid}/sync (read-only refresh, followed with followJob).
+// Nothing here moves money. The IBAN only ever arrives masked („DE…5678") and stays masked.
+
+import { api } from "../lib/api.js";
+import { followJob } from "../lib/jobs.js";
+import {
+  $, actionSheet, amountInput, busy, chips, emptyState, group, html, icon, iconTile, monogram, mount, on, pageHeader, row, section,
+  segmented, sheet, showError, skeleton, switchRow, tag, toast,
+} from "../lib/dom.js";
+import { agoShort, dateShortDE, eur, eurParts, eurSpoken, eurWhole, maskIban, parseEuro, pct, timeHM, todayISO } from "../lib/format.js";
+import { accountColor, accountGlyph, accountState, errorCard, euroField, formatEuroInput, idOk, isCents, list, localDay, typeLabel } from "./vermoegen.js";
+
+export const css = "vermoegen";
+export const shell = 2;
+
+const MAX_CENTS = 100_000_000_00;
+const flag = (value) => value === true || value === 1;
+const quantityFormat = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 4 });
+let seq = 0;
+
+/** „heute, 21:03", „gestern, 9:12", „28. Nov., 9:12" for a UTC timestamp. */
+function stampText(isoUtc) {
+  const day = localDay(isoUtc);
+  if (!day) return "";
+  const yesterday = new Date();
+  yesterday.setDate(yesterday.getDate() - 1);
+  const y = `${yesterday.getFullYear()}-${String(yesterday.getMonth() + 1).padStart(2, "0")}-${String(yesterday.getDate()).padStart(2, "0")}`;
+  const word = day === todayISO() ? "heute" : day === y ? "gestern" : dateShortDE(day);
+  return `${word}, ${timeHM(isoUtc)}`;
+}
+
+/** „DE •••• •••• 5678" from the masked „DE…5678" (nothing else is ever known here). */
+function ibanText(iban) {
+  const masked = maskIban(iban);
+  const match = /^([A-Z]{2})\S*?(\d{4})$/.exec(masked.replace(/\s+/g, ""));
+  return match ? `${match[1]} •••• •••• ${match[2]}` : "";
+}
+
+// ---------------------------------------------------------------------------- wallet card (the hero)
+
+function walletCard(a) {
+  const state = accountState(a);
+  const [euros, cents] = isCents(a.balance_cents) ? eurParts(a.balance_cents) : ["–", ""];
+  const iban = ibanText(a.iban);
+  // Accounts made by hand carry the placeholder institution „Manuell“.
+  const institution = a.institution && a.institution !== "Manuell" ? a.institution : !a.connection_id ? "Von Hand angelegt" : typeLabel(a);
+  return html`<section class="wallet-card" style="--acct: ${accountColor(a)}" aria-labelledby="kt-card-name">
+    <p class="wc-top">${icon(accountGlyph(a), { size: 17 })}<span class="wc-inst">${institution}</span>
+      ${flag(a.shared) ? html`<span class="tag wc-tag">Gemeinsam</span>` : ""}</p>
+    <p class="wc-name" id="kt-card-name">${a.name || "Konto"}</p>
+    <p class="wc-balance" aria-label="Kontostand ${eurSpoken(a.balance_cents) || "unbekannt"}">${euros}<span class="cents">${cents}</span></p>
+    <p class="wc-bottom">${iban ? html`<span class="mono wc-iban" aria-label="IBAN endet auf ${iban.slice(-4)}">${iban}</span>` : ""}
+      <span class="wc-state">${state.problem ? html`${icon("triangle", { size: 13, cls: "warn-glyph" })}<span>${state.problem}</span>` : state.text}</span></p>
+  </section>`;
+}
+
+// ---------------------------------------------------------------------------- Positionen (depot)
+
+function signedPct(value) {
+  if (!isCents(value)) return "";
+  return `${value > 0 ? "+" : value < 0 ? "−" : ""}${pct(Math.abs(value), 1)}`;
+}
+
+function positionsSection(a, positions) {
+  const items = list(positions).filter((p) => p && Number(p.account_id) === Number(a.id) && isCents(p.value_cents));
+  if (!items.length) {
+    return section({
+      title: "Positionen",
+      cls: "kt-positions",
+      body: group([html`<div class="item no-lead kt-quiet"><span class="body"><span class="meta wrap">Noch keine Positionen. Sie kommen mit dem Import deines Depot-Exports.</span></span></div>`]),
+    });
+  }
+  const rows = items.map((p) => {
+    const price = isCents(p.price) ? Math.round(p.price * 100) : null;
+    const gain = isCents(p.cost_cents) ? p.value_cents - p.cost_cents : null;
+    const gainPct = gain !== null && p.cost_cents > 0 ? (gain / p.cost_cents) * 100 : null;
+    const qty = isCents(p.quantity) ? quantityFormat.format(p.quantity) : "–";
+    const tone = gain > 0 ? "up" : gain < 0 ? "down" : "";
+    const arrow = gain ? icon(gain > 0 ? "arrow-up" : "arrow-down", { size: 13 }) : "";
+    return html`<div class="item no-lead kt-position">
+      <span class="body"><span class="title">${p.name || p.isin || "Position"}</span>
+        ${p.isin ? html`<span class="meta mono">${p.isin}</span>` : ""}
+        <span class="meta">${qty} Stück${price !== null ? ` × ${eur(price)}` : ""}</span></span>
+      <span class="end"><span class="amount">${eur(p.value_cents)}</span>
+        ${gain !== null ? html`<span class="meta kt-gain ${tone}">${arrow}${eur(gain, { sign: true })}</span>` : ""}
+        ${gainPct !== null ? html`<span class="meta kt-gain ${tone}">${signedPct(gainPct)}</span>` : ""}</span>
+    </div>`;
+  });
+  const stamp = items.map((p) => p.updated_at).filter(Boolean).sort().pop();
+  const source = a.institution ? `Kurse von ${a.institution}` : "Kurse aus deinem letzten Import";
+  return section({ title: "Positionen", cls: "kt-positions", body: group(rows), foot: `${source}${stamp ? `, Stand ${stampText(stamp)}` : ""}.` });
+}
+
+// ---------------------------------------------------------------------------- Kontowecker (§7.6)
+
+function watched(a) {
+  return flag(a.include_liquid) && !flag(a.hidden) && (a.type === "giro" || a.type === "cash");
+}
+
+function alarmValue(a) {
+  const effective = isCents(a.low_balance_effective) && a.low_balance_effective > 0 ? a.low_balance_effective : null;
+  return effective ? `unter ${eurWhole(effective)}` : "Aus";
+}
+
+function openAlarmSheet(a, { onSaved }) {
+  const own = isCents(a.low_balance_cents) ? a.low_balance_cents : null;
+  const effective = isCents(a.low_balance_effective) && a.low_balance_effective > 0 ? a.low_balance_effective : null;
+  const uid = ++seq;
+  const presets = [10000, 20000, 50000];
+  const s = sheet("Kontowecker", html`<form class="kt-alarm-form" data-kt-alarm novalidate>
+      ${group([switchRow({ name: "on", label: "Kontowecker für dieses Konto", checked: Boolean(effective) })])}
+      <div class="kt-alarm-fields" data-fields ${effective ? "" : "hidden"}>
+        <p class="kt-label kt-center" aria-hidden="true">Warnen unter</p>
+        <div class="kt-amount">${amountInput("amount", effective, { label: "Warnen unter", placeholder: "0 €" })}</div>
+        <p class="field-error kt-center" id="kt-alarm-err-${uid}" data-err hidden>${icon("exclamation-circle", { size: 13 })}<span>Bitte einen Betrag über 0 € eingeben, z. B. 200.</span></p>
+        <div class="kt-presets">${chips(presets.map((value) => ({ value, label: eurWhole(value), active: effective === value })), { name: `kt-preset-${uid}`, radio: true, label: "Vorschläge" })}</div>
+      </div>
+      <p class="section-foot">Kassensturz sagt dir Bescheid, sobald der Kontostand darunter fällt.</p>
+      ${own !== null ? html`<div class="kt-center-row"><button type="button" class="btn plain" data-kt-alarm-global>Allgemeine Einstellung verwenden</button></div>
+        <p class="section-foot kt-center">Die allgemeine Einstellung für alle Alltagskonten findest du unter Einstellungen › Mitteilungen.</p>` : ""}
+    </form>`, {
+    detent: "auto",
+    className: "kt-sheet",
+    lead: { label: "Abbrechen" },
+    trail: { label: "Sichern", strong: true, action: () => save() },
+  });
+  const form = $("[data-kt-alarm]", s.element);
+  const toggle = $("input[name=on]", form);
+  const fields = $("[data-fields]", form);
+  const input = $("input[name=amount]", form);
+  const errLine = $("[data-err]", form);
+  const chipBox = $(`[data-chips="kt-preset-${uid}"]`, form);
+  const saveButton = $("[data-sheet-trail]", s.element);
+  input.setAttribute("aria-describedby", `kt-alarm-err-${uid}`);
+  euroField(input);
+  let saving = false;
+
+  // A radio group without a checked chip must still be reachable with Tab.
+  const syncChips = () => {
+    const value = parseEuro(input.value);
+    const radios = [...chipBox.querySelectorAll('[role="radio"]')];
+    radios.forEach((chip) => {
+      const on = Number(chip.dataset.value) === value;
+      chip.setAttribute("aria-checked", on ? "true" : "false");
+      chip.tabIndex = on ? 0 : -1;
+    });
+    if (!radios.some((chip) => chip.tabIndex === 0) && radios[0]) radios[0].tabIndex = 0;
+  };
+  const cents = () => {
+    const value = parseEuro(input.value);
+    return value && value > 0 && value <= MAX_CENTS ? value : null;
+  };
+  const showErr = (show) => {
+    errLine.hidden = !show;
+    if (show) input.setAttribute("aria-invalid", "true");
+    else input.removeAttribute("aria-invalid");
+  };
+  syncChips();
+  form.addEventListener("submit", (event) => event.preventDefault());
+  toggle.addEventListener("change", () => {
+    fields.hidden = !toggle.checked;
+    if (!toggle.checked) showErr(false);
+    s.markDirty();
+  });
+  input.addEventListener("input", () => {
+    if (cents()) showErr(false);
+    syncChips();
+  });
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      save();
+    }
+  });
+  chipBox.addEventListener("change", (event) => {
+    const value = Number(event.detail?.value);
+    if (!isCents(value)) return;
+    formatEuroInput(input, value);
+    showErr(false);
+    s.markDirty();
+  });
+
+  const send = async (value, button, message) => {
+    if (saving) return;
+    saving = true;
+    try {
+      await busy(button, () => api.patch(`/api/accounts/${Number(a.id)}`, { low_balance_cents: value }));
+    } catch (error) {
+      saving = false;
+      if (!error?.cancelled) showError(error);
+      return;
+    }
+    s.markClean();
+    s.close("saved");
+    toast(message);
+    onSaved?.();
+  };
+  async function save() {
+    if (!toggle.checked) {
+      if (!effective) {
+        s.markClean();
+        s.close();
+        return;
+      }
+      await send(0, saveButton, "Kontowecker aus.");
+      return;
+    }
+    const value = cents();
+    if (!value) {
+      showErr(true);
+      input.focus();
+      return;
+    }
+    if (own === value) {
+      s.markClean();
+      s.close();
+      return;
+    }
+    await send(value, saveButton, `Kontowecker: unter ${eurWhole(value)}.`);
+  }
+  on(form, "click", "[data-kt-alarm-global]", (_e, button) => send(null, button, "Es gilt die allgemeine Einstellung."));
+}
+
+// ---------------------------------------------------------------------------- manual balance
+
+function openBalanceSheet(a, { onSaved }) {
+  const balance = isCents(a.balance_cents) ? a.balance_cents : null;
+  const minus = balance !== null ? balance < 0 : a.type === "credit";
+  const uid = ++seq;
+  const s = sheet("Kontostand", html`<form class="kt-amount-form" data-kt-balance novalidate>
+      <div class="kt-seg">${segmented({ name: `kt-sign-${uid}`, label: "Guthaben oder im Minus", value: minus ? "minus" : "plus", options: [{ value: "plus", label: "Guthaben" }, { value: "minus", label: "Im Minus" }] })}</div>
+      <div class="kt-amount">${amountInput("balance", balance, { label: "Kontostand" })}</div>
+      <p class="field-error kt-center" id="kt-balance-err-${uid}" data-err hidden>${icon("exclamation-circle", { size: 13 })}<span>Bitte einen Betrag eingeben, z. B. 250,00.</span></p>
+      <p class="section-foot kt-center">Trag ein, was gerade auf dem Konto ist. Kassensturz rechnet ab heute mit diesem Stand.</p>
+    </form>`, {
+    detent: "auto",
+    className: "kt-sheet",
+    lead: { label: "Abbrechen" },
+    trail: { label: "Sichern", strong: true, action: () => save() },
+  });
+  const form = $("[data-kt-balance]", s.element);
+  const input = $("input[name=balance]", form);
+  const errLine = $("[data-err]", form);
+  const saveButton = $("[data-sheet-trail]", s.element);
+  input.setAttribute("aria-describedby", `kt-balance-err-${uid}`);
+  euroField(input);
+  let sign = minus ? -1 : 1;
+  let saving = false;
+  const cents = () => {
+    const value = parseEuro(input.value);
+    return value !== null && Math.abs(value) <= MAX_CENTS ? Math.abs(value) : null;
+  };
+  form.addEventListener("submit", (event) => event.preventDefault());
+  $(`[data-seg="kt-sign-${uid}"]`, form).addEventListener("change", (event) => {
+    sign = event.detail?.value === "minus" ? -1 : 1;
+    s.markDirty();
+  });
+  input.addEventListener("input", () => {
+    if (cents() !== null) {
+      errLine.hidden = true;
+      input.removeAttribute("aria-invalid");
+    }
+  });
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      save();
+    }
+  });
+  async function save() {
+    if (saving) return;
+    const value = cents();
+    if (value === null) {
+      errLine.hidden = false;
+      input.setAttribute("aria-invalid", "true");
+      input.focus();
+      return;
+    }
+    const signed = value === 0 ? 0 : sign * value;
+    // An amount text („-1234,56") as api-contract §3.3 asks for; never a float.
+    const text = `${signed < 0 ? "-" : ""}${Math.floor(Math.abs(signed) / 100)},${String(Math.abs(signed) % 100).padStart(2, "0")}`;
+    saving = true;
+    try {
+      await busy(saveButton, () => api.patch(`/api/accounts/${Number(a.id)}`, { balance: text }));
+    } catch (error) {
+      saving = false;
+      if (!error?.cancelled) showError(error);
+      return;
+    }
+    s.markClean();
+    s.close("saved");
+    toast("Kontostand gesichert.");
+    onSaved?.();
+  }
+}
+
+// ---------------------------------------------------------------------------- connection
+
+const CONNECTION_STATE = {
+  auth_needed: () => tag("warning", "Freigabe nötig"),
+  error: () => tag("warning", "Abruf fehlgeschlagen"),
+};
+
+function connectionBlock(a, connection) {
+  const demo = a.connection_type === "demo";
+  if (demo) {
+    return html`<div class="group-head"><span>Verbindung</span></div>
+      ${group([html`<div class="item setting kt-conn-row">${iconTile("sparkle")}<span class="body"><span class="title">Beispieldaten</span>
+        <span class="meta wrap">Dieses Konto gehört zu den Beispieldaten. Es wird nichts abgerufen.</span></span></div>`])}`;
+  }
+  const importRow = row({ lead: iconTile("upload"), title: "Ältere Umsätze importieren", href: `#/einstellungen/import?account=${Number(a.id)}`, kind: "setting" });
+  if (!a.connection_id) {
+    return html`<div class="group-head"><span>Kontostand</span></div>
+      ${group([
+        row({ lead: iconTile("edit"), title: "Kontostand ändern", value: eur(a.balance_cents), action: "kt-balance", kind: "setting" }),
+        importRow,
+      ], { footer: "Dieses Konto ist mit keiner Bank verbunden. Den Stand trägst du selbst ein oder importierst ihn." })}`;
+  }
+  const c = connection;
+  let meta;
+  let action = "";
+  if (!c) {
+    meta = a.connection_last_sync_at ? `Aktualisiert ${agoShort(a.connection_last_sync_at)}` : "Noch nicht abgerufen";
+  } else if (c.status_kind === "running" || c.job) {
+    meta = html`<span class="spinner kt-spinner" aria-hidden="true"></span>Wird aktualisiert …`;
+  } else if (c.status_kind === "setup") {
+    meta = html`Am Mac einrichten: <span class="mono">kassensturz bank</span>`;
+  } else if (CONNECTION_STATE[c.status_kind]) {
+    meta = CONNECTION_STATE[c.status_kind]();
+    action = c.status_kind === "auth_needed"
+      ? html`<a class="btn small" href="#/konten/verbindungen?login=${Number(c.id)}">Ansehen</a>`
+      : html`<button type="button" class="btn small" data-kt-sync="${Number(c.id)}">Aktualisieren</button>`;
+  } else {
+    meta = c.last_sync_at ? `Aktualisiert ${agoShort(c.last_sync_at)}` : "Noch nicht abgerufen";
+    action = html`<button type="button" class="btn small" data-kt-sync="${Number(c.id)}">Aktualisieren</button>`;
+  }
+  const name = c?.name || a.connection_name || a.institution || "Bankverbindung";
+  return html`<div class="group-head"><span>Verbindung</span></div>
+    ${group([
+      html`<div class="item kt-conn-row">${monogram(c?.bank || a.institution || name)}<span class="body"><span class="title">${name}</span>
+        <span class="meta">${meta}</span></span>${action}</div>`,
+      importRow,
+    ])}`;
+}
+
+// ---------------------------------------------------------------------------- render
+
+function notFound(view, back) {
+  mount(view, html`${pageHeader({ title: "Konto", back })}<div class="kt-empty">${emptyState({
+    icon: "wallet",
+    title: "Konto nicht gefunden",
+    text: "Vielleicht wurde es gelöscht. Alle deine Konten findest du unter Konten.",
+    action: { label: "Zu den Konten", href: "#/konten" },
+  })}</div>`);
+}
+
+export async function render(view, route, app) {
+  mount(view, skeleton("hero"));
+  view.classList.add("kt-detail");
+  const back = route.parent || { label: "Konten", href: "#/konten" };
+  const id = Number(route.params?.id);
+  if (!idOk(route.params?.id)) {
+    notFound(view, back);
+    return null;
+  }
+  const settle = (promise) => promise.then((value) => ({ value }), (error) => ({ error }));
+  const connPromise = settle(api.get("/api/connections"));
+  let accounts;
+  try {
+    accounts = await api.get("/api/accounts");
+  } catch (error) {
+    if (error?.cancelled) return null;
+    mount(view, html`${pageHeader({ title: "Konto", back })}${errorCard("Das Konto konnte nicht geladen werden.", error)}`);
+    on(view, "click", "[data-retry]", () => app.refresh());
+    return null;
+  }
+  const a = list(accounts).find((x) => x && Number(x.id) === id);
+  if (!a) {
+    notFound(view, back);
+    return null;
+  }
+  let positions = [];
+  if (a.type === "depot") {
+    try {
+      positions = list((await api.get("/api/wealth"))?.positions);
+    } catch (error) {
+      if (error?.cancelled) return null;
+      positions = null;
+    }
+  }
+  const connOut = await connPromise;
+  const connection = list(connOut.value).find((c) => c && idOk(c.id) && Number(c.id) === Number(a.connection_id)) || null;
+  const manual = !a.connection_id && a.connection_type !== "demo";
+  const pending = isCents(a.pending) && a.pending !== 0 ? a.pending : 0;
+
+  mount(view, html`
+    ${pageHeader({ title: a.name || "Konto", back })}
+    ${walletCard(a)}
+    ${pending ? html`<div class="kt-block">${group([row({ lead: iconTile("clock"), title: "Vorgemerkt", amount: eur(pending, { sign: true }), kind: "setting" })],
+      { footer: "Buchungen, die die Bank schon angekündigt, aber noch nicht gebucht hat." })}</div>` : ""}
+    ${a.type === "depot" ? (positions === null ? errorCard("Die Positionen konnten nicht geladen werden.") : positionsSection(a, positions)) : ""}
+    <div class="kt-block">${group([row({ lead: iconTile("list"), title: "Umsätze ansehen", href: `#/buchungen?account=${id}`, kind: "setting" })])}</div>
+    <div class="group-head"><span>Zählt zu</span></div>
+    ${group([
+      switchRow({ name: "include_liquid", label: "Alltagskonten", checked: flag(a.include_liquid) }),
+      switchRow({ name: "include_networth", label: "Vermögen", checked: flag(a.include_networth) }),
+      switchRow({ name: "shared", label: "Gemeinschaftskonto", checked: flag(a.shared) }),
+    ], { cls: "kt-flags", footer: "Alltagskonten zählen für ‚Noch frei‘ und die Prognose. Ein Gemeinschaftskonto teilst du mit deiner Partnerin oder deinem Partner." })}
+    ${watched(a) ? html`<div class="kt-block">${group([row({ lead: iconTile("bell"), title: "Kontowecker", value: alarmValue(a), action: "kt-alarm", kind: "setting" })])}</div>` : ""}
+    ${connectionBlock(a, connection)}
+    <div class="kt-block">
+      <div class="form-group kt-last">
+        <div class="form-row"><label for="kt-name-${id}">Name</label>
+          <input id="kt-name-${id}" name="name" type="text" maxlength="60" value="${a.name || ""}" autocomplete="off" enterkeyhint="done"></div>
+        ${switchRow({ name: "hidden", label: "Ausblenden", checked: flag(a.hidden) })}
+      </div>
+      <p class="section-foot">Ausgeblendete Konten zählen nirgends mit.</p>
+    </div>
+    ${manual ? html`<div class="kt-block">${group([row({ title: "Konto löschen", kind: "danger", action: "kt-delete", cls: "center" })])}</div>` : ""}
+  `);
+
+  // Switches: each one saves at once; the page then reads everything again (sums, Kontowecker row).
+  on(view, "change", "input.switch", async (_e, input) => {
+    const key = input.name;
+    if (!["include_liquid", "include_networth", "shared", "hidden"].includes(key)) return;
+    const value = input.checked;
+    input.disabled = true;
+    try {
+      await api.patch(`/api/accounts/${id}`, { [key]: value });
+    } catch (error) {
+      input.checked = !value;
+      input.disabled = false;
+      if (!error?.cancelled) showError(error);
+      return;
+    }
+    if (key === "hidden") toast(value ? "Ausgeblendet. Das Konto zählt jetzt nirgends mit." : "Das Konto ist wieder sichtbar.");
+    app.refresh();
+  });
+
+  // Name: saves when the field is left (or with Enter).
+  const nameInput = $(`#kt-name-${id}`, view);
+  nameInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      nameInput.blur();
+    }
+  });
+  nameInput.addEventListener("change", async () => {
+    const name = nameInput.value.trim().replace(/\s+/g, " ");
+    if (name === a.name) return;
+    if (!name || name.length > 60) {
+      nameInput.value = a.name || "";
+      toast("Bitte einen Namen mit höchstens 60 Zeichen angeben.", { error: true });
+      return;
+    }
+    try {
+      await api.patch(`/api/accounts/${id}`, { name });
+    } catch (error) {
+      nameInput.value = a.name || "";
+      if (!error?.cancelled) showError(error);
+      return;
+    }
+    toast("Name gesichert.");
+    app.refresh();
+  });
+
+  on(view, "click", "[data-action=kt-alarm]", () => openAlarmSheet(a, { onSaved: () => app.refresh() }));
+  on(view, "click", "[data-action=kt-balance]", () => openBalanceSheet(a, { onSaved: () => app.refresh() }));
+  on(view, "click", "[data-retry]", () => app.refresh());
+  on(view, "click", "[data-kt-sync]", (_e, button) => busy(button, async () => {
+    try {
+      const job = await api.post(`/api/connections/${Number(button.dataset.ktSync)}/sync`);
+      await followJob(job);
+    } catch (error) {
+      if (!error?.cancelled) showError(error);
+      return;
+    }
+    if (view.isConnected) app.refresh();
+  }));
+  on(view, "click", "[data-action=kt-delete]", async (_e, button) => {
+    const yes = await actionSheet({
+      title: "Konto löschen?",
+      message: "Das Konto und alle seine Buchungen verschwinden aus Kassensturz. Bei deiner Bank ändert sich nichts.",
+      actions: [{ label: "Konto löschen", value: true, danger: true }],
+    });
+    if (yes !== true) return;
+    try {
+      await busy(button, () => api.del(`/api/accounts/${id}`, { confirmText: "Ein Konto mit Buchungen löschst du nur mit deinem Passwort." }));
+    } catch (error) {
+      if (!error?.cancelled) showError(error);
+      return;
+    }
+    toast("Konto gelöscht.");
+    app.navigate("#/konten", { replace: true });
+  });
+
+  // A sync that is already running: follow it quietly and show the result when it ends.
+  if (connection?.job && connection.job.status === "running") {
+    followJob(connection.job, { quiet: true }).then(() => {
+      if (view.isConnected) app.refresh();
+    });
+  }
+  return null;
+}

@@ -1,1059 +1,1223 @@
-// Verbindungen (#/mehr/verbindungen): bank, broker and mailbox connections.
-// Apple Pay (#/mehr/applepay): webhook link, Shortcuts guide, card mapping, recent payments.
+// Bankverbindungen, the connect assistant and Apple Pay (design-spec §5.12, §7.4; security-model §3.3, §3.4,
+// §3.15, §3.21, §3.24; api-contract §2.13, §3.12, §3.18, §3.20).
+//
+//   #/konten/verbindungen       „Sind alle meine Konten verbunden und aktuell?" (?edit=ID, ?login=ID: manage sheet)
+//   #/konten/verbinden          the same list with the connect assistant on top (?bank=dkb opens that bank)
+//   #/einstellungen/applepay    Apple Pay: the link (shown once, after „Link erneuern"), steps, cards, payments
+//
+// Read-only by construction. There is no field for a password, PIN, key, IBAN or mail address anywhere
+// on these pages. A bank connection is created only on the Mac (`kassensturz bank`); the app shows its
+// status and can start the consent at the bank (only while the server says `renewal_allowed`), sync,
+// end the consent, rename, switch automatic syncing and remove it. Trade Republic and the DKB card come
+// in only as CSV exports, the Yahoo receipts only through the separate fetcher set up in the Terminal.
+// Bank and merchant names and every server text are rendered as text through html`` (escaped).
 
-import { api } from "../lib/api.js";
-import { $, busy, confirmDialog, copyText, emptyState, html, icon, mount, on, raw, sheet, showError, skeleton, toast } from "../lib/dom.js";
-import { dateDE, dateShort, eur, relativeDays, timeAgo } from "../lib/format.js";
+import { api, confirmPassword } from "../lib/api.js";
+import {
+  actionSheet, amountInput, busy, copyText, emptyState, group, html, icon, iconTile, menu, monogram, mount, on, pageHeader, row,
+  searchField, sheet, showError, skeleton, switchRow, tag, toast,
+} from "../lib/dom.js";
+import { ACCOUNT_TYPES, agoShort, centsToInput, dateShortDE, eur, isoDate, parseEuro, relDay } from "../lib/format.js";
 import { followJob } from "../lib/jobs.js";
 import { accounts as loadAccounts, invalidateCaches, openTransaction } from "../lib/shared.js";
 
-export const css = true;
+export const css = "verbindungen";
+export const shell = 2;
 
 export async function render(view, route, app) {
-  if (route.parts[1] === "applepay") return renderApplePay(view, app);
-  return renderConnections(view, app);
+  if (route.parts[0] === "einstellungen") return renderApplePay(view, route, app);
+  return renderConnections(view, route, app);
 }
 
 // ============================================================================ shared bits
 
-const TYPE_ICON = { enablebanking: "bank", fints: "bank", dkb_web: "bank", traderepublic: "wealth", imap: "mail" };
-const ACCOUNT_ICON = { giro: "bank", credit: "card", savings: "landmark", depot: "wealth", cash: "banknote", other: "dots" };
-const STATUS = {
-  ok: ["good", "verbunden"],
-  new: ["", "neu"],
-  authorized: ["info", "freigegeben"],
-  needs_login: ["warn", "Anmeldung nötig"],
-  error: ["alert", "Fehler"],
-};
-const DEFAULT_NAMES = { enablebanking: "DKB", traderepublic: "Trade Republic", fints: "DKB (FinTS)", dkb_web: "DKB Web-Login", imap: "E-Mail-Belege" };
-const LOCAL_HOSTS = ["localhost", "127.0.0.1", "::1", "[::1]"];
-// Settings the stored password or PIN is bound to. Changing one needs the secret again (the server refuses otherwise).
-const SECRET_BOUND = { fints: ["server", "blz", "user"], imap: ["provider", "host", "user"], traderepublic: ["phone"], dkb_web: ["user"], enablebanking: ["app_id"] };
-const boundFields = (connector) => connector.secret_bound_fields || SECRET_BOUND[connector.type] || [];
-const quoteList = (labels) => labels.map((l) => `„${l}“`).join(" und ");
+const DAY = 86400000;
+const RENEW_DAYS = 14;
+const POLL_MS = 3000;
+const CONSENT_WAIT_MS = 15 * 60000;
+const list = (value) => (Array.isArray(value) ? value : []);
+const idOk = (value) => /^\d{1,9}$/.test(String(value ?? ""));
+const isCents = (value) => typeof value === "number" && Number.isFinite(value);
+const str = (value, fallback = "") => (typeof value === "string" && value.trim() ? value.trim() : fallback);
+// Terminal commands come from the server; only plain `kassensturz …` words are ever shown or copied.
+const COMMAND = /^kassensturz(?: [a-z0-9-]{1,24}){1,3}$/;
+const command = (value) => (typeof value === "string" && COMMAND.test(value) ? value : null);
+const BANK_KEY = /^[a-z]{2,20}$/;
+const NOTFALL = "#/einstellungen/sicherheit";
+const PARTNER_FOOT = "Gemeinschaftskonten erkennt Kassensturz an zwei Kontoinhabern. Den Namen deiner Partnerin oder deines Partners trägst du unter Einstellungen › Angaben ein.";
+const TEST_OFF = "In der Testversion sind Bankverbindungen aus. Echte Konten verbindest du in Kassensturz auf deinem Mac.";
 
-const backLink = () => html`<a class="vb-back" href="#/mehr">${icon("left")} Mehr</a>`;
-
-const copyBox = (text) => html`<div class="copybox"><code>${text}</code>
-  <button type="button" class="btn small" data-vb-copy="${text}">${icon("copy")} Kopieren</button></div>`;
-
-const ext = (href, label) => html`<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`;
-
-function hoursLabel(hours) {
-  const h = Number(hours);
-  if (!Number.isFinite(h) || h <= 0) return "";
-  if (h === 1) return "jede Stunde";
-  return `alle ${h.toLocaleString("de-DE", { maximumFractionDigits: 1 })} Stunden`;
+/** A UTC timestamp from the server as a Date, or null. */
+function moment(value) {
+  const text = String(value || "");
+  if (!text) return null;
+  const date = new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(text) ? text : `${text}Z`);
+  return Number.isNaN(date.getTime()) ? null : date;
 }
 
-function daysUntil(iso) {
-  const then = new Date(iso);
-  if (Number.isNaN(then.getTime())) return null;
-  return Math.floor((then.getTime() - Date.now()) / 86400000);
+/** „heute", „morgen", „in 5 Tagen" within a week, else „am 23. Dez.". */
+function onDay(date) {
+  const day = isoDate(date);
+  const word = relDay(day);
+  return word === dateShortDE(day) ? `am ${word}` : word;
 }
 
-function setSheetTitle(s, title) {
-  const h = s.element.querySelector(".sheet-head h2");
-  if (h) h.textContent = title;
-  s.element.setAttribute("aria-label", title);
+/** Inline notice card (design-spec §4.30 „notice card"): soft status background, glyph, title, text. */
+function notice({ tone = "info", glyph = "info", title = "", body = "", cls = "" } = {}) {
+  return html`<div class="vb-notice ${tone} ${cls}">${icon(glyph, { size: 20 })}<div class="vb-notice-body">
+    ${title ? html`<p class="vb-notice-title">${title}</p>` : ""}${body}</div></div>`;
 }
 
-/** API errors in plain German (the server sometimes answers 500 or with library messages). */
-function friendly(error, context = "") {
-  const message = error?.message || "";
-  if (error?.status >= 500) {
-    return context === "eb"
-      ? "Enable Banking hat die Anfrage abgelehnt oder ist gerade nicht erreichbar. Prüfe Application-ID, Schlüssel und Redirect-URL und versuch es noch einmal."
-      : "Der Kassensturz-Server hat einen Fehler gemeldet. Versuch es gleich noch einmal.";
-  }
-  // English messages of the crypto library when the key cannot be read.
-  if (/deserialize|could not|unsupported|malformed|private key/i.test(message)) {
-    return "Der private Schlüssel lässt sich nicht lesen. Füge den kompletten Inhalt der .pem-Datei ein, mit den Zeilen „-----BEGIN …“ und „-----END …“.";
-  }
-  return message || "Etwas ist schiefgelaufen.";
+/** A Terminal command to type on the Mac: monospace, copyable, never a button that runs anything. */
+function commandBox(value, { label = "Am Mac im Terminal eingeben" } = {}) {
+  const cmd = command(value);
+  if (!cmd) return "";
+  return html`<div class="vb-cmd">
+    <div class="vb-cmd-head"><p class="vb-cmd-label">${icon("lock", { size: 13 })}<span>${label}</span></p>
+      <button type="button" class="btn plain small vb-copy" data-copy="${cmd}" aria-label="Befehl ${cmd} kopieren">Kopieren</button></div>
+    <div class="vb-cmd-box"><code class="vb-cmd-text">${cmd}</code></div>
+  </div>`;
 }
 
-/** Sync errors stored by the server can be raw library messages: say what happened, keep details folded. */
-function errorSummary(text) {
-  const raw_ = String(text || "");
-  const host = raw_.match(/host='([^']+)'/)?.[1];
-  if (/ProxyError|Max retries|ConnectionError|Name or service not known|getaddrinfo|name resolution|timed out|Connection refused|Network is unreachable|nodename nor servname/i.test(raw_)) {
-    return {
-      text: `Kassensturz konnte ${host ? `„${host}“` : "den Server"} nicht erreichen. Prüfe die Internetverbindung deines Rechners und versuch es später noch einmal.`,
-      details: raw_,
-    };
-  }
-  if (raw_.length > 220 || /Traceback|Exception|Error\(/.test(raw_)) return { text: "Beim Abruf ist ein technischer Fehler aufgetreten.", details: raw_ };
-  return { text: raw_, details: "" };
+/** The same command inside a numbered step. */
+function inlineCommand(value) {
+  const cmd = command(value);
+  if (!cmd) return "";
+  return html`<span class="vb-inline-cmd"><code class="vb-cmd-text">${cmd}</code>
+    <button type="button" class="btn plain small vb-copy" data-copy="${cmd}" aria-label="Befehl ${cmd} kopieren">Kopieren</button></span>`;
 }
 
-function inlineError(box, text) {
-  if (!box) return;
-  box.textContent = text || "";
-  box.classList.toggle("hidden", !text);
+/** Numbered steps (design-spec §5.12.3 „numbered steps in a group"). */
+function steps(items) {
+  return html`<ol class="group vb-steps">${items.map((body, i) => html`<li class="item vb-step">
+    <span class="vb-num" aria-hidden="true">${i + 1}</span><span class="body"><span class="vb-step-text">${body}</span></span></li>`)}</ol>`;
 }
 
-// ============================================================================ #/mehr/verbindungen
+const groupHead = (title) => html`<div class="group-head"><span>${title}</span></div>`;
+const heroGlyph = (name) => html`<span class="avatar lg monogram vb-glyph" aria-hidden="true">${icon(name)}</span>`;
 
-let connectorCache = null;
-
-async function loadConnectors() {
-  if (!connectorCache) connectorCache = await api.get("/api/connectors");
-  return connectorCache;
+function copyFrom(root) {
+  return on(root, "click", "[data-copy]", (_event, button) => {
+    const cmd = command(button.dataset.copy);
+    if (cmd) copyText(cmd);
+  });
 }
 
-async function renderConnections(view, _app) {
-  mount(view, html`${backLink()}${skeleton(4)}`);
-  let connections = [];
+function retryBlock(message, error) {
+  return html`<div class="vb-error">${notice({
+    tone: "alert", glyph: "exclamation-circle", title: message,
+    body: html`<p class="vb-notice-text">${str(error?.message, "Versuch es gleich noch einmal.")}</p>`,
+  })}<button type="button" class="btn small vb-retry" data-retry>${icon("refresh", { size: 16 })}Erneut versuchen</button></div>`;
+}
 
-  // Re-render in place. app.refresh() would also close every open sheet, including the
-  // result dialog of followJob(), which stays open after the job has finished.
-  const page = {
-    refresh: async () => {
-      if (!view.isConnected) return;
-      invalidateCaches();
-      try {
-        await draw();
-      } catch (error) {
-        showError(error);
-      }
-    },
+// ============================================================================ connection status
+
+function consentInfo(c) {
+  const until = moment(c.valid_until);
+  return {
+    until,
+    expired: Boolean(until && until.getTime() <= Date.now()),
+    renewable: c.renewal_allowed === true,
+    renewFrom: until ? new Date(until.getTime() - RENEW_DAYS * DAY) : null,
   };
+}
 
-  const draw = async () => {
-    const [list, connectors, accounts, settings] = await Promise.all([
-      api.get("/api/connections"),
-      loadConnectors(),
-      loadAccounts(),
-      api.get("/api/settings").catch(() => ({})),
-    ]);
-    connections = list;
-    mount(view, connectionsPage(list, connectors, accounts, settings));
+const bankOf = (c) => str(c.bank, "DKB");
+
+/** Monogram letters of a bank: short names as they are, two words as initials, else the first letter. */
+function bankMark(name) {
+  const text = str(name, "?");
+  const words = text.split(/\s+/).filter(Boolean);
+  if (words.length > 1) return words.slice(0, 3).map((w) => w[0]).join("");
+  return text.length <= 3 ? text : text[0];
+}
+const nameOf = (c) => str(c.name, bankOf(c));
+const isRunning = (c) => c.status_kind === "running";
+
+/** May the consent be started from the app right now? Only inside the server's renewal window. */
+function canConsent(c, ctx) {
+  return !ctx.test && consentInfo(c).renewable && c.setup_complete !== false && c.status_kind !== "setup" && !isRunning(c);
+}
+
+const consentLabel = (c) => (consentInfo(c).until ? "Erneuern" : "Bei der Bank freigeben");
+
+/** One status line per `status_kind` (api-contract §5.5). Unknown kinds never read as „Aktuell". */
+function statusMeta(c, { full = false } = {}) {
+  const k = consentInfo(c);
+  const n = list(c.accounts).length;
+  switch (c.status_kind) {
+    case "running":
+      return html`<span class="spinner vb-spin" aria-hidden="true"></span><span>Wird aktualisiert …</span>`;
+    case "setup":
+      return full ? tag("warning", "Einrichtung fehlt") : html`<span>Am Mac einrichten: <span class="mono">kassensturz bank</span></span>`;
+    case "auth_needed":
+      return tag("warning", k.until && k.expired ? "Freigabe abgelaufen" : "Freigabe nötig");
+    case "error":
+      return html`${tag("critical", "Fehler")}<span class="vb-err">${str(c.error_text, "Der letzte Abruf ist fehlgeschlagen.")}</span>`;
+    case "new":
+    case "ok":
+      if (k.renewable && k.until && !k.expired) return tag("warning", full ? `Freigabe endet ${onDay(k.until)}` : "Freigabe endet bald");
+      if (c.status_kind === "new") return html`<span>Noch nicht abgerufen</span>`;
+      return html`<span class="vb-ok">${icon("check", { size: 13, stroke: 2.6 })}</span><span>Aktuell · ${agoShort(c.last_sync_at)}${n ? ` · ${n} ${n === 1 ? "Konto" : "Konten"}` : ""}</span>`;
+    default:
+      return html`<span>${str(c.error_text, "Zustand unbekannt")}</span>`;
+  }
+}
+
+/** Row of the list: the whole row opens the manage sheet; „Erneuern" sits beside it, not inside. */
+function connectionRow(c, ctx) {
+  const k = consentInfo(c);
+  const action = canConsent(c, ctx)
+    ? html`<button type="button" class="btn small vb-conn-act" data-consent="${c.id}">${k.until ? "Erneuern" : "Freigeben"}</button>` : "";
+  return html`<div class="item vb-conn">
+    <button type="button" class="vb-conn-open" data-manage="${c.id}">
+      ${monogram(bankMark(bankOf(c)))}
+      <span class="body"><span class="title">${nameOf(c)}</span><span class="meta ${c.status_kind === "error" ? "vb-meta-wrap" : ""}">${statusMeta(c)}</span></span>
+    </button>${action}
+  </div>`;
+}
+
+// ============================================================================ #/konten/verbindungen
+
+async function renderConnections(view, route, app) {
+  mount(view, skeleton("list"));
+  const back = route.parent || { label: "Konten", href: "#/konten" };
+  const ctx = {
+    app, view, back,
+    test: Boolean(app.state?.test_instance),
+    demo: Boolean(app.state?.demo),
+    connections: [], settings: null, mail: null, alive: true,
   };
-  await draw();
+  const header = () => pageHeader({
+    title: "Bankverbindungen",
+    back,
+    subtitle: html`<span class="vb-sub">${icon("lock", { size: 13 })}<span>Nur lesen: Kassensturz bewegt kein Geld.</span></span>`,
+  });
 
-  const byId = (id) => connections.find((c) => c.id === Number(id));
+  try {
+    await load(ctx);
+  } catch (error) {
+    if (error?.cancelled) return null;
+    mount(view, html`${header()}${retryBlock("Die Bankverbindungen konnten nicht geladen werden.", error)}`);
+    const off = on(view, "click", "[data-retry]", () => app.refresh());
+    return () => off();
+  }
+  ctx.draw = () => {
+    if (view.isConnected) mount(view, html`${header()}${listBody(ctx)}`);
+  };
+  ctx.reload = async ({ passive = false } = {}) => {
+    try {
+      await load(ctx, { passive });
+    } catch (error) {
+      if (!passive && !error?.cancelled) showError(error);
+      return;
+    }
+    ctx.draw();
+    ctx.sheetPaint?.();
+    schedulePoll();
+  };
+  ctx.draw();
+
+  // A sync that already runs (scheduler, another device): watch it quietly until it ends.
+  let pollTimer = null;
+  const schedulePoll = () => {
+    clearTimeout(pollTimer);
+    if (!ctx.alive || !ctx.connections.some(isRunning)) return;
+    pollTimer = setTimeout(() => ctx.alive && ctx.reload({ passive: true }), POLL_MS);
+  };
+  schedulePoll();
+
+  const byId = (id) => ctx.connections.find((c) => String(c.id) === String(id));
   const offs = [
-    on(view, "click", "[data-vb=add]", () => openAdd(page)),
-    on(view, "click", "[data-vb=sync]", (_e, button) => busy(button, () => runSync(Number(button.dataset.id), page))),
-    on(view, "click", "[data-vb=authorize]", (_e, button) => {
-      const win = preopen(); // must happen inside the click, or the browser blocks the window
-      authorize(byId(button.dataset.id), page, win);
+    copyFrom(view),
+    on(view, "click", "[data-manage]", (_e, button) => openManage(byId(button.dataset.manage), ctx)),
+    on(view, "click", "[data-consent]", (_e, button) => {
+      const c = byId(button.dataset.consent);
+      if (c) openConsent(c, ctx);
     }),
-    on(view, "click", "[data-vb=edit]", (_e, button) => openEdit(byId(button.dataset.id), page)),
-    on(view, "click", "[data-vb=remove]", (_e, button) => openRemove(byId(button.dataset.id), page)),
-    on(view, "change", "[data-vb-auto]", async (_e, input) => {
-      const wanted = input.checked;
-      input.disabled = true;
-      try {
-        await api.patch(`/api/connections/${input.dataset.vbAuto}`, { auto_sync: wanted });
-        toast(wanted ? "Automatischer Abruf ist an." : "Automatischer Abruf ist aus.");
-      } catch (error) {
-        input.checked = !wanted;
-        if (error.status !== 423) showError(error);
-      } finally {
-        input.disabled = false;
-      }
-    }),
+    on(view, "click", "[data-action=rhythm]", (_e, button) => chooseRhythm(button, ctx)),
   ];
-  return () => offs.forEach((off) => off());
+
+  // Deep links: ?edit=ID (Hinweis „Bankfreigabe bald erneuern") and ?login=ID (attention rows) open the
+  // manage sheet. Nothing opens the bank by itself: starting a consent always takes the owner's tap.
+  const deep = route.query?.edit ?? route.query?.login;
+  const assistant = route.parts[1] === "verbinden";
+  if (assistant) {
+    const key = BANK_KEY.test(String(route.query?.bank || "")) ? route.query.bank : null;
+    if (!document.querySelector(".vb-assistant")) openAssistant(ctx, { bankKey: key });
+  } else if (deep !== undefined && !document.querySelector(".vb-manage")) {
+    const c = idOk(deep) ? byId(deep) : null;
+    if (c) openManage(c, ctx, { fromLink: true });
+    else {
+      toast("Diese Bankverbindung gibt es nicht mehr.");
+      clearDeepLink(app);
+    }
+  }
+
+  return () => {
+    ctx.alive = false;
+    clearTimeout(pollTimer);
+    offs.forEach((off) => off());
+  };
 }
 
-function connectionsPage(connections, connectors, accounts, settings) {
-  const accountById = new Map(accounts.map((a) => [a.id, a]));
-  const ctx = { connectors, accountById, syncHours: settings.sync_hours, partner: settings.partner_name || "" };
-  const demo = accounts.some((a) => a.demo);
+async function load(ctx, { passive = false } = {}) {
+  const opts = passive ? { passive: true } : undefined;
+  const [connections, settings, mail] = await Promise.all([
+    api.get("/api/connections", opts),
+    api.get("/api/settings", opts).catch((error) => (error?.cancelled ? Promise.reject(error) : null)),
+    api.get("/api/mail/status", opts).catch((error) => (error?.cancelled ? Promise.reject(error) : null)),
+  ]);
+  ctx.connections = list(connections).filter((c) => c && idOk(c.id));
+  ctx.settings = settings && typeof settings === "object" ? settings : null;
+  ctx.mail = mail && typeof mail === "object" ? mail : null;
+}
 
+function clearDeepLink(app) {
+  // Only while the address is still this page: a sheet closed by a navigation must not touch the new route.
+  if (/^#\/konten\/verbindungen\?/.test(location.hash) && /[?&](edit|login)=/.test(location.hash)) app.setQuery({});
+}
+
+function listBody(ctx) {
+  const items = ctx.connections;
+  const connect = html`<a class="btn ${items.length ? "" : "primary"} block vb-connect" href="#/konten/verbinden">${icon("plus", { size: 17 })}Bank verbinden</a>`;
+  const empty = html`<div class="group vb-empty">${emptyState({
+    icon: "bank",
+    title: "Noch keine Bankverbindung",
+    text: ctx.test
+      ? TEST_OFF
+      : ctx.demo
+        ? "Du siehst Beispieldaten. Deine echte DKB verbindest du einmal am Mac – danach kommen Umsätze von selbst."
+        : "Deine DKB verbindest du einmal am Mac. Danach kommen Umsätze und Kontostände von selbst.",
+  })}</div>`;
   return html`
-    ${backLink()}
-    <div class="page-head">
-      <div><h1>Verbindungen</h1><div class="sub">Banken, Trade Republic und E-Mail-Belege</div></div>
-      <div class="actions"><button class="btn primary" data-vb="add">${icon("plus")} Verbindung</button></div>
+    <div class="vb-list">
+      ${items.length ? group(items.map((c) => connectionRow(c, ctx)), { cls: "vb-conns", footer: PARTNER_FOOT }) : empty}
+      ${connect}
     </div>
-    ${document.documentElement.dataset.testInstance ? html`<div class="callout warn mb-2">${icon("alert")}<div><div class="title">In der Testversion sind Verbindungen aus</div>
-      <div class="text">Diese Kopie läuft im Internet und wird regelmäßig zurückgesetzt. Deine Bank-Zugänge gehören nur auf deinen eigenen Rechner: Dort startest du Kassensturz mit start.command und verbindest DKB, Trade Republic und E-Mail.</div></div></div>` : ""}
-    ${document.documentElement.dataset.testInstance ? "" : html`<p class="vb-lock">${icon("lock")}<span>Deine Zugangsdaten werden mit deinem App-Passwort verschlüsselt und nur hier auf deinem Rechner gespeichert.</span></p>`}
-    ${demo ? html`<div class="callout info mb-2">${icon("sparkle")}<div><div class="title">Du siehst Beispieldaten</div>
-      <div class="text">Die Beispielkonten haben keine echte Verbindung und stehen deshalb nicht in dieser Liste. Beispieldaten entfernst du unter <a href="#/mehr/einstellungen">Einstellungen</a>.</div></div></div>` : ""}
-    <div class="vb-grid">
-      <div class="stack" data-vb-list>
-        ${connections.length
-          ? connections.map((c) => connectionCard(c, ctx))
-          : html`<section class="card vb-empty">${emptyState("link", "Noch keine Verbindung",
-              "Verbinde dein DKB-Konto, Trade Republic oder dein E-Mail-Postfach. Kassensturz holt Umsätze und Kontostände dann selbst ab.",
-              html`<button class="btn primary" data-vb="add">${icon("plus")} Verbindung hinzufügen</button>`)}</section>`}
-      </div>
-      <div class="stack">
-        ${jointCard(ctx)}
-        <section class="card tight">
-          <div class="card-head"><h2>Weitere Quellen</h2></div>
-          <div class="list">
-            <a class="item" href="#/mehr/applepay"><span class="avatar sm">${icon("wallet")}</span>
-              <span class="body"><span class="title">Apple Pay</span><span class="meta">Zahlungen sofort sehen</span></span>${icon("right")}</a>
-            <a class="item" href="#/mehr/import"><span class="avatar sm">${icon("upload")}</span>
-              <span class="body"><span class="title">CSV-Import</span><span class="meta">Umsätze als Datei hochladen</span></span>${icon("right")}</a>
-          </div>
-        </section>
-      </div>
-    </div>`;
+    ${groupHead("Weitere Wege")}
+    ${group([
+      row({ lead: iconTile("upload"), title: "CSV-Datei importieren", meta: "Kreditkarte, Trade Republic & Co.", href: "#/einstellungen/import" }),
+      row({ lead: iconTile("wallet"), title: "Apple Pay", meta: "Kartenzahlungen sofort sehen", href: "#/einstellungen/applepay" }),
+    ])}
+    ${groupHead("E-Mail-Belege")}
+    ${mailBlock(ctx.mail)}
+    ${items.length && ctx.settings ? html`${groupHead("Automatisch aktualisieren")}${group([rhythmRow(ctx)], {
+      footer: "Ohne dich darf Kassensturz höchstens viermal am Tag bei der Bank abrufen – deshalb höchstens alle 6 Stunden, und nur, solange dein Mac wach ist.",
+    })}` : ""}`;
 }
 
-function connectionCard(c, ctx) {
-  const [tone, label] = STATUS[c.status] || ["", c.status];
-  const eb = c.needs_authorization;
-  const days = eb && c.valid_until ? daysUntil(c.valid_until) : null;
-  const expired = days !== null && days < 0;
-  const needsAuth = eb && (c.status === "new" || c.status === "needs_login" || expired);
-  const running = Boolean(c.job);
-  const isMail = c.type === "imap";
-  const hours = c.auto_hours === null || c.auto_hours === undefined ? null : ctx.syncHours || c.auto_hours;
-  const firstStep = eb && c.status === "new" && !c.last_error;
+// ---------------------------------------------------------------------------- automatic syncing
 
-  return html`<article class="card vb-conn" data-conn="${c.id}">
-    <div class="vb-conn-head">
-      <span class="avatar">${icon(TYPE_ICON[c.type] || "link")}</span>
-      <div class="vb-conn-title"><h2>${c.name}</h2><div class="small muted">${c.label}</div></div>
-      ${running
-        ? html`<span class="badge info"><span class="spinner vb-spin"></span> wird aktualisiert</span>`
-        : html`<span class="badge ${tone}">${label}</span>`}
-    </div>
+const RHYTHMS = [6, 12, 24];
 
-    ${c.last_error && (c.status === "error" || c.status === "needs_login")
-      ? html`<div class="callout ${c.status === "error" ? "alert" : "warn"} mt-2">${icon("alert")}<div>
-          <div class="title">${c.status === "error" ? "Letzter Abruf fehlgeschlagen" : eb ? "Bitte neu freigeben" : "Bitte neu anmelden"}</div>
-          ${errorBody(c.last_error)}</div></div>`
-      : ""}
-    ${firstStep
-      ? html`<div class="callout info mt-2">${icon("info")}<div><div class="title">Noch ein Schritt</div><div class="text">Gib den Zugriff einmal bei deiner Bank frei. Danach lädt Kassensturz deine Konten.</div></div></div>`
-      : ""}
-    ${days !== null && days < 14
-      ? html`<div class="callout ${expired ? "alert" : "warn"} mt-2">${icon("calendar")}<div>
-          <div class="title">${expired ? "Freigabe abgelaufen" : days < 1 ? "Freigabe läuft heute ab" : `Freigabe läuft in ${days} ${days === 1 ? "Tag" : "Tagen"} ab`}</div>
-          <div class="text">Tippe auf „Bei der Bank freigeben“ und bestätige in der App deiner Bank. Die neue Freigabe gilt wieder 180 Tage.</div></div></div>`
-      : ""}
-
-    <div class="vb-facts">
-      <span>${icon("clock")} ${c.last_sync_at ? `zuletzt aktualisiert ${timeAgo(c.last_sync_at)}` : "noch nie aktualisiert"}</span>
-      ${eb && c.valid_until ? html`<span>${icon("calendar")} Freigabe gültig bis ${dateDE(c.valid_until)}</span>` : ""}
-    </div>
-
-    ${c.accounts.length
-      ? html`<div class="list vb-accounts">${c.accounts.map((a) => {
-          const full = ctx.accountById.get(a.id) || {};
-          return html`<a class="item" href="#/buchungen?account=${a.id}">
-            <span class="avatar sm">${icon(full.shared ? "shared" : ACCOUNT_ICON[a.type] || "bank")}</span>
-            <span class="body"><span class="title">${a.name}</span>${full.shared || full.hidden
-              ? html`<span class="meta">${[full.shared ? "Gemeinschaftskonto" : "", full.hidden ? "ausgeblendet" : ""].filter(Boolean).join(" · ")}</span>` : ""}</span>
-            <span class="amount ${(a.balance_cents || 0) < 0 ? "neg" : ""}">${eur(a.balance_cents)}</span></a>`;
-        })}</div>`
-      : firstStep ? "" : html`<p class="small muted vb-noacc">${isMail
-          ? "Belege aus dem Postfach erscheinen direkt bei der passenden Buchung."
-          : needsAuth ? "Deine Konten erscheinen hier nach der Freigabe bei der Bank." : "Noch keine Konten geladen. Sie erscheinen nach dem ersten erfolgreichen Abruf."}</p>`}
-
-    ${hours
-      ? html`<label class="check vb-auto"><input type="checkbox" data-vb-auto="${c.id}" ${c.auto_sync ? "checked" : ""}>
-          <span><b>Automatisch abrufen</b><br><span class="small muted">${hoursLabel(hours)}, solange Kassensturz läuft</span></span></label>`
-      : html`<p class="small faint vb-manual">Abruf nur von Hand, weil die Bank jedes Mal eine Freigabe in ihrer App verlangt.</p>`}
-
-    <div class="vb-actions">
-      <div>
-        ${eb ? html`<button class="btn small ${needsAuth ? "primary" : ""}" data-vb="authorize" data-id="${c.id}">${icon("external")} Bei der Bank freigeben</button>` : ""}
-        <button class="btn small" data-vb="sync" data-id="${c.id}">${icon("refresh")} Aktualisieren</button>
-      </div>
-      <div>
-        <button class="btn small ghost" data-vb="edit" data-id="${c.id}">${icon("edit")} Bearbeiten</button>
-        <button class="btn small ghost danger" data-vb="remove" data-id="${c.id}">${icon("trash")} Entfernen</button>
-      </div>
-    </div>
-  </article>`;
+function currentHours(ctx) {
+  const value = Number(ctx.settings?.sync_hours);
+  return Number.isFinite(value) && value >= 6 ? Math.round(value) : 6;
 }
 
-function errorBody(text) {
-  const { text: summary, details } = errorSummary(text);
-  return html`<div class="text">${summary}</div>${details
-    ? html`<details class="vb-details"><summary>Technische Details</summary><code>${details}</code></details>` : ""}`;
+function rhythmRow(ctx) {
+  return row({ title: "Abrufen", value: html`alle ${currentHours(ctx)} Std.${icon("chevron-down", { size: 13, stroke: 2.4 })}`, action: "rhythm", kind: "setting", cls: "vb-pick" });
 }
 
-function jointCard(ctx) {
-  return html`<section class="card">
-    <div class="card-head"><h2>${icon("shared")} Gemeinschaftskonto (DKB-Partnerkonto)</h2></div>
-    <p class="small muted">Siehst du das Gemeinschaftskonto in deinem DKB-Login, lädt Kassensturz es automatisch mit und erkennt es an den zwei Kontoinhabern.</p>
-    <ul class="vb-points small">
-      <li>Jede Ausgabe vom Gemeinschaftskonto zählt voll als deine Ausgabe.</li>
-      <li>Einzahlungen deiner Partnerin oder deines Partners zählen als Einnahme „Beitrag Partner/in“.</li>
-      <li>Überweisungen zwischen deinen eigenen Konten sind Umbuchungen, keine Ausgaben.</li>
-    </ul>
-    ${ctx.partner
-      ? html`<p class="small">Partner/in: <b>${ctx.partner}</b></p>`
-      : html`<p class="small muted">Trag in den Einstellungen den Namen deiner Partnerin oder deines Partners ein, damit Kassensturz die Einzahlungen sicher erkennt.</p>`}
-    <div class="row wrap vb-links">
-      <a class="btn small" href="#/mehr/konten">${icon("bank")} Konten verwalten</a>
-      <a class="btn small" href="#/mehr/einstellungen">${icon("users")} ${ctx.partner ? "Partnername ändern" : "Partnername eintragen"}</a>
-    </div>
-  </section>`;
+async function chooseRhythm(button, ctx) {
+  const now = currentHours(ctx);
+  const choice = await menu(button, RHYTHMS.map((h) => ({ value: h, label: `Alle ${h} Stunden`, checked: h === now })), { label: "Abrufen" });
+  if (choice === undefined || choice === now) return;
+  try {
+    await api.patch("/api/settings", { sync_hours: choice });
+    toast(`Kassensturz ruft jetzt alle ${choice} Stunden ab.`);
+  } catch (error) {
+    if (!error?.cancelled) showError(error);
+  }
+  await ctx.reload();
 }
 
-// ---------------------------------------------------------------------------- sync
+// ---------------------------------------------------------------------------- E-Mail-Belege (api-contract §3.20)
 
-async function runSync(id, page) {
+const MAIL_TAGS = { ok: ["good", "Aktiv", undefined], waiting: ["neutral", "Wartet", "clock"], warn: ["warning", "Prüfen", undefined], off: ["neutral", "Aus", null] };
+const MAIL_EXPLAIN = "Ein eigener Abholer liest nur Kaufbelege aus deinem Yahoo-Postfach – er kann nur lesen. Das App-Passwort gibst du nur am Mac ein.";
+// The server masks the address („m…@yahoo.de"); anything that does not look masked is not shown.
+const MASKED = /^[^\s@…]{1,3}…@[A-Za-z0-9.-]{3,80}$/;
+
+/** Status of the Yahoo receipts fetcher: no form, no button that runs anything – only text and the command. */
+function mailBlock(m) {
+  if (!m) {
+    return group([row({ lead: iconTile("mail"), title: "Yahoo-Postfach", meta: "Der Status lässt sich gerade nicht laden." })], { footer: MAIL_EXPLAIN });
+  }
+  const available = m.available === true;
+  const configured = available && m.configured === true;
+  const state = available ? (MAIL_TAGS[m.state] ? m.state : "warn") : null;
+  const [tone, word, glyph] = state ? MAIL_TAGS[state] : [null, "", null];
+  const address = configured && typeof m.address === "string" && MASKED.test(m.address) ? m.address : "";
+  const meta = !available ? "Nur in Kassensturz auf deinem Mac" : configured ? address || "Eingerichtet" : "Nicht eingerichtet";
+  const textLine = str(m.text);
+  const error = str(m.error);
+  const imported = Number.isInteger(m.imported) && m.imported > 0 ? m.imported : 0;
+  const rows = [row({ lead: iconTile("mail"), title: "Yahoo-Postfach", meta, end: tone ? tag(tone, word, glyph) : undefined, cls: "vb-mail-head" })];
+  if (configured && textLine) rows.push(html`<div class="item no-lead vb-mail-text"><p>${textLine}</p></div>`);
+  if (configured && imported) rows.push(row({ title: "Belege in Kassensturz", value: String(imported), kind: "setting" }));
+  return html`${group(rows)}
+    ${configured && error && !textLine.includes(error) ? notice({ tone: "warn", glyph: "triangle", body: html`<p class="vb-notice-text">${error}</p>`, cls: "vb-mail-error" }) : ""}
+    ${available ? commandBox(m.command) : ""}
+    <p class="section-foot">${MAIL_EXPLAIN}</p>`;
+}
+
+// ============================================================================ manage sheet (§5.12.1)
+
+function accountRow(a) {
+  const balance = isCents(a.balance_cents) ? a.balance_cents : null;
+  return row({
+    title: str(a.name, "Konto"),
+    titleGlyph: a.shared ? html`<span class="shared-glyph" role="img" aria-label="Gemeinschaftskonto">${icon("shared", { size: 14 })}</span>` : null,
+    meta: ACCOUNT_TYPES[a.type] || "Konto",
+    amount: balance === null ? "–" : eur(balance),
+    amountTone: balance !== null && balance < 0 && a.type !== "credit" ? "alert" : "",
+    href: `#/konten/${Number(a.id)}`,
+  });
+}
+
+function consentFoot(c, k) {
+  if (!k.until) return "Ohne Freigabe kann Kassensturz nichts abrufen. Sie gilt höchstens 180 Tage, und Kassensturz kann damit nur lesen.";
+  if (k.expired) return "Die Freigabe ist abgelaufen. Erneuere sie, damit Kassensturz wieder abrufen kann.";
+  if (k.renewable) return `Die Freigabe endet ${onDay(k.until)}. Erneuere sie, damit Kassensturz weiter abrufen kann.`;
+  return `Erneuern kannst du sie ab ${dateShortDE(isoDate(k.renewFrom))}. Zu einem anderen Zeitpunkt bittet dich Kassensturz nie um eine Freigabe.`;
+}
+
+function manageBody(c, ctx) {
+  const k = consentInfo(c);
+  const setup = c.status_kind === "setup";
+  const accounts = list(c.accounts).filter((a) => a && idOk(a.id));
+  const hours = Number(c.auto_hours) >= 6 ? currentHours(ctx) : null;
+  const consentRows = [row({ title: "Gültig bis", value: k.until ? dateShortDE(isoDate(k.until)) : "Keine Freigabe", kind: "setting" })];
+  if (k.until && !k.expired && !ctx.test) consentRows.push(row({ title: "Freigabe beenden", action: "revoke", kind: "danger", cls: "center" }));
+  return html`
+    <div class="vb-hero">${monogram(bankMark(bankOf(c)), { size: 56 })}
+      <p class="vb-hero-status ${c.status_kind === "error" ? "is-error" : ""}">${statusMeta(c, { full: true })}</p></div>
+    ${setup ? html`${notice({
+      tone: "info", glyph: "info", title: "Die Einrichtung am Mac ist noch nicht fertig.",
+      body: html`<p class="vb-notice-text">Gib dort den Befehl unten ein. Danach kannst du hier bei der Bank freigeben.</p>`,
+    })}${commandBox("kassensturz bank")}` : html`${groupHead("Freigabe bei der Bank")}${group(consentRows, { footer: consentFoot(c, k) })}`}
+    ${accounts.length ? html`${groupHead("Konten")}${group(accounts.map(accountRow))}` : ""}
+    ${groupHead(setup ? "Verbindung" : "Abruf")}
+    ${group([
+      setup ? "" : switchRow({ name: "auto_sync", label: "Automatisch abrufen", help: hours ? `Alle ${hours} Stunden, solange dein Mac wach ist` : "Solange dein Mac wach ist", checked: c.auto_sync === true, disabled: ctx.test }),
+      row({ title: "Name", value: nameOf(c), action: "rename", kind: "setting", cls: "vb-name-row" }),
+    ])}
+    ${ctx.test ? "" : group([row({ title: "Verbindung entfernen", action: "remove", kind: "danger", cls: "center" })], { cls: "vb-remove" })}`;
+}
+
+function manageFoot(c, ctx) {
+  const k = consentInfo(c);
+  if (ctx.test || c.status_kind === "setup") return "";
+  const syncable = Boolean(k.until && !k.expired);
+  if (isRunning(c)) return html`<button type="button" class="btn block" disabled><span class="spinner" aria-hidden="true"></span>Wird aktualisiert …</button>`;
+  if (canConsent(c, ctx)) {
+    return html`<button type="button" class="btn primary block" data-action="consent">${consentLabel(c)}</button>
+      ${syncable ? html`<button type="button" class="btn plain" data-action="sync">Jetzt aktualisieren</button>` : ""}`;
+  }
+  return syncable ? html`<button type="button" class="btn block" data-action="sync">${icon("refresh", { size: 17 })}Jetzt aktualisieren</button>` : "";
+}
+
+function openManage(c, ctx, { fromLink = false } = {}) {
+  if (!c) return;
+  const id = c.id;
+  const current = () => ctx.connections.find((x) => String(x.id) === String(id));
+  const s = sheet(nameOf(c), html`<div data-manage-body></div>`, {
+    detent: "large",
+    className: "vb-manage",
+    foot: html`<span hidden></span>`,
+    onClose: () => {
+      if (ctx.sheetPaint === paint) ctx.sheetPaint = null;
+      if (fromLink) clearDeepLink(ctx.app);
+    },
+  });
+  const body = s.element.querySelector("[data-manage-body]");
+  function paint() {
+    const now = current();
+    if (!now) {
+      s.close();
+      return;
+    }
+    s.setTitle(nameOf(now));
+    mount(body, manageBody(now, ctx));
+    const foot = manageFoot(now, ctx);
+    mount(s.foot, foot || html`<span hidden></span>`);
+    s.foot.hidden = !foot;
+  }
+  ctx.sheetPaint = paint;
+  paint();
+
+  copyFrom(s.element);
+  on(s.element, "click", "[data-action=consent]", () => {
+    const now = current();
+    if (now) openConsent(now, ctx);
+  });
+  on(s.element, "click", "[data-action=sync]", (_e, button) => syncNow(current(), ctx, button));
+  on(s.element, "click", "[data-action=revoke]", () => revokeConsent(current(), ctx));
+  on(s.element, "click", "[data-action=rename]", () => openRename(current(), ctx));
+  on(s.element, "click", "[data-action=remove]", () => removeConnection(current(), ctx, s));
+  on(s.element, "change", "input[name=auto_sync]", async (_e, input) => {
+    const wanted = input.checked;
+    input.disabled = true;
+    try {
+      await api.patch(`/api/connections/${Number(id)}`, { auto_sync: wanted });
+      toast(wanted ? "Automatischer Abruf ist an." : "Automatischer Abruf ist aus.");
+      await ctx.reload();
+    } catch (error) {
+      input.checked = !wanted;
+      if (!error?.cancelled) showError(error);
+    } finally {
+      input.disabled = false;
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------- actions
+
+async function syncNow(c, ctx, button) {
+  if (!c) return;
   let job;
   try {
-    job = await api.post(`/api/connections/${id}/sync`);
+    job = await busy(button, () => api.post(`/api/connections/${Number(c.id)}/sync`));
   } catch (error) {
-    if (error.status !== 423) showError(error); // 423: lib/api.js already asks for the password
+    if (!error?.cancelled) showError(error);
     return;
   }
-  await followJob(job);
-  page.refresh();
-}
-
-// ---------------------------------------------------------------------------- PSD2 authorisation
-
-/** Open an empty window synchronously (click handler), filled with the bank's address later. */
-function preopen() {
-  let win = null;
-  try {
-    win = window.open("", "_blank");
-    if (win) {
-      win.document.title = "Freigabe · Kassensturz";
-      win.document.body.innerHTML = '<p style="font:16px/1.5 system-ui,sans-serif;padding:24px;color:#5b6661">Verbinde mit der Bank …</p>';
-    }
-  } catch {
-    /* popup blocked: the sheet offers a link */
-  }
-  return win;
-}
-
-async function authorize(c, page, win = null) {
-  if (!c) return;
-  let url;
-  try {
-    ({ url } = await api.post(`/api/connections/${c.id}/authorize`));
-  } catch (error) {
-    win?.close();
-    if (error.status === 423) return;
-    authFailed(c, error, page);
-    return;
-  }
-  let opened = false;
-  if (win && !win.closed) {
-    try {
-      win.opener = null;
-      win.location.href = url;
-      opened = true;
-    } catch {
-      opened = false;
-    }
-  }
-  if (!opened) opened = Boolean(window.open(url, "_blank", "noopener"));
-  authSheet(c, url, opened, page);
-}
-
-function authFailed(c, error, page) {
-  const s = sheet("Freigabe nicht gestartet", html`
-    <div class="callout alert">${icon("alert")}<div><div class="title">Das hat nicht geklappt</div><div class="text">${friendly(error, "eb")}</div></div></div>
-    <p class="small muted mt-2">Häufige Ursachen: Application-ID und Schlüssel gehören nicht zusammen, oder die Redirect-URL bei Enable Banking weicht von der in Kassensturz ab.</p>
-    <div class="sheet-actions"><button class="btn" data-close>Schließen</button><button class="btn primary" data-vb-fix>${icon("edit")} Zugangsdaten prüfen</button></div>`);
-  s.element.querySelector("[data-vb-fix]").addEventListener("click", () => {
-    s.close();
-    openEdit(c, page);
-  });
-}
-
-function authSheet(c, url, opened, page) {
-  const bank = c.config?.bank || "DKB";
-  let timer = null;
-  const s = sheet("Bei der Bank freigeben", html`
-    <ol class="steps">
-      <li>${opened ? "In einem neuen Fenster öffnet sich die Freigabeseite." : "Öffne die Freigabeseite deiner Bank."}
-        <div class="mt-1"><a class="btn small ${opened ? "" : "primary"}" href="${url}" target="_blank" rel="noopener noreferrer">${icon("external")} ${opened ? "Freigabeseite erneut öffnen" : "Freigabeseite öffnen"}</a></div></li>
-      <li>Melde dich an und bestätige die Freigabe in der ${bank}-App.</li>
-      <li>Danach kommst du automatisch zu Kassensturz zurück und die Umsätze werden geladen. Die Freigabe gilt 180 Tage.</li>
-    </ol>
-    <div class="row vb-wait"><span class="spinner"></span><span class="small muted">Warte auf die Freigabe …</span></div>
-    <form class="vb-form vb-complete" data-vb-complete>
-      <h3>Die Seite nach der Bank zeigt einen Fehler?</h3>
-      <p class="small muted">Kopiere die komplette Adresse aus der Adresszeile dieser Seite und füge sie hier ein. Kassensturz schließt die Freigabe dann selbst ab.</p>
-      <label class="field"><span class="sr-only">Adresse der Fehlerseite</span>
-        <textarea class="input" name="url" rows="3" required spellcheck="false" autocomplete="off" placeholder="${location.origin}/api/eb/callback?state=…&code=…"></textarea></label>
-      <p class="small neg hidden" data-vb-error></p>
-      <div class="sheet-actions"><button type="button" class="btn" data-close>Schließen</button><button class="btn primary">${icon("check")} Freigabe abschließen</button></div>
-    </form>`, { onClose: () => clearInterval(timer) });
-
-  const done = async (job, text) => {
-    clearInterval(timer);
-    s.close();
-    toast(text);
-    if (job) await followJob(job);
-    page.refresh();
-  };
-
-  // The bank sends the browser back to /api/eb/callback in the other window; notice that here.
-  timer = setInterval(async () => {
-    try {
-      const list = await api.get("/api/connections");
-      const now = list.find((x) => x.id === c.id);
-      if (!now) return;
-      const renewed = now.valid_until && now.valid_until !== c.valid_until;
-      const moved = now.status !== c.status && ["authorized", "ok"].includes(now.status);
-      if (renewed || moved) done(now.job, "Freigabe erteilt. Die Umsätze werden geladen …");
-    } catch {
-      /* try again on the next tick */
-    }
-  }, 3000);
-
-  $("[data-vb-complete]", s.element).addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const form = event.target;
-    const value = form.elements.url.value.trim();
-    const box = $("[data-vb-error]", form);
-    inlineError(box, "");
-    await busy(event.submitter, async () => {
-      try {
-        const result = await api.post(`/api/connections/${c.id}/authorize/complete`, { url: value });
-        const n = result.accounts;
-        await done(result.job, `Freigabe erteilt: ${n} ${n === 1 ? "Konto" : "Konten"} verbunden.`);
-      } catch (error) {
-        if (error.status !== 423) inlineError(box, friendly(error, "eb"));
-      }
-    });
-  });
-}
-
-// ---------------------------------------------------------------------------- forms
-
-function guide(type) {
-  const redirect = `${location.origin}/api/eb/callback`;
-  if (type === "enablebanking") {
-    return html`<ol class="steps">
-        <li>Lege ein kostenloses Konto auf ${ext("https://enablebanking.com", "enablebanking.com")} an.</li>
-        <li>Im Kontrollzentrum unter „Applications“ eine neue Application anlegen: Environment „Production“, beim Schlüssel „Generate in the browser“ wählen und als Redirect-URL genau diese Adresse eintragen:${copyBox(redirect)}</li>
-        <li>Die heruntergeladene .pem-Datei öffnen und den Inhalt hier einfügen (oder die Datei auswählen). Dann die Application-ID kopieren und eintragen.</li>
-        <li>Speichern, dann „Bei der Bank freigeben“: einmal in der DKB-App bestätigen. Die Freigabe gilt 180 Tage.</li>
-      </ol>
-      <p class="small muted mt-2">Das Gemeinschaftskonto erscheint automatisch, wenn du es in deinem DKB-Login siehst. Über das Feld „Bank“ verbindest du auch eine andere Bank, z. B. ING oder Sparkasse.</p>`;
-  }
-  if (type === "traderepublic") {
-    return html`<ol class="steps">
-        <li>Handynummer im Format +49… eintragen, mit der du dich bei Trade Republic anmeldest.</li>
-        <li>Deine vierstellige PIN eingeben.</li>
-        <li>Beim Abruf kommt eine Bestätigung in der Trade-Republic-App. Dort bestätigen, fertig.</li>
-      </ol>
-      <p class="small muted mt-2">Deine Daten bleiben lokal auf deinem Rechner. Kassensturz lädt Verrechnungskonto, Depot und Kurse.</p>`;
-  }
-  if (type === "fints") {
-    return html`<ol class="steps">
-        <li>Produkt-ID kostenlos bei ${ext("https://www.fints.org/de/hersteller/produktregistrierung", "fints.org beantragen")}. Die Antwort dauert meist 2 bis 3 Wochen.</li>
-        <li>Anmeldename und Passwort deines DKB-Bankings eintragen, dazu die Produkt-ID.</li>
-        <li>Bei jedem Abruf fragt die DKB eine Freigabe in der DKB-App ab.</li>
-      </ol>
-      <p class="small muted mt-2">Die Kreditkarte liefert FinTS nicht mit. Ergänze sie am besten per CSV-Import.</p>`;
-  }
-  if (type === "dkb_web") {
-    return html`<ol class="steps">
-        <li>Auf diesem Rechner muss Google Chrome installiert sein.</li>
-        <li>Anmeldename und Passwort deines DKB-Bankings eintragen.</li>
-        <li>Bei jedem Abruf öffnet sich kurz ein Chrome-Fenster und du gibst die Anmeldung in der DKB-App frei.</li>
-      </ol>
-      <p class="small muted mt-2">Liest auch die Visa-Kreditkarte mit.</p>`;
-  }
-  if (type === "imap") {
-    return html`<ol class="steps">
-        <li><b>Yahoo:</b> App-Passwort unter ${ext("https://login.yahoo.com/myaccount/security", "login.yahoo.com")} → Kontosicherheit → App-Passwort erstellen.</li>
-        <li><b>Gmail:</b> App-Passwort unter ${ext("https://myaccount.google.com/apppasswords", "myaccount.google.com/apppasswords")} erstellen (Bestätigung in zwei Schritten muss an sein).</li>
-        <li>Anbieter wählen, E-Mail-Adresse und das App-Passwort eintragen.</li>
-      </ol>
-      <p class="small muted mt-2">Deine Mails bleiben ungelesen. Kassensturz liest nur Belege wie Bestellungen, Rechnungen und PayPal-Zahlungen.</p>`;
-  }
-  return "";
-}
-
-/** One connector field as form control. */
-function fieldHtml(f, type, value, { edit = false } = {}) {
-  const id = `vb-f-${f.name}`;
-  const required = f.required && (f.default === null || f.default === undefined) && !f.advanced && !(edit && f.secret);
-  const placeholder = edit && f.secret ? "unverändert" : f.placeholder || "";
-  const help = f.help ? html`<span class="help">${f.help}</span>` : "";
-  const optional = !f.required && !f.advanced ? html` <span class="faint">(optional)</span>` : "";
-  if (f.type === "checkbox") {
-    return html`<label class="check"><input type="checkbox" name="${f.name}" ${value ? "checked" : ""}><span>${f.label}${f.help ? html`<br><span class="small muted">${f.help}</span>` : ""}</span></label>`;
-  }
-  let control;
-  if (f.type === "select") {
-    control = html`<select class="input" id="${id}" name="${f.name}">${(f.options || []).map(
-      (o) => html`<option value="${o.value}" ${String(o.value) === String(value ?? "") ? "selected" : ""}>${o.label}</option>`,
-    )}</select>`;
-  } else if (f.type === "textarea") {
-    control = html`<textarea class="input" id="${id}" name="${f.name}" rows="${f.secret ? 6 : 3}" spellcheck="false" autocomplete="off"
-      placeholder="${placeholder || (f.name === "private_key" ? "-----BEGIN PRIVATE KEY-----\n…\n-----END PRIVATE KEY-----" : "")}" ${required ? "required" : ""}>${value ?? ""}</textarea>`;
-  } else {
-    let inputType = f.type === "password" ? "password" : f.type === "number" ? "number" : "text";
-    let extra = "";
-    if (f.name === "phone") {
-      inputType = "tel";
-      extra = 'autocomplete="tel"';
-    } else if (type === "imap" && f.name === "user") {
-      inputType = "email";
-      extra = 'autocomplete="email"';
-    } else if (f.secret) {
-      extra = 'autocomplete="new-password"';
-    } else {
-      extra = 'autocomplete="off"';
-    }
-    if (f.name === "pin" && type === "traderepublic") extra += ' inputmode="numeric"';
-    if (f.type === "number") extra += ' inputmode="numeric" min="0"';
-    control = html`<input class="input" id="${id}" name="${f.name}" type="${inputType}" value="${value ?? ""}" placeholder="${placeholder}" ${required ? "required" : ""} ${raw(extra)}>`;
-  }
-  const pemPicker = f.name === "private_key"
-    ? html`<label class="btn small vb-file">${icon("upload")} .pem-Datei auswählen<input type="file" class="sr-only" accept=".pem,.key,.txt" data-vb-pem="${f.name}"></label>`
-    : "";
-  let redirectHint = "";
-  if (edit && f.name === "redirect_url" && value && value !== `${location.origin}/api/eb/callback`) {
-    redirectHint = html`<span class="small vb-hint">${icon("alert")} Du hast Kassensturz gerade unter ${location.origin} geöffnet. Nach der Freigabe leitet die Bank auf die Adresse oben zurück.</span>`;
-  }
-  return html`<div class="field"><label for="${id}">${f.label}${optional}</label>${control}${pemPicker}${help}${redirectHint}</div>`;
-}
-
-function formFields(connector, values, opts) {
-  const basic = connector.fields.filter((f) => !f.advanced);
-  const advanced = connector.fields.filter((f) => f.advanced);
-  return html`${basic.map((f) => fieldHtml(f, connector.type, values[f.name], opts))}
-    ${advanced.length
-      ? html`<details class="vb-adv"><summary>${icon("down")} Erweiterte Einstellungen</summary>
-          <div class="vb-adv-body">${advanced.map((f) => fieldHtml(f, connector.type, values[f.name], opts))}</div></details>`
-      : ""}`;
-}
-
-/** Read the connector's fields from a form. Empty secrets are left out (= keep the stored one). */
-function collect(form, connector) {
-  const values = {};
-  for (const f of connector.fields) {
-    const element = form.elements[f.name];
-    if (!element) continue;
-    let value = f.type === "checkbox" ? element.checked : element.value;
-    if (f.secret && !value) continue;
-    if (f.type === "number" && value !== "") value = Number(value);
-    else if (typeof value === "string" && f.type !== "textarea") value = value.trim();
-    if (f.name === "phone" && typeof value === "string") value = value.replace(/[\s/-]/g, "");
-    values[f.name] = value;
-  }
-  return values;
-}
-
-/** Check values before sending. Returns null or {text, field}. */
-function validate(connector, values, { edit = false } = {}) {
-  if (!edit) {
-    const missing = connector.fields.find((f) => f.required && f.default === null && !f.advanced && !values[f.name] && values[f.name] !== 0);
-    if (missing) return { text: `Bitte „${missing.label}“ ausfüllen.`, field: missing.name };
-  }
-  const pem = values.private_key;
-  if (connector.type === "enablebanking" && pem !== undefined && !/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]+-----END [A-Z ]*PRIVATE KEY-----/.test(pem)) {
-    return { text: "Der Schlüssel sieht nicht vollständig aus. Füge den ganzen Inhalt der .pem-Datei ein, mit den Zeilen „-----BEGIN …“ und „-----END …“.", field: "private_key" };
-  }
-  if (connector.type === "traderepublic" && values.phone !== undefined && !/^\+\d{7,15}$/.test(values.phone)) {
-    return { text: "Bitte die Handynummer im Format +49… eintragen, z. B. +4917612345678.", field: "phone" };
-  }
-  if (connector.type === "fints" && values.server && !/^https:\/\//i.test(values.server)) {
-    return { text: "Der FinTS-Server muss mit https:// beginnen.", field: "server" };
-  }
-  if (connector.type === "imap") {
-    if (values.host && !/^[A-Za-z0-9.-]+$/.test(values.host)) {
-      return { text: "Beim IMAP-Server bitte nur den Servernamen angeben, z. B. imap.example.de, ohne https:// und Port.", field: "host" };
-    }
-    if (values.provider === "custom" && !values.host) return { text: "Bei „Anderer“ Anbieter bitte den IMAP-Server angeben.", field: "host" };
-  }
-  return null;
-}
-
-/** Show a validation problem next to the submit button and jump to the field (opening "Erweitert" if needed). */
-function showProblem(form, problem) {
-  inlineError($("[data-vb-error]", form), problem?.text || "");
-  const element = problem?.field && form.elements[problem.field];
-  if (!element) return;
-  const details = element.closest("details");
-  if (details) details.open = true;
-  element.focus({ preventScroll: true });
-  element.scrollIntoView({ block: "center", behavior: "smooth" });
-}
-
-function bindFormHelpers(s) {
-  on(s.element, "click", "[data-vb-copy]", (_e, button) => copyText(button.dataset.vbCopy));
-  on(s.element, "change", "[data-vb-pem]", async (_e, input) => {
-    const file = input.files?.[0];
-    if (!file) return;
-    const area = s.element.querySelector(`textarea[name="${input.dataset.vbPem}"]`);
-    try {
-      area.value = (await file.text()).trim() + "\n";
-      toast(`${file.name} eingelesen.`);
-    } catch (error) {
-      showError(error);
-    }
-    input.value = "";
-  });
-}
-
-// ---------------------------------------------------------------------------- add
-
-async function openAdd(page) {
-  let connectors;
-  try {
-    connectors = await loadConnectors();
-  } catch (error) {
-    return showError(error);
-  }
-  const s = sheet("Neue Verbindung", html`<div data-vb-step></div>`, { wide: true });
-  const step = $("[data-vb-step]", s.body);
-  bindFormHelpers(s);
-
-  const showChoices = () => {
-    setSheetTitle(s, "Neue Verbindung");
-    mount(step, html`
-      <p class="muted small vb-intro">Womit möchtest du dich verbinden?</p>
-      <div class="vb-choices">${connectors.map((c) => html`
-        <button type="button" class="vb-choice" data-vb-pick="${c.type}" ${c.available ? "disabled" : ""}>
-          <span class="avatar">${icon(TYPE_ICON[c.type] || "link")}</span>
-          <span class="vb-choice-body">
-            <span class="vb-choice-title">${c.label}${c.type === "enablebanking" ? html` <span class="badge accent">Empfohlen</span>` : ""}</span>
-            <span class="small muted">${c.description}</span>
-            ${c.available
-              ? html`<span class="small vb-unavailable">${icon("alert")} <span>Nicht verfügbar: ${c.available}</span></span>`
-              : html`<span class="tiny faint">${c.auto_hours ? `Ruft automatisch ab, ${hoursLabel(c.auto_hours)}` : "Abruf nur von Hand"}</span>`}
-          </span>
-        </button>`)}</div>`);
-    s.element.scrollTop = 0;
-  };
-
-  const showForm = (type) => {
-    const connector = connectors.find((c) => c.type === type);
-    if (!connector || connector.available) return;
-    const eb = connector.needs_authorization;
-    const defaults = Object.fromEntries(connector.fields.map((f) => [f.name, f.default]));
-    if (type === "enablebanking") defaults.redirect_url = `${location.origin}/api/eb/callback`;
-    setSheetTitle(s, connector.label);
-    mount(step, html`
-      <button type="button" class="linklike small vb-backlink" data-vb-choices>${icon("left")} Andere Verbindung wählen</button>
-      <div class="vb-form-grid">
-        <section class="vb-guide"><h3>So geht's</h3>${guide(type)}</section>
-        <form class="vb-form" data-vb-create data-type="${type}" novalidate>
-          <div class="field"><label for="vb-f-name">Name</label>
-            <input class="input" id="vb-f-name" name="vb_name" value="${DEFAULT_NAMES[type] || connector.label}" autocomplete="off" required>
-            <span class="help">So heißt die Verbindung in deiner Liste.</span></div>
-          ${formFields(connector, defaults, { edit: false })}
-          <p class="small neg hidden" data-vb-error role="alert"></p>
-          <div class="sheet-actions">
-            <button type="button" class="btn" data-close>Abbrechen</button>
-            <button class="btn primary">${eb ? html`${icon("external")} Speichern und freigeben` : html`${icon("refresh")} Speichern und abrufen`}</button>
-          </div>
-        </form>
-      </div>`);
-    s.element.scrollTop = 0;
-  };
-
-  on(s.element, "click", "[data-vb-pick]", (_e, button) => showForm(button.dataset.vbPick));
-  on(s.element, "click", "[data-vb-choices]", showChoices);
-  on(s.element, "submit", "[data-vb-create]", (event, form) => {
-    event.preventDefault();
-    const connector = connectors.find((c) => c.type === form.dataset.type);
-    if (connector) createSubmit(event, form, connector, s, page);
-  });
-  showChoices();
-}
-
-async function createSubmit(event, form, connector, s, page) {
-  const type = connector.type;
-  const box = $("[data-vb-error]", form);
-  const name = form.elements.vb_name.value.trim() || connector.label;
-  const values = collect(form, connector);
-  const problem = validate(connector, values);
-  showProblem(form, problem);
-  if (problem) return;
-  const eb = connector.needs_authorization;
-  const win = eb ? preopen() : null;
-  let created = null;
-  await busy(event.submitter || form.querySelector(".btn.primary"), async () => {
-    try {
-      created = await api.post("/api/connections", { type, name, values });
-    } catch (error) {
-      win?.close();
-      if (error.status !== 423) inlineError(box, friendly(error));
-    }
-  });
-  if (!created) return;
-  s.close();
-  invalidateCaches();
-  if (eb) {
-    toast("Gespeichert. Jetzt bei der Bank freigeben.");
-    page.refresh();
-    await authorize({ id: created.id, name, type, status: "new", config: { bank: values.bank } }, page, win);
-    return;
-  }
-  toast("Gespeichert.");
-  let job = null;
-  try {
-    job = await api.post(`/api/connections/${created.id}/sync`);
-  } catch (error) {
-    if (error.status !== 423) showError(error);
-  }
-  page.refresh();
-  if (job) {
+  await ctx.reload({ passive: true });
+  if (job && job.id) {
     await followJob(job);
-    page.refresh();
+    await ctx.reload({ passive: true });
   }
 }
 
-// ---------------------------------------------------------------------------- edit
-
-async function openEdit(c, page) {
+/** „Freigabe beenden" (no step-up: it only protects). A locked vault asks for the password once. */
+async function revokeConsent(c, ctx) {
   if (!c) return;
-  let connectors;
-  let current = c;
+  const bank = bankOf(c);
+  const choice = await actionSheet({
+    title: "Freigabe beenden?",
+    message: `Kassensturz ruft danach nichts mehr von der ${bank} ab, bis du wieder freigibst. Deine Buchungen bleiben.`,
+    actions: [{ label: "Freigabe beenden", value: true, danger: true }],
+  });
+  if (choice !== true) return;
+  const send = () => api.post(`/api/connections/${Number(c.id)}/revoke`, {}, { stepUp: false });
+  let result;
   try {
-    connectors = await loadConnectors();
-    // A connection that was just created is only known by id: load its stored settings first.
-    if (!c.accounts) current = (await api.get("/api/connections")).find((x) => x.id === c.id) || c;
+    result = await send();
   } catch (error) {
-    return showError(error);
+    if (error?.status === 423 && error.data?.result === "not_revoked") {
+      const ok = await confirmPassword({ text: "Zum Beenden der Freigabe braucht Kassensturz einmal dein Passwort." });
+      if (!ok) return;
+      try {
+        result = await send();
+      } catch (again) {
+        if (!again?.cancelled) showError(again);
+        return;
+      }
+    } else {
+      if (!error?.cancelled) showError(error);
+      await ctx.reload({ passive: true });
+      return;
+    }
   }
-  const connector = connectors.find((x) => x.type === current.type) || { type: current.type, fields: [] };
-  const values = {};
-  for (const f of connector.fields) values[f.name] = f.secret ? "" : current.config?.[f.name] ?? f.default;
-  const secretFields = connector.fields.filter((f) => f.secret);
-  const bound = boundFields(connector).filter((name) => connector.fields.some((f) => f.name === name));
-  const s = sheet(`${current.name} bearbeiten`, html`
-    <form class="vb-form" data-vb-edit novalidate>
-      <div class="field"><label for="vb-f-name">Name</label><input class="input" id="vb-f-name" name="vb_name" value="${current.name}" autocomplete="off" required></div>
-      ${formFields(connector, values, { edit: true })}
-      ${secretFields.length ? html`<p class="small muted vb-keep">${icon("lock")} Gespeicherte Zugangsdaten bleiben, wenn du die Felder leer lässt.</p>` : ""}
-      <div class="callout warn hidden" data-vb-rebind role="status">${icon("lock")}<div><div class="title">Zugangsdaten bitte neu eingeben</div><div class="text" data-vb-rebind-text></div></div></div>
-      <p class="small neg hidden" data-vb-error role="alert"></p>
-      <div class="sheet-actions"><button type="button" class="btn" data-close>Abbrechen</button><button class="btn primary">Speichern</button></div>
-    </form>`);
-  bindFormHelpers(s);
-  const form = $("[data-vb-edit]", s.element);
-  const label = (name) => connector.fields.find((f) => f.name === name)?.label || name;
-
-  // Which settings differ from what is stored (only those are sent).
-  const changedValues = () => {
-    const all = collect(form, connector);
-    const out = {};
-    for (const [key, value] of Object.entries(all)) {
-      const field = connector.fields.find((f) => f.name === key);
-      if (field.secret || String(value ?? "") !== String(values[key] ?? "")) out[key] = value;
-    }
-    return { all, out };
-  };
-
-  // Changing a server, provider, user or number means the stored password must not travel along: ask for it again.
-  const checkRebind = () => {
-    if (!bound.length || !secretFields.length) return;
-    const { out } = changedValues();
-    const moved = bound.filter((name) => name in out);
-    const missing = secretFields.filter((f) => !form.elements[f.name]?.value);
-    const show = moved.length > 0 && missing.length > 0;
-    $("[data-vb-rebind]", form).classList.toggle("hidden", !show);
-    $(".vb-keep", form)?.classList.toggle("hidden", moved.length > 0);
-    for (const f of secretFields) {
-      const element = form.elements[f.name];
-      if (!element) continue;
-      element.placeholder = moved.length ? "Bitte neu eingeben" : "unverändert";
-      element.classList.toggle("vb-needed", show && !element.value);
-    }
-    if (show) {
-      $("[data-vb-rebind-text]", form).textContent = `Du hast ${quoteList(moved.map(label))} geändert. Gib dann bitte auch ${quoteList(missing.map((f) => f.label))} neu ein. `
-        + "Aus Sicherheitsgründen schickt Kassensturz gespeicherte Zugangsdaten nie an einen geänderten Empfänger.";
-    }
-  };
-  form.addEventListener("input", checkRebind);
-  form.addEventListener("change", checkRebind);
-
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const box = $("[data-vb-error]", form);
-    const name = form.elements.vb_name.value.trim();
-    if (!name) return showProblem(form, { text: "Bitte einen Namen eingeben.", field: "vb_name" });
-    const { all, out } = changedValues();
-    const problem = validate(connector, all, { edit: true });
-    showProblem(form, problem);
-    if (problem) return;
-    inlineError(box, "");
-    await busy(event.submitter, async () => {
-      try {
-        await api.patch(`/api/connections/${current.id}`, { name, values: out });
-        toast("Gespeichert.");
-        s.close();
-        invalidateCaches();
-        page.refresh();
-      } catch (error) {
-        if (error.status === 423) return;
-        showError(error.status >= 500 ? new Error(friendly(error)) : error);
-      }
-    });
-  });
+  toast(result?.result === "revoked" ? "Freigabe beendet. Kassensturz ruft nichts mehr ab." : "Es bestand keine Freigabe mehr.");
+  await ctx.reload();
 }
 
-// ---------------------------------------------------------------------------- remove
-
-function openRemove(c, page) {
+function openRename(c, ctx) {
   if (!c) return;
-  const n = c.accounts.length;
-  const s = sheet("Verbindung entfernen?", html`
-    <p class="muted">„${c.name}“ wird entfernt, die gespeicherten Zugangsdaten werden gelöscht.</p>
-    <label class="check"><input type="checkbox" data-vb-deldata>
-      <span><b>Auch die geladenen Konten und Buchungen löschen</b><br><span class="small muted">${n
-        ? `Sonst ${n === 1 ? "bleibt das Konto" : `bleiben die ${n} Konten`} mit allen Buchungen erhalten, ${n === 1 ? "wird" : "werden"} aber nicht mehr aktualisiert.`
-        : "Bisher wurden über diese Verbindung keine Konten geladen."}</span></span></label>
-    <div class="sheet-actions"><button class="btn" data-close>Abbrechen</button><button class="btn danger" data-vb-confirm>${icon("trash")} Entfernen</button></div>`);
-  const box = $("[data-vb-deldata]", s.element);
-  const button = $("[data-vb-confirm]", s.element);
-  box.addEventListener("change", () => {
-    mount(button, html`${icon("trash")} ${box.checked ? "Mit Daten entfernen" : "Entfernen"}`);
+  const original = nameOf(c);
+  const s = sheet("Name ändern", html`
+    <form class="form-group" data-rename novalidate>
+      <div class="form-row"><label for="vb-name">Name</label>
+        <input id="vb-name" name="name" type="text" maxlength="60" value="${original}" autocomplete="off" autocapitalize="words" enterkeyhint="done" spellcheck="false"></div>
+    </form>
+    <p class="field-error vb-field-error" data-error hidden></p>
+    <p class="section-foot">So heißt die Verbindung in Kassensturz.</p>`, {
+    detent: "auto",
+    lead: { label: "Abbrechen", action: (sheetApi) => sheetApi.close() },
+    trail: { label: "Sichern", strong: true, action: () => save() },
   });
-  button.addEventListener("click", () =>
-    busy(button, async () => {
-      try {
-        await api.del(`/api/connections/${c.id}?delete_data=${box.checked ? "true" : "false"}`);
-        toast(box.checked ? "Verbindung und Daten entfernt." : "Verbindung entfernt.");
-        s.close();
-        invalidateCaches();
-        page.refresh();
-      } catch (error) {
-        showError(error);
+  const form = s.element.querySelector("[data-rename]");
+  const input = form.elements.name;
+  const error = s.element.querySelector("[data-error]");
+  let saving = false;
+  const save = async () => {
+    if (saving) return;
+    const name = input.value.trim();
+    if (!name || name.length > 60) {
+      error.textContent = "Bitte einen Namen mit 1 bis 60 Zeichen eingeben.";
+      error.hidden = false;
+      input.setAttribute("aria-invalid", "true");
+      return;
+    }
+    if (name === original) {
+      s.close();
+      return;
+    }
+    saving = true;
+    try {
+      await api.patch(`/api/connections/${Number(c.id)}`, { name }, { confirmText: "Den Namen einer Bankverbindung änderst du mit deinem Passwort." });
+      s.markClean();
+      s.close();
+      toast("Name geändert.");
+      await ctx.reload();
+    } catch (failure) {
+      if (!failure?.cancelled) {
+        error.textContent = failure?.message || "Das hat nicht geklappt.";
+        error.hidden = false;
       }
-    }),
-  );
+    } finally {
+      saving = false;
+    }
+  };
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    save();
+  });
 }
 
-// ============================================================================ #/mehr/applepay
-
-const TEST_PAYMENT = { amount: "0,01 €", merchant: "Testzahlung", card: "Test" };
-
-function eventTime(ts) {
-  if (!ts) return "";
-  const day = ts.slice(0, 10);
-  const time = ts.slice(11, 16);
-  const rel = relativeDays(day);
-  const label = rel === "heute" ? "Heute" : rel === "gestern" ? "Gestern" : dateShort(day);
-  return time ? `${label}, ${time}` : label;
+async function removeConnection(c, ctx, manageSheet) {
+  if (!c) return;
+  const choice = await actionSheet({
+    title: "Verbindung entfernen?",
+    message: "Deine Buchungen bleiben erhalten.",
+    actions: [
+      { label: "Entfernen", value: "keep", danger: true },
+      { label: "Entfernen und Buchungen löschen", value: "delete", danger: true },
+    ],
+  });
+  if (choice !== "keep" && choice !== "delete") return;
+  let result;
+  try {
+    result = await api.del(`/api/connections/${Number(c.id)}?delete_data=${choice === "delete" ? "true" : "false"}`, {
+      confirmText: "Eine Bankverbindung entfernst du mit deinem Passwort.",
+    });
+  } catch (error) {
+    if (!error?.cancelled) showError(error);
+    return;
+  }
+  manageSheet?.close();
+  invalidateCaches();
+  if (result?.bank === "not_revoked") {
+    toast("Verbindung entfernt. Die Freigabe bei der Bank ließ sich nicht beenden – lösch die Application im Enable-Banking-Kontrollzentrum.", { error: true, timeout: 10000 });
+  } else {
+    toast(choice === "delete" ? "Verbindung und Buchungen entfernt." : "Verbindung entfernt.");
+  }
+  await ctx.reload();
 }
 
-function eventStatus(e) {
-  if (e.tx_id) return html`<span class="badge good">zugeordnet</span>`;
-  if (e.pending_tx_id) return html`<span class="badge warn">vorgemerkt</span>`;
-  return html`<span class="tiny faint">nicht gefunden</span>`;
+// ============================================================================ consent sheet (security-model §3.4)
+
+/** The authorisation address must be https on enablebanking.com (api-contract §3.12); anything else is refused. */
+function bankUrl(value) {
+  try {
+    const url = new URL(String(value || ""));
+    const host = url.hostname.toLowerCase();
+    if (url.protocol !== "https:" || url.username || url.password || url.port) return null;
+    if (host !== "enablebanking.com" && !host.endsWith(".enablebanking.com")) return null;
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+function consentRule(bank) {
+  // Wording fixed by security-model §3.4 (MUST); only the bank name changes for other banks.
+  return notice({
+    tone: "warn", glyph: "shield", title: "Darauf achtest du",
+    body: html`<p class="vb-notice-text">Bei dieser Freigabe zeigt die ${bank}-App nur einen Zugriff auf Kontoinformationen – nie einen Betrag, einen Empfänger oder eine Überweisung. Steht dort ein Betrag: ablehnen und hier die Notfall-Sperre wählen.</p>
+      <a class="vb-notice-link" href="${NOTFALL}">Zur Notfall-Sperre</a>`,
+    cls: "vb-rule",
+  });
+}
+
+function openConsent(c, ctx) {
+  if (!c || !canConsent(c, ctx)) return;
+  const id = c.id;
+  const bank = bankOf(c);
+  const before = c.valid_until || null;
+  const renewing = Boolean(consentInfo(c).until);
+  let timer = null;
+  let started = 0;
+  let closed = false;
+  const onVisible = () => {
+    if (document.visibilityState === "visible") check();
+  };
+  const stop = () => {
+    clearTimeout(timer);
+    timer = null;
+    document.removeEventListener("visibilitychange", onVisible);
+  };
+  const s = sheet(renewing ? "Freigabe erneuern" : "Bei der Bank freigeben", html`<div data-consent-body></div>`, {
+    detent: "large",
+    className: "vb-consent",
+    foot: html`<span hidden></span>`,
+    onClose: () => {
+      closed = true;
+      stop();
+    },
+  });
+  const body = s.element.querySelector("[data-consent-body]");
+  const hero = html`<div class="vb-hero">${monogram(bankMark(bank), { size: 56 })}<p class="vb-hero-name">${bank}</p>
+    <p class="vb-hero-status"><span>Nur lesen · gilt höchstens 180 Tage</span></p></div>`;
+
+  const intro = () => {
+    mount(body, html`${hero}
+      ${steps([
+        html`Du meldest dich direkt auf der Seite der ${bank} an – nicht in Kassensturz.`,
+        html`Die ${bank}-App fragt nach einer Freigabe zum Lesen deiner Konten. Prüf sie und bestätige.`,
+        html`Danach geht es hier von selbst weiter, und Kassensturz lädt deine Umsätze.`,
+      ])}
+      ${consentRule(bank)}`);
+    mount(s.foot, html`<button type="button" class="btn primary block" data-go>Weiter zur ${bank}</button>`);
+  };
+
+  const failed = (title, text) => {
+    mount(body, html`${hero}${notice({ tone: "alert", glyph: "exclamation-circle", title, body: html`<p class="vb-notice-text">${text}</p>` })}`);
+    mount(s.foot, html`<button type="button" class="btn block" data-close>Schließen</button>`);
+  };
+
+  const ready = (url) => {
+    mount(body, html`${hero}
+      <p class="vb-lead">Die Seite der ${bank} öffnet sich in Safari. Melde dich dort an und bestätige in der ${bank}-App – danach kommst du hierher zurück.</p>
+      ${consentRule(bank)}`);
+    mount(s.foot, html`<a class="btn primary block" href="${url}" target="_blank" rel="noopener noreferrer" data-bank-link>Zur ${bank}</a>
+      <button type="button" class="btn plain" data-close>Abbrechen</button>`);
+  };
+
+  const waiting = (url) => {
+    mount(body, html`${hero}
+      <div class="vb-wait" role="status"><span class="spinner" aria-hidden="true"></span><p class="vb-wait-title">Warte auf die Freigabe …</p>
+        <p class="vb-wait-text">Bestätige in der ${bank}-App. Danach geht es hier von selbst weiter.</p></div>
+      ${consentRule(bank)}`);
+    mount(s.foot, html`<a class="btn block" href="${url}" target="_blank" rel="noopener noreferrer" data-bank-link>Seite der ${bank} noch einmal öffnen</a>
+      <button type="button" class="btn plain" data-close>Schließen</button>`);
+    if (!started) {
+      started = Date.now();
+      document.addEventListener("visibilitychange", onVisible);
+      timer = setTimeout(check, POLL_MS);
+    }
+  };
+
+  // Poll passively (never keeps the session alive) until the server has the new consent or a sync runs.
+  async function check() {
+    clearTimeout(timer);
+    if (closed) return;
+    if (Date.now() - started > CONSENT_WAIT_MS) {
+      stop();
+      failed("Die Freigabe kam nicht an.", "Starte sie noch einmal, wenn du so weit bist. Bis dahin ändert sich nichts.");
+      return;
+    }
+    let items;
+    try {
+      items = list(await api.get("/api/connections", { passive: true }));
+    } catch {
+      items = null;
+    }
+    if (closed) return;
+    const now = items?.find((x) => String(x?.id) === String(id));
+    const until = moment(now?.valid_until);
+    const granted = now && ((now.valid_until && now.valid_until !== before && until && until.getTime() > Date.now()) || isRunning(now));
+    if (!granted) {
+      timer = setTimeout(check, POLL_MS);
+      return;
+    }
+    stop();
+    s.close();
+    toast(`Freigabe erteilt. Kassensturz lädt deine Umsätze von der ${bank}.`);
+    await ctx.reload({ passive: true });
+    if (now.job && now.job.id) {
+      await followJob(now.job, { quiet: true });
+      await ctx.reload({ passive: true });
+    }
+  }
+
+  on(s.element, "click", "[data-go]", (_e, button) => busy(button, async () => {
+    let result;
+    try {
+      result = await api.post(`/api/connections/${Number(id)}/authorize`, {}, { confirmText: "Die Freigabe bei der Bank startest du mit deinem Passwort." });
+    } catch (error) {
+      if (error?.cancelled) return;
+      if (error?.status === 409) failed("Die Freigabe ist noch gültig.", str(error.message, "Erneuern geht erst in den letzten 14 Tagen."));
+      else showError(error);
+      return;
+    }
+    const url = bankUrl(result?.url);
+    if (!url) {
+      failed("Diese Adresse öffnet Kassensturz nicht.", "Die Freigabe-Seite sieht nicht wie die von Enable Banking aus. Prüf am Mac mit kassensturz check, ob alles in Ordnung ist. Steht in der Bank-App ein Betrag: ablehnen und die Notfall-Sperre wählen.");
+      return;
+    }
+    ready(url);
+  }));
+  // The link opens the bank in a new window (a real tap on a real link); this sheet then waits.
+  on(s.element, "click", "[data-bank-link]", (_e, link) => {
+    const url = bankUrl(link.getAttribute("href"));
+    if (url) setTimeout(() => !closed && waiting(url), 0);
+  });
+  intro();
+  return s;
+}
+
+// ============================================================================ connect assistant (§5.12.2)
+
+const BANK_META_OTHER = "über die offizielle Bank-Schnittstelle";
+
+function bankRow(b, ctx) {
+  const off = ctx.test || list(b.methods).every((m) => m && typeof m.available === "string");
+  const reason = off ? "In der Testversion aus" : b.key === "traderepublic" ? "Konto und Depot · per CSV-Datei" : str(b.products);
+  return html`<button type="button" class="item vb-bank ${off ? "vb-off" : ""}" data-bank="${b.key}" data-name="${str(b.name).toLowerCase()}" ${off ? html`disabled aria-disabled="true"` : ""}>
+    ${monogram(str(b.monogram, b.name))}<span class="body"><span class="title">${str(b.name, "Bank")}</span>${reason ? html`<span class="meta">${reason}</span>` : ""}</span></button>`;
+}
+
+function assistantList(banks, ctx) {
+  const items = list(banks).filter((b) => b && BANK_KEY.test(String(b.key || "")) && str(b.name));
+  const popular = items.filter((b) => b.popular);
+  const others = items.filter((b) => !b.popular);
+  return html`
+    ${ctx.test ? notice({ tone: "warn", glyph: "info", body: html`<p class="vb-notice-text">${TEST_OFF}</p>`, cls: "vb-test" }) : ""}
+    <div class="vb-search" role="search"><label class="vb-search-band">${searchField({ name: "bank-search", placeholder: "Bank suchen", cancel: false })}</label></div>
+    <div data-bank-group>${groupHead("Beliebt")}<div class="group">${popular.map((b) => bankRow(b, ctx))}</div></div>
+    <div data-bank-group>${groupHead("Weitere Banken")}<div class="group">${others.map((b) => bankRow(b, ctx))}</div>
+      <p class="section-foot">Alle über die offizielle Bank-Schnittstelle – nur zum Lesen.</p></div>
+    <p class="vb-none" data-none hidden>Keine Bank gefunden. Umsätze jeder Bank kannst du als CSV-Datei importieren.</p>
+    <div data-ways>${groupHead("Weitere Wege")}
+    ${group([
+      row({ lead: iconTile("mail"), title: "E-Mail-Belege", meta: "Kaufbelege aus deinem Yahoo-Postfach", action: "step-mail" }),
+      row({ lead: iconTile("wallet"), title: "Apple Pay", meta: "Kartenzahlungen sofort sehen", href: "#/einstellungen/applepay" }),
+      row({ lead: iconTile("upload"), title: "CSV-Datei", meta: "Umsätze aus dem Online-Banking", href: "#/einstellungen/import" }),
+      row({ lead: iconTile("banknote"), title: "Bargeld", meta: "ein Konto, das du selbst führst", action: "step-cash" }),
+    ])}</div>
+    <p class="vb-foot">${icon("lock", { size: 13 })}<span>Kassensturz kann nur lesen – nie Geld bewegen.</span></p>`;
+}
+
+function csvSteps(b) {
+  if (b.key === "traderepublic") {
+    return steps([
+      html`Öffne die Trade-Republic-App und tippe auf <strong>Profil</strong>.`,
+      html`Fordere den <strong>Transaktionsexport</strong> als CSV-Datei an und sichere ihn.`,
+      html`Importiere die Datei hier. Kassensturz rechnet Konto und Depot daraus aus.`,
+    ]);
+  }
+  if (b.key === "dkb") {
+    return steps([
+      html`Im Browser <strong>banking.dkb.de</strong> öffnen → Konto oder Karte → <strong>Umsätze</strong>.`,
+      html`Zeitraum wählen und als <strong>CSV</strong> herunterladen.`,
+      html`Die Datei hier importieren. Doppelte Umsätze überspringt Kassensturz.`,
+    ]);
+  }
+  return steps([
+    html`Im Online-Banking der ${b.name} die <strong>Umsätze</strong> öffnen.`,
+    html`Zeitraum wählen und als <strong>CSV</strong> exportieren.`,
+    html`Die Datei hier importieren. Doppelte Umsätze überspringt Kassensturz.`,
+  ]);
+}
+
+function assistantBank(b, ctx) {
+  const methods = list(b.methods);
+  const eb = methods.find((m) => m && m.type === "enablebanking");
+  const csv = methods.find((m) => m && m.type === "csv");
+  const csvOnly = !eb;
+  const connectedIds = list(b.connection_ids).filter(idOk);
+  const setupCmd = command(eb?.setup_command) || "kassensturz bank";
+  const hero = html`<div class="vb-hero">${monogram(str(b.monogram, b.name), { size: 56 })}<p class="vb-hero-name">${b.name}</p>
+    <p class="vb-hero-status"><span>${csvOnly ? "per CSV-Datei" : str(b.products, BANK_META_OTHER)}</span></p></div>`;
+  let ebBlock = "";
+  if (eb) {
+    ebBlock = !b.needs_setup && connectedIds.length
+      ? html`${groupHead("Verbindung")}${group([row({
+        lead: monogram(str(b.monogram, b.name)), title: `${b.name} ist eingerichtet`, meta: "Freigabe und Abruf ansehen",
+        action: "show-connection", data: { id: connectedIds[0] },
+      })], { footer: html`Eine weitere ${b.name}-Verbindung richtest du am Mac ein: <span class="mono">${setupCmd}</span>` })}`
+      : html`${groupHead("Einmal am Mac einrichten")}
+        ${steps([
+          html`Am Mac im Terminal eingeben:${inlineCommand(setupCmd)}`,
+          html`Kassensturz erzeugt dort den Bankschlüssel selbst und führt dich durch die Einrichtung bei Enable Banking.`,
+          html`Danach hier: Konten › Bankverbindungen › ${b.name} › „Bei der Bank freigeben“.`,
+        ])}
+        <p class="section-foot">Über das Netz lässt sich bewusst kein Bankzugang anlegen. Kassensturz fragt nie nach deinem Bank-Passwort oder deiner PIN.</p>`;
+  }
+  const csvTitle = csvOnly ? "So kommen deine Umsätze herein" : b.key === "dkb" ? "Kreditkarte und ältere Umsätze" : "Ältere Umsätze";
+  const csvLead = csvOnly
+    ? html`<p class="vb-lead">${b.name} liest Kassensturz nur aus der CSV-Datei. So gibst du nirgends deine Zugangsdaten ein.</p>`
+    : b.key === "dkb" ? html`<p class="vb-lead">Die Visa-Karte und Umsätze, die älter als 90 Tage sind, holst du als CSV-Datei aus dem Online-Banking.</p>` : "";
+  const csvBlock = csv
+    ? html`${groupHead(csvTitle)}${csvLead}${csvSteps(b)}
+      <a class="btn ${csvOnly ? "primary" : ""} block vb-import" href="#/einstellungen/import">${icon("upload", { size: 17 })}CSV-Datei importieren</a>`
+    : "";
+  return html`${ctx.test ? notice({ tone: "warn", glyph: "info", body: html`<p class="vb-notice-text">${TEST_OFF}</p>`, cls: "vb-test" }) : ""}${hero}${ebBlock}${csvBlock}`;
+}
+
+function openAssistant(ctx, { bankKey = null } = {}) {
+  let banks = null;
+  let next = "#/konten/verbindungen";
+  const s = sheet("Konto verbinden", html`<div data-step>${skeleton(4)}</div>`, {
+    detent: "large",
+    className: "vb-assistant",
+    lead: { label: "Zurück", action: () => showList() },
+    onClose: () => {
+      // Closing the assistant leaves #/konten/verbinden for the list (design-spec §2.3), but only while
+      // the address is still the assistant's: a link inside it (Apple Pay, CSV) has already navigated.
+      if (/^#\/konten\/verbinden(?:\?|$)/.test(location.hash)) ctx.app.navigate(next, { replace: true });
+    },
+  });
+  const step = s.element.querySelector("[data-step]");
+  const leadButton = s.element.querySelector("[data-sheet-lead]");
+  const setLead = (visible) => {
+    if (leadButton) leadButton.hidden = !visible;
+  };
+  setLead(false);
+  // Typing in the bank search is not an edit: an overlay tap closes without „Änderungen verwerfen?".
+  s.element.addEventListener("input", () => s.markClean());
+  copyFrom(s.element);
+
+  const top = () => {
+    const box = s.element.querySelector(".sheet-body");
+    if (box) box.scrollTop = 0;
+  };
+
+  async function loadBanks() {
+    if (banks) return banks;
+    const data = await api.get("/api/banks");
+    if (data?.test_instance) ctx.test = true;
+    banks = list(data?.items);
+    return banks;
+  }
+
+  async function showList() {
+    setLead(false);
+    s.setTitle("Konto verbinden");
+    try {
+      await loadBanks();
+    } catch (error) {
+      if (error?.cancelled) return;
+      mount(step, retryBlock("Die Liste der Banken konnte nicht geladen werden.", error));
+      return;
+    }
+    mount(step, assistantList(banks, ctx));
+    top();
+  }
+
+  function showBank(key) {
+    const b = list(banks).find((x) => x.key === key);
+    if (!b) return showList();
+    setLead(true);
+    s.setTitle(`${b.name} verbinden`);
+    mount(step, assistantBank(b, ctx));
+    top();
+  }
+
+  async function showMail() {
+    setLead(true);
+    s.setTitle("E-Mail-Belege");
+    let m = ctx.mail;
+    try {
+      m = await api.get("/api/mail/status");
+    } catch (error) {
+      if (error?.cancelled) return;
+    }
+    const off = m && m.available === true && m.configured !== true;
+    mount(step, html`<div class="vb-sheet-hero">${heroGlyph("mail")}<p class="vb-sheet-lead">Kaufbelege von Amazon, PayPal, Apple & Co. erscheinen direkt bei der passenden Buchung.</p></div>
+      ${off ? html`${groupHead("So richtest du es ein")}${steps([
+        html`Bei Yahoo ein <strong>App-Passwort</strong> erstellen: login.yahoo.com → Kontosicherheit → App-Passwort generieren.`,
+        html`Am Mac im Terminal den Befehl unten eingeben und das App-Passwort dort einfügen – nie hier in der App.`,
+      ])}` : ""}
+      ${mailBlock(m)}`);
+    top();
+  }
+
+  on(s.element, "click", "[data-retry]", () => showList());
+  on(s.element, "click", "[data-bank]", (_e, button) => {
+    if (!button.disabled) showBank(button.dataset.bank);
+  });
+  on(s.element, "click", "[data-action=step-mail]", () => showMail());
+  on(s.element, "click", "[data-action=step-cash]", () => openCashSheet(ctx, s));
+  on(s.element, "click", "[data-action=show-connection]", (_e, button) => {
+    // The list underneath is rendered again for the plain route; ?edit=ID opens this connection there.
+    if (idOk(button.dataset.id)) next = `#/konten/verbindungen?edit=${Number(button.dataset.id)}`;
+    s.close();
+  });
+  on(s.element, "input", "input[name=bank-search]", (_e, input) => {
+    const term = input.value.trim().toLowerCase();
+    let any = false;
+    s.element.querySelectorAll("[data-bank-group]").forEach((block) => {
+      let shown = 0;
+      block.querySelectorAll("[data-bank]").forEach((b) => {
+        const match = !term || b.dataset.name.includes(term);
+        b.hidden = !match;
+        if (match) shown += 1;
+      });
+      block.hidden = shown === 0;
+      any = any || shown > 0;
+    });
+    const none = s.element.querySelector("[data-none]");
+    if (none) none.hidden = any;
+    const ways = s.element.querySelector("[data-ways]");
+    if (ways) ways.hidden = Boolean(term) && any;
+  });
+
+  (async () => {
+    await showList();
+    if (bankKey && list(banks).some((b) => b.key === bankKey)) showBank(bankKey);
+  })();
+  return s;
+}
+
+/** „Bargeld": an account the owner keeps by hand (no IBAN, no bank). */
+function openCashSheet(ctx, assistant) {
+  const s = sheet("Bargeld", html`
+    <form class="form-group" data-cash novalidate>
+      <div class="form-row"><label for="vb-cash-name">Name</label>
+        <input id="vb-cash-name" name="name" type="text" maxlength="60" value="Bargeld" autocomplete="off" enterkeyhint="next" spellcheck="false"></div>
+    </form>
+    <div class="vb-amount"><p class="vb-amount-label" id="vb-cash-label">Kontostand</p>${amountInput("balance", null, { label: "Kontostand" })}</div>
+    <p class="field-error vb-field-error" data-error hidden></p>
+    <p class="section-foot">Ein Konto, das du selbst führst – zum Beispiel dein Portemonnaie. Den Stand änderst du später im Konto.</p>`, {
+    detent: "auto",
+    lead: { label: "Abbrechen", action: (sheetApi) => sheetApi.close() },
+    trail: { label: "Sichern", strong: true, action: () => save() },
+  });
+  const form = s.element.querySelector("[data-cash]");
+  const amount = s.element.querySelector("input[name=balance]");
+  const error = s.element.querySelector("[data-error]");
+  let saving = false;
+  const fail = (message) => {
+    error.textContent = message;
+    error.hidden = false;
+  };
+  async function save() {
+    if (saving) return;
+    const name = form.elements.name.value.trim();
+    const raw = amount.value.trim();
+    const cents = raw ? parseEuro(raw) : 0;
+    if (!name || name.length > 60) return fail("Bitte einen Namen mit 1 bis 60 Zeichen eingeben.");
+    if (cents === null || Math.abs(cents) > 100000000) return fail("Bitte einen Betrag wie 120,50 eingeben.");
+    saving = true;
+    try {
+      const created = await api.post("/api/accounts", { name, type: "cash", balance: centsToInput(cents) });
+      s.markClean();
+      s.close();
+      assistant?.close();
+      invalidateCaches();
+      toast(`„${name}“ angelegt.`);
+      ctx.app.navigate(idOk(created?.id) ? `#/konten/${Number(created.id)}` : "#/konten");
+    } catch (failure) {
+      if (!failure?.cancelled) fail(failure?.message || "Das hat nicht geklappt.");
+    } finally {
+      saving = false;
+    }
+  }
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    save();
+  });
+  return s;
+}
+
+// ============================================================================ #/einstellungen/applepay (§5.12.3)
+
+const HOOK_PATH = /^\/api\/hooks\/wallet\/[A-Za-z0-9_-]{16,128}$/;
+
+function eventWhen(ts) {
+  const text = String(ts || "");
+  const day = text.slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return "";
+  const time = /^\d{2}:\d{2}$/.test(text.slice(11, 16)) ? text.slice(11, 16).replace(/^0/, "") : "";
+  return time ? `${relDay(day)}, ${time}` : relDay(day);
 }
 
 function eventRow(e) {
-  const target = e.tx_id || e.pending_tx_id;
-  const inner = html`<span class="avatar sm">${icon("wallet")}</span>
-    <span class="body"><span class="title">${e.merchant || "Apple Pay"}</span>
-      <span class="meta">${[eventTime(e.ts), e.card].filter(Boolean).join(" · ")}</span></span>
-    <span class="end"><span class="amount">${eur(e.amount_cents)}</span>${eventStatus(e)}</span>`;
-  return target ? html`<button class="item" data-vb-tx="${target}">${inner}</button>` : html`<div class="item">${inner}</div>`;
+  const target = idOk(e.tx_id) ? e.tx_id : idOk(e.pending_tx_id) ? e.pending_tx_id : null;
+  const pending = !idOk(e.tx_id) && idOk(e.pending_tx_id);
+  const state = idOk(e.tx_id) ? "zugeordnet" : pending ? "vorgemerkt" : "nicht gefunden";
+  return row({
+    lead: iconTile("card"),
+    title: str(e.merchant, "Apple Pay"),
+    meta: html`${pending ? icon("clock", { size: 13 }) : ""}<span>${[state, eventWhen(e.ts)].filter(Boolean).join(" · ")}</span>`,
+    amount: isCents(e.amount_cents) ? e.amount_cents : "–",
+    action: target ? "tx" : undefined,
+    data: { tx: target },
+    cls: "vb-event",
+  });
 }
 
-function accountOptions(list, selected, emptyLabel) {
-  return html`<option value="">${emptyLabel}</option>${list.map(
-    (a) => html`<option value="${a.id}" ${String(a.id) === String(selected ?? "") ? "selected" : ""}>${a.name}</option>`,
-  )}`;
+function accountName(accounts, id) {
+  const a = accounts.find((x) => String(x.id) === String(id));
+  return a ? str(a.name, "Konto") : "";
 }
 
-function iCloudLocation(file) {
-  const marker = "com~apple~CloudDocs/";
-  const index = (file || "").indexOf(marker);
-  return index >= 0 ? `iCloud Drive › ${file.slice(index + marker.length).split("/").join(" › ")}` : "";
+function applePayBody(w, accounts, test) {
+  const hasLink = w.has_link === true;
+  const label = hasLink ? "Link erneuern" : "Link erstellen";
+  const cards = list(w.cards).filter((card) => typeof card === "string" && card.trim()).slice(0, 20);
+  const mapping = w.mapping && typeof w.mapping === "object" ? w.mapping : {};
+  const events = list(w.events).filter((e) => e && idOk(e.id)).slice(0, 10);
+  if (test || w.available === false) {
+    return html`${notice({ tone: "warn", glyph: "info", body: html`<p class="vb-notice-text">In der Testversion gibt es keinen Apple-Pay-Link. Echte Kartenzahlungen kommen nur in Kassensturz auf deinem Mac an.</p>`, cls: "vb-test" })}
+      ${eventsBlock(events)}`;
+  }
+  return html`
+    ${groupHead("Dein Link")}
+    ${group([row({
+      lead: iconTile("link"), title: "Link für den Kurzbefehl",
+      meta: hasLink ? "Eingerichtet" : "Noch kein Link erstellt",
+      cls: "vb-link-row",
+    })], { footer: `Den Link siehst du nur einmal, direkt nach „${label}“. Er kann nur Zahlungen eintragen, nichts lesen.` })}
+    <button type="button" class="btn ${hasLink ? "" : "primary"} block vb-renew" data-action="renew">${icon("refresh", { size: 17 })}${label}</button>
+
+    ${groupHead("So richtest du es ein")}
+    ${steps([
+      html`Tippe auf „${label}“, bestätige mit deinem Passwort und kopiere den Link. Er erscheint nur dieses eine Mal.`,
+      html`Öffne die App <strong>Kurzbefehle</strong> → Automation → „+“ → <strong>Wallet</strong> (bei älteren iOS-Versionen „Transaktion“). Wähle deine Karten und „Sofort ausführen“.`,
+      html`Füge die Aktion <strong>Inhalte von URL abrufen</strong> hinzu: URL = dein Link, Methode <strong>POST</strong>, Anfragetext <strong>JSON</strong>.`,
+      html`Lege drei Textfelder an, die Werte jeweils über „Kurzbefehleingabe“: <code>amount</code> = Betrag, <code>merchant</code> = Händler, <code>card</code> = Karte oder Ausweis.`,
+    ])}
+    <p class="section-foot">Dein iPhone erreicht Kassensturz über Tailscale. Nur kontaktlose Apple-Pay-Zahlungen lösen den Kurzbefehl aus.</p>
+
+    ${groupHead("Karten")}
+    ${group([
+      ...cards.map((card) => row({
+        lead: iconTile("card"), title: card,
+        value: html`${accountName(accounts, mapping[card]) || "Standardkonto"}${icon("chevron-down", { size: 13, stroke: 2.4 })}`,
+        action: "card", data: { card }, kind: "setting", cls: "vb-pick",
+      })),
+      row({
+        title: "Alle anderen Karten",
+        value: html`${accountName(accounts, w.default_account) || "Automatisch"}${icon("chevron-down", { size: 13, stroke: 2.4 })}`,
+        action: "default-card", kind: "setting", cls: "vb-pick",
+      }),
+    ], { footer: "Auf welches Konto gehören die Zahlungen einer Karte? „Automatisch“ nimmt deine erste Kreditkarte oder dein erstes Girokonto." })}
+
+    ${eventsBlock(events)}`;
 }
 
-async function renderApplePay(view, _app) {
-  mount(view, html`${backLink()}${skeleton(4)}`);
-  const state = { wallet: null, accounts: [], notice: null };
+function eventsBlock(events) {
+  return html`${groupHead("Letzte Zahlungen")}
+    ${events.length
+      ? group(events.map(eventRow), { footer: "Vorgemerkt: wartet auf die Buchung der Bank. Zugeordnet: mit der Bankbuchung zusammengeführt – doppelt gezählt wird nichts. Nicht gefunden: nach 14 Tagen ohne Bankbuchung zählt die Zahlung nicht mehr mit." })
+      : html`<div class="group vb-empty">${emptyState({ icon: "card", title: "Noch keine Zahlungen", text: "Sobald dein Kurzbefehl die erste Zahlung schickt, steht sie hier." })}</div>`}`;
+}
 
-  const draw = async () => {
-    const [wallet, accounts] = await Promise.all([api.get("/api/wallet"), loadAccounts(true)]);
-    state.wallet = wallet;
-    state.accounts = accounts.filter((a) => !a.hidden);
-    mount(view, applePayPage(state));
+/** The new link, shown exactly once (security-model §3.15). It lives only in this sheet's DOM. */
+function showLinkOnce(link, detail) {
+  let value = link;
+  const s = sheet("Dein neuer Link", html`
+    ${notice({ tone: "warn", glyph: "triangle", body: html`<p class="vb-notice-text">${detail}</p>` })}
+    <div class="vb-linkbox"><code class="vb-link">${value}</code></div>
+    <p class="section-foot">Behandle ihn wie ein Passwort: Wer ihn kennt, kann Zahlungen eintragen. Lesen kann er nichts.</p>`, {
+    detent: "auto",
+    dismissible: false,
+    className: "vb-once",
+    foot: html`<button type="button" class="btn primary block" data-copy-link>${icon("copy", { size: 17 })}Link kopieren</button>
+      <button type="button" class="btn plain" data-done>Fertig</button>`,
+    onClose: () => {
+      value = "";
+    },
+  });
+  on(s.element, "click", "[data-copy-link]", () => value && copyText(value));
+  on(s.element, "click", "[data-done]", () => s.close());
+  return s;
+}
+
+async function renderApplePay(view, route, app) {
+  mount(view, skeleton("list"));
+  const test = Boolean(app.state?.test_instance);
+  const header = () => pageHeader({
+    title: "Apple Pay",
+    back: route.parent || { label: "Einstellungen", href: "#/einstellungen" },
+    subtitle: "Kartenzahlungen erscheinen sofort, noch bevor die Bank sie bucht.",
+  });
+  let wallet;
+  let accounts = [];
+  const load = async (passive = false) => {
+    const [w, a] = await Promise.all([
+      api.get("/api/wallet", passive ? { passive: true } : undefined),
+      loadAccounts(true).catch((error) => (error?.cancelled ? Promise.reject(error) : [])),
+    ]);
+    wallet = w && typeof w === "object" ? w : {};
+    accounts = list(a).filter((x) => x && idOk(x.id) && !x.hidden);
   };
-  await draw();
+  try {
+    await load();
+  } catch (error) {
+    if (error?.cancelled) return null;
+    mount(view, html`${header()}${retryBlock("Apple Pay konnte nicht geladen werden.", error)}`);
+    const off = on(view, "click", "[data-retry]", () => app.refresh());
+    return () => off();
+  }
+  const draw = () => mount(view, html`${header()}${applePayBody(wallet, accounts, test)}`);
+  const reload = async () => {
+    try {
+      await load(true);
+    } catch (error) {
+      if (!error?.cancelled) showError(error);
+      return;
+    }
+    if (view.isConnected || !view.id) draw();
+  };
+  draw();
 
-  const redraw = () => draw().catch(showError);
+  const pickAccountFor = async (button, current, emptyLabel) => menu(button, [
+    { value: "", label: emptyLabel, checked: !current },
+    ...accounts.map((a, i) => ({ value: String(a.id), label: str(a.name, "Konto"), checked: String(a.id) === String(current ?? ""), separatorBefore: i === 0 })),
+  ], { label: "Konto wählen" });
+
   const offs = [
-    on(view, "click", "[data-vb-copy]", (_e, button) => copyText(button.dataset.vbCopy)),
-    on(view, "click", "[data-vb=token]", async (_e, button) => {
-      const ok = await confirmDialog("Neuen Link erzeugen?",
-        "Der bisherige Link funktioniert danach nicht mehr. Du musst den neuen Link in deiner Kurzbefehle-Automation eintragen.",
-        { confirm: "Neuen Link erzeugen", danger: true });
-      if (!ok) return;
-      await busy(button, async () => {
-        try {
-          await api.post("/api/wallet/token");
-          toast("Neuer Link erzeugt. Trag ihn in der Automation ein.");
-          state.notice = null;
-          await draw();
-        } catch (error) {
-          showError(error);
-        }
-      });
-    }),
-    on(view, "click", "[data-vb=test]", (_e, button) =>
-      busy(button, async () => {
-        try {
-          const response = await fetch(state.wallet.path, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(TEST_PAYMENT),
-          });
-          const data = await response.json().catch(() => ({}));
-          if (!response.ok) throw new Error(data.detail || `Fehler ${response.status}`);
-          state.notice = { kind: "sent", txId: data.transaction_id };
-        } catch (error) {
-          state.notice = { kind: "failed", text: error.message };
-        }
-        await redraw();
-      }),
-    ),
-    on(view, "click", "[data-vb=del-test]", (_e, button) =>
-      busy(button, async () => {
-        try {
-          await api.del(`/api/transactions/${button.dataset.id}`);
-          state.notice = { kind: "deleted" };
-          invalidateCaches();
-          await draw();
-        } catch (error) {
-          showError(error);
-        }
-      }),
-    ),
-    on(view, "click", "[data-vb=dismiss]", () => {
-      state.notice = null;
-      view.querySelector("[data-vb-notice]")?.remove();
-    }),
-    on(view, "click", "[data-vb-tx]", (_e, button) => openTransaction(Number(button.dataset.vbTx), { onChange: redraw })),
-    on(view, "change", "[data-vb-card]", async (_e, select) => {
-      const mapping = { ...(state.wallet.mapping || {}) };
-      if (select.value) mapping[select.dataset.vbCard] = Number(select.value);
-      else delete mapping[select.dataset.vbCard];
-      try {
-        await api.patch("/api/wallet", { mapping });
-        state.wallet.mapping = mapping;
-        toast(`${select.dataset.vbCard}: gespeichert.`);
-      } catch (error) {
-        showError(error);
-        await redraw();
+    on(view, "click", "[data-action=renew]", async (_e, button) => {
+      if (wallet.has_link === true) {
+        const ok = await actionSheet({
+          title: "Link erneuern?",
+          message: "Der bisherige Link funktioniert danach nicht mehr. Trag den neuen Link in deinem Kurzbefehl ein.",
+          actions: [{ label: "Link erneuern", value: true, bold: true }],
+        });
+        if (ok !== true) return;
       }
-    }),
-    on(view, "change", "[data-vb-default]", async (_e, select) => {
+      let result;
       try {
-        await api.patch("/api/wallet", { default_account: select.value ? Number(select.value) : null });
-        state.wallet.default_account = select.value ? Number(select.value) : null;
-        toast("Standardkonto gespeichert.");
+        result = await busy(button, () => api.post("/api/wallet/token", {}, { confirmText: "Einen neuen Apple-Pay-Link bestätigst du mit deinem Passwort." }));
       } catch (error) {
-        showError(error);
-        await redraw();
+        if (!error?.cancelled) showError(error);
+        return;
       }
+      const path = typeof result?.path === "string" && HOOK_PATH.test(result.path) ? result.path : null;
+      await reload();
+      if (!path) {
+        showError(new Error("Der neue Link kam unvollständig an. Tippe noch einmal auf „Link erneuern“."));
+        return;
+      }
+      showLinkOnce(`${location.origin}${path}`, str(result.detail, "Den Link zeigt Kassensturz nur einmal. Kopiere ihn jetzt in den Kurzbefehl; ein alter Link funktioniert nicht mehr."));
+    }),
+    on(view, "click", "[data-action=card]", async (_e, button) => {
+      const card = button.dataset.card || "";
+      const mapping = { ...(wallet.mapping && typeof wallet.mapping === "object" ? wallet.mapping : {}) };
+      const choice = await pickAccountFor(button, mapping[card], "Standardkonto verwenden");
+      if (choice === undefined) return;
+      if (choice) mapping[card] = Number(choice);
+      else delete mapping[card];
+      const clean = Object.fromEntries(Object.entries(mapping).filter(([, v]) => idOk(v)).map(([k, v]) => [k, Number(v)]));
+      try {
+        await api.patch("/api/wallet", { mapping: clean });
+        toast("Gespeichert.");
+      } catch (error) {
+        if (!error?.cancelled) showError(error);
+      }
+      await reload();
+    }),
+    on(view, "click", "[data-action=default-card]", async (_e, button) => {
+      const choice = await pickAccountFor(button, wallet.default_account, "Automatisch wählen");
+      if (choice === undefined) return;
+      try {
+        await api.patch("/api/wallet", { default_account: choice ? Number(choice) : null });
+        toast("Gespeichert.");
+      } catch (error) {
+        if (!error?.cancelled) showError(error);
+      }
+      await reload();
+    }),
+    on(view, "click", "[data-action=tx]", (_e, button) => {
+      if (idOk(button.dataset.tx)) openTransaction(Number(button.dataset.tx), { onChange: reload });
     }),
   ];
   return () => offs.forEach((off) => off());
-}
-
-function noticeHtml(notice) {
-  if (!notice) return "";
-  const close = html`<button class="btn ghost icon small" data-vb="dismiss" aria-label="Hinweis schließen">${icon("close")}</button>`;
-  if (notice.kind === "sent") {
-    return html`<div class="callout good vb-notice" data-vb-notice>${icon("check")}<div>
-      <div class="title">Testzahlung angekommen</div>
-      <div class="text">Sie steht jetzt als vorgemerkte Ausgabe über 0,01 € in deinen Buchungen. Lösche sie danach unter
-        <a href="#/buchungen?kind=pending">Buchungen → Vorgemerkt</a>${notice.txId ? html` oder <button class="linklike" data-vb="del-test" data-id="${notice.txId}">gleich hier</button>` : ""}.</div></div>${close}</div>`;
-  }
-  if (notice.kind === "deleted") {
-    return html`<div class="callout good vb-notice" data-vb-notice>${icon("check")}<div><div class="title">Testbuchung gelöscht</div>
-      <div class="text">Die Verbindung zu Kassensturz funktioniert. Jetzt fehlt nur noch die Automation auf deinem iPhone.</div></div>${close}</div>`;
-  }
-  return html`<div class="callout alert vb-notice" data-vb-notice>${icon("alert")}<div><div class="title">Testzahlung kam nicht an</div>
-    <div class="text">${notice.text}</div></div>${close}</div>`;
-}
-
-function applePayPage(state) {
-  const w = state.wallet;
-  const url = `${location.origin}${w.path}`;
-  const local = LOCAL_HOSTS.includes(location.hostname);
-  const cards = (w.cards || []).filter((card) => card !== TEST_PAYMENT.card);
-  const cloud = iCloudLocation(w.file);
-  // A test payment whose booking was deleted has done its job: no need to list it forever.
-  const isOldTest = (e) => e.card === TEST_PAYMENT.card && e.merchant === TEST_PAYMENT.merchant && !e.tx_id && !e.pending_tx_id;
-  const events = (w.events || []).filter((e) => !isOldTest(e));
-
-  return html`
-    ${backLink()}
-    <div class="page-head">
-      <div><h1>Apple Pay</h1><div class="sub">Zahlungen sofort sehen, nicht erst nach der Bankbuchung</div></div>
-    </div>
-    <div class="vb-grid">
-      <div class="stack">
-        <section class="card">
-          <p class="vb-lead">Mit einer Automation in der Kurzbefehle-App schickt dein iPhone jede Apple-Pay-Zahlung sofort an Kassensturz.
-            Sie erscheint direkt als <span class="badge warn">vorgemerkt</span> und wird mit der Buchung der Bank zusammengeführt, sobald diese ankommt. Doppelt gezählt wird nichts.</p>
-          <div class="field mt-2"><label>Dein persönlicher Link</label>${copyBox(url)}
-            <span class="help">Behandle ihn wie ein Passwort: Wer den Link kennt, kann Zahlungen eintragen.</span></div>
-          ${local ? html`<div class="callout warn mb-2">${icon("alert")}<div><div class="title">So klappt es vom iPhone aus nicht</div>
-            <div class="text">Der Link zeigt auf „${location.hostname}“, also auf diesen Rechner selbst. Öffne Kassensturz über die Netzwerkadresse deines Rechners oder über Tailscale und kopiere den Link dort.</div></div></div>` : ""}
-          <button class="btn small" data-vb="token">${icon("refresh")} Neuen Link erzeugen</button>
-        </section>
-
-        <section class="card">
-          <div class="card-head"><h2>So richtest du die Automation ein</h2></div>
-          <ol class="steps">
-            <li>Öffne auf dem iPhone die App <b>Kurzbefehle</b> und tippe unten auf <b>Automation</b>.</li>
-            <li>Tippe auf <b>Neue Automation</b> (oder <b>+</b>) und wähle <b>Wallet</b>, bei älteren iOS-Versionen <b>Transaktion</b>.</li>
-            <li>Wähle deine Karten aus und stelle <b>Sofort ausführen</b> ein.</li>
-            <li>Füge die Aktion <b>Inhalte von URL abrufen</b> hinzu. URL: dein Link von oben. Methode: <b>POST</b>, Anfragetext: <b>JSON</b>.</li>
-            <li>Lege im Anfragetext drei Textfelder an und setze den Wert jeweils über <b>Kurzbefehleingabe</b>:
-              <table class="data vb-fields mt-1">
-                <thead><tr><th>Schlüssel</th><th>Wert aus der Kurzbefehleingabe</th></tr></thead>
-                <tbody>
-                  <tr><td><code>amount</code></td><td>Betrag</td></tr>
-                  <tr><td><code>merchant</code></td><td>Händler</td></tr>
-                  <tr><td><code>card</code></td><td>Karte oder Ausweis</td></tr>
-                </tbody>
-              </table></li>
-            <li>Fertig. Deine nächste Zahlung erscheint unter „Letzte Zahlungen“.</li>
-          </ol>
-          <div class="callout info mt-2">${icon("phone")}<div><div class="title">Dein iPhone muss Kassensturz erreichen</div>
-            <div class="text">Zu Hause im selben WLAN, wenn du Kassensturz mit der Option „Kassensturz im Netzwerk erreichbar“ startest, unterwegs zum Beispiel über Tailscale. Nur kontaktlose Apple-Pay-Zahlungen lösen die Automation aus.</div></div></div>
-        </section>
-
-        <section class="card">
-          <div class="card-head"><h2>${icon("file")} Ohne Netzwerk: Textdatei</h2></div>
-          <p>Erreicht dein iPhone den Server nicht, hängt die Automation jede Zahlung an eine Textdatei in iCloud Drive an. Kassensturz liest neue Zeilen, sobald die Datei auf deinem Rechner angekommen ist.</p>
-          <ol class="steps">
-            <li>Statt „Inhalte von URL abrufen“ die Aktion <b>An Textdatei anhängen</b> wählen.</li>
-            <li>Datei${cloud ? html`: <b>${cloud}</b>` : ""}. Auf deinem Rechner liegt sie hier:${copyBox(w.file)}</li>
-            <li>Pro Zahlung eine Zeile: <code>Datum|Händler|Betrag|Karte</code></li>
-          </ol>
-        </section>
-      </div>
-
-      <div class="stack">
-        <section class="card">
-          <div class="card-head"><h2>${icon("card")} Karten zuordnen</h2></div>
-          <p class="small muted">Auf welches Konto gehören die Zahlungen einer Karte?</p>
-          ${cards.length
-            ? cards.map((card, i) => html`<div class="field vb-map"><label for="vb-card-${i}">${card}</label>
-                <select class="input" id="vb-card-${i}" data-vb-card="${card}">${accountOptions(state.accounts, w.mapping?.[card], "Standardkonto verwenden")}</select></div>`)
-            : html`<p class="small faint">Noch keine Karte bekannt. Nach der ersten Zahlung legst du hier fest, zu welchem Konto sie gehört.</p>`}
-          <div class="field vb-map"><label for="vb-default">Alle anderen Karten</label>
-            <select class="input" id="vb-default" data-vb-default>${accountOptions(state.accounts, w.default_account, "Automatisch wählen")}</select>
-            <span class="help">Gilt für Karten, die oben nicht zugeordnet sind. „Automatisch“ nimmt deine erste Kreditkarte oder dein erstes Girokonto.</span></div>
-        </section>
-
-        <section class="card tight">
-          <div class="card-head vb-events-head"><h2>Letzte Zahlungen</h2>
-            <button class="btn small" data-vb="test">${icon("sparkle")} Testzahlung senden</button></div>
-          ${noticeHtml(state.notice)}
-          ${events.length
-            ? html`<div class="list vb-events">${events.map(eventRow)}</div>`
-            : emptyState("wallet", "Noch keine Zahlungen", "Sobald deine Automation die erste Zahlung schickt, steht sie hier. Mit „Testzahlung senden“ prüfst du vorher, ob alles ankommt.")}
-          <p class="tiny faint vb-legend"><b>vorgemerkt</b>: wartet auf die Buchung der Bank · <b>zugeordnet</b>: mit der Bankbuchung zusammengeführt · <b>nicht gefunden</b>: keine passende Bankbuchung nach 14 Tagen, zählt nicht mehr mit</p>
-        </section>
-      </div>
-    </div>`;
 }

@@ -1,116 +1,155 @@
-/* Verträge & Abos */
+/* Verträge and Vertrag (design-spec §5.10): page layout around the shared components.
+   Tokens only: no hex colours, no px font sizes. */
 
-/* ---------- list page ---------- */
-.vt-page-head { flex-wrap: nowrap; align-items: center; }
-.vt-page-head > div:first-child { min-width: 0; }
-.vt-page-head .actions { flex: none; }
-
-.vt-kpis { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-.vt-kpis .kpi.main { grid-column: 1 / -1; }
-.vt-kpis .kpi.main .value { font-size: 1.75rem; letter-spacing: -0.02em; line-height: 1.15; }
-@media (min-width: 760px) {
-  .vt-kpis { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr) minmax(0, 1fr); }
-  .vt-kpis .kpi.main { grid-column: auto; }
-  .vt-kpis .kpi .value { font-size: 1.4rem; }
-}
-
-.vt-layout { display: grid; gap: var(--gap); grid-template-columns: minmax(0, 1fr); margin-top: var(--gap); }
+/* ---------------- widths (§2.7): the list at most 760 px, the detail 680 px ---------------- */
 @media (min-width: 1000px) {
-  .vt-layout { grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); align-items: start; }
+  .page.vt-list { max-width: 760px; }
 }
 
-.vt-tabs { display: flex; width: 100%; }
-.vt-tabs button { flex: 1 1 auto; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 7px 8px; }
-.vt-count {
-  min-width: 20px; padding: 0 6px; border-radius: 999px; background: var(--surface-2); color: var(--ink-3);
-  font-size: 0.72rem; font-weight: 700; line-height: 18px; font-variant-numeric: tabular-nums;
+/* hidden rows inside groups and forms stay hidden (.form-row and .item set display) */
+.vt-page [hidden], .vt-sheet [hidden] { display: none !important; }
+
+/* ---------------- list: rows under the hero ---------------- */
+.vt-extras { margin-top: 16px; }
+.vt-now-section .item .meta, .vt-reserve-list .item .meta { white-space: normal; }
+.vt-now .item { align-items: center; }
+
+/* segmented control + the filter chip and the sort menu */
+.vt-controls { margin-top: var(--section-gap); scroll-margin-top: calc(var(--safe-top) + var(--navbar-h) + 8px); }
+.vt-controls .segmented { margin: 0; }
+/* three labels with counts: less side padding so „Ausgaben 14" fits at 390 px */
+.vt-controls .segmented button { padding: 0 4px; }
+.vt-count { font-weight: 400; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.vt-tools { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; margin-top: 10px; min-width: 0; }
+.vt-tools > .chips { margin: 0; padding: 0; flex: 0 1 auto; min-width: 0; overflow: visible; -webkit-mask-image: none; mask-image: none; }
+.vt-tools .chip-main { min-width: 44px; }
+.vt-tools .chip-x::after { inset: -5px -10px -5px 0; }
+.vt-sort { flex: none; margin-left: auto; }
+.vt-sort .vt-sort-glyph { width: 15px; height: 15px; color: var(--ink-2); }
+
+.vt-results > .group-head:first-child { margin-top: 12px; }
+.vt-results > .group:first-child { margin-top: 12px; }
+.vt-group-head > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vt-list-group + .group-head { margin-top: 24px; }
+/* rows sorted by the next payment carry a date tile (44 px): 8 px above and below */
+.vt-list-group .item.date-lead { padding-top: 8px; padding-bottom: 8px; }
+
+/* one quiet line instead of an empty list */
+.vt-quiet .title { font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); white-space: normal; }
+
+/* closing disclosure „So erkennt Kassensturz Verträge" */
+.vt-how { margin-top: var(--section-gap); }
+.vt-how-text { margin: 0; padding: 0 16px 14px; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); }
+
+.vt-empty .empty { padding-top: 48px; }
+
+/* ---------------- detail: the centred block ---------------- */
+.vt-top { display: flex; flex-direction: column; align-items: center; text-align: center; padding-top: 12px; min-width: 0; }
+.vt-top .titlebar { justify-content: center; min-height: 0; padding-top: 0; width: 100%; }
+.vt-top .inline-title { margin: 10px 0 0; text-align: center; max-width: 100%; }
+.vt-avatar { display: inline-flex; }
+.vt-amount { margin: 10px 0 0; font: var(--t-hero-md); letter-spacing: var(--ls-hero); font-variant-numeric: normal; white-space: nowrap; }
+.vt-amount.is-in { color: var(--money-in); }
+.vt-amount.is-off { color: var(--ink-2); }
+.vt-per { margin: 2px 0 0; font: var(--t-body); letter-spacing: var(--ls-body); color: var(--ink-2); }
+.vt-per2 { margin: 2px 0 0; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); }
+.vt-meta { margin: 8px 0 0; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); overflow-wrap: anywhere; }
+.vt-top .tag-row { margin-top: 10px; }
+
+/* price card (warning) */
+.vt-price { margin-top: 24px; background: var(--warning-soft); box-shadow: none; scroll-margin-top: calc(var(--safe-top) + var(--navbar-h) + 12px); }
+.vt-price:focus { outline: none; }
+.vt-price-title { display: flex; align-items: flex-start; gap: 8px; margin: 0; font: var(--t-headline); letter-spacing: var(--ls-headline); color: var(--ink); }
+.vt-price-title svg { flex: none; margin-top: 2px; color: var(--warning-text); }
+.vt-price-text { margin: 6px 0 0; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink); }
+.vt-price-text + .vt-price-text { color: var(--ink-2); }
+.vt-price-btn { margin-top: 12px; background: var(--surface); color: var(--tint); }
+
+/* Kündigung */
+.vt-notice .form-group { margin-top: 0; }
+.vt-chiprow { padding-top: 12px; padding-bottom: 12px; }
+.vt-chiprow .chips { gap: 8px; }
+.vt-notice .form-row input[type="date"] { -webkit-appearance: none; appearance: none; min-width: 0; }
+.vt-computed { min-height: 52px; }
+.vt-computed .title { white-space: normal; }
+.vt-computed::before, .vt-notice .form-row + .vt-computed::before {
+  content: ""; position: absolute; top: 0; left: 16px; right: 0; border-top: 0.5px solid var(--separator);
 }
-.vt-tabs button.active .vt-count { background: var(--surface-3); color: var(--ink-2); }
-@media (max-width: 420px) {
-  .vt-tabs { gap: 1px; }
-  .vt-tabs button { font-size: 0.78rem; padding: 7px 4px; gap: 4px; }
-  .vt-count { padding: 0 4px; min-width: 16px; font-size: 0.68rem; line-height: 16px; }
+
+.vt-buttons { display: flex; flex-direction: column; align-items: stretch; gap: 4px; margin-top: 20px; }
+.vt-buttons .btn.plain { align-self: center; }
+
+/* Demnächst, Zahlungen */
+.vt-upcoming .item.date-lead { padding-top: 8px; padding-bottom: 8px; }
+.vt-pay .title { font: var(--t-body); letter-spacing: var(--ls-body); }
+.vt-pay .title > .tag { flex: none; margin-left: 4px; }
+.vt-all .title { font: var(--t-body); letter-spacing: var(--ls-body); color: var(--tint); }
+
+/* Details: labels above the multi-line fields */
+.vt-details .form-row .form-value, .vt-sheet .form-row .form-value { display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; }
+.vt-details .form-row .form-value > span, .vt-sheet .form-row .form-value > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vt-details .form-row .form-value .chev, .vt-sheet .form-row .form-value .chev { width: 9px; height: 15px; flex: none; color: var(--glyph); }
+.form-row.vt-stack { flex-direction: column; align-items: stretch; gap: 0; padding-top: 10px; padding-bottom: 2px; }
+.form-row.vt-stack > label { min-width: 0; font: var(--t-footnote); font-weight: 600; letter-spacing: var(--ls-footnote); color: var(--ink-2); }
+.form-row.vt-stack textarea { padding: 6px 0 10px; min-height: 44px; field-sizing: content; max-height: 12em; }
+.vt-page .form-row input::placeholder, .vt-page .form-row textarea::placeholder,
+.vt-sheet .form-row input::placeholder, .vt-sheet .form-row textarea::placeholder { color: var(--ink-3); }
+.vt-page .form-row input[aria-invalid="true"], .vt-sheet .form-row input[aria-invalid="true"] { color: var(--critical-text); }
+
+.vt-danger { margin-top: var(--section-gap); }
+.vt-undo .title { color: var(--tint); font: var(--t-body); letter-spacing: var(--ls-body); text-align: center; }
+.vt-undo { justify-content: center; }
+.vt-undo .body { flex: none; align-items: center; }
+
+/* ---------------- sheets ---------------- */
+/* with large text the head buttons keep their width, the title shortens */
+.vt-sheet .sheet-head { grid-template-columns: minmax(max-content, 1fr) minmax(0, auto) minmax(max-content, 1fr); }
+.vt-sheet .sheet-title { min-width: 0; max-width: none; }
+
+/* new contract */
+.vt-add > .segmented { margin: 4px 0 0; }
+.vt-amount-in { margin: 16px 0 4px; }
+.vt-add .amount-input { min-height: 64px; }
+.vt-amount-error { justify-content: center; margin: 0 16px 8px; }
+.vt-add .form-group { margin-top: 12px; }
+.vt-add .form-row input[type="date"] { -webkit-appearance: none; appearance: none; min-width: 0; }
+
+/* Rücklage */
+.vt-reserve { display: flex; flex-direction: column; }
+.vt-reserve-amount { text-align: center; margin: 4px 0 0; }
+.vt-reserve-text { margin: 8px 8px 0; text-align: center; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); }
+.vt-reserve-list { margin-top: 20px; }
+.vt-reserve-row .end .amount { font: var(--t-subhead); font-weight: 500; letter-spacing: var(--ls-subhead); }
+.vt-reserve-switch { margin-top: 16px; }
+
+/* Kündigungsschreiben */
+.vt-gap { margin-top: 16px; }
+.vt-preview-head { margin: 20px 16px 6px; }
+.vt-preview {
+  background: var(--surface-sheet-row); box-shadow: none; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink);
+  white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40dvh; overflow: auto; overscroll-behavior: contain;
+}
+.vt-preview:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+.vt-ph { background: var(--warning-soft); color: var(--ink); border-radius: var(--r-xs); padding: 0 2px; }
+.vt-letter .section-foot a { color: var(--tint); }
+.vt-letter-sheet .sheet-foot .btn svg { width: 18px; height: 18px; }
+
+@media (forced-colors: active) {
+  .vt-price { border: 1px solid CanvasText; }
+  .vt-ph { forced-color-adjust: none; outline: 1px solid CanvasText; }
 }
 
-.vt-group-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin: 20px 4px 8px; }
-.vt-group-head h2 { font-size: 0.78rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-3); }
-.vt-group-head .num { font-size: 0.84rem; font-weight: 650; color: var(--ink-2); white-space: nowrap; }
-.vt-group-head .num.pos { color: var(--positive); }
-.vt-hint { margin: 16px 4px 8px; }
+/* the rhythm in the new-contract sheet: a native picker (the iOS wheel), right-aligned like the other values */
+.vt-add .form-row select.vt-select { text-align: right; text-align-last: right; color: var(--ink-2); }
 
-.vt-row { align-items: center; }
-.vt-row .body .meta, .vt-detail .item .body .meta { white-space: normal; }
-.vt-row .end .meta { font-size: 0.76rem; color: var(--ink-3); }
-.vt-badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
-.vt-inactive .title, .vt-inactive .amount { color: var(--ink-2); }
-
-.vt-aside { gap: var(--gap); }
-.vt-pad { padding: 0 16px 16px; margin: 0; }
-.card.tight .vt-pad { padding-top: 0; }
-.vt-how h3 { display: flex; align-items: center; gap: 8px; }
-.vt-how h3 svg { width: 18px; height: 18px; color: var(--ink-3); }
-.vt-how p { margin: 0; }
-@media (max-width: 999px) {
-  .vt-aside { margin-top: 8px; }
+/* Long names and larger text sizes: titles may take two lines (hyphenated) and the meta wraps
+   instead of ending in „…"; the shared glyph stays right behind the last word. */
+.vt-list-group .item .meta, .vt-extras .item .meta { white-space: normal; }
+.vt-page .vt-list-group .item .title, .vt-page .vt-now .item .title, .vt-page .vt-extras .item .title, .vt-sheet .vt-reserve-list .item .title {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden;
+  white-space: normal; overflow-wrap: break-word; -webkit-hyphens: auto; hyphens: auto;
 }
-
-/* ---------- detail page ---------- */
-.vt-back { display: inline-flex; align-items: center; gap: 4px; font-weight: 600; font-size: 0.9rem; margin: 6px 0 12px; }
-.vt-back svg { width: 18px; height: 18px; }
-.vt-head { display: flex; align-items: center; gap: 14px; }
-.vt-head > .avatar { width: 52px; height: 52px; border-radius: 15px; }
-.vt-head > .avatar svg { width: 26px; height: 26px; }
-.vt-head-text { min-width: 0; flex: 1; }
-.vt-title-row { display: flex; align-items: center; gap: 2px; min-width: 0; }
-.vt-title-row h1 { overflow-wrap: anywhere; min-width: 0; }
-.vt-title-row .btn { color: var(--ink-3); flex: none; }
-.vt-head .sub { color: var(--ink-2); font-size: 0.9rem; margin-top: 1px; }
-.vt-head-badges { margin: 10px 0 0; }
-
-.vt-detail { display: flex; flex-direction: column; gap: var(--gap); margin-top: 18px; }
-.vt-col { display: contents; }
-@media (min-width: 1000px) {
-  .vt-detail { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); align-items: start; }
-  .vt-col { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
-}
-
-.vt-hero { padding: 20px; }
-.vt-hero .hero-value { font-size: clamp(2.4rem, 9vw, 3.1rem); }
-.vt-hero .kpi .value { font-size: 1.05rem; }
-
-.vt-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
-.vt-change { font-size: 0.85rem; font-weight: 600; color: var(--accent-text); flex: none; }
-.vt-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; align-items: start; }
-.vt-facts > div { display: flex; flex-direction: column; min-width: 0; }
-.vt-facts b { font-weight: 600; font-size: 0.92rem; }
-
-.vt-date {
-  width: 40px; flex: none; display: flex; flex-direction: column; align-items: center; line-height: 1.1;
-  background: var(--surface-2); border-radius: 10px; padding: 5px 0;
-}
-.vt-date b { font-size: 0.98rem; }
-.vt-date span { font-size: 0.68rem; color: var(--ink-3); text-transform: uppercase; font-weight: 700; }
-
-.vt-trend.warn { background: var(--warning-soft); color: var(--ink-2); }
-.vt-trend.good { background: var(--good-soft); color: var(--positive); }
-
-.vt-bookings { border-top: 1px solid var(--line); margin: 12px -16px -16px; }
-.vt-bookings .item .title { font-weight: 600; font-variant-numeric: tabular-nums; }
-
-.vt-two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
-.vt-suffix { position: relative; display: block; }
-.vt-suffix .input { padding-right: 52px; -moz-appearance: textfield; appearance: textfield; }
-.vt-suffix .input::-webkit-outer-spin-button, .vt-suffix .input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
-.vt-suffix > span { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); color: var(--ink-3); font-size: 0.88rem; pointer-events: none; }
-.vt-deadline { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-radius: var(--radius-sm); background: var(--surface-2); font-size: 0.92rem; }
-.vt-deadline svg { width: 18px; height: 18px; color: var(--ink-3); }
-.vt-term-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-.vt-letter-row { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 14px; display: flex; flex-direction: column; gap: 8px; }
-
-.vt-notearea, textarea.input.vt-notearea { font-family: var(--font); font-size: 0.95rem; min-height: 84px; }
-textarea.input.vt-letter { font-family: var(--font); font-size: 0.92rem; line-height: 1.5; min-height: 340px; }
-
-.vt-picker { display: flex; align-items: center; justify-content: space-between; gap: 8px; text-align: left; cursor: pointer; }
-.vt-picker svg { width: 18px; height: 18px; color: var(--ink-3); }
-.vt-dir { display: flex; width: 100%; }
-.vt-dir button { flex: 1; }
+.vt-tail { white-space: nowrap; }
+.vt-tail > .shared-glyph { display: inline-block; margin-left: 4px; vertical-align: -1px; color: var(--ink-2); }
+.vt-tail > .shared-glyph svg { display: block; width: 14px; height: 14px; }
+.vt-how .item .title { white-space: normal; }

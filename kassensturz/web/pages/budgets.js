@@ -1,354 +1,674 @@
-// Budgets: monthly limits per category, how much is left in the current period, suggestions.
+// Budgets `#/ausgaben/budgets` (design-spec §5.9, §7.9): „Halte ich meine Grenzen ein?"
+//
+// One call, GET /api/budgets (api-contract §3.6): the running period (the same Gehaltsmonat as the
+// Übersicht and Ausgaben, §1.1 rule 6), every budget with its status, and the suggestions.
+// Layout: hero „Noch übrig in allen Budgets" with the Geld/Zeit meter pair, „Deine Budgets" (tap →
+// edit sheet), „Vorschläge" (one tap makes a budget, with „Rückgängig"). Changes update the page in
+// place: a suggestion row folds away and the new budget row unfolds in „Deine Budgets" (§7.9 AC).
+//
+// Read-only with respect to money: a budget is only a limit Kassensturz compares the bookings with.
+// The only writes are PUT/DELETE /api/budgets/{category_id}. No third-party text is shown here
+// (category names belong to the app or to the owner).
+//
+// Query: `edit=<category_id>` opens the sheet for that category (it creates the budget when none
+// exists), `new=1` starts the new flow. Both are removed from the address once the sheet is open.
 
-import { api } from "../lib/api.js";
-import { meter } from "../lib/charts.js";
-import { $, avatar, busy, confirmDialog, emptyState, formData, html, icon, mount, on, sheet, showError, skeleton, toast } from "../lib/dom.js";
-import { centsToInput, currentMonth, dateShort, eur, parseEuro, parseISO, pct, shiftMonth } from "../lib/format.js";
+import { api, ApiError } from "../lib/api.js";
+import { meter, meterPair } from "../lib/charts.js";
+import {
+  $, actionSheet, amountInput, avatar, busy, emptyState, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section,
+  sheet, showError, skeleton, switchRow, tag, toast,
+} from "../lib/dom.js";
+import { eur, eurWhole, parseEuro, pct, periodLabel } from "../lib/format.js";
 import { categories, pickCategory } from "../lib/shared.js";
 
-export const css = true;
+export const css = "budgets";
+export const shell = 2;
 
-const DAY = 86400000;
+const AUSGABEN = { label: "Ausgaben", href: "#/ausgaben" };
+const ISO = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_CENTS = 10_000_000_000; // 100 Mio. €, the server's limit for an amount
+const STATES = new Set(["ok", "warn", "over"]);
 
-/** Whole euros without ",00" (300 €), otherwise with cents (132,95 €). */
-function money(cents, { sign = false } = {}) {
-  return eur(cents, { sign, round: Math.abs(cents) % 100 === 0 });
+const isCents = (value) => typeof value === "number" && Number.isFinite(value);
+const idOk = (value) => /^\d{1,9}$/.test(String(value ?? ""));
+const list = (value) => (Array.isArray(value) ? value : []);
+const clamp01 = (value) => Math.max(0, Math.min(1, isCents(value) ? value : 0));
+const count = (n) => Number(n).toLocaleString("de-DE");
+/** „487" – whole euros without the sign, for „487 von 650 €". */
+const wholeNumber = (cents) => eurWhole(cents).replace(/\s?€$/, "");
+const reducedMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+/** No-break spaces inside one phrase, so a narrow row breaks only between phrases. */
+const keep = (text) => String(text).replace(/ /g, "\u00a0");
+
+// ---------------------------------------------------------------------------- data
+
+/** „Gehaltsmonat" in salary mode, „Monat" otherwise (vocabulary §1.4). */
+function words(period) {
+  const salary = period?.mode === "salary";
+  return {
+    one: salary ? "Gehaltsmonat" : "Monat",
+    many: salary ? "Gehaltsmonate" : "Monate",
+    per: salary ? "pro Gehaltsmonat" : "pro Monat",
+    Per: salary ? "Pro Gehaltsmonat" : "Pro Monat",
+    the: salary ? "diesen Gehaltsmonat" : "diesen Monat",
+  };
 }
 
-/** Where today is inside the budget period. */
-function periodInfo(period) {
-  const start = parseISO(period.start);
-  const end = parseISO(period.end);
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const total = Math.max(1, Math.round((end - start) / DAY) + 1);
-  const day = Math.min(total, Math.max(0, Math.round((today - start) / DAY) + 1));
-  return { total, day, elapsed: day / total, daysLeft: Math.max(0, total - day + 1) };
+function cleanPeriod(p) {
+  const period = p && typeof p === "object" ? p : {};
+  const ok = ISO.test(period.start || "") && ISO.test(period.end || "");
+  const total = Number.isInteger(period.days_total) && period.days_total > 0 ? period.days_total : null;
+  const elapsed = Number.isInteger(period.days_elapsed) ? Math.max(0, period.days_elapsed) : null;
+  return { ...period, ok, total, elapsed: total !== null && elapsed !== null ? Math.min(elapsed, total) : null };
 }
 
-function periodLabel(period) {
-  const range = `${dateShort(period.start)} – ${dateShort(period.end)}`;
-  return period.mode === "salary" ? `Gehaltsmonat ${range}` : range;
+/** Only well-formed budgets reach the screen; missing numbers count as 0. */
+function cleanItems(items) {
+  return list(items)
+    .filter((b) => b && idOk(b.category_id) && isCents(b.available))
+    .map((b) => {
+      const spent = isCents(b.spent) ? b.spent : 0;
+      return {
+        id: Number(b.category_id),
+        name: typeof b.name === "string" && b.name ? b.name : "Budget",
+        icon: b.icon || "target",
+        group_key: b.group_key || "",
+        amount: isCents(b.amount) ? b.amount : b.available,
+        rollover: Boolean(b.rollover),
+        carry: isCents(b.carry) ? b.carry : 0,
+        available: b.available,
+        spent,
+        left: isCents(b.left) ? b.left : b.available - spent,
+        per_day: isCents(b.per_day) ? b.per_day : 0,
+        state: STATES.has(b.state) ? b.state : "ok",
+      };
+    });
 }
 
-/** category id -> {group, category, isGroup} */
+function cleanSuggestions(items, budgets) {
+  const taken = new Set(budgets.map((b) => b.id));
+  return list(items)
+    .filter((s) => s && idOk(s.category_id) && isCents(s.suggested) && s.suggested > 0 && !taken.has(Number(s.category_id)))
+    .map((s) => ({
+      id: Number(s.category_id),
+      name: typeof s.name === "string" && s.name ? s.name : "Kategorie",
+      icon: s.icon || "dots",
+      group_key: s.group_key || s.key || "",
+      average: isCents(s.average) ? s.average : null,
+      suggested: s.suggested,
+    }));
+}
+
+/** id → {category, group} for every main and sub category. */
 function categoryIndex(groups) {
   const index = new Map();
-  for (const group of groups) {
-    index.set(group.id, { group, category: group, isGroup: true });
-    for (const child of group.children) index.set(child.id, { group, category: child, isGroup: false });
+  for (const g of list(groups)) {
+    if (!g || !idOk(g.id)) continue;
+    index.set(Number(g.id), { category: g, group: g, main: true });
+    for (const c of list(g.children)) if (c && idOk(c.id)) index.set(Number(c.id), { category: c, group: g, main: false });
   }
   return index;
 }
 
-function spentRatio(b) {
-  if (b.available > 0) return b.spent / b.available;
-  return b.spent > 0 ? 1 : 0;
-}
+/** Budgets exist only for spending: the main category (or its group) must be an expense one. */
+const isExpense = (entry) => Boolean(entry && entry.group && entry.group.kind === "expense");
 
-// ---------------------------------------------------------------------------- cards
+// ---------------------------------------------------------------------------- hero (§5.9.2, §4.14)
 
-function summaryCard(items, p) {
-  const available = items.reduce((s, b) => s + b.available, 0);
-  const spent = items.reduce((s, b) => s + b.spent, 0);
-  const left = available - spent;
-  const ratio = available > 0 ? spent / available : spent > 0 ? 1 : 0;
+function heroBlock(items, period) {
+  const available = items.reduce((sum, b) => sum + b.available, 0);
+  const spent = items.reduce((sum, b) => sum + b.spent, 0);
+  const left = items.reduce((sum, b) => sum + b.left, 0);
   const over = items.filter((b) => b.state === "over").length;
-  const tight = items.filter((b) => b.state === "warn").length;
-  let state = "ok";
-  let verdict = html`<span class="badge good">${icon("check")} Du liegst im Plan</span>`;
-  if (spent > available) {
-    state = "over";
-    verdict = html`<span class="badge alert">${icon("alert")} Insgesamt über Budget</span>`;
-  } else if (ratio > p.elapsed + 0.05) {
-    state = "warn";
-    verdict = html`<span class="badge warn">${icon("alert")} Schneller als geplant</span>`;
-  }
-  const details = [over ? `${over} überzogen` : "", tight ? `${tight} ${tight === 1 ? "wird" : "werden"} knapp` : ""].filter(Boolean).join(" · ");
-  return html`<section class="card bg-summary">
-    <div class="row between wrap" style="gap:8px">
-      <span class="hero-label">Noch übrig in allen Budgets</span>
-      ${verdict}
-    </div>
-    <div class="bg-left num ${left < 0 ? "neg" : ""}">${eur(left)}</div>
-    <div class="muted small">von ${money(available)} · ${eur(spent)} ausgegeben${details ? ` · ${details}` : ""}</div>
-    <div class="mt-2">${meter(ratio, state, p.elapsed)}</div>
-    <div class="row between small muted mt-1">
-      <span><b class="num">${pct(ratio * 100)}</b> ausgegeben</span>
-      <span>Tag ${p.day} von ${p.total} · <b class="num">${pct(p.elapsed * 100)}</b> vorbei</span>
-    </div>
-    <p class="tiny faint mt-1 bg-flush">Der Strich im Balken markiert heute. Liegt der Balken links davon, bist du im Plan.</p>
-  </section>`;
+  const warn = items.filter((b) => b.state === "warn").length;
+  let status;
+  if (over) status = { tone: "critical", text: `${count(over)} überschritten`, extra: warn ? `${count(warn)} ${warn === 1 ? "wird" : "werden"} knapp` : "" };
+  else if (warn) status = { tone: "warning", text: warn === 1 ? "1 Budget wird knapp" : `${count(warn)} Budgets werden knapp` };
+  else status = { tone: "good", text: "Du liegst im Plan" };
+  const money = available > 0 ? Math.max(0, spent) / available : spent > 0 ? 1 : 0;
+  const time = period.total ? (period.elapsed ?? period.total) / period.total : 1;
+  const day = period.total ? Math.max(1, period.elapsed ?? period.total) : null;
+  return html`<div class="bu-hero">
+    ${hero({ label: "Noch übrig in allen Budgets", cents: left, size: "md", status, id: "bu-hero" })}
+    <div class="bu-pair">${meterPair({
+      money,
+      // A red „over" bar is always drawn full width (styles.css §4.14), which would contradict
+      // „16 %" next to it. So the pair is red only when all budgets together are over; a single
+      // budget over or getting tight colours it amber (the status line names it).
+      moneyState: money > 1 ? "over" : over || warn ? "warn" : "ok",
+      time: clamp01(time),
+      moneyText: pct(Math.round(money * 100)),
+      timeText: day ? `Tag ${count(day)} von ${count(period.total)}` : "",
+    })}</div>
+    <p class="hero-explain bu-explain">Ist ‚Geld‘ kürzer als ‚Zeit‘, gibst du langsamer aus, als die Zeit vergeht.</p>
+  </div>`;
 }
 
-function budgetRow(b, index, p, period) {
-  const meta = index.get(b.category_id);
-  const groupKey = meta?.group.key || "";
-  const iconName = b.icon || meta?.group.icon || "budget";
-  const over = b.left < 0;
-  const perDay = !over && b.left > 0 && p.daysLeft > 0 ? Math.floor(b.left / p.daysLeft) : null;
-  const projectedOver = !over && b.projected > b.available && b.available > 0;
-  const where = meta && !meta.isGroup ? ` · ${meta.group.name}` : "";
-  return html`<button class="budget" data-edit="${b.category_id}" aria-label="${b.name}: ${eur(b.spent)} von ${eur(b.available)} ausgegeben. Bearbeiten">
-    <span class="budget-top">
-      ${avatar(groupKey, iconName)}
-      <span class="body">
-        <span class="title">${b.name}</span>
-        <span class="meta">${money(b.amount)} pro Monat${where}</span>
-      </span>
-      <span class="end">
-        <span class="amount">${eur(b.spent)}</span>
-        <span class="meta">von ${money(b.available)}</span>
-      </span>
+// ---------------------------------------------------------------------------- Deine Budgets (§5.9.3)
+
+function leftText(b) {
+  return b.left >= 0 ? `noch ${eurWhole(b.left)}` : `${eurWhole(-b.left)} drüber`;
+}
+
+function budgetRow(b, tick) {
+  const ratio = b.available > 0 ? Math.max(0, b.spent) / b.available : b.spent > 0 ? 1 : 0;
+  const end = b.state === "over" ? tag("critical", "überschritten") : b.state === "warn" ? tag("warning", "wird knapp") : html`<span class="bu-left">${leftText(b)}</span>`;
+  // Each part stays on one line („31,11 € pro Tag"); the lines may only break at the dots.
+  const meta = [];
+  if (b.state !== "ok") meta.push(leftText(b));
+  meta.push(`${wholeNumber(Math.max(0, b.spent))} von ${eurWhole(b.available)}`);
+  if (b.spent < 0) meta.push(`${eurWhole(-b.spent)} erstattet`);
+  if (b.per_day > 0) meta.push(`${eur(b.per_day)} pro Tag`);
+  if (b.rollover && b.carry !== 0) meta.push(`mit Übertrag ${eurWhole(b.carry)}`);
+  const metaText = meta.map(keep).join(" · ");
+  const spoken = `${wholeNumber(Math.max(0, b.spent))} von ${eurWhole(b.available)} ausgegeben, ${b.left >= 0 ? `noch ${eurWhole(b.left)} übrig` : `${eurWhole(-b.left)} drüber`}`;
+  const stateWord = b.state === "over" ? "überschritten. " : b.state === "warn" ? "wird knapp. " : "";
+  return html`<button type="button" class="item bu-row" data-action="bu-edit" data-cat="${b.id}" aria-label="${b.name}: ${stateWord}${spoken}. Bearbeiten">
+    ${avatar(b.group_key, b.icon)}
+    <span class="body">
+      <span class="bu-line"><span class="title">${b.name}</span>${end}</span>
+      ${meter(ratio, b.state, tick, { dense: true, valuetext: spoken })}
+      <span class="meta">${metaText}</span>
     </span>
-    ${meter(spentRatio(b), b.state, p.elapsed)}
-    <span class="budget-foot">
-      ${over ? html`<span class="neg"><b class="num">${eur(-b.left)}</b> drüber</span>` : html`<span>noch <b class="num">${eur(b.left)}</b> übrig</span>`}
-      ${perDay !== null ? html`<span class="faint num">${money(perDay)} pro Tag</span>` : ""}
-    </span>
-    ${projectedOver ? html`<span class="warn-text">${icon("alert")}<span>Bei deinem Tempo: <b class="num">${money(Math.round(b.projected / 100) * 100)}</b> bis ${dateShort(period.end)}</span></span>` : ""}
-    ${b.rollover ? html`<span class="budget-carry"><span class="badge accent">${icon("repeat")} mit Übertrag</span>
-      <span class="small muted">${b.carry ? html`<span class="num ${b.carry < 0 ? "neg" : ""}">${money(b.carry, { sign: true })}</span> aus Vormonaten` : "noch nichts aus Vormonaten"}</span></span>` : ""}
-    ${b.available <= 0 ? html`<span class="budget-note small">${icon("info")}<span>In den Vormonaten wurde mehr ausgegeben als geplant. Die ${eur(-b.carry)} Überziehung werden von deinen ${money(b.amount)} abgezogen, darum ist in diesem Zeitraum nichts übrig (${eur(b.available)}).</span></span>` : ""}
   </button>`;
 }
 
-function listCard(items, index, p, period) {
-  return html`<section class="card tight">
-    <div class="card-head"><h2>Deine Budgets</h2><span class="small muted">${items.length} ${items.length === 1 ? "Budget" : "Budgets"}</span></div>
-    <div class="budget-list">${items.map((b) => budgetRow(b, index, p, period))}</div>
-  </section>`;
+function budgetsSection(items, period) {
+  const tick = period.total && period.elapsed !== null ? clamp01(period.elapsed / period.total) : null;
+  return section({
+    title: "Deine Budgets",
+    body: group(items.map((b) => budgetRow(b, tick)), { cls: "bu-list" }),
+    foot: tick !== null ? "Der Strich zeigt, wo du heute stehen dürftest." : "",
+    id: "bu-budgets",
+  });
 }
 
-function emptyCard() {
-  return html`<section class="card bg-empty">
-    ${emptyState(
-      "budget",
-      "Noch keine Budgets",
-      "Mit einem Budget legst du fest, wie viel du pro Monat z. B. für Lebensmittel oder Essen gehen ausgeben willst. Du siehst dann jederzeit, was noch übrig ist, und bekommst einen Hinweis, wenn es knapp wird.",
-      html`<button class="btn primary" data-action="add">${icon("plus")} Erstes Budget anlegen</button>`,
-    )}
-  </section>`;
+function emptyBlock() {
+  return html`<div class="bu-empty">${emptyState({
+    icon: "target",
+    title: "Noch keine Budgets",
+    text: "Lege eine Grenze pro Kategorie fest, z. B. 250 € für Freizeit. Kassensturz warnt dich, bevor es knapp wird.",
+    action: { label: "Budget festlegen", action: "bu-add", primary: true },
+  })}</div>`;
 }
 
-function suggestionsCard(suggestions, index) {
+// ---------------------------------------------------------------------------- Vorschläge (§5.9.4)
+
+function suggestionRow(s, w) {
+  return html`<div class="item bu-sg" data-sg="${s.id}">
+    <button type="button" class="bu-sg-main" data-action="bu-custom" data-cat="${s.id}" aria-label="${s.name}: eigenen Betrag festlegen">
+      ${avatar(s.group_key, s.icon)}
+      <span class="body"><span class="title">${s.name}</span>
+        ${s.average !== null ? html`<span class="meta">üblich ${eurWhole(s.average)} ${keep("im Monat")}</span>` : ""}</span>
+    </button>
+    <button type="button" class="btn small bu-adopt" data-action="bu-adopt" data-cat="${s.id}" aria-label="Budget für ${s.name}: ${eurWhole(s.suggested)} ${w.per}">+ ${eurWhole(s.suggested)}</button>
+  </div>`;
+}
+
+function suggestionsSection(suggestions, w) {
   if (!suggestions.length) return "";
-  return html`<section class="card tight">
-    <div class="card-head"><h2>${icon("sparkle")} Vorschläge</h2></div>
-    <p class="small muted bg-pad">Deine größten Ausgaben ohne Budget. Der Vorschlag pro Monat ist der aufgerundete Durchschnitt.</p>
-    <div class="list">${suggestions.map((s) => {
-      const meta = index.get(s.category_id);
-      return html`<div class="item bg-suggestion">
-        ${avatar(meta?.group.key || "", s.icon || meta?.group.icon)}
-        <span class="body">
-          <span class="title">${s.name}</span>
-          <span class="meta">Ø ${money(Math.round(s.average / 100) * 100)} in den letzten 3 Monaten</span>
-        </span>
-        <span class="bg-sg-action">
-          <span class="small">Vorschlag: <b class="num">${money(s.suggested)}</b></span>
-          <button class="btn small" data-adopt="${s.category_id}" data-amount="${s.suggested}" data-name="${s.name}">${icon("plus")} Übernehmen</button>
-        </span>
-      </div>`;
-    })}</div>
-  </section>`;
+  return section({
+    title: "Vorschläge",
+    body: group(suggestions.map((s) => suggestionRow(s, w)), { cls: "bu-sgs" }),
+    foot: `Üblich = Schnitt deiner letzten 3 ${w.many}. Ein Tipp auf den Betrag legt das Budget an.`,
+    id: "bu-suggestions",
+  });
 }
 
-function infoCard(period) {
-  return html`<section class="card bg-info">
-    <h3>So funktionieren Budgets</h3>
-    <ul class="small muted">
-      <li>Jedes Budget gilt für deinen ${period.mode === "salary" ? "Gehaltsmonat" : "Zeitraum"} und beginnt danach von vorn.</li>
-      <li>Ein Budget für eine ganze Kategorie zählt alle Unterkategorien mit.</li>
-      <li><b>Mit Übertrag</b> wandert, was übrig bleibt, in den nächsten Monat. Überziehungen werden abgezogen.</li>
-      <li><b>Bei deinem Tempo</b> rechnet hoch, was du bis zum Ende ausgibst, wenn es so weitergeht wie in den letzten 3 Monaten.</li>
-    </ul>
-    <a class="small" href="#/mehr/einstellungen">Zeitraum in den Einstellungen ändern</a>
-  </section>`;
+// ---------------------------------------------------------------------------- states
+
+function noDataBlock(test) {
+  return html`<div class="bu-empty">${emptyState({
+    icon: "target",
+    title: "Noch keine Ausgaben",
+    text: "Sobald Buchungen da sind, legst du hier Grenzen pro Kategorie fest – und Kassensturz warnt dich, bevor es knapp wird.",
+    action: test ? { label: "Beispieldaten laden", action: "bu-demo", primary: true } : { label: "Konto verbinden", href: "#/konten/verbinden", primary: true },
+  })}</div>`;
 }
 
-// ---------------------------------------------------------------------------- add / edit sheet
+function errorCard(error) {
+  const text = error instanceof ApiError && error.message ? error.message : "Bitte versuch es gleich noch einmal.";
+  return html`<div class="card bu-error" role="alert">
+    <p class="bu-error-title">Die Budgets konnten nicht geladen werden.</p>
+    <p class="bu-error-text">${text}</p>
+    <button type="button" class="btn small" data-action="bu-retry">${icon("refresh", { size: 16 })}Erneut versuchen</button>
+  </div>`;
+}
 
-function budgetSheet({ data, groups, index, app, categoryId = null }) {
-  const s = sheet(categoryId ? "Budget bearbeiten" : "Budget anlegen", html``);
-  const setTitle = (title) => {
-    $(".sheet-head h2", s.element).textContent = title;
-    s.element.setAttribute("aria-label", title);
-  };
-  const existing = (id) => data.items.find((b) => b.category_id === id);
-  const expenseGroups = groups.filter((g) => g.kind === "expense");
-  let current = null;
+// ---------------------------------------------------------------------------- motion (§7.9: the row moves, height over --dur-base)
 
-  const showChoices = () => {
-    current = null;
-    setTitle("Budget anlegen");
-    mount(s.body, html`
-      <p class="muted mb-2">Wofür möchtest du ein Budget festlegen?</p>
-      <div class="bg-choices">${expenseGroups.map((g) => html`<button type="button" class="bg-choice" data-choose="${g.id}">
-        ${avatar(g.key, g.icon, true)}<span class="bg-choice-text"><span class="bg-choice-name">${g.name}</span>${existing(g.id) ? html`<span class="badge">hat Budget</span>` : ""}</span></button>`)}</div>
-      <button type="button" class="btn block mt-2" data-action="pick-sub">${icon("list")} Unterkategorie wählen</button>
-      <p class="small faint mt-1 bg-flush">Zum Beispiel nur „Lieferdienst“ statt ganz „Essen &amp; Trinken“.</p>`);
-  };
-
-  const showForm = (id, { fixed = false } = {}) => {
-    const meta = index.get(id);
-    if (!meta) return;
-    current = id;
-    const budget = existing(id);
-    setTitle(budget ? "Budget bearbeiten" : "Budget anlegen");
-    mount(s.body, html`
-      <div class="bg-picked">
-        ${avatar(meta.group.key, meta.category.icon || meta.group.icon)}
-        <div class="body">
-          <div class="title">${meta.category.name}</div>
-          <div class="small muted">${meta.isGroup ? "ganze Kategorie mit allen Unterkategorien" : `Unterkategorie von ${meta.group.name}`}</div>
-        </div>
-        ${fixed ? "" : html`<button type="button" class="btn ghost small" data-action="back">Ändern</button>`}
-      </div>
-      ${budget && !fixed ? html`<p class="small muted mt-1 bg-flush">Für diese Kategorie gibt es schon ein Budget. Du änderst es.</p>` : ""}
-      <form data-form class="mt-2" novalidate>
-        <label class="field"><span>Betrag pro Monat</span>
-          <span class="bg-amount"><input class="input num" name="amount" inputmode="decimal" autocomplete="off" placeholder="z. B. 300" value="${budget ? centsToInput(budget.amount) : ""}"><span class="bg-unit">€</span></span>
-          <span class="help" data-average><span class="spinner" style="width:12px;height:12px;border-width:2px;vertical-align:-1px"></span> Durchschnitt wird berechnet …</span>
-        </label>
-        <label class="check"><input type="checkbox" name="rollover" ${budget?.rollover ? "checked" : ""}>
-          <span><b>Mit Übertrag</b><br><span class="small muted">Was übrig bleibt, kommt im nächsten Monat dazu. Gibst du mehr aus, wird es abgezogen.</span></span></label>
-        <p class="small neg hidden bg-flush" data-error></p>
-        <div class="sheet-actions">
-          ${budget
-            ? html`<button type="button" class="btn danger" data-action="delete">${icon("trash")} Löschen</button><span class="spacer"></span>`
-            : html`<button type="button" class="btn" data-close>Abbrechen</button>`}
-          <button class="btn primary">${budget ? "Speichern" : "Budget anlegen"}</button>
-        </div>
-      </form>
-      ${budget ? html`<div class="bg-links small">
-        <a href="#/buchungen?category=${id}&start=${data.period.start}&end=${data.period.end}">${icon("list")} Buchungen in diesem Zeitraum</a>
-        <a href="#/analyse/kategorie/${id}">${icon("chart")} Verlauf ansehen</a></div>` : ""}`);
-    const input = $("input[name=amount]", s.body);
-    setTimeout(() => input?.focus({ preventScroll: true }), 60);
-    loadAverage(id, Boolean(budget));
-  };
-
-  const loadAverage = async (id, hasBudget) => {
-    const hint = $("[data-average]", s.body);
-    try {
-      const report = await api.get(`/api/analysis/category/${id}?months=3&end=${shiftMonth(currentMonth(), -1)}`);
-      if (current !== id || !hint.isConnected) return;
-      const average = report.average || 0;
-      if (average <= 0) {
-        hint.textContent = "In den letzten 3 Monaten gab es hier keine Ausgaben.";
-        return;
-      }
-      const rounded = Math.ceil(average / 1000) * 1000;
-      mount(hint, html`Zuletzt im Schnitt <b class="num">${money(Math.round(average / 100) * 100)}</b> pro Monat (letzte 3 Monate).
-        <button type="button" class="linklike" data-fill="${rounded}">${money(rounded)} eintragen</button>`);
-      const input = $("input[name=amount]", s.body);
-      if (!hasBudget && input && !input.value) input.value = centsToInput(rounded);
-    } catch {
-      if (hint.isConnected) hint.textContent = "";
-    }
-  };
-
-  on(s.element, "click", "[data-choose]", (_e, target) => showForm(Number(target.dataset.choose)));
-  on(s.element, "click", "[data-action=back]", () => showChoices());
-  on(s.element, "click", "[data-fill]", (_e, target) => {
-    const input = $("input[name=amount]", s.body);
-    input.value = centsToInput(Number(target.dataset.fill));
-    input.focus();
+/** Fold a row away (instant under reduced motion). Resolves when it is gone from view. */
+function foldAway(element) {
+  return new Promise((resolve) => {
+    if (!element || !element.isConnected || reducedMotion()) return resolve();
+    let finished = false;
+    const done = () => {
+      if (finished) return;
+      finished = true;
+      resolve();
+    };
+    element.style.height = `${element.offsetHeight}px`;
+    element.style.minHeight = "0px";
+    element.classList.add("bu-moving");
+    element.addEventListener("transitionend", (event) => event.propertyName === "height" && done());
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      Object.assign(element.style, { height: "0px", paddingTop: "0px", paddingBottom: "0px", opacity: "0" });
+    }));
+    setTimeout(done, 520);
   });
-  on(s.element, "click", "[data-action=pick-sub]", async () => {
-    const id = await pickCategory({ kind: "expense", title: "Unterkategorie wählen" });
-    if (!id || !s.element.isConnected) return;
-    if (index.get(id)?.group.kind !== "expense") {
-      toast("Budgets gibt es nur für Ausgaben-Kategorien.", { error: true });
-      return;
-    }
-    showForm(id);
-  });
-  on(s.element, "click", "a[href^='#']", () => s.close());
-  on(s.element, "click", "[data-action=delete]", async () => {
-    const budget = existing(current);
-    if (!budget) return;
-    if (!(await confirmDialog("Budget löschen?", `Das Budget für „${budget.name}“ wird entfernt. Deine Buchungen bleiben unverändert.`, { confirm: "Löschen", danger: true }))) return;
-    try {
-      await api.del(`/api/budgets/${budget.category_id}`);
-      toast("Budget gelöscht.");
-      s.close();
-      app.refresh();
-    } catch (error) {
-      showError(error);
-    }
-  });
-  s.element.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const form = event.target.closest("[data-form]");
-    if (!form || current === null) return;
-    const values = formData(form);
-    const cents = parseEuro(values.amount);
-    const error = $("[data-error]", form);
-    if (!cents || cents <= 0) {
-      error.textContent = "Bitte einen Betrag über 0 € eingeben, z. B. 300 oder 49,90.";
-      error.classList.remove("hidden");
-      $("input[name=amount]", form).focus();
-      return;
-    }
-    error.classList.add("hidden");
-    const budget = existing(current);
-    const name = index.get(current)?.category.name || "";
-    await busy(event.submitter, async () => {
-      try {
-        await api.put(`/api/budgets/${current}`, { amount: centsToInput(cents), rollover: values.rollover });
-        toast(budget ? "Budget gespeichert." : `Budget für ${name} angelegt.`);
-        s.close();
-        app.refresh();
-      } catch (e) {
-        showError(e);
-      }
-    });
-  });
+}
 
-  if (categoryId) showForm(categoryId, { fixed: true });
-  else showChoices();
-  return s;
+/** Unfold a freshly drawn row from 0 to its height. */
+function unfold(element) {
+  if (!element || reducedMotion()) return;
+  const height = element.offsetHeight;
+  Object.assign(element.style, { height: "0px", minHeight: "0px", paddingTop: "0px", paddingBottom: "0px", opacity: "0" });
+  element.classList.add("bu-moving");
+  let cleared = false;
+  const clear = () => {
+    if (cleared) return;
+    cleared = true;
+    element.classList.remove("bu-moving");
+    Object.assign(element.style, { height: "", minHeight: "", paddingTop: "", paddingBottom: "", opacity: "" });
+  };
+  element.addEventListener("transitionend", (event) => event.propertyName === "height" && clear());
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    Object.assign(element.style, { height: `${height}px`, paddingTop: "", paddingBottom: "", opacity: "1" });
+  }));
+  setTimeout(clear, 520);
 }
 
 // ---------------------------------------------------------------------------- page
 
-export async function render(view, _route, app) {
-  mount(view, skeleton(4));
-  const [data, groups] = await Promise.all([api.get("/api/budgets"), categories()]);
-  const index = categoryIndex(groups);
-  const p = periodInfo(data.period);
-  const items = data.items;
+export async function render(view, route, app) {
+  view.classList.add("bu-page");
+  mount(view, skeleton("hero"));
+  const back = route.parent || AUSGABEN;
+  const query = route.query || {};
+  let token = 0;
+  let queue = Promise.resolve();
+  let state = { items: [], suggestions: [], period: cleanPeriod(null), index: new Map(), w: words(null) };
 
-  mount(view, html`
-    <div class="page-head">
-      <div><h1>Budgets</h1><div class="sub">${periodLabel(data.period)}</div></div>
-      <div class="actions"><button class="btn primary" data-action="add">${icon("plus")} Budget</button></div>
-    </div>
-    <div class="budgets-grid">
-      <div class="stack">
-        ${items.length ? html`${summaryCard(items, p)}${listCard(items, index, p, data.period)}` : emptyCard()}
-      </div>
-      <div class="stack">
-        ${suggestionsCard(data.suggestions, index)}
-        ${infoCard(data.period)}
-      </div>
-    </div>`);
+  // The page lives exactly as long as its view is in the document: the shell removes the view on
+  // every navigation, refresh, idle lock and logout. Listeners sit on the view and go with it, so the
+  // page needs no cleanup function (see the report: app.js may run a new page's cleanup right away).
+  const live = () => view.isConnected;
+  /** Changes run one after the other, so two quick taps never draw over each other. */
+  const serial = (task) => {
+    queue = queue.then(() => task()).catch((error) => {
+      if (!error?.cancelled && live()) showError(error);
+    });
+    return queue;
+  };
 
-  const offs = [
-    on(view, "click", "[data-action=add]", () => budgetSheet({ data, groups, index, app })),
-    on(view, "click", "[data-edit]", (_e, target) => budgetSheet({ data, groups, index, app, categoryId: Number(target.dataset.edit) })),
-    on(view, "click", "[data-adopt]", (_e, target) =>
-      busy(target, async () => {
-        try {
-          await api.put(`/api/budgets/${target.dataset.adopt}`, { amount: centsToInput(Number(target.dataset.amount)), rollover: false });
-          toast(`Budget für ${target.dataset.name} angelegt.`);
-          app.refresh();
-        } catch (error) {
-          showError(error);
-        }
-      }),
-    ),
-  ];
-  return () => offs.forEach((off) => off());
+  async function fetchState() {
+    const [data, groups] = await Promise.all([api.get("/api/budgets"), categories()]);
+    const d = data && typeof data === "object" ? data : {};
+    const items = cleanItems(d.items);
+    const period = cleanPeriod(d.period);
+    return { items, suggestions: cleanSuggestions(d.suggestions, items), period, index: categoryIndex(groups), w: words(period) };
+  }
+
+  /** No bookings at all (§6.5): one empty state with one action, nothing to add yet. */
+  const noData = () => !state.items.length && !state.suggestions.length && app.state?.has_data === false;
+
+  function content() {
+    const { items, suggestions, period, w } = state;
+    if (noData()) return noDataBlock(Boolean(app.state?.test_instance));
+    return html`${items.length ? html`${heroBlock(items, period)}${budgetsSection(items, period)}` : emptyBlock()}
+      ${suggestionsSection(suggestions, w)}`;
+  }
+
+  function frame() {
+    const { period, w } = state;
+    mount(view, html`${pageHeader({
+      title: "Budgets",
+      back,
+      actions: noData() ? [] : [{ icon: "plus", label: "Budget hinzufügen", action: "bu-add" }],
+      subtitle: { key: "budgets", explain: `Grenzen pro Kategorie für ${w.the}.`, context: period.ok ? periodLabel(period.start, period.end) : "" },
+    })}
+      <div class="bu-content" data-bu-content>${content()}</div>`);
+  }
+
+  function paint() {
+    const box = $("[data-bu-content]", view);
+    if (!box) return frame();
+    mount(box, content());
+    box.classList.remove("is-stale");
+    return undefined;
+  }
+
+  /** Re-read the budgets and redraw the content in place (header, scroll and focus stay). */
+  async function reload({ leaving = null, arriving = null } = {}) {
+    const my = ++token;
+    const box = $("[data-bu-content]", view);
+    const request = fetchState();
+    request.catch(() => {}); // handled below, after the row has folded away
+    await foldAway(leaving);
+    // Like app.refresh(): the old content fades to 50 % only when reading takes longer than 150 ms.
+    const stale = setTimeout(() => box?.classList.add("is-stale"), 150);
+    let next;
+    try {
+      next = await request;
+    } catch (error) {
+      box?.classList.remove("is-stale");
+      if (!error?.cancelled && live()) showError(error);
+      return false;
+    } finally {
+      clearTimeout(stale);
+    }
+    if (my !== token || !live()) return false;
+    state = next;
+    paint();
+    const target = arriving ? view.querySelector(arriving) : null;
+    if (target) {
+      const rowEl = target.closest(".item") || target;
+      unfold(rowEl);
+      target.focus({ preventScroll: true });
+    }
+    return true;
+  }
+
+  // ------------------------------------------------------------------ writes
+
+  async function putBudget(id, cents, rollover) {
+    await api.put(`/api/budgets/${Number(id)}`, { amount_cents: cents, rollover: Boolean(rollover) });
+  }
+
+  const rowOf = (id) => `[data-action="bu-edit"][data-cat="${Number(id)}"]`;
+  const suggestionOf = (id) => `[data-sg="${Number(id)}"]`;
+
+  /**
+   * Toast with „Rückgängig": restore what was there before (`before` null: delete the new budget,
+   * else put the old amount and switch back). The undo itself runs even when the page was left in
+   * between; the page only redraws while it is still on screen.
+   */
+  function undoToast(message, before, id) {
+    toast(message, {
+      action: {
+        label: "Rückgängig",
+        onClick: () => serial(async () => {
+          try {
+            if (before) await putBudget(id, before.amount, before.rollover);
+            else await api.del(`/api/budgets/${Number(id)}`);
+          } catch (error) {
+            if (!error?.cancelled) showError(error);
+            return;
+          }
+          if (!live()) return;
+          await reload({
+            leaving: before ? null : view.querySelector(rowOf(id)),
+            arriving: before ? rowOf(id) : `${suggestionOf(id)} [data-action="bu-adopt"]`,
+          });
+        }),
+      },
+    });
+  }
+
+  /** „+ 170 €" on a suggestion: one tap makes the budget; the row moves into „Deine Budgets" (§7.9 AC). */
+  function adopt(button) {
+    const id = Number(button.dataset.cat);
+    const s = state.suggestions.find((x) => x.id === id);
+    if (!s || button.getAttribute("aria-busy") === "true") return;
+    const per = state.w.per;
+    serial(() => busy(button, async () => {
+      if (!live()) return;
+      try {
+        await putBudget(id, s.suggested, false);
+      } catch (error) {
+        if (!error?.cancelled) showError(error);
+        return;
+      }
+      undoToast(`Budget ${s.name}: ${eurWhole(s.suggested)} ${per}`, null, id);
+      await reload({ leaving: button.closest(".item"), arriving: rowOf(id) });
+    }));
+  }
+
+  // ------------------------------------------------------------------ sheets
+
+  /** „Budget für …": the main expense categories, then „Unterkategorie wählen" (lib/shared.js pickCategory). */
+  function openChooser() {
+    const mains = [...state.index.values()].filter((e) => e.main && isExpense(e));
+    const have = new Map(state.items.map((b) => [b.id, b]));
+    const rows = mains.map((e) => {
+      const b = have.get(Number(e.category.id));
+      return row({
+        lead: avatar(e.group.key, e.group.icon),
+        title: e.category.name,
+        meta: b ? `Budget: ${eurWhole(b.amount)} ${state.w.per}` : undefined,
+        action: "bu-choose",
+        data: { cat: Number(e.category.id) },
+      });
+    });
+    const s = sheet("Budget für …", html`
+      <p class="sheet-sub">Wähle eine Kategorie. Ihre Unterkategorien zählen mit.</p>
+      ${group(rows)}
+      <div class="bu-sub">${group([row({
+        lead: iconTile("list"),
+        title: "Unterkategorie wählen",
+        meta: "Zum Beispiel nur Lieferdienst statt ganz Essen & Trinken.",
+        action: "bu-sub",
+        kind: "setting",
+        cls: "bu-sub-row",
+      })])}</div>`, { detent: "large", className: "bu-sheet" });
+    on(s.element, "click", "[data-action=bu-choose]", (_e, target) => {
+      s.close();
+      openEditor(Number(target.dataset.cat));
+    });
+    on(s.element, "click", "[data-action=bu-sub]", async () => {
+      s.close();
+      const id = await pickCategory({ kind: "expense", title: "Budget für …" });
+      if (!id || !live()) return;
+      if (!isExpense(state.index.get(Number(id)))) {
+        toast("Budgets gibt es nur für Ausgaben.", { error: true });
+        return;
+      }
+      openEditor(Number(id));
+    });
+  }
+
+  /** Edit / new sheet (§5.9): amount per period, „Üblich", rollover switch, „Budget löschen". */
+  function openEditor(id, { amount = null } = {}) {
+    const entry = state.index.get(Number(id));
+    if (!isExpense(entry)) {
+      toast(entry ? "Budgets gibt es nur für Ausgaben." : "Diese Kategorie gibt es nicht.", { error: true });
+      return;
+    }
+    const w = state.w;
+    const name = entry.category.name || "Budget";
+    const existing = state.items.find((b) => b.id === Number(id)) || null;
+    const suggestion = state.suggestions.find((x) => x.id === Number(id)) || null;
+    const start = isCents(amount) ? amount : existing ? existing.amount : null;
+    const errorId = `bu-error-${Number(id)}`;
+    const period = state.period;
+    const s = sheet(name, html`<form class="bu-form" data-bu-form novalidate>
+        <p class="bu-amount-label" aria-hidden="true">${w.Per}</p>
+        <div class="bu-amount">${amountInput("amount", start, { label: w.Per, placeholder: "0 €" })}</div>
+        <p class="field-error bu-amount-error" id="${errorId}" data-bu-error hidden>${icon("exclamation-circle", { size: 13 })}<span>Bitte einen Betrag über 0 € eingeben, z. B. 250.</span></p>
+        <p class="bu-usual" data-bu-usual aria-live="polite">Üblich: wird berechnet …</p>
+        ${group([switchRow({
+          name: "rollover",
+          label: "Rest in den nächsten Monat übertragen",
+          help: `Was du nicht ausgibst, kommt im nächsten ${w.one} dazu – Überzogenes wird abgezogen.`,
+          checked: existing ? existing.rollover : false,
+        })])}
+        ${existing && period.ok ? html`<div class="bu-links">${group([row({
+          title: "Buchungen ansehen",
+          meta: periodLabel(period.start, period.end),
+          href: `#/buchungen?category=${Number(id)}&start=${period.start}&end=${period.end}`,
+          cls: "bu-link-row",
+        })])}</div>` : ""}
+        ${existing ? html`<div class="bu-delete"><button type="button" class="btn danger" data-bu-delete>Budget löschen</button></div>` : ""}
+      </form>`, {
+      detent: "auto",
+      className: "bu-sheet",
+      lead: { label: "Abbrechen" },
+      trail: { label: "Sichern", strong: true, disabled: start === null, action: () => save() },
+    });
+    const root = $("[data-bu-form]", s.element);
+    const input = $("input[name=amount]", root);
+    const errorLine = $("[data-bu-error]", root);
+    const saveButton = $("[data-sheet-trail]", s.element);
+    const usual = $("[data-bu-usual]", root);
+    input.setAttribute("aria-describedby", errorId);
+    let saving = false;
+    let touched = start !== null;
+
+    const cents = () => {
+      const value = parseEuro(input.value);
+      return value && value > 0 && value <= MAX_CENTS ? value : null;
+    };
+    const refreshButton = () => {
+      if (saveButton) saveButton.disabled = saving || !cents();
+    };
+    const showAmountError = (show) => {
+      errorLine.hidden = !show;
+      if (show) input.setAttribute("aria-invalid", "true");
+      else input.removeAttribute("aria-invalid");
+    };
+
+    root.addEventListener("submit", (event) => event.preventDefault());
+    root.addEventListener("input", (event) => {
+      if (event.target === input) touched = true;
+      if (!errorLine.hidden && cents()) showAmountError(false);
+      refreshButton();
+    });
+    input.addEventListener("blur", () => showAmountError(Boolean(input.value.trim()) && !cents()));
+    input.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      if (cents()) save();
+      else showAmountError(true);
+    });
+
+    // „Üblich": the suggestion's own average (same number as its row), else the category report.
+    const showUsual = (average) => {
+      if (!usual.isConnected) return;
+      if (!isCents(average)) {
+        usual.textContent = "Für einen Vergleich fehlt noch Verlauf.";
+        return;
+      }
+      usual.textContent = `Üblich: ${eurWhole(average)} ${w.per}`;
+      // A new budget starts with the usual amount, rounded up to 10 € (like the suggestions).
+      if (!existing && !touched && !input.value && average > 0) {
+        // Same look as amountInput() („1.830,00").
+        input.value = (Math.ceil(average / 1000) * 10).toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        refreshButton();
+      }
+    };
+    if (suggestion && suggestion.average !== null) showUsual(suggestion.average);
+    else {
+      api.get(`/api/analysis/category/${Number(id)}?by=period&months=6`)
+        .then((report) => showUsual(report && isCents(report.average) ? report.average : null))
+        .catch((error) => {
+          if (usual.isConnected && !error?.cancelled) usual.textContent = "";
+        });
+    }
+
+    async function save() {
+      if (saving) return;
+      const value = cents();
+      if (!value) {
+        showAmountError(true);
+        input.focus();
+        return;
+      }
+      const rollover = Boolean($("input[name=rollover]", root)?.checked);
+      saving = true;
+      refreshButton();
+      try {
+        await busy(saveButton, () => putBudget(id, value, rollover));
+      } catch (error) {
+        saving = false;
+        refreshButton();
+        if (!error?.cancelled) showError(error);
+        return;
+      }
+      s.markClean();
+      s.close();
+      undoToast(`Budget ${name}: ${eurWhole(value)} ${w.per}`, existing ? { amount: existing.amount, rollover: existing.rollover } : null, id);
+      serial(() => (live() ? reload({ leaving: existing ? null : view.querySelector(suggestionOf(id)), arriving: rowOf(id) }) : null));
+    }
+
+    on(root, "click", "[data-bu-delete]", async (_e, button) => {
+      const yes = await actionSheet({
+        title: `Budget für ${name} löschen?`,
+        message: "Deine Buchungen bleiben, wie sie sind.",
+        actions: [{ label: "Budget löschen", value: true, danger: true }],
+      });
+      if (yes !== true || !existing) return;
+      try {
+        await busy(button, () => api.del(`/api/budgets/${Number(id)}`));
+      } catch (error) {
+        if (!error?.cancelled) showError(error);
+        return;
+      }
+      s.markClean();
+      s.close();
+      toast("Budget gelöscht", {
+        action: {
+          label: "Rückgängig",
+          onClick: () => serial(async () => {
+            try {
+              await putBudget(id, existing.amount, existing.rollover);
+            } catch (error) {
+              if (!error?.cancelled) showError(error);
+              return;
+            }
+            if (live()) await reload({ leaving: view.querySelector(suggestionOf(id)), arriving: rowOf(id) });
+          }),
+        },
+      });
+      serial(() => (live() ? reload({ leaving: view.querySelector(rowOf(id)) }) : null));
+    });
+    return s;
+  }
+
+  // ------------------------------------------------------------------ first load
+
+  try {
+    state = await fetchState();
+  } catch (error) {
+    if (error?.cancelled) return null;
+    mount(view, html`${pageHeader({ title: "Budgets", back })}${errorCard(error)}`);
+    on(view, "click", "[data-action=bu-retry]", () => app.refresh());
+    return null;
+  }
+  if (!live()) return null;
+  frame();
+
+  on(view, "click", "[data-action=bu-add]", () => openChooser());
+  on(view, "click", "[data-action=bu-edit]", (_e, target) => openEditor(Number(target.dataset.cat)));
+  on(view, "click", "[data-action=bu-custom]", (_e, target) => {
+    const s = state.suggestions.find((x) => x.id === Number(target.dataset.cat));
+    openEditor(Number(target.dataset.cat), { amount: s ? s.suggested : null });
+  });
+  on(view, "click", "[data-action=bu-adopt]", (_e, target) => adopt(target));
+  on(view, "click", "[data-action=bu-demo]", (_e, button) => busy(button, async () => {
+    try {
+      await api.post("/api/demo/load");
+      toast("Beispieldaten geladen.");
+      await app.refresh();
+    } catch (error) {
+      if (!error?.cancelled) showError(error);
+    }
+  }));
+
+  // Deep links into the sheets (§5.9 „Query"), opened once after the first render; the address
+  // forgets them right away, so a refresh or the back button does not open the sheet again.
+  if (query.edit !== undefined || query.new !== undefined) {
+    app.setQuery({});
+    const edit = idOk(query.edit) ? Number(query.edit) : null;
+    const fresh = query.new === "1";
+    if (edit !== null || fresh) {
+      setTimeout(() => {
+        if (!live()) return;
+        if (edit !== null) openEditor(edit);
+        else openChooser();
+      }, 0);
+    }
+  }
+
+  return null;
 }

@@ -1,68 +1,178 @@
-/* Vermögen page. Mobile: one column in reading order; desktop: two columns. */
-.wl-grid { display: flex; flex-direction: column; gap: var(--gap); }
-.wl-col { display: contents; }
-.wl-hero { order: 1; }
-.wl-comp { order: 2; }
-.wl-accounts { order: 3; }
-.wl-positions { order: 4; }
-.wl-emergency { order: 5; }
-@media (min-width: 1000px) {
-  .wl-grid { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); align-items: start; }
-  .wl-col { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
-  .wl-col > * { order: 0; }
+/* Konten, Konto and Sparziele (design-spec §5.11, §4.20).
+   Tokens only, no hex colours, no px font sizes: this file places the shared components and adds the
+   wallet card of the account page. A page stylesheet stays loaded after you leave the page, so every
+   rule is scoped to .kt-page / .kt-detail (the views) or .kt-sheet (sheets appended to <body>). */
+
+/* ---------------- Konten: one column, two from 1200 px (§2.7: 1fr 380px) ---------------- */
+.kt-page .kt-main { min-width: 0; }
+.kt-page .kt-chart-card { margin-top: 12px; }
+.kt-page .kt-chart-card .chart-card figcaption { margin-bottom: 8px; }
+.kt-page .kt-chart-card .table-toggle { margin-bottom: -8px; }
+@media (min-width: 1200px) {
+  .page.kt-page { max-width: var(--content-max-wide); }
+  .kt-page .kt-grid {
+    display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 0 24px; align-items: start;
+    grid-template-areas: "main goals" "main reserves" "main conn" "main .";
+    grid-template-rows: auto auto auto 1fr;
+  }
+  .kt-page .kt-main { grid-area: main; }
+  .kt-page .kt-goals { grid-area: goals; margin-top: 20px; }
+  .kt-page .kt-reserves { grid-area: reserves; }
+  .kt-page .kt-conn { grid-area: conn; }
 }
 
-/* the accounts card has its own "Verwalten" link on small screens */
-.wl-head-actions { display: none !important; }
-@media (min-width: 1000px) { .wl-head-actions { display: flex !important; } }
-
-/* hero */
-.wl-hero { padding: 20px; }
-.wl-changes { display: flex; flex-wrap: wrap; gap: 4px 18px; color: var(--ink-2); font-size: 0.92rem; }
-.wl-changes b { font-weight: 700; }
-
-/* composition */
-table.data.wl-balance td, table.data.wl-balance th { padding-left: 0; padding-right: 0; }
-.wl-balance tr.wl-sum th, .wl-em-table tr.wl-sum th { border-bottom: 0; color: var(--ink); font-size: 0.92rem; }
-
-/* accounts */
-.wl-group {
-  display: flex; justify-content: space-between; gap: 10px; padding: 12px 16px 6px; font-size: 0.8rem; font-weight: 700;
-  color: var(--ink-2); background: var(--surface-2); border-top: 1px solid var(--line);
+/* ---------------- Wallet strips (§4.20) ---------------- */
+.kt-page .kt-bucket-head:first-child { margin-top: 24px; }
+.kt-page .wallet { padding: 0; }
+.kt-page .ws-sub-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.kt-page .ws-sub .warn-glyph { color: var(--warning); }
+.kt-page .kt-more { margin-top: 12px; }
+.kt-page .kt-others .item .amount { font-weight: 400; }
+.kt-page .kt-wallet-foot { margin-top: 12px; }
+@media (hover: hover) {
+  .kt-page .wallet-strip:hover { filter: brightness(1.06); }
 }
-.wl-accounts .card-head { padding-bottom: 8px; }
-.wl-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; font-size: 0.82rem; color: var(--ink-2); min-width: 0; }
-.wl-meta > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.wl-foot { padding: 10px 16px 12px; margin: 0; border-top: 1px solid var(--line); }
 
-/* depot positions: list in narrow cards, table when there is room */
-.wl-positions { container-type: inline-size; }
-.wl-pos-list .item { align-items: flex-start; }
-.wl-pos-list .title { white-space: normal; }
-.wl-pos-list .end { gap: 1px; }
-.wl-pos-table { display: none; padding: 0 8px; }
-.wl-pos-table table { font-size: 0.86rem; }
-.wl-pos-table td { vertical-align: top; }
-.wl-pos-name { font-weight: 600; }
-@container (min-width: 600px) {
-  .wl-pos-list { display: none; }
-  .wl-pos-table { display: block; }
+/* ---------------- Konto verbinden / Bankverbindungen ---------------- */
+.kt-page .kt-conn { margin-top: 24px; }
+.kt-page .kt-connect .title { color: var(--tint); }
+.kt-page .kt-conn .item .meta { overflow: visible; }
+.kt-page .kt-conn .item .title { white-space: normal; hyphens: auto; -webkit-hyphens: auto; }
+
+/* ---------------- section heads: „+ Neu" is a button that looks like the shared link ---------------- */
+.kt-page button.section-link {
+  position: relative; gap: 2px; min-width: 44px; justify-content: flex-end; padding: 0; border: 0; background: none; cursor: pointer;
 }
-.wl-pos-total {
-  display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; padding: 12px 16px; border-top: 1px solid var(--line);
-  background: var(--surface-2); font-size: 0.9rem; align-items: baseline;
+.kt-page button.section-link svg { width: 17px; height: 17px; }
+.kt-page .section-link:focus-visible { outline-offset: 2px; border-radius: 6px; }
+
+/* ---------------- rows with a meter: title + state on one line, meter, meta ---------------- */
+.kt-page .kt-head, .kt-detail .kt-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+/* a state tag that does not fit next to the title (large text) moves under it instead of squeezing it */
+.kt-page .kt-head { flex-wrap: wrap; row-gap: 2px; }
+.kt-page .kt-head > .title { flex: 1 1 7em; min-width: 0; }
+.kt-page .kt-head > .tag { flex: none; }
+.kt-page .kt-head-value {
+  flex: none; font: var(--t-subhead); font-weight: 600; letter-spacing: var(--ls-subhead);
+  font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--ink);
 }
-.wl-pos-total b { text-align: right; }
+.kt-page .kt-goal, .kt-page .kt-reserve { min-height: 80px; }
+.kt-page .kt-goal .meta, .kt-page .kt-reserve .meta { font-variant-numeric: tabular-nums; }
+.kt-page .kt-goal-empty, .kt-page .kt-goals-error { gap: 12px; }
+.kt-page .kt-goal-empty .meta { color: var(--ink-2); }
+.kt-page .kt-goal-empty .btn.small, .kt-page .kt-goals-error .btn.small { flex: none; }
+.kt-page .kt-goals-error .title { white-space: normal; font: var(--t-subhead); letter-spacing: var(--ls-subhead); }
+.kt-page .kt-reserves .section-foot a { color: var(--tint); }
 
-/* emergency fund */
-.wl-em-lead { font-size: 1rem; margin-bottom: 10px; }
-.wl-em-lead b { font-size: 1.15rem; }
-.wl-emergency .meter { height: 10px; }
-table.data.wl-em-table td, table.data.wl-em-table th { padding-left: 0; padding-right: 0; }
-table.data.wl-em-table td.r { vertical-align: top; white-space: nowrap; padding-left: 12px; }
-.wl-em-link { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
-.wl-em-link svg { width: 16px; height: 16px; }
+/* ---------------- states ---------------- */
+.kt-page .kt-empty .empty, .kt-detail .kt-empty .empty { padding-top: 48px; }
+.kt-page .kt-error, .kt-detail .kt-error { margin-top: 20px; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.kt-error-title { margin: 0; font: var(--t-headline); letter-spacing: var(--ls-headline); color: var(--ink); }
+.kt-error-text { margin: 0 0 6px; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); }
 
-/* empty state: keep the button icon at button size (the shared .empty svg rule enlarges it) */
-.wl-empty .empty .btn svg { width: 18px; height: 18px; margin: 0; color: currentColor; }
-.wl-empty .empty p { max-width: 460px; margin-left: auto; margin-right: auto; margin-bottom: 14px; }
+/* ---------------- detail pages: the card (or the goal's avatar) is the header ---------------- */
+/* The large title stays for screen readers and the compact bar; the card shows the name. */
+.kt-detail .titlebar {
+  position: absolute; width: 1px; height: 1px; min-height: 0; padding: 0; margin: -1px; overflow: hidden;
+  clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}
+.kt-detail .kt-block { margin-top: 24px; }
+.kt-detail .group-head { margin-top: 28px; }
+.kt-detail .kt-flags .item.switch-row .title, .kt-detail .kt-last .item.switch-row .title { font: var(--t-body); letter-spacing: var(--ls-body); }
+
+/* ---------------- wallet card (§5.11.1): the same colour as the strip ---------------- */
+.wallet-card {
+  position: relative; display: flex; flex-direction: column; min-height: 200px; margin: 12px 0 0; padding: 20px;
+  border-radius: var(--r-lg); background: var(--acct-sheen), var(--acct, var(--acct-giro)); color: var(--acct-ink);
+  box-shadow: var(--shadow-wallet), var(--acct-ring);
+}
+.wallet-card p { margin: 0; }
+.wallet-card .wc-top { display: flex; align-items: center; gap: 8px; min-width: 0; font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--acct-ink-2); }
+.wallet-card .wc-top svg { width: 17px; height: 17px; flex: none; color: var(--acct-ink); }
+.wallet-card .wc-inst { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.wallet-card .wc-tag { margin-left: auto; flex: none; background: color-mix(in srgb, var(--acct-ink) 16%, transparent); color: var(--acct-ink); }
+.wallet-card .wc-name { margin-top: 6px; font: var(--t-title2); letter-spacing: var(--ls-title2); overflow-wrap: anywhere; hyphens: auto; -webkit-hyphens: auto; }
+.wallet-card .wc-balance {
+  margin-top: auto; padding-top: 16px; font: var(--t-hero-md); letter-spacing: var(--ls-hero); white-space: nowrap; font-variant-numeric: normal;
+}
+.wallet-card .wc-balance .cents { font-size: 0.5em; font-weight: 600; letter-spacing: 0; color: var(--acct-ink-2); }
+.wallet-card .wc-bottom {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; margin-top: 10px;
+  font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--acct-ink-2);
+}
+.wallet-card .wc-iban { font-size: 1em; letter-spacing: 0.02em; }
+.wallet-card .wc-state { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+.wallet-card .wc-state svg { width: 13px; height: 13px; flex: none; }
+.wallet-card .warn-glyph { color: var(--warning); }
+@media (min-width: 700px) {
+  .wallet-card { max-width: 440px; margin-left: auto; margin-right: auto; }
+}
+
+/* ---------------- Konto page rows ---------------- */
+.kt-detail .kt-conn-row { gap: 12px; }
+.kt-detail .kt-conn-row .meta { display: flex; align-items: center; gap: 6px; }
+.kt-detail .kt-conn-row .meta.wrap { display: block; }
+.kt-detail .kt-conn-row .btn.small { flex: none; }
+.kt-detail .kt-spinner { width: 14px; height: 14px; border-width: 2px; flex: none; }
+.kt-detail .kt-positions { margin-top: 28px; }
+/* three lines on each side: name, ISIN, amount × price | value, gain in €, gain in % */
+.kt-detail .kt-position { align-items: flex-start; padding-top: 12px; padding-bottom: 12px; }
+.kt-detail .kt-position .title { white-space: normal; overflow-wrap: anywhere; }
+.kt-detail .kt-position .meta.mono { font-family: var(--font-mono); font-size: 0.82rem; letter-spacing: 0; }
+.kt-detail .kt-position .end { padding-top: 1px; }
+.kt-detail .kt-gain { display: inline-flex; align-items: center; gap: 2px; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--ink-2); }
+.kt-detail .kt-gain svg { width: 13px; height: 13px; margin: 0; }
+.kt-detail .kt-gain.up { color: var(--good-text); }
+.kt-detail .kt-gain.down { color: var(--critical-text); }
+.kt-detail .kt-quiet .meta { color: var(--ink-2); }
+.kt-detail .kt-last .form-row input { text-align: right; }
+
+/* ---------------- Sparziel page ---------------- */
+.kt-detail .kt-goal-top { display: flex; flex-direction: column; align-items: center; gap: 8px; margin-top: 16px; text-align: center; }
+.kt-detail .kt-goal-name { margin: 0; max-width: 100%; font: var(--t-title2); letter-spacing: var(--ls-title2); overflow-wrap: anywhere; hyphens: auto; -webkit-hyphens: auto; }
+.kt-detail .hero { margin-top: 24px; }
+.kt-detail .kt-hero-meter { margin: 14px 0 10px; }
+.kt-detail .kt-meter-foot { margin: 6px 0 0; font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--ink-2); }
+.kt-detail .kt-facts { margin-top: 24px; }
+.kt-detail .kt-facts .item > .value { max-width: 60%; }
+.kt-detail .kt-actions { display: flex; flex-direction: column; align-items: stretch; gap: 8px; margin-top: 24px; }
+.kt-detail .kt-actions .btn.plain, .kt-detail .kt-actions .btn.danger { align-self: center; min-height: 44px; }
+@media (min-width: 700px) {
+  .kt-detail .kt-actions { max-width: 360px; margin-left: auto; margin-right: auto; }
+}
+
+/* ---------------- sheets ---------------- */
+.kt-sheet .kt-label { margin: 20px 16px 6px; font: var(--t-subhead); font-weight: 600; letter-spacing: var(--ls-subhead); color: var(--ink-2); }
+.kt-sheet .kt-label.kt-center { margin: 8px 0 0; text-align: center; }
+.kt-sheet .kt-center { text-align: center; justify-content: center; }
+.kt-sheet .kt-center-row { display: flex; justify-content: center; margin-top: 8px; }
+.kt-sheet .kt-block { margin-top: 20px; }
+.kt-sheet .kt-amount { margin: 4px 0 0; }
+.kt-sheet .kt-amount-form .section-foot { margin-top: 12px; }
+.kt-sheet .kt-seg { margin: 4px 0 8px; }
+.kt-sheet .kt-presets { display: flex; justify-content: center; margin: 8px 0 4px; }
+.kt-sheet .kt-alarm-fields { margin-top: 8px; }
+.kt-sheet .item.switch-row .title { font: var(--t-body); letter-spacing: var(--ls-body); }
+/* The shared grabber's hit area is 44 × 24 (styles.css §4.18); here it reaches 44 × 44, from the sheet's
+   top edge into the non-interactive middle of the title row. Workaround until the shared rule changes. */
+.kt-sheet .sheet-grabber::after { top: -6px; bottom: -33px; }
+/* „Abbrechen" is the way out of a new goal; the close circle would be a second one. */
+.kt-sheet.kt-new-goal .sheet-close { display: none; }
+/* the amount field sits in a form row here: right-aligned body text like the other rows */
+.kt-goal-sheet .form-row .amount-input {
+  flex: 1; min-width: 0; min-height: 44px; padding: 0; text-align: right;
+  font: var(--t-body); letter-spacing: var(--ls-body); font-variant-numeric: tabular-nums;
+}
+.kt-goal-sheet .form-row .kt-unit { flex: none; margin-left: -8px; font: var(--t-body); letter-spacing: var(--ls-body); color: var(--ink-2); }
+.kt-goal-sheet .chips[role="radiogroup"] { gap: 8px; }
+.kt-goal-sheet .chip > span { display: inline-flex; align-items: center; gap: 6px; }
+.kt-goal-sheet .chip svg:not(.chip-check) { width: 17px; height: 17px; flex: none; }
+.kt-goal-sheet .chip .chip-check { display: none; }
+.kt-goal-sheet .kt-where { margin-top: 12px; }
+.kt-goal-sheet .form-row.as-button .label { flex: none; }
+.kt-goal-sheet .kt-live { min-height: 1.333em; margin: 16px 16px 0; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); }
+/* „Bis wann": month and year as two native pickers (wheels on the iPhone), German everywhere */
+.kt-goal-sheet .kt-month-row > .label { flex: none; min-width: 0; }
+.kt-goal-sheet .kt-month-pick { flex: 1; display: flex; justify-content: flex-end; gap: 2px; min-width: 0; }
+.kt-goal-sheet .kt-month-pick select { flex: 0 1 auto; width: auto; min-width: 0; color: var(--ink); cursor: pointer; }
+.kt-goal-sheet .kt-month-pick select:focus-visible { outline: 3px solid var(--focus); outline-offset: -2px; border-radius: 8px; }

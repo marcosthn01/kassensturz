@@ -1,1269 +1,1323 @@
-// Mehr: the menu plus the sub-pages Konten, Kategorien & Regeln, Import & Export and Einstellungen.
-// (Verbindungen and Apple Pay live in pages/verbindungen.js.)
+// Einstellungen `#/einstellungen` and its sub-pages (design-spec §2.6, §5.13; security-model §3.6–§3.18,
+// §3.21; api-contract §3.1, §3.3, §3.13–§3.16, §3.19). Mitteilungen live in pages/mitteilungen.js,
+// Apple Pay and the Bankverbindungen in pages/verbindungen.js.
 //
-// Event handlers are delegated to the page's own root element (not to `view`), so they disappear
-// with the markup when the page is re-rendered or left.
+// Read-only and fail-closed by construction:
+// - No field for a password, PIN, key, IBAN or mail credential anywhere. Changing the password,
+//   automatic unlocking, exports, backups, devices and lifting the Notfall-Sperre exist only as text
+//   with the Terminal command („Am Mac im Terminal eingeben"), never as a button that runs anything.
+// - No export, no backup download: only GET /api/backup/status (security-model §3.13).
+// - The self-check is shown as the server reports it; anything that is not exactly „ok" counts as a
+//   finding, and an unreadable report never reads „Alles in Ordnung". Nothing here dismisses it.
+// - Third-party text (account names from the bank, rule texts from bookings, file names) is always
+//   rendered escaped through html`` and only in its own row, never inside a sentence.
+// - Step-up and the vault password are asked for by lib/api.js; protective actions (Abmelden,
+//   Überall abmelden, Notfall-Sperre) use the helpers of lib/api.js, which wipe the device.
 
-import { api, qs } from "../lib/api.js";
-import { $, avatar, busy, confirmDialog, copyText, emptyState, formData, html, icon, mount, on, sheet, showError, skeleton, toast } from "../lib/dom.js";
-import { ACCOUNT_TYPES, centsToInput, dateDE, dateShort, eur, parseEuro } from "../lib/format.js";
-import { disablePush, enablePush, PUSH_HELP, pushStatus } from "../lib/push.js";
-import { accounts as loadAccounts, categories as loadCategories, invalidateCaches, pickCategory } from "../lib/shared.js";
+import { api, emergencyLock, endSession, logout, logoutEverywhere, qs } from "../lib/api.js";
+import {
+  $, actionSheet, avatar, busy, CHEVRON, chips, copyText, disclosure, emptyState, group, html, icon, iconTile, menu, mount, on,
+  pageHeader, raw, row, segmented, sheet, showError, skeleton, statusDot, switchRow, tag, toast,
+} from "../lib/dom.js";
+import { ACCOUNT_TYPES, agoShort, centsToInput, dateShortDE, eur, isoDate, maskIban, parseEuro, timeHM } from "../lib/format.js";
+import { showWelcome } from "../lib/onboarding.js";
+import { pushStatus } from "../lib/push.js";
+import { categories as loadCategories, invalidateCaches, pickCategory } from "../lib/shared.js";
 
-export const css = true;
+export const css = "mehr";
+export const shell = 2;
+
+const ID = /^\d{1,9}$/;
+const SESSION_ID = /^[0-9a-f]{16}$/;
+const MAX_CENTS = 100_000_000_00;
+const MAX_UPLOAD = 20 * 1024 * 1024;
+const list = (value) => (Array.isArray(value) ? value : []);
+const flag = (value) => value === true || value === 1;
+const isCents = (value) => typeof value === "number" && Number.isFinite(value);
+const text = (value) => (typeof value === "string" ? value : "");
+const count = (n) => Number(n).toLocaleString("de-DE");
+const plural = (n, one, many) => `${count(n)} ${n === 1 ? one : many}`;
+let seq = 0;
+
+const PAGES = {
+  "": renderRoot,
+  konten: renderKonten,
+  kategorien: renderKategorien,
+  import: renderImport,
+  berechnung: renderBerechnung,
+  angaben: renderAngaben,
+  sicherheit: renderSicherheit,
+  hilfe: renderHilfe,
+};
 
 export async function render(view, route, app) {
-  const sub = route.parts[1] || "";
-  const page = PAGES[sub];
+  const key = route.parts[0] === "einstellungen" ? route.parts[1] || "" : null;
+  const page = key !== null && Object.prototype.hasOwnProperty.call(PAGES, key) ? PAGES[key] : null;
+  view.classList.add("ms-page");
   if (!page) {
-    mount(view, html`<div class="mehr">${backLink()}${emptyState("alert", "Seite nicht gefunden", "Diesen Bereich gibt es nicht.", html`<a class="btn" href="#/mehr">Zur Übersicht</a>`)}</div>`);
+    mount(view, emptyState({ icon: "search", title: "Seite nicht gefunden", text: "Diese Einstellung gibt es nicht.", action: { label: "Zu den Einstellungen", href: "#/einstellungen" } }));
     return null;
   }
+  mount(view, skeleton("list"));
+  on(view, "click", "[data-ms-copy]", (_event, button) => copyText(button.dataset.msCopy || ""));
   return page(view, route, app);
 }
 
-// ---------------------------------------------------------------------------- shared bits
+// ---------------------------------------------------------------------------- shared pieces
 
-function backLink() {
-  return html`<a class="mehr-back" href="#/mehr">${icon("left")}<span>Mehr</span></a>`;
+function header(route, title, subtitle) {
+  return pageHeader({ title, subtitle, back: route.parent || { label: "Einstellungen", href: "#/einstellungen" } });
 }
 
-function pageHead(title, sub = "", actions = "") {
-  return html`${backLink()}
-    <div class="page-head"><div><h1>${title}</h1>${sub ? html`<div class="sub">${sub}</div>` : ""}</div>
-      ${actions ? html`<div class="actions">${actions}</div>` : ""}</div>`;
+function head(title) {
+  return html`<h2 class="group-head"><span>${title}</span></h2>`;
 }
 
-/** Mount the page into `view` and return its root element (the target for delegated events). */
-function page(view, content) {
-  mount(view, html`<div class="mehr">${content}</div>`);
-  return view.firstElementChild;
+/** One block: optional group head, the inset group, optional footer. */
+function block(title, rows, { footer, cls = "" } = {}) {
+  return html`<div class="ms-block ${cls}">${title ? head(title) : ""}${group(rows, { footer })}</div>`;
 }
 
-function loading(view, title) {
-  mount(view, html`<div class="mehr">${pageHead(title)}${skeleton(4)}</div>`);
+function foot(textValue, cls = "") {
+  return html`<p class="section-foot ${cls}">${textValue}</p>`;
 }
 
-function field(label, control, { help = "", id = "" } = {}) {
-  return html`<div class="field">${id ? html`<label for="${id}">${label}</label>` : html`<span>${label}</span>`}${control}${help ? html`<small class="help">${help}</small>` : ""}</div>`;
+/** A row that opens a choice menu: value in --ink-2 and the up-down glyph (iOS menu row). */
+function menuRow({ title, value, action, lead = null }) {
+  return html`<button type="button" class="item setting ${lead ? "" : "no-lead"} ms-menu-row" data-action="${action}" aria-haspopup="menu" aria-expanded="false">
+    ${lead || ""}<span class="body"><span class="title">${title}</span></span><span class="value">${value}</span>${icon("chevron-down", { size: 13, stroke: 2.4, cls: "ms-menu-chev" })}</button>`;
 }
 
-function accountIcon(a) {
-  return { depot: "wealth", credit: "card", savings: "landmark", cash: "banknote" }[a.type] || (a.shared ? "shared" : "bank");
+/** A Terminal command as copyable text („Am Mac im Terminal eingeben"); never a button that runs it. */
+function cmdRow(command, hint = "Am Mac im Terminal eingeben:") {
+  return html`<div class="item no-lead ms-cmd-row"><span class="body">
+      <span class="ms-cmd-head"><span class="meta wrap">${hint}</span><button type="button" class="btn small" data-ms-copy="${command}" aria-label="Befehl kopieren: ${command}">Kopieren</button></span>
+      <code class="ms-cmd">${command}</code></span></div>`;
 }
 
-function plural(n, one, many) {
-  return `${n.toLocaleString("de-DE")} ${n === 1 ? one : many}`;
+/** Swap one row for a fresh one in place (no wrapper, so the group's separators stay) and keep the focus. */
+function replaceRow(old, template) {
+  const box = document.createElement("div");
+  mount(box, template);
+  const next = box.firstElementChild;
+  if (!next || !old?.isConnected) return null;
+  old.replaceWith(next);
+  next.focus?.({ preventScroll: true });
+  return next;
 }
 
-function currentTheme() {
-  const set = document.documentElement.dataset.theme;
-  if (set) return set;
-  return matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+/** „1. Dez., 9:12 Uhr" (with the year when it is not this year) from a UTC timestamp. */
+function whenText(isoUtc) {
+  const textValue = String(isoUtc || "");
+  const date = new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(textValue) ? textValue : `${textValue}Z`);
+  if (!textValue || Number.isNaN(date.getTime())) return "";
+  return `${dateShortDE(isoDate(date))}, ${timeHM(date.toISOString())} Uhr`;
 }
 
-async function logout(button) {
-  await busy(button, async () => {
-    try {
-      await api.post("/api/auth/logout");
-      location.reload();
-    } catch (error) {
-      showError(error);
-    }
-  });
+function errorText(error) {
+  return error && typeof error.message === "string" && error.message ? error.message : "Das hat nicht geklappt. Bitte versuch es noch einmal.";
 }
 
-const SHARED_EXPLAINED = "Jede Ausgabe von diesem Konto zählt voll als deine Ausgabe. Einzahlungen deiner Partnerin oder deines Partners zählen als Einnahme „Beitrag Partner/in“.";
+const ACCOUNT_GLYPH = { giro: "bank", credit: "card", savings: "piggy", depot: "trend", cash: "banknote", other: "wallet" };
+const typeLabel = (type) => ACCOUNT_TYPES[type] || "Konto";
 
-// ---------------------------------------------------------------------------- menu
-
-const MENU = [
-  {
-    title: "Planen",
-    mobileOnly: true, // on desktop these two are in the sidebar
-    items: [
-      { href: "#/budgets", icon: "budget", label: "Budgets", text: "Ausgabengrenzen pro Kategorie" },
-      { href: "#/vermoegen", icon: "wealth", label: "Vermögen", text: "Alle Konten, Depot und Notgroschen" },
-    ],
-  },
-  {
-    title: "Konten & Daten",
-    items: [
-      { href: "#/mehr/verbindungen", icon: "link", label: "Verbindungen", text: "Banken, Trade Republic, E-Mail", slot: "connections" },
-      { href: "#/mehr/konten", icon: "bank", label: "Konten", text: "Namen, Gemeinschaftskonto, was mitzählt" },
-      { href: "#/mehr/applepay", icon: "wallet", label: "Apple Pay", text: "Kartenzahlungen sofort sehen" },
-      { href: "#/mehr/import", icon: "upload", label: "Import & Export", text: "CSV hochladen, Daten sichern" },
-    ],
-  },
-  {
-    title: "Einrichten",
-    items: [
-      { href: "#/mehr/kategorien", icon: "tag", label: "Kategorien & Regeln", text: "Eigene Kategorien, feste Zuordnungen" },
-      { href: "#/mehr/einstellungen", icon: "settings", label: "Einstellungen", text: "Zeitraum, Puffer, Namen, Passwort" },
-      { kind: "theme" },
-      { kind: "logout" },
-    ],
-  },
-];
-
-function themeItem() {
-  const dark = currentTheme() === "dark";
-  return html`<div class="item mehr-link mehr-theme">
-    <span class="mehr-ico">${icon(dark ? "moon" : "sun")}</span>
-    <span class="body"><span class="title">Darstellung</span><span class="meta">Hell oder dunkel</span></span>
-    <span class="segmented" role="group" aria-label="Darstellung">
-      <button type="button" data-theme-set="light" class="${dark ? "" : "active"}" aria-pressed="${dark ? "false" : "true"}">Hell</button>
-      <button type="button" data-theme-set="dark" class="${dark ? "active" : ""}" aria-pressed="${dark ? "true" : "false"}">Dunkel</button>
-    </span>
-  </div>`;
+function periodValue(mode) {
+  const m = String(mode || "");
+  if (m === "calendar") return "Kalendermonat";
+  const day = m.match(/^day:(\d{1,2})$/);
+  if (day) return `Stichtag ${Number(day[1])}.`;
+  return "Gehaltsmonat";
 }
 
-function menuItem(m) {
-  if (m.kind === "theme") return themeItem();
-  if (m.kind === "logout") {
-    return html`<button class="item mehr-link mehr-logout" data-action="logout">
-      <span class="mehr-ico">${icon("logout")}</span>
-      <span class="body"><span class="title">Abmelden</span><span class="meta">Auf diesem Gerät abmelden</span></span>
-      ${icon("right", "mehr-chev")}
-    </button>`;
+// Self-check (api-contract §3.19). Fail closed: an unknown status counts as „unknown", never as ok.
+const CHECK_STATES = new Set(["ok", "warn", "fail", "unknown"]);
+const validCheck = (c) => c && typeof c === "object" && typeof c.title === "string" && c.title;
+const checkState = (c) => (CHECK_STATES.has(c.status) ? c.status : "unknown");
+
+function checkSummary(status) {
+  const checks = list(status?.checks).filter(validCheck);
+  const fails = checks.filter((c) => checkState(c) === "fail");
+  const looks = checks.filter((c) => checkState(c) === "warn" || checkState(c) === "unknown");
+  const oks = checks.filter((c) => checkState(c) === "ok");
+  return { checks, fails, looks, oks, readable: checks.length > 0 };
+}
+
+// ---------------------------------------------------------------------------- theme
+
+function themeValue() {
+  const theme = document.documentElement.dataset.theme;
+  return theme === "light" || theme === "dark" ? theme : "auto";
+}
+
+/**
+ * Darstellung: the shell owns the theme (data-theme, localStorage „ks-theme", theme-color metas,
+ * sidebar control). We drive its own segmented control so there is exactly one implementation.
+ */
+function setTheme(value) {
+  const choice = value === "light" || value === "dark" ? value : "auto";
+  const shellButton = document.querySelector(`.sidebar [data-seg="theme"] > button[data-value="${choice}"]`);
+  if (shellButton) {
+    shellButton.click();
+    return;
   }
-  return html`<a class="item mehr-link" href="${m.href}">
-    <span class="mehr-ico">${icon(m.icon)}</span>
-    <span class="body"><span class="title">${m.label}</span><span class="meta">${m.text}</span></span>
-    ${m.slot ? html`<span class="end mehr-slot" data-slot="${m.slot}"></span>` : ""}
-    ${icon("right", "mehr-chev")}
-  </a>`;
+  const root = document.documentElement;
+  try {
+    if (choice === "auto") {
+      delete root.dataset.theme;
+      localStorage.removeItem("ks-theme");
+    } else {
+      root.dataset.theme = choice;
+      localStorage.setItem("ks-theme", choice);
+    }
+  } catch {
+    /* storage unavailable: the choice holds until reload */
+  }
 }
 
-async function renderMenu(view, _route, app) {
-  const root = page(view, html`
-    <div class="page-head"><div>
-      <h1>Mehr</h1>
-      <div class="sub">Konten, Regeln, Import und alles rund um die App</div>
-    </div></div>
-    ${MENU.map((section) => html`<section class="mehr-section ${section.mobileOnly ? "m-only" : ""}">
-      <div class="section-title">${section.title}</div>
-      <div class="mehr-menu">${section.items.map(menuItem)}</div>
-    </section>`)}`);
+// ---------------------------------------------------------------------------- root
 
-  on(root, "click", "[data-theme-set]", (_e, button) => {
-    const theme = button.dataset.themeSet;
-    if (theme === currentTheme() && document.documentElement.dataset.theme) return;
-    document.documentElement.dataset.theme = theme;
-    try {
-      localStorage.setItem("ks-theme", theme);
-    } catch {
-      /* storage unavailable (private mode): the choice lasts until reload */
-    }
-    app.refresh();
+async function renderRoot(view, route, app) {
+  const soft = () => null;
+  const [accounts, connections, wallet, settings, security, push] = await Promise.all([
+    api.get("/api/accounts").catch(soft),
+    api.get("/api/connections").catch(soft),
+    api.get("/api/wallet").catch(soft),
+    api.get("/api/settings").catch(soft),
+    api.get("/api/security/status").catch(soft),
+    pushStatus().catch(() => "unsupported"),
+  ]);
+  const state = app.state || {};
+
+  // Bankverbindungen: „{n} aktiv" or a tag when one needs the owner.
+  let bankValue = "";
+  let bankTag = "";
+  if (Array.isArray(connections)) {
+    const attention = connections.filter((c) => ["auth_needed", "error", "setup"].includes(c?.status_kind));
+    if (attention.length) {
+      const kinds = new Set(attention.map((c) => c.status_kind));
+      const word = kinds.has("error") ? "Fehler" : kinds.has("auth_needed") ? "Freigabe nötig" : "Am Mac einrichten";
+      bankTag = tag("warning", attention.length > 1 ? `${count(attention.length)} · ${word}` : word);
+    } else bankValue = connections.length ? `${count(connections.length)} aktiv` : "Keine";
+  }
+  const accountValue = Array.isArray(accounts) ? count(accounts.filter((a) => !flag(a?.hidden)).length) : "";
+  const walletValue = wallet && typeof wallet === "object" ? (wallet.has_link === true ? "An" : "Aus") : "";
+  const types = settings && settings.push_types && typeof settings.push_types === "object" ? Object.values(settings.push_types) : [];
+  const pushValue = !settings ? "" : push === "on" ? `An · ${count(types.filter((v) => v === true).length)} von ${count(types.length)}` : "Aus";
+  const owner = settings ? text(settings.owner_name) : "";
+
+  let securityValue = "";
+  let securityTag = "";
+  if (security) {
+    const s = checkSummary(security);
+    if (!s.readable) securityTag = tag("warning", "Unklar");
+    else if (s.fails.length) securityTag = tag("critical", plural(s.fails.length, "Problem", "Probleme"));
+    else if (s.looks.length) securityTag = tag("warning", `${count(s.looks.length)} zum Ansehen`);
+    else securityValue = "In Ordnung";
+  }
+
+  mount(view, html`
+    ${pageHeader({ title: "Einstellungen", modal: true, subtitle: "Was Kassensturz mitzählt, wann es sich meldet und wie es deine Daten schützt." })}
+    ${block("Konten & Daten", [
+      row({ lead: iconTile("link", { tint: true }), title: "Bankverbindungen", value: bankValue, end: bankTag || undefined, href: "#/konten/verbindungen", kind: "setting" }),
+      row({ lead: iconTile("bank"), title: "Konten", value: accountValue, href: "#/einstellungen/konten", kind: "setting" }),
+      row({ lead: iconTile("card"), title: "Apple Pay", value: walletValue, href: "#/einstellungen/applepay", kind: "setting" }),
+      row({ lead: iconTile("upload"), title: "Import & Export", href: "#/einstellungen/import", kind: "setting" }),
+    ])}
+    ${block("Auswertung", [
+      row({ lead: iconTile("tag"), title: "Kategorien & Regeln", href: "#/einstellungen/kategorien", kind: "setting" }),
+      row({ lead: iconTile("calendar"), title: "Berechnung", value: settings ? periodValue(settings.period_mode) : "", href: "#/einstellungen/berechnung", kind: "setting" }),
+    ])}
+    ${block("Mitteilungen", [
+      row({ lead: iconTile("bell"), title: "Mitteilungen", value: pushValue, href: "#/einstellungen/mitteilungen", kind: "setting" }),
+    ])}
+    <div class="ms-block ms-theme-block">${head("Darstellung")}
+      <div class="group ms-seg-cell">${segmented({ name: "ms-theme", label: "Darstellung", value: themeValue(), options: [{ value: "auto", label: "Automatisch" }, { value: "light", label: "Hell" }, { value: "dark", label: "Dunkel" }] })}</div>
+    </div>
+    ${block("Über dich", [
+      row({ lead: iconTile("shared"), title: "Angaben", value: owner, href: "#/einstellungen/angaben", kind: "setting" }),
+    ])}
+    ${block("Hilfe", [
+      row({ lead: iconTile("info"), title: "So funktioniert Kassensturz", href: "#/einstellungen/hilfe", kind: "setting" }),
+    ])}
+    ${block("", [
+      row({ lead: iconTile("lock"), title: "Sicherheit", value: securityValue, end: securityTag || undefined, href: "#/einstellungen/sicherheit", kind: "setting" }),
+    ], { footer: "Selbstprüfung, angemeldete Geräte und die Notfall-Sperre." })}
+    <div class="ms-block">${group([
+      state.demo ? row({ title: "Beispieldaten entfernen", action: "ms-demo-remove", kind: "danger", cls: "center" }) : "",
+      row({ title: "Abmelden", action: "ms-logout", kind: "danger", cls: "center" }),
+    ])}</div>
+    ${foot("Kassensturz · Deine Daten liegen nur auf deinem Server. Die App lädt nichts von fremden Servern.", "ms-footer")}`);
+
+  const seg = $('[data-seg="ms-theme"]', view);
+  seg?.addEventListener("change", (event) => setTheme(event.detail?.value));
+
+  on(view, "click", "[data-action=ms-logout]", async (_event, button) => {
+    const ok = await actionSheet({
+      title: "Abmelden?",
+      message: "Kassensturz löscht dann alles, was es auf diesem Gerät gespeichert hat. Wieder hinein kommst du mit deinem Passwort.",
+      actions: [{ label: "Abmelden", value: true, danger: true }],
+    });
+    if (ok !== true) return;
+    button.disabled = true;
+    await logout(); // wipes the device and reloads; settles only if nothing happened
+    button.disabled = false;
   });
-  on(root, "click", "[data-action=logout]", (_e, button) => logout(button));
 
-  // A live hint next to "Verbindungen" (problems first); the menu works without it.
-  api.get("/api/connections").catch(() => null).then((connections) => {
-    if (!root.isConnected) return;
-    const connectionSlot = $("[data-slot=connections]", root);
-    if (connections && connectionSlot) {
-      const errors = connections.filter((c) => c.status === "error").length;
-      const logins = connections.filter((c) => c.status === "needs_login").length;
-      mount(connectionSlot, errors
-        ? html`<span class="badge alert">${icon("alert")} Fehler</span>`
-        : logins
-          ? html`<span class="badge warn">${icon("alert")} Anmeldung nötig</span>`
-          : connections.length
-            ? html`<span class="meta">${connections.length} verbunden</span>`
-            : "");
-    }
+  on(view, "click", "[data-action=ms-demo-remove]", async (_event, button) => {
+    const ok = await actionSheet({
+      title: "Beispieldaten entfernen?",
+      message: "Alle Beispielkonten, -buchungen, -budgets und das Beispiel-Sparziel werden gelöscht. Echte Daten bleiben, wie sie sind.",
+      actions: [{ label: "Beispieldaten entfernen", value: true, danger: true }],
+    });
+    if (ok !== true) return;
+    await busy(button, async () => {
+      try {
+        await api.post("/api/demo/remove");
+      } catch (error) {
+        if (!error?.cancelled) showError(error);
+        return;
+      }
+      invalidateCaches();
+      toast("Beispieldaten entfernt – ab jetzt siehst du deine echten Zahlen.");
+      app.refresh();
+    });
   });
   return null;
 }
 
 // ---------------------------------------------------------------------------- Konten
 
-// Accounts without a connection come from a CSV import or were created by hand.
-const fromCsv = (a) => a.manual && String(a.external_id || "").startsWith("csv:");
-const sourceText = (a) => (fromCsv(a) ? "per CSV-Import" : a.manual ? "manuell gepflegt" : a.connection_name ? `über ${a.connection_name}` : "");
+async function renderKonten(view, route, app) {
+  const accounts = list(await api.get("/api/accounts")).filter((a) => a && ID.test(String(a.id)));
+  const everyday = accounts.filter((a) => !flag(a.hidden) && flag(a.include_liquid));
+  const reserves = accounts.filter((a) => !flag(a.hidden) && !flag(a.include_liquid));
+  const hidden = accounts.filter((a) => flag(a.hidden));
 
-function accountRow(a) {
-  const badges = [];
-  if (a.shared) badges.push(html`<span class="badge">${icon("shared")} Gemeinschaftskonto</span>`);
-  if (a.manual) badges.push(html`<span class="badge">${fromCsv(a) ? "CSV-Import" : "manuell"}</span>`);
-  if (a.hidden) badges.push(html`<span class="badge">${icon("eyeoff")} ausgeblendet</span>`);
-  if (!a.hidden && !a.include_networth) badges.push(html`<span class="badge">nicht im Vermögen</span>`);
-  if (a.connection_status === "needs_login") badges.push(html`<span class="badge warn">Anmeldung nötig</span>`);
-  if (a.connection_status === "error") badges.push(html`<span class="badge alert">Abruf-Fehler</span>`);
-  const source = sourceText(a);
-  const meta = [a.institution && a.institution !== "Manuell" ? a.institution : "", source].filter(Boolean).join(" · ") || ACCOUNT_TYPES[a.type] || "";
-  const balance = a.balance_cents ?? null;
-  return html`<button class="item acc-row" data-account="${a.id}">
-    <span class="avatar sm">${icon(accountIcon(a))}</span>
-    <span class="body">
-      <span class="title">${a.name}</span>
-      <span class="meta">${meta}</span>
-      ${badges.length ? html`<span class="acc-badges">${badges}</span>` : ""}
-    </span>
-    <span class="end">
-      <span class="amount ${balance < 0 ? "neg" : ""}">${balance === null ? "–" : eur(balance)}</span>
-      <span class="meta">${a.balance_date ? `Stand ${dateShort(a.balance_date)}` : "kein Stand"}</span>
-    </span>
-  </button>`;
-}
-
-function sharedBlock(checked, holders) {
-  return html`
-    <label class="check"><input type="checkbox" name="shared" ${checked ? "checked" : ""}><span><b>Gemeinschaftskonto</b><br>
-      <span class="small muted">Ein Konto, das du mit deiner Partnerin oder deinem Partner teilst.</span></span></label>
-    <div class="shared-box ${checked ? "" : "hidden"}" data-shared-box>
-      ${field("Kontoinhaber", html`<input class="input" id="acc-holders" name="holders" value="${holders || ""}" maxlength="120" placeholder="z. B. Max Mustermann und Lena Schneider">`, { id: "acc-holders", help: "Namen wie auf dem Kontoauszug, mit „und“ getrennt." })}
-      <div class="callout info">${icon("shared")}<div class="text">${SHARED_EXPLAINED} Die anderen Kontoinhaber erkennt Kassensturz dabei automatisch; weitere Namen kannst du unter <a href="#/mehr/einstellungen" data-close>Einstellungen</a> eintragen.</div></div>
-    </div>`;
-}
-
-function typeOptions(selected) {
-  return Object.entries(ACCOUNT_TYPES).map(([value, label]) => html`<option value="${value}" ${value === selected ? "selected" : ""}>${label}</option>`);
-}
-
-function wireSharedToggle(sheetElement) {
-  on(sheetElement, "change", "input[name=shared]", (_e, box) => {
-    $("[data-shared-box]", sheetElement).classList.toggle("hidden", !box.checked);
+  const accountRow = (a) => row({
+    lead: iconTile(ACCOUNT_GLYPH[a.type] || "wallet"),
+    title: text(a.name) || "Konto",
+    // The group head says Alltagskonto / Rücklage; the meta only adds what the head does not.
+    meta: [typeLabel(a.type), flag(a.shared) ? "Gemeinsam" : "", flag(a.hidden) ? "ausgeblendet" : ""].filter(Boolean).join(" · "),
+    href: `#/konten/${Number(a.id)}`,
+    kind: "setting",
   });
-}
+  const addButton = html`<div class="ms-actions"><button type="button" class="btn" data-action="ms-new-account">${icon("plus")}Konto von Hand anlegen</button></div>`;
 
-function editAccount(a, app) {
-  const s = sheet(a.name, html`
-    <form data-account-form novalidate>
-      <div class="acc-facts small">
-        <span class="avatar sm">${icon(accountIcon(a))}</span>
-        <span class="muted">${[a.institution, a.iban ? a.iban.replace(/(.{4})/g, "$1 ").trim() : "", sourceText(a)].filter(Boolean).join(" · ")}</span>
-      </div>
-      ${field("Name", html`<input class="input" id="acc-name" name="name" value="${a.name}" maxlength="60" required>`, { id: "acc-name" })}
-      ${field("Art", html`<select class="input" id="acc-type" name="type">${typeOptions(a.type)}</select>`, { id: "acc-type" })}
-      ${a.manual ? field("Kontostand heute", html`<div class="input-suffix"><input class="input" id="acc-balance" name="balance" inputmode="decimal" value="${centsToInput(a.balance_cents ?? 0)}"><span>€</span></div>`,
-        { id: "acc-balance", help: fromCsv(a)
-          ? `Kommt beim nächsten CSV-Import wieder aus der Datei. Stand: ${a.balance_date ? dateDE(a.balance_date) : "unbekannt"}.`
-          : `Manuelle Konten aktualisierst du selbst. Zuletzt eingetragen: ${a.balance_date ? dateDE(a.balance_date) : "noch nie"}.` }) : ""}
-      <div class="sheet-sub">Was zählt mit</div>
-      <label class="check"><input type="checkbox" name="include_liquid" ${a.include_liquid ? "checked" : ""}><span><b>Zählt zum frei verfügbaren Geld</b><br>
-        <span class="small muted">Für Konten, von denen du im Alltag bezahlst. Fließt in „frei verfügbar“ und die Prognose ein.</span></span></label>
-      <label class="check"><input type="checkbox" name="include_networth" ${a.include_networth ? "checked" : ""}><span><b>Zählt zum Vermögen</b><br>
-        <span class="small muted">Erscheint in der Vermögensübersicht.</span></span></label>
-      <label class="check"><input type="checkbox" name="hidden" ${a.hidden ? "checked" : ""}><span><b>Ausblenden</b><br>
-        <span class="small muted">Für alte oder doppelte Konten: Das Konto und seine Buchungen zählen nirgends mehr mit, bleiben aber gespeichert.</span></span></label>
-      ${sharedBlock(a.shared, a.holders)}
-      <div class="sheet-actions">
-        <button type="button" class="btn danger" data-action="delete">${icon("trash")} Löschen</button>
-        <span class="spacer"></span>
-        <button class="btn primary">Speichern</button>
-      </div>
-    </form>`);
-  wireSharedToggle(s.element);
+  const visible = accounts.length - hidden.length;
+  mount(view, html`
+    ${header(route, "Konten", accounts.length
+      ? `${plural(visible, "Konto", "Konten")}${hidden.length ? ` · ${count(hidden.length)} ausgeblendet` : ""}. Tippe ein Konto an, um es einzustellen.`
+      : "Alle deine Konten – auch ausgeblendete und von Hand angelegte.")}
+    ${accounts.length ? html`
+      ${everyday.length ? block("Alltagskonten", everyday.map(accountRow), { footer: "Alltagskonten sind die Konten, von denen du im Alltag bezahlst. Sie zählen für ‚Noch frei‘." }) : ""}
+      ${reserves.length ? block("Rücklagen und Depots", reserves.map(accountRow), { footer: "Rücklagen und Depots zählen nur zum Vermögen." }) : ""}
+      ${hidden.length ? block("Ausgeblendet", hidden.map(accountRow), { footer: "Ausgeblendete Konten zählen nirgends mit. Ihre Buchungen bleiben gespeichert." }) : ""}
+      ${addButton}
+      ${foot("Überweisungen zwischen deinen Konten zählen weder als Einnahme noch als Ausgabe.", "ms-footer")}`
+    : html`<div class="ms-block">${emptyState({ icon: "bank", title: "Noch keine Konten", text: "Verbinde deine Bank unter Konten oder lege hier ein Konto von Hand an, zum Beispiel für Bargeld.", action: { label: "Konto von Hand anlegen", action: "ms-new-account" } })}</div>`}`);
 
-  $("[data-account-form]", s.element).addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const data = formData(event.target);
-    const body = {};
-    const name = data.name.trim();
-    if (!name) return toast("Bitte gib dem Konto einen Namen.", { error: true });
-    if (name !== a.name) body.name = name;
-    if (data.type !== a.type) body.type = data.type;
-    for (const key of ["include_liquid", "include_networth", "hidden", "shared"]) {
-      if (Boolean(data[key]) !== Boolean(a[key])) body[key] = data[key] ? 1 : 0;
-    }
-    if (data.shared && data.holders.trim() !== (a.holders || "")) body.holders = data.holders.trim();
-    if (a.manual && data.balance.trim()) {
-      const cents = parseEuro(data.balance);
-      if (cents === null) return toast("Den Kontostand bitte als Betrag eingeben, z. B. 250,00.", { error: true });
-      if (cents !== a.balance_cents) body.balance = centsToInput(cents);
-    }
-    if (!Object.keys(body).length) return s.close();
-    await busy(event.submitter, async () => {
-      try {
-        await api.patch(`/api/accounts/${a.id}`, body);
-        toast("Konto gespeichert.");
-        s.close();
-        app.refresh();
-      } catch (error) {
-        showError(error);
-      }
-    });
-  });
-
-  on(s.element, "click", "[data-action=delete]", async () => {
-    let count = null;
-    try {
-      count = (await api.get(`/api/transactions${qs({ account: a.id, limit: 1 })}`)).total;
-    } catch {
-      /* the question works without the number */
-    }
-    const what = count === null ? "alle Buchungen darauf" : count === 0 ? "es hat keine Buchungen" : count === 1 ? "die eine Buchung darauf" : `alle ${count.toLocaleString("de-DE")} Buchungen darauf`;
-    const text = `„${a.name}“ und ${what} werden endgültig gelöscht.` +
-      (a.manual ? "" : " Gehört es zu einer Verbindung, taucht es beim nächsten Abruf wieder auf – dann lieber „Ausblenden“.");
-    const ok = await confirmDialog("Konto löschen?", count === 0 ? `„${a.name}“ wird gelöscht. Es hat keine Buchungen.` : text, { confirm: "Konto löschen", danger: true });
-    if (!ok) return;
-    try {
-      await api.del(`/api/accounts/${a.id}`);
-      toast("Konto gelöscht.");
-      s.close();
-      app.refresh();
-    } catch (error) {
-      showError(error);
-    }
-  });
-}
-
-function addAccount(app) {
-  const s = sheet("Konto anlegen", html`
-    <form data-new-account novalidate>
-      <p class="muted small">Für Geld ohne Bankverbindung, z. B. Bargeld, ein Sparbuch oder die Urlaubskasse. Den Stand trägst du selbst ein.</p>
-      ${field("Name", html`<input class="input" id="new-name" name="name" maxlength="60" required placeholder="z. B. Bargeld">`, { id: "new-name" })}
-      ${field("Art", html`<select class="input" id="new-type" name="type">${typeOptions("cash")}</select>`, { id: "new-type" })}
-      ${field("Kontostand heute", html`<div class="input-suffix"><input class="input" id="new-balance" name="balance" inputmode="decimal" placeholder="0,00"><span>€</span></div>`,
-        { id: "new-balance", help: "Schulden mit Minus eintragen, z. B. −120,00." })}
-      ${sharedBlock(false, "")}
-      <div class="sheet-actions">
-        <button type="button" class="btn" data-close>Abbrechen</button>
-        <button class="btn primary">${icon("plus")} Konto anlegen</button>
-      </div>
-    </form>`);
-  wireSharedToggle(s.element);
-  $("[data-new-account]", s.element).addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const data = formData(event.target);
-    const name = data.name.trim();
-    if (!name) return toast("Bitte gib dem Konto einen Namen.", { error: true });
-    const cents = data.balance.trim() ? parseEuro(data.balance) : 0;
-    if (cents === null) return toast("Den Kontostand bitte als Betrag eingeben, z. B. 250,00.", { error: true });
-    const body = { name, type: data.type, balance: centsToInput(cents), institution: "Manuell", shared: Boolean(data.shared) };
-    if (data.shared) body.holders = data.holders.trim();
-    await busy(event.submitter, async () => {
-      try {
-        await api.post("/api/accounts", body);
-        toast("Konto angelegt.");
-        s.close();
-        app.refresh();
-      } catch (error) {
-        showError(error);
-      }
-    });
-  });
-}
-
-async function renderKonten(view, _route, app) {
-  loading(view, "Konten");
-  const list = await api.get("/api/accounts");
-  const groups = [
-    { title: "Alltagskonten", items: list.filter((a) => !a.hidden && a.include_liquid), sum: true },
-    { title: "Rücklagen & Depots", items: list.filter((a) => !a.hidden && !a.include_liquid), sum: true },
-    { title: "Ausgeblendet", items: list.filter((a) => a.hidden), sum: false },
-  ].filter((g) => g.items.length);
-  const visible = list.filter((a) => !a.hidden).length;
-  const addButton = html`<button class="btn primary" data-action="add-account">${icon("plus")} Konto</button>`;
-
-  const root = page(view, html`
-    ${pageHead("Konten", list.length ? `${plural(visible, "Konto", "Konten")}${list.length > visible ? ` · ${list.length - visible} ausgeblendet` : ""} · Wähle ein Konto, um es anzupassen` : "", addButton)}
-    ${list.length ? html`<div class="mehr-split">
-      <div>${groups.map((g) => html`<section>
-        <div class="sec-head"><span class="section-title">${g.title}</span>${g.sum ? html`<span class="sum num">${eur(g.items.reduce((s, a) => s + (a.balance_cents || 0), 0))}</span>` : html`<span class="sum">${plural(g.items.length, "Konto", "Konten")}</span>`}</div>
-        <div class="card tight"><div class="list">${g.items.map(accountRow)}</div></div>
-      </section>`)}</div>
-      <aside class="card mehr-aside">
-        <h3>So zählen deine Konten</h3>
-        <dl class="explain">
-          <dt>Alltagskonten</dt><dd>Girokonten und Kreditkarten, von denen du bezahlst. Daraus berechnet Kassensturz „frei verfügbar“ und die Prognose.</dd>
-          <dt>Rücklagen & Depots</dt><dd>Tagesgeld und Depots zählen zum Vermögen und zum Notgroschen, aber nicht zum Alltagsgeld.</dd>
-          <dt>Gemeinschaftskonto</dt><dd>${SHARED_EXPLAINED} <a href="#/mehr/einstellungen">Partnername einstellen</a></dd>
-          <dt>Ausgeblendet</dt><dd>Zählt nirgends mehr mit. Die Buchungen bleiben gespeichert.</dd>
-        </dl>
-        <a class="btn small mt-1" href="#/mehr/verbindungen">${icon("link")} Bank verbinden</a>
-      </aside>
-    </div>`
-    : html`<div class="card">${emptyState("bank", "Noch keine Konten", "Verbinde deine Bank, lade eine CSV-Datei hoch oder lege ein manuelles Konto an, z. B. für Bargeld.",
-      html`<div class="row wrap empty-actions"><a class="btn primary" href="#/mehr/verbindungen">${icon("link")} Bank verbinden</a><a class="btn" href="#/mehr/import">${icon("upload")} CSV importieren</a><button class="btn" data-action="add-account">${icon("plus")} Konto anlegen</button></div>`)}</div>`}`);
-
-  on(root, "click", "[data-account]", (_e, row) => {
-    const account = list.find((a) => a.id === Number(row.dataset.account));
-    if (account) editAccount(account, app);
-  });
-  on(root, "click", "[data-action=add-account]", () => addAccount(app));
+  on(view, "click", "[data-action=ms-new-account]", () => newAccountSheet(app));
+  if (route.query?.new === "1") {
+    app.setQuery({});
+    setTimeout(() => view.isConnected && newAccountSheet(app), 0);
+  }
   return null;
+}
+
+function newAccountSheet(app) {
+  const uid = ++seq;
+  const form = { type: "cash" };
+  // Radio chips instead of a popover menu: the shared popover sits below open sheets (see the report).
+  const s = sheet("Neues Konto", html`<form class="ms-form" data-ms-account novalidate>
+      <div class="form-group">
+        <div class="form-row"><label for="ms-acc-name-${uid}">Name</label><input id="ms-acc-name-${uid}" name="name" maxlength="60" placeholder="z. B. Bargeld" autocomplete="off" enterkeyhint="next"></div>
+        <div class="form-row"><label for="ms-acc-balance-${uid}">Kontostand</label><input id="ms-acc-balance-${uid}" name="balance" inputmode="decimal" placeholder="0,00 €" autocomplete="off" enterkeyhint="done"></div>
+      </div>
+      <p class="field-error" id="ms-acc-err-${uid}" data-ms-err hidden>${icon("exclamation-circle", { size: 13 })}<span>Bitte einen Betrag wie 250 oder −120,50 eingeben.</span></p>
+      <p class="section-foot">Für Geld ohne Bankverbindung, zum Beispiel Bargeld oder ein Sparbuch. Den Kontostand trägst du selbst ein; Schulden mit Minus.</p>
+      ${head("Art")}
+      <div class="ms-type-chips">${chips(Object.entries(ACCOUNT_TYPES).map(([value, label]) => ({ value, label, active: value === form.type })), { name: `ms-type-${uid}`, radio: true, label: "Art", wrap: true })}</div>
+      <div class="group ms-sheet-group">${switchRow({ name: "shared", label: "Gemeinschaftskonto", help: "Ein Konto, das du mit deiner Partnerin oder deinem Partner teilst." })}</div>
+    </form>`, {
+    detent: "auto",
+    lead: { label: "Abbrechen" },
+    trail: { label: "Sichern", strong: true, disabled: true, action: () => save() },
+  });
+  const root = $("[data-ms-account]", s.element);
+  const name = $("input[name=name]", root);
+  const balance = $("input[name=balance]", root);
+  const err = $("[data-ms-err]", root);
+  const saveButton = $("[data-sheet-trail]", s.element);
+  balance.setAttribute("aria-describedby", `ms-acc-err-${uid}`);
+  let saving = false;
+
+  const cents = () => {
+    if (!balance.value.trim()) return 0;
+    const value = parseEuro(balance.value);
+    return value !== null && Math.abs(value) <= MAX_CENTS ? value : null;
+  };
+  const sync = () => {
+    if (saveButton) saveButton.disabled = saving || !name.value.trim();
+  };
+  const showErr = (show) => {
+    err.hidden = !show;
+    if (show) balance.setAttribute("aria-invalid", "true");
+    else balance.removeAttribute("aria-invalid");
+  };
+  root.addEventListener("submit", (event) => event.preventDefault());
+  root.addEventListener("input", () => {
+    if (!err.hidden && cents() !== null) showErr(false);
+    sync();
+  });
+  balance.addEventListener("blur", () => showErr(cents() === null));
+  root.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && event.target instanceof HTMLInputElement && event.target.type !== "checkbox") {
+      event.preventDefault();
+      if (event.target === name) balance.focus();
+      else save();
+    }
+  });
+  $(`[data-chips="ms-type-${uid}"]`, root)?.addEventListener("change", (event) => {
+    const picked = String(event.detail?.value || "");
+    if (!Object.prototype.hasOwnProperty.call(ACCOUNT_TYPES, picked)) return;
+    form.type = picked;
+    s.markDirty();
+  });
+
+  async function save() {
+    if (saving) return;
+    const label = name.value.trim();
+    const value = cents();
+    if (!label) return name.focus();
+    if (value === null) {
+      showErr(true);
+      balance.focus();
+      return;
+    }
+    saving = true;
+    sync();
+    try {
+      await busy(saveButton, () => api.post("/api/accounts", {
+        name: label.slice(0, 60), type: form.type, balance: centsToInput(value), shared: $("input[name=shared]", root).checked,
+      }));
+    } catch (error) {
+      saving = false;
+      if (s.element.isConnected) sync();
+      if (!error?.cancelled) showError(error);
+      return;
+    }
+    invalidateCaches();
+    s.markClean();
+    s.close();
+    toast("Konto angelegt.");
+    app.refresh();
+  }
 }
 
 // ---------------------------------------------------------------------------- Kategorien & Regeln
 
-const KIND_SECTIONS = [
-  [["expense"], "Ausgaben"],
-  [["income", "neutral"], "Einnahmen & Umbuchungen"],
-];
+async function renderKategorien(view, route, app) {
+  let [groups, rules] = await Promise.all([loadCategories(true), api.get("/api/rules")]);
+  groups = list(groups);
+  rules = list(rules);
+  let tab = route.query?.tab === "regeln" ? "regeln" : "kategorien";
+  const open = new Set();
+  const info = () => {
+    const map = new Map();
+    for (const g of groups) {
+      map.set(g.id, { name: g.name, group: g });
+      for (const c of list(g.children)) map.set(c.id, { name: c.name, group: g, category: c });
+    }
+    return map;
+  };
 
-const EXAMPLES = {
-  wohnen: "Garten", lebensmittel: "Getränkemarkt", essen: "Kantine", mobilitaet: "Fahrrad", shopping: "Möbel", freizeit: "Verein",
-  reisen: "Camping", gesundheit: "Brille", versicherungen: "Kfz-Versicherung", finanzen: "Kontoführung", bildung: "Sprachkurs",
-  familie: "Kita", geschenke: "Patenkind", einnahmen: "Flohmarkt", umbuchungen: "Bausparvertrag",
-};
+  const catGroup = (g) => {
+    const children = list(g.children);
+    const own = children.filter((c) => !c.builtin).length;
+    const rows = children.map((c) => (c.builtin
+      ? row({ title: c.name, cls: "ms-sub" })
+      : row({ title: c.name, value: "Eigene", action: "ms-cat-edit", data: { id: c.id }, kind: "setting", cls: "ms-sub", label: `${c.name} bearbeiten` })));
+    rows.push(html`<button type="button" class="item no-lead ms-sub ms-add" data-action="ms-cat-add" data-id="${g.id}">${icon("plus", { size: 17, stroke: 2.2 })}<span class="body"><span class="title">Unterkategorie hinzufügen</span></span></button>`);
+    return disclosure({
+      title: g.name,
+      lead: avatar(g.key, g.icon, { size: 29 }),
+      meta: `${plural(children.length, "Unterkategorie", "Unterkategorien")}${own ? ` · ${count(own)} eigene` : ""}`,
+      body: rows,
+      open: open.has(g.id),
+      id: `ms-cat-${g.id}`,
+    });
+  };
 
-function groupCard(g) {
-  const custom = g.children.filter((c) => !c.builtin).length;
-  return html`<section class="card cat-group">
-    <div class="cat-head">${avatar(g.key, g.icon)}
-      <div class="body"><h3>${g.name}</h3><span class="small muted">${plural(g.children.length, "Unterkategorie", "Unterkategorien")}${custom ? ` · ${custom} eigene` : ""}</span></div>
-    </div>
-    <div class="cat-tags">
-      ${g.children.map((c) => (c.builtin
-        ? html`<span class="cat-tag">${c.name}</span>`
-        : html`<button type="button" class="cat-tag custom" data-edit-cat="${c.id}" aria-label="${c.name} bearbeiten">${c.name}${icon("edit")}</button>`))}
-      <button type="button" class="cat-tag add" data-add-cat="${g.id}">${icon("plus")} Eigene</button>
-    </div>
-  </section>`;
-}
+  const categoriesView = () => {
+    const expense = groups.filter((g) => g.kind === "expense");
+    const other = groups.filter((g) => g.kind !== "expense");
+    return html`
+      ${expense.length ? html`<div class="ms-block">${head("Ausgaben")}<div class="group ms-cats">${expense.map(catGroup)}</div></div>` : ""}
+      ${other.length ? html`<div class="ms-block">${head("Einnahmen und Umbuchungen")}<div class="group ms-cats">${other.map(catGroup)}</div></div>` : ""}
+      ${foot("Eingebaute Kategorien sind fest. Eigene Unterkategorien kannst du umbenennen und löschen.", "ms-footer")}`;
+  };
 
-function categoriesView(groups) {
-  return html`
-    <p class="small muted tab-intro">Eingebaute Kategorien sind fest. Eigene Unterkategorien (grün) kannst du umbenennen und löschen.</p>
-    ${KIND_SECTIONS.map(([kinds, title]) => {
-      const list = groups.filter((g) => kinds.includes(g.kind));
-      return list.length ? html`<div class="section-title">${title}</div><div class="cat-columns">${list.map(groupCard)}</div>` : "";
-    })}`;
-}
-
-function ruleLabel(rule) {
-  if (rule.field === "merchant") return rule.merchant || rule.pattern;
-  if (rule.field === "iban") return `IBAN ${rule.pattern}`;
-  return `enthält „${rule.pattern}“`;
-}
-
-function rulesView(rules, info) {
-  const intro = html`<div class="callout rules-intro">${icon("info")}<div class="text">Regeln ordnen Buchungen automatisch einer Kategorie zu – auch alle künftigen.
-    Änderst du bei einer Buchung die Kategorie und wählst „Für alle übernehmen“, entsteht automatisch eine Regel für diesen Händler. Was du von Hand einordnest, überschreibt keine Regel.</div></div>`;
-  if (!rules.length) {
-    return html`<div class="rules-wrap">${intro}<div class="card mt-2">${emptyState("tag", "Noch keine Regeln", "Lege eine Regel an, z. B. „enthält Edeka → Supermarkt“, oder ändere bei einer Buchung die Kategorie für alle Buchungen eines Händlers.",
-      html`<button class="btn primary" data-action="add-rule">${icon("plus")} Regel anlegen</button>`)}</div></div>`;
-  }
-  return html`<div class="rules-wrap">${intro}
-    <div class="card tight mt-2"><div class="list">${rules.map((rule) => {
-      const target = info.get(rule.category_id);
-      const parts = [rule.field === "merchant" ? "Händler" : rule.field === "iban" ? "Konto" : "Text"];
+  const ruleLabel = (rule) => {
+    if (rule.field === "merchant") return text(rule.merchant) || text(rule.pattern);
+    if (rule.field === "iban") return maskIban(rule.pattern); // never a full IBAN on screen
+    return `enthält „${text(rule.pattern)}“`;
+  };
+  const rulesView = () => {
+    const map = info();
+    if (!rules.length) {
+      return html`<div class="ms-block">${emptyState({ icon: "tag", title: "Noch keine Regeln", text: "Eine Regel ordnet Buchungen mit einem bestimmten Text immer derselben Kategorie zu – auch künftige.", action: { label: "Regel hinzufügen", action: "ms-rule-add" } })}</div>
+        ${foot("Änderst du bei einer Buchung die Kategorie für alle Buchungen eines Händlers, entsteht eine Regel von selbst.", "ms-footer")}`;
+    }
+    const rows = rules.map((rule) => {
+      const target = map.get(rule.category_id);
+      const parts = [`→ ${text(rule.category) || target?.name || "Kategorie gelöscht"}`, rule.field === "merchant" ? "Händler" : rule.field === "iban" ? "Konto" : "Text"];
       if (rule.amount_sign < 0) parts.push("nur Ausgaben");
       if (rule.amount_sign > 0) parts.push("nur Einnahmen");
-      return html`<div class="item rule-row">
-        ${avatar(target?.group.key, target?.group.icon, true)}
-        <span class="body">
-          <span class="title">${ruleLabel(rule)}</span>
-          <span class="meta"><span class="rule-target">→ ${rule.category || target?.name || "Kategorie gelöscht"}</span> · ${parts.join(" · ")}</span>
-        </span>
-        <button type="button" class="btn ghost icon small" data-del-rule="${rule.id}" aria-label="Regel löschen" title="Regel löschen">${icon("trash")}</button>
-      </div>`;
-    })}</div></div></div>`;
-}
-
-function addSubcategory(group, app) {
-  const s = sheet(`Neue Kategorie in ${group.name}`, html`
-    <form data-new-cat novalidate>
-      ${field("Name", html`<input class="input" id="cat-name" name="name" maxlength="40" required placeholder="z. B. ${EXAMPLES[group.key] || "Garten"}">`,
-        { id: "cat-name", help: `Erscheint unter „${group.name}“ und lässt sich bei jeder Buchung auswählen.` })}
-      <div class="sheet-actions"><button type="button" class="btn" data-close>Abbrechen</button><button class="btn primary">Anlegen</button></div>
-    </form>`);
-  $("[data-new-cat]", s.element).addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const name = event.target.name.value.trim();
-    if (!name) return toast("Bitte einen Namen eingeben.", { error: true });
-    await busy(event.submitter, async () => {
-      try {
-        await api.post("/api/categories", { parent_id: group.id, name });
-        toast(`„${name}“ angelegt.`);
-        s.close();
-        app.refresh();
-      } catch (error) {
-        showError(error);
-      }
+      return row({ lead: avatar(target?.group?.key, target?.group?.icon, { size: 29 }), title: ruleLabel(rule), meta: parts.join(" · "), action: "ms-rule", data: { id: rule.id } });
     });
-  });
-}
+    rows.push(html`<button type="button" class="item no-lead ms-add" data-action="ms-rule-add">${icon("plus", { size: 17, stroke: 2.2 })}<span class="body"><span class="title">Regel hinzufügen</span></span></button>`);
+    return html`${block("", rows, { footer: "Regeln ordnen Buchungen automatisch einer Kategorie zu – auch künftige. Änderst du bei einer Buchung die Kategorie für alle, entsteht eine Regel von selbst." })}`;
+  };
 
-function editCategory(category, group, app) {
-  const s = sheet("Kategorie bearbeiten", html`
-    <form data-edit-cat-form novalidate>
-      ${field("Name", html`<input class="input" id="cat-rename" name="name" maxlength="40" required value="${category.name}">`, { id: "cat-rename", help: `Eigene Unterkategorie in „${group.name}“.` })}
-      <div class="row wrap cat-links small">
-        <a href="#/buchungen?category=${category.id}" data-close>Buchungen ansehen</a>
-        <a href="#/analyse/kategorie/${category.id}" data-close>Auswertung</a>
-      </div>
-      <div class="sheet-actions">
-        <button type="button" class="btn danger" data-action="delete">${icon("trash")} Löschen</button>
-        <span class="spacer"></span>
-        <button class="btn primary">Speichern</button>
-      </div>
-    </form>`);
-  $("[data-edit-cat-form]", s.element).addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const name = event.target.name.value.trim();
-    if (!name) return toast("Bitte einen Namen eingeben.", { error: true });
-    if (name === category.name) return s.close();
-    await busy(event.submitter, async () => {
-      try {
-        await api.patch(`/api/categories/${category.id}`, { name });
-        toast("Umbenannt.");
-        s.close();
-        app.refresh();
-      } catch (error) {
-        showError(error);
-      }
-    });
-  });
-  on(s.element, "click", "[data-action=delete]", async () => {
-    const ok = await confirmDialog("Kategorie löschen?",
-      `„${category.name}“ wird gelöscht, ebenso Regeln und ein Budget dafür. Die Buchungen darin ordnet Kassensturz automatisch neu ein.`,
-      { confirm: "Löschen", danger: true });
-    if (!ok) return;
+  const customCount = () => groups.reduce((n, g) => n + list(g.children).filter((c) => !c.builtin).length, 0);
+  const subtitle = () => `${plural(groups.length, "Hauptkategorie", "Hauptkategorien")}${customCount() ? ` · ${count(customCount())} eigene` : ""} · ${plural(rules.length, "Regel", "Regeln")}`;
+
+  mount(view, html`
+    ${header(route, "Kategorien & Regeln", subtitle())}
+    <div class="ms-tabs">${segmented({ name: "ms-kr", label: "Ansicht", value: tab, options: [{ value: "kategorien", label: "Kategorien" }, { value: "regeln", label: rules.length ? `Regeln ${count(rules.length)}` : "Regeln" }] })}</div>
+    <div data-ms-body></div>`);
+  const body = $("[data-ms-body]", view);
+  const paint = () => {
+    mount(body, tab === "regeln" ? rulesView() : categoriesView());
+    const sub = $(".subtitle", view);
+    if (sub) sub.textContent = subtitle();
+    const ruleTab = $('[data-seg="ms-kr"] > button[data-value="regeln"]', view);
+    if (ruleTab) ruleTab.textContent = rules.length ? `Regeln ${count(rules.length)}` : "Regeln";
+  };
+  paint();
+
+  const reload = async () => {
     try {
-      await api.del(`/api/categories/${category.id}`);
-      toast("Kategorie gelöscht.");
-      s.close();
-      app.refresh();
+      [groups, rules] = await Promise.all([loadCategories(true), api.get("/api/rules")]);
+      groups = list(groups);
+      rules = list(rules);
     } catch (error) {
-      showError(error);
+      if (!error?.cancelled) showError(error);
+    }
+    invalidateCaches();
+    if (view.isConnected) paint();
+  };
+
+  $('[data-seg="ms-kr"]', view)?.addEventListener("change", (event) => {
+    tab = event.detail?.value === "regeln" ? "regeln" : "kategorien";
+    app.setQuery({ tab: tab === "regeln" ? "regeln" : "" });
+    paint();
+  });
+  on(view, "click", ".ms-cats > .disclosure", (_event, button) => {
+    const id = Number(String(button.getAttribute("aria-controls") || "").replace("ms-cat-", ""));
+    if (button.getAttribute("aria-expanded") === "true") open.delete(id); // dom.js toggles after us
+    else open.add(id);
+  });
+  on(view, "click", "[data-action=ms-cat-add]", (_event, button) => {
+    const g = groups.find((x) => String(x.id) === button.dataset.id);
+    if (g) subCategorySheet({ parent: g, onSaved: reload });
+  });
+  on(view, "click", "[data-action=ms-cat-edit]", (_event, button) => {
+    const entry = info().get(Number(button.dataset.id));
+    if (entry?.category && !entry.category.builtin) subCategorySheet({ parent: entry.group, category: entry.category, onSaved: reload });
+  });
+  on(view, "click", "[data-action=ms-rule-add]", () => ruleSheet({ info: info(), onSaved: reload }));
+  on(view, "click", "[data-action=ms-rule]", async (_event, button) => {
+    const rule = rules.find((r) => String(r.id) === button.dataset.id);
+    if (!rule || !ID.test(String(rule.id))) return;
+    const answer = await actionSheet({
+      title: "Regel löschen?",
+      message: "Passende Buchungen ordnet Kassensturz danach neu ein. Was du von Hand eingeordnet hast, bleibt.",
+      actions: [{ label: "Regel löschen", value: "delete", danger: true }],
+    });
+    if (answer !== "delete") return;
+    try {
+      await api.del(`/api/rules/${Number(rule.id)}`);
+    } catch (error) {
+      if (!error?.cancelled) showError(error);
+      return;
+    }
+    toast("Regel gelöscht.");
+    reload();
+  });
+  return null;
+}
+
+/** New own sub-category (parent) or rename/delete an own one (category). */
+function subCategorySheet({ parent, category = null, onSaved }) {
+  const uid = ++seq;
+  const editing = Boolean(category);
+  const s = sheet(editing ? "Unterkategorie" : "Neue Unterkategorie", html`<form class="ms-form" data-ms-cat novalidate>
+      <div class="form-group">
+        <div class="form-row"><label for="ms-cat-${uid}">Name</label><input id="ms-cat-${uid}" name="name" maxlength="40" value="${editing ? category.name : ""}" placeholder="z. B. Garten" autocomplete="off" enterkeyhint="done"></div>
+      </div>
+      <p class="section-foot">In „${parent.name}“. Du findest sie danach bei jeder Buchung.</p>
+      ${editing ? html`<div class="group ms-sheet-group">
+          ${row({ title: "Buchungen ansehen", href: `#/buchungen?category=${Number(category.id)}`, kind: "setting" })}
+        </div>
+        <div class="group ms-sheet-group">${row({ title: "Unterkategorie löschen", action: "ms-cat-delete", kind: "danger", cls: "center" })}</div>` : ""}
+    </form>`, {
+    detent: "auto",
+    lead: { label: "Abbrechen" },
+    trail: { label: "Sichern", strong: true, disabled: true, action: () => save() },
+  });
+  const root = $("[data-ms-cat]", s.element);
+  const input = $("input[name=name]", root);
+  const saveButton = $("[data-sheet-trail]", s.element);
+  let saving = false;
+  const sync = () => {
+    const value = input.value.trim();
+    if (saveButton) saveButton.disabled = saving || !value || (editing && value === category.name);
+  };
+  root.addEventListener("submit", (event) => event.preventDefault());
+  input.addEventListener("input", sync);
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      save();
     }
   });
+
+  async function save() {
+    const name = input.value.trim().slice(0, 40);
+    if (saving || !name || (editing && name === category.name)) return;
+    saving = true;
+    sync();
+    try {
+      await busy(saveButton, () => (editing
+        ? api.patch(`/api/categories/${Number(category.id)}`, { name })
+        : api.post("/api/categories", { parent_id: Number(parent.id), name })));
+    } catch (error) {
+      saving = false;
+      if (s.element.isConnected) sync();
+      if (!error?.cancelled) showError(error);
+      return;
+    }
+    s.markClean();
+    s.close();
+    toast(editing ? "Umbenannt." : "Unterkategorie angelegt.");
+    onSaved();
+  }
+
+  on(root, "click", "[data-action=ms-cat-delete]", async (_event, button) => {
+    const answer = await actionSheet({
+      title: "Unterkategorie löschen?",
+      message: "Ihre Buchungen ordnet Kassensturz neu ein. Regeln und ein Budget dafür werden mit gelöscht.",
+      actions: [{ label: "Löschen", value: "delete", danger: true }],
+    });
+    if (answer !== "delete") return;
+    await busy(button, async () => {
+      try {
+        await api.del(`/api/categories/${Number(category.id)}`);
+      } catch (error) {
+        if (!error?.cancelled) showError(error);
+        return;
+      }
+      s.markClean();
+      s.close();
+      toast("Unterkategorie gelöscht.");
+      onSaved();
+    });
+  });
 }
 
-function addRule(info, onSaved) {
-  let categoryId = null;
-  let sign = 0;
+function ruleSheet({ info, onSaved }) {
+  const uid = ++seq;
+  const form = { categoryId: null, sign: "0" };
   let previewTimer = 0;
-  const s = sheet("Regel anlegen", html`
-    <form data-rule-form novalidate>
-      ${field("Suchtext", html`<input class="input" id="rule-pattern" name="pattern" maxlength="80" required placeholder="z. B. Edeka, Miete, Spotify" autocomplete="off">`,
-        { id: "rule-pattern", help: "Gesucht wird in Empfänger bzw. Auftraggeber, Verwendungszweck und Buchungstext. Groß- und Kleinschreibung ist egal." })}
-      <p class="small faint rule-preview" data-preview aria-live="polite"></p>
-      <div class="field"><span>Kategorie</span>
-        <button type="button" class="btn rule-pick" data-pick-cat><span class="avatar sm">${icon("tag")}</span><span class="label">Kategorie wählen</span>${icon("right")}</button>
+  const categoryValue = () => {
+    const target = form.categoryId ? info.get(form.categoryId) : null;
+    return html`<span>${target ? target.name : "Bitte wählen"}</span>${CHEVRON}`;
+  };
+  const s = sheet("Regel hinzufügen", html`<form class="ms-form" data-ms-rule novalidate>
+      <div class="form-group">
+        <div class="form-row"><label for="ms-rule-${uid}">Suchtext</label><input id="ms-rule-${uid}" name="pattern" maxlength="100" placeholder="z. B. Edeka" autocomplete="off" autocapitalize="off" enterkeyhint="done"></div>
+        <button type="button" class="form-row as-button" data-ms-pick><span class="label">Kategorie</span><span class="form-value" data-ms-cat-value>${categoryValue()}</span></button>
       </div>
-      <div class="field"><span>Gilt für</span>
-        <div class="segmented full" role="group" aria-label="Gilt für">
-          <button type="button" data-sign="0" class="active" aria-pressed="true">Alle</button>
-          <button type="button" data-sign="-1" aria-pressed="false">Nur Ausgaben</button>
-          <button type="button" data-sign="1" aria-pressed="false">Nur Einnahmen</button>
-        </div>
-      </div>
-      <p class="small muted">Tipp: Ändere bei einer Buchung die Kategorie und wähle „Für alle übernehmen“ – dann legt Kassensturz die Regel für den Händler selbst an.</p>
-      <div class="sheet-actions"><button type="button" class="btn" data-close>Abbrechen</button><button class="btn primary">Regel speichern</button></div>
-    </form>`, { onClose: () => clearTimeout(previewTimer) });
-  const form = $("[data-rule-form]", s.element);
-  const preview = $("[data-preview]", s.element);
-
-  form.pattern.addEventListener("input", () => {
+      <p class="section-foot ms-preview" data-ms-preview aria-live="polite">Gesucht wird in Händler, Verwendungszweck und Buchungstext. Groß- und Kleinschreibung ist egal.</p>
+      ${head("Gilt für")}
+      <div class="group ms-seg-cell">${segmented({ name: `ms-sign-${uid}`, label: "Gilt für", value: "0", options: [{ value: "0", label: "Alle" }, { value: "-1", label: "Ausgaben" }, { value: "1", label: "Einnahmen" }] })}</div>
+    </form>`, {
+    detent: "auto",
+    lead: { label: "Abbrechen" },
+    trail: { label: "Sichern", strong: true, disabled: true, action: () => save() },
+    onClose: () => clearTimeout(previewTimer),
+  });
+  const root = $("[data-ms-rule]", s.element);
+  const input = $("input[name=pattern]", root);
+  const preview = $("[data-ms-preview]", root);
+  const saveButton = $("[data-sheet-trail]", s.element);
+  const help = preview.textContent;
+  let saving = false;
+  const sync = () => {
+    if (saveButton) saveButton.disabled = saving || !input.value.trim() || !form.categoryId;
+  };
+  root.addEventListener("submit", (event) => event.preventDefault());
+  input.addEventListener("input", () => {
+    sync();
     clearTimeout(previewTimer);
-    const term = form.pattern.value.trim();
+    const term = input.value.trim();
     if (term.length < 2) {
-      preview.textContent = "";
+      preview.textContent = help;
       return;
     }
     previewTimer = setTimeout(async () => {
       try {
         const result = await api.get(`/api/transactions${qs({ q: term, limit: 1 })}`);
-        if (form.pattern.value.trim() !== term) return;
-        preview.textContent = result.total ? `Passt bisher auf etwa ${plural(result.total, "Buchung", "Buchungen")}.` : "Bisher passt keine Buchung – die Regel greift dann bei künftigen.";
+        if (input.value.trim() !== term || !s.element.isConnected) return;
+        const total = Number(result?.total) || 0;
+        preview.textContent = total ? `Passt bisher auf ${plural(total, "Buchung", "Buchungen")}.` : "Bisher passt keine Buchung – die Regel greift dann bei künftigen.";
       } catch {
-        preview.textContent = "";
+        preview.textContent = help;
       }
-    }, 300);
+    }, 350);
   });
-
-  on(s.element, "click", "[data-sign]", (_e, button) => {
-    sign = Number(button.dataset.sign);
-    s.element.querySelectorAll("[data-sign]").forEach((b) => {
-      b.classList.toggle("active", b === button);
-      b.setAttribute("aria-pressed", String(b === button));
-    });
-  });
-
-  on(s.element, "click", "[data-pick-cat]", async (_e, button) => {
-    const picked = await pickCategory({ current: categoryId, title: "Kategorie für die Regel" });
-    if (!picked) return;
-    categoryId = picked;
-    const target = info.get(picked);
-    mount(button, html`${avatar(target?.group.key, target?.group.icon, true)}<span class="label"><b>${target?.name || "Kategorie"}</b>${target && target.group.name !== target.name ? html` <span class="faint">· ${target.group.name}</span>` : ""}</span>${icon("right")}`);
-    button.classList.add("chosen");
-  });
-
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const pattern = form.pattern.value.trim();
-    if (!pattern) return toast("Bitte einen Suchtext eingeben.", { error: true });
-    if (!categoryId) return toast("Bitte eine Kategorie wählen.", { error: true });
-    await busy(event.submitter, async () => {
-      try {
-        await api.post("/api/rules", { pattern, category_id: categoryId, amount_sign: sign });
-        toast("Regel gespeichert. Buchungen wurden neu eingeordnet.");
-        s.close();
-        onSaved();
-      } catch (error) {
-        showError(error);
-      }
-    });
-  });
-}
-
-async function renderKategorien(view, route, app) {
-  loading(view, "Kategorien & Regeln");
-  const [groups, rules] = await Promise.all([loadCategories(true), api.get("/api/rules")]);
-  const info = new Map();
-  for (const g of groups) {
-    info.set(g.id, { name: g.name, group: g });
-    for (const c of g.children) info.set(c.id, { name: c.name, group: g, category: c });
-  }
-  let tab = route.query.tab === "regeln" ? "regeln" : "kategorien";
-  const customCount = groups.reduce((n, g) => n + g.children.filter((c) => !c.builtin).length, 0);
-
-  const root = page(view, html`
-    ${pageHead("Kategorien & Regeln", `${plural(groups.length, "Hauptkategorie", "Hauptkategorien")}${customCount ? ` · ${customCount} eigene` : ""} · ${plural(rules.length, "Regel", "Regeln")}`,
-      html`<button class="btn primary" data-action="add-rule">${icon("plus")} Regel</button>`)}
-    <div class="segmented mehr-tabs" role="tablist" aria-label="Ansicht">
-      <button type="button" role="tab" data-tab="kategorien">Kategorien</button>
-      <button type="button" role="tab" data-tab="regeln">Regeln${rules.length ? html` <span class="tab-count">${rules.length}</span>` : ""}</button>
-    </div>
-    <div data-tab-body></div>`);
-  const body = $("[data-tab-body]", root);
-
-  const paint = () => {
-    root.querySelectorAll("[data-tab]").forEach((b) => {
-      b.classList.toggle("active", b.dataset.tab === tab);
-      b.setAttribute("aria-selected", String(b.dataset.tab === tab));
-    });
-    mount(body, tab === "regeln" ? rulesView(rules, info) : categoriesView(groups));
-  };
-  paint();
-
-  on(root, "click", "[data-tab]", (_e, button) => {
-    tab = button.dataset.tab;
-    app.setQuery({ tab: tab === "regeln" ? "regeln" : "" });
-    paint();
-  });
-  on(root, "click", "[data-add-cat]", (_e, button) => {
-    const group = groups.find((g) => g.id === Number(button.dataset.addCat));
-    if (group) addSubcategory(group, app);
-  });
-  on(root, "click", "[data-edit-cat]", (_e, button) => {
-    const entry = info.get(Number(button.dataset.editCat));
-    if (entry?.category) editCategory(entry.category, entry.group, app);
-  });
-  on(root, "click", "[data-action=add-rule]", () => addRule(info, () => {
-    app.setQuery({ tab: "regeln" });
-    app.refresh();
-  }));
-  on(root, "click", "[data-del-rule]", async (_e, button) => {
-    const rule = rules.find((r) => r.id === Number(button.dataset.delRule));
-    if (!rule) return;
-    const what = rule.field === "merchant" ? `Buchungen von ${rule.merchant || rule.pattern}` : rule.field === "iban" ? `Buchungen mit der IBAN ${rule.pattern}` : `Buchungen mit „${rule.pattern}“`;
-    const ok = await confirmDialog("Regel löschen?", `${what} landen dann nicht mehr automatisch in „${rule.category}“. Kassensturz ordnet sie neu ein.`, { confirm: "Löschen", danger: true });
-    if (!ok) return;
-    try {
-      await api.del(`/api/rules/${rule.id}`);
-      toast("Regel gelöscht.");
-      app.refresh();
-    } catch (error) {
-      showError(error);
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      save();
     }
   });
-  return null;
+  $(`[data-seg="ms-sign-${uid}"]`, root)?.addEventListener("change", (event) => {
+    form.sign = ["-1", "0", "1"].includes(String(event.detail?.value)) ? String(event.detail.value) : "0";
+    s.markDirty();
+  });
+  on(root, "click", "[data-ms-pick]", async (_event, button) => {
+    const picked = await pickCategory({ title: "Kategorie für die Regel", current: form.categoryId });
+    if (!picked) return;
+    form.categoryId = Number(picked);
+    mount($("[data-ms-cat-value]", root), categoryValue());
+    s.markDirty();
+    sync();
+    button.focus({ preventScroll: true });
+  });
+
+  async function save() {
+    const pattern = input.value.trim().slice(0, 100);
+    if (saving || !pattern || !form.categoryId) return;
+    saving = true;
+    sync();
+    try {
+      await busy(saveButton, () => api.post("/api/rules", { pattern, category_id: form.categoryId, amount_sign: Number(form.sign) }));
+    } catch (error) {
+      saving = false;
+      if (s.element.isConnected) sync();
+      if (!error?.cancelled) showError(error);
+      return;
+    }
+    s.markClean();
+    s.close();
+    toast("Regel gespeichert. Buchungen sind neu eingeordnet.");
+    onSaved();
+  }
 }
 
 // ---------------------------------------------------------------------------- Import & Export
 
-function importResult(file, result, accountName) {
-  const warnings = result.warnings || [];
-  const tone = warnings.length ? "warn" : result.inserted ? "good" : "info";
-  const headline = result.inserted
-    ? `${plural(result.inserted, "neue Buchung", "neue Buchungen")} übernommen`
-    : "Keine neuen Buchungen – alles war schon da";
-  return html`<div class="callout ${tone} import-result">${icon(warnings.length ? "alert" : "check")}
-    <div class="body">
-      <div class="title">${headline}</div>
-      <div class="text">
-        <span class="file-name">${file.name}</span><br>
-        Erkannt: ${result.format} · Konto: <b>${accountName}</b>${result.skipped ? html`<br>${plural(result.skipped, "Buchung", "Buchungen")} übersprungen (schon vorhanden)` : ""}
+async function renderImport(view, route, app) {
+  const [accountsRaw, backup] = await Promise.all([api.get("/api/accounts"), api.get("/api/backup/status").catch(() => null)]);
+  let accounts = list(accountsRaw).filter((a) => a && ID.test(String(a.id)) && !flag(a.hidden));
+  const wanted = String(route.query?.account || "");
+  let target = ID.test(wanted) && accounts.some((a) => String(a.id) === wanted) ? Number(wanted) : null;
+  const test = Boolean(app.state?.test_instance);
+  const year = new Date().getFullYear();
+  const targetName = () => accounts.find((a) => a.id === target)?.name || "Automatisch erkennen";
+
+  const backupRows = [];
+  if (backup && typeof backup === "object") {
+    // `text` is shown as the server wrote it (it names the Terminal command when backups are not set up).
+    backupRows.push(row({
+      lead: iconTile("shield", { tone: backup.set_up === true ? "" : "warning" }),
+      title: backup.set_up === true ? "Sicherungen" : "Sicherungen fehlen noch",
+      meta: text(backup.text) || "Kein Stand verfügbar.",
+      cls: "ms-multi",
+    }));
+    if (Number(backup.old_password_count) > 0) {
+      backupRows.push(row({ lead: iconTile("lock", { tone: "warning" }), title: "Mit altem Passwort", meta: `${plural(Number(backup.old_password_count), "Sicherung öffnet", "Sicherungen öffnen")} nur dein früheres Passwort.`, cls: "ms-multi" }));
+    }
+  } else {
+    backupRows.push(row({ lead: iconTile("shield"), title: "Sicherungen", meta: "Der Stand lässt sich gerade nicht abrufen.", cls: "ms-multi" }));
+  }
+
+  mount(view, html`
+    ${header(route, "Import & Export", "Umsätze aus einer CSV-Datei übernehmen. Exportieren und Sichern geht nur am Mac.")}
+    <div class="ms-block">${head("CSV importieren")}
+      <div class="group">
+        ${menuRow({ title: "Zielkonto", value: targetName(), action: "ms-target" })}
+        <label class="item no-lead ms-add ms-file ${test ? "is-disabled" : ""}" ${test ? raw('aria-disabled="true"') : ""}>${icon("upload", { size: 20 })}<span class="body"><span class="title">CSV-Datei wählen</span></span>
+          <input type="file" class="sr-only" accept=".csv,.txt,text/csv,text/plain" multiple data-ms-file ${test ? raw("disabled") : ""}></label>
       </div>
-      ${warnings.length ? html`<ul class="warnings small">${warnings.map((w) => html`<li>${w}</li>`)}</ul>` : ""}
-      <a class="btn small mt-1" href="#/buchungen?account=${result.account_id}">Buchungen ansehen ${icon("right")}</a>
-    </div></div>`;
-}
+      ${foot(test ? "In der Testversion lassen sich keine Kontoauszüge einlesen. Deine echten Umsätze importierst du in Kassensturz auf deinem Mac." : "Doppelte Buchungen erkennt Kassensturz und überspringt sie. Passt kein Konto, entsteht ein neues.")}
+    </div>
+    <div class="ms-results" data-ms-results aria-live="polite"></div>
+    ${block("", [row({ lead: iconTile("info"), title: "So bekommst du die CSV-Datei", action: "ms-guide", kind: "setting" })])}
+    ${block("Exportieren und Sichern", [
+      ...backupRows,
+      row({ lead: iconTile("download"), title: "Buchungen exportieren", meta: text(backup?.export_text) || "Export am Mac: Terminal → kassensturz export", cls: "ms-multi" }),
+      cmdRow(`kassensturz export --jahr ${year}`, "Nur ein Jahr, zum Beispiel für die Steuer:"),
+    ], { footer: "Exportierte CSV-Dateien sind nicht verschlüsselt. In der App gibt es keinen Export und keinen Download der Sicherung – so kann niemand mit deinem Handy alle Umsätze auf einmal herunterladen. Eine Sicherung spielst du am Mac zurück: kassensturz wiederherstellen." })}`);
 
-function importFailure(file, error) {
-  return html`<div class="callout alert import-result">${icon("alert")}<div class="body">
-    <div class="title">Nicht importiert</div>
-    <div class="text"><span class="file-name">${file.name}</span><br>${error?.message || "Die Datei konnte nicht gelesen werden."}</div>
-  </div></div>`;
-}
-
-function accountSelectOptions(list, selected = "") {
-  return html`<option value="">Automatisch erkennen</option>${list.filter((a) => !a.hidden).map((a) => html`<option value="${a.id}" ${String(selected) === String(a.id) ? "selected" : ""}>${a.name}</option>`)}`;
-}
-
-async function renderImport(view, _route, app) {
-  loading(view, "Import & Export");
-  let list = await loadAccounts(true);
-
-  const root = page(view, html`
-    ${pageHead("Import & Export", "Umsätze aus dem Online-Banking übernehmen und deine Daten sichern")}
-    <div class="import-grid">
-      <section class="card import-card">
-        <div class="card-head"><h2>${icon("upload")} CSV importieren</h2></div>
-        ${field("Zielkonto", html`<select class="input" id="import-account" data-import-account>${accountSelectOptions(list)}</select>`,
-          { id: "import-account", help: "Kassensturz erkennt das Konto an IBAN oder Kartennummer in der Datei. Passt keins, entsteht ein neues." })}
-        <label class="dropzone" data-dropzone>
-          <input type="file" class="sr-only" accept=".csv,.txt,text/csv,text/plain" multiple data-file>
-          <span class="drop-icon">${icon("upload")}</span>
-          <span class="drop-title">CSV-Datei auswählen</span>
-          <span class="small muted drop-hint">oder hierher ziehen · .csv oder .txt, auch mehrere</span>
-        </label>
-        <div class="stack import-results" data-results></div>
-        <p class="small muted mt-2 import-note">${icon("check")}<span>Doppelte Buchungen erkennt Kassensturz und überspringt sie. Überlappende Zeiträume sind also kein Problem.</span></p>
-      </section>
-
-      <section class="card steps-card">
-        <div class="card-head"><h2>So bekommst du die CSV-Datei</h2></div>
-        <h3 class="bank-title"><span class="bank-mark">DKB</span> Girokonto, Gemeinschaftskonto, Kreditkarte</h3>
-        <ol class="steps">
-          <li>Auf <b>banking.dkb.de</b> anmelden.</li>
-          <li>Das Konto öffnen und zu <b>Umsätze</b> wechseln.</li>
-          <li><b>Zeitraum wählen</b>, z. B. die letzten 12 Monate.</li>
-          <li><b>Download</b> bzw. <b>Exportieren</b> antippen und <b>CSV</b> wählen.</li>
-          <li>Für die Kreditkarte genauso – direkt bei der Karte unter Umsätze.</li>
-        </ol>
-        <h3 class="bank-title"><span class="bank-mark tr">TR</span> Trade Republic</h3>
-        <ol class="steps">
-          <li>In der App auf <b>Profil</b> tippen.</li>
-          <li><b>Kontoauszüge</b> bzw. <b>Transaktionsexport</b> öffnen und <b>CSV</b> wählen.</li>
-          <li>Die Datei sichern (z. B. in „Dateien“) und hier hochladen.</li>
-        </ol>
-        <h3 class="bank-title"><span class="bank-mark other">${icon("bank")}</span> Andere Banken</h3>
-        <p class="small muted">Jede CSV-Datei mit Datum und Betrag funktioniert, z. B. von ING, Sparkasse, N26 oder comdirect. Die Spalten erkennt Kassensturz selbst – im Online-Banking meist unter Umsätze → Export.</p>
-      </section>
-
-      <section class="card export-card">
-        <div class="card-head"><h2>${icon("download")} Exportieren</h2></div>
-        <div class="list export-list">
-          <a class="item" href="/api/export/transactions.csv" download>
-            <span class="mehr-ico">${icon("file")}</span>
-            <span class="body"><span class="title">Alle Buchungen als CSV (Excel)</span><span class="meta wrap">Mit Kategorien, Notizen und Stichwörtern. Öffnet sich direkt in Excel oder Numbers.</span></span>
-            ${icon("download")}
-          </a>
-          <a class="item" href="/api/export/backup" download>
-            <span class="mehr-ico">${icon("shield")}</span>
-            <span class="body"><span class="title">Komplette Sicherung</span><span class="meta wrap">Die ganze Datenbank als eine Datei. Bank-Zugangsdaten bleiben darin verschlüsselt.</span></span>
-            ${icon("download")}
-          </a>
-        </div>
-        <p class="tiny faint mt-2">Wiederherstellen: Kassensturz beenden und die Sicherung als <code>kassensturz.sqlite</code> in den Datenordner legen (siehe <a href="#/mehr/einstellungen">Einstellungen</a>).</p>
-      </section>
-    </div>`);
-
-  const zone = $("[data-dropzone]", root);
-  const input = $("[data-file]", root);
-  const select = $("[data-import-account]", root);
-  const results = $("[data-results]", root);
+  const results = $("[data-ms-results]", view);
+  const input = $("[data-ms-file]", view);
+  const fileLabel = $(".ms-file", view);
   let running = false;
 
+  on(view, "click", "[data-action=ms-target]", async (_event, button) => {
+    const items = [{ value: "auto", label: "Automatisch erkennen", checked: target === null }, ...accounts.map((a) => ({ value: String(a.id), label: text(a.name) || "Konto", checked: a.id === target }))];
+    const picked = await menu(button, items, { label: "Zielkonto" });
+    if (picked === undefined) return;
+    target = picked === "auto" ? null : accounts.some((a) => String(a.id) === picked) ? Number(picked) : null;
+    replaceRow(button, menuRow({ title: "Zielkonto", value: targetName(), action: "ms-target" }));
+  });
+  on(view, "click", "[data-action=ms-guide]", () => csvGuideSheet());
+
+  const notice = (file, tone, title, lines, link) => html`<div class="callout ${tone} ms-result">${icon(tone === "good" ? "check-circle" : tone === "warn" ? "triangle" : "exclamation-circle")}
+    <div class="ms-result-body"><div class="title">${title}</div>
+      <div class="text ms-file-name">${file.name}</div>
+      ${lines.map((line) => html`<div class="text">${line}</div>`)}
+      ${link || ""}</div></div>`;
+
   async function upload(files) {
-    files = [...files].filter(Boolean);
-    if (!files.length || running) return;
+    if (running || test) return;
+    const chosen = [...files].filter(Boolean);
+    if (!chosen.length) return;
     running = true;
-    zone.classList.add("busy");
-    const title = $(".drop-title", zone);
-    const before = title.textContent;
+    fileLabel.classList.add("is-busy");
     let imported = false;
     try {
-      for (const [index, file] of files.entries()) {
-        mount(title, html`<span class="spinner"></span> Wird importiert${files.length > 1 ? ` (${index + 1} von ${files.length})` : ""} …`);
-        const accountId = select.value;
+      for (const file of chosen) {
         const slot = document.createElement("div");
         results.prepend(slot);
-        try {
-          const form = new FormData();
-          form.append("file", file);
-          if (accountId) form.append("account_id", accountId);
-          const result = await api.upload("/api/import/csv", form);
-          imported = true;
-          invalidateCaches();
-          list = await loadAccounts(true).catch(() => list);
-          const account = list.find((a) => a.id === result.account_id);
-          mount(slot, importResult(file, result, account?.name || "Neues Konto"));
-        } catch (error) {
-          mount(slot, importFailure(file, error));
+        if (file.size > MAX_UPLOAD) {
+          mount(slot, notice(file, "alert", "Nicht importiert", ["Die Datei ist größer als 20 MB."]));
+          continue;
         }
+        mount(slot, html`<div class="callout ms-result"><span class="spinner" aria-hidden="true"></span><div class="ms-result-body"><div class="title">Wird importiert …</div><div class="text ms-file-name">${file.name}</div></div></div>`);
+        const data = new FormData();
+        data.append("file", file);
+        if (target) data.append("account_id", String(target));
+        let result;
+        try {
+          result = await api.upload("/api/import/csv", data);
+        } catch (error) {
+          if (error?.cancelled) {
+            slot.remove();
+            continue;
+          }
+          mount(slot, notice(file, "alert", "Nicht importiert", [errorText(error)]));
+          continue;
+        }
+        imported = true;
+        invalidateCaches();
+        const inserted = Number(result?.inserted) || 0;
+        const skipped = Number(result?.skipped) || 0;
+        const warnings = list(result?.warnings).filter((w) => typeof w === "string");
+        let accountName = "";
+        try {
+          accounts = list(await api.get("/api/accounts")).filter((a) => a && ID.test(String(a.id)) && !flag(a.hidden));
+          accountName = text(accounts.find((a) => a.id === result?.account_id)?.name);
+        } catch {
+          /* the notice works without the name */
+        }
+        const lines = [accountName ? `Konto: ${accountName}` : "", skipped ? `${plural(skipped, "Buchung", "Buchungen")} war${skipped === 1 ? "" : "en"} schon da.` : "", ...warnings].filter(Boolean);
+        const link = ID.test(String(result?.account_id ?? "")) ? html`<a class="btn small ms-result-link" href="#/buchungen?account=${Number(result.account_id)}">Buchungen ansehen</a>` : "";
+        mount(slot, notice(file, warnings.length ? "warn" : "good", inserted ? `${plural(inserted, "neue Buchung", "neue Buchungen")} übernommen` : "Keine neuen Buchungen – alles war schon da", lines, link));
       }
     } finally {
       running = false;
-      zone.classList.remove("busy", "drag");
-      title.textContent = before;
+      fileLabel.classList.remove("is-busy");
       input.value = "";
     }
-    if (imported) {
-      const keep = select.value;
-      mount(select, accountSelectOptions(list, keep));
-      toast("Import fertig.");
-    }
+    if (imported) toast("Import fertig.");
   }
-
-  input.addEventListener("change", () => upload(input.files));
-  const stop = (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-  };
-  zone.addEventListener("dragenter", (event) => {
-    stop(event);
-    zone.classList.add("drag");
-  });
-  zone.addEventListener("dragover", (event) => {
-    stop(event);
-    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
-    zone.classList.add("drag");
-  });
-  zone.addEventListener("dragleave", (event) => {
-    if (!zone.contains(event.relatedTarget)) zone.classList.remove("drag");
-  });
-  zone.addEventListener("drop", (event) => {
-    stop(event);
-    zone.classList.remove("drag");
-    upload(event.dataTransfer?.files || []);
-  });
-  // A file dropped next to the zone must not replace the app with the file's contents.
-  const guard = (event) => {
-    if (event.dataTransfer?.types?.includes("Files")) event.preventDefault();
-  };
-  window.addEventListener("dragover", guard);
-  window.addEventListener("drop", guard);
-  return () => {
-    window.removeEventListener("dragover", guard);
-    window.removeEventListener("drop", guard);
-  };
+  input?.addEventListener("change", () => upload(input.files || []));
+  return null;
 }
 
-// ---------------------------------------------------------------------------- Einstellungen
-
-function periodHelp(mode, day) {
-  if (mode === "calendar") return "Vom 1. bis zum Letzten des Monats.";
-  if (mode === "day") {
-    return day <= 1 ? "Vom 1. bis zum Monatsende." : `Vom ${day}. eines Monats bis zum ${day - 1}. des nächsten – praktisch, wenn dein Geld immer am selben Tag kommt.`;
-  }
-  return "Von einem Gehaltseingang bis zum nächsten. Den Tag erkennt Kassensturz an deinen Buchungen.";
+function csvGuideSheet() {
+  const steps = (items) => html`<ol class="group ms-steps">${items.map((step, i) => html`<li class="item ms-step"><span class="ms-step-n" aria-hidden="true">${i + 1}</span><span class="body"><span class="title">${step}</span></span></li>`)}</ol>`;
+  sheet("So bekommst du die CSV-Datei", html`<div class="ms-guide">
+      ${head("DKB: Girokonto, Gemeinschaftskonto, Kreditkarte")}
+      ${steps(["Im Browser bei banking.dkb.de anmelden.", "Das Konto öffnen und zu „Umsätze“ wechseln.", "Den Zeitraum wählen, zum Beispiel die letzten 12 Monate.", "„Exportieren“ antippen und „CSV“ wählen.", "Für die Kreditkarte genauso, direkt bei der Karte."])}
+      ${head("Trade Republic")}
+      ${steps(["In der App unten rechts auf dein Profil tippen.", "„Transaktionsexport“ öffnen und „CSV“ wählen.", "Die Datei sichern, zum Beispiel in „Dateien“, und hier wählen."])}
+      ${head("Andere Banken")}
+      <p class="section-foot ms-guide-text">Jede CSV-Datei mit Datum und Betrag funktioniert, zum Beispiel von ING, Sparkasse, N26 oder comdirect. Im Online-Banking steht der Export meist unter „Umsätze“. Die Spalten erkennt Kassensturz selbst.</p>
+    </div>`, { detent: "large" });
 }
 
-async function renderEinstellungen(view, _route, app) {
-  loading(view, "Einstellungen");
-  const [settings, accountList] = await Promise.all([api.get("/api/settings"), loadAccounts(true)]);
-  const demo = accountList.some((a) => a.demo);
-  const realAccounts = accountList.some((a) => !a.demo);
-  const rawMode = String(settings.period_mode || "salary");
-  let mode = rawMode.startsWith("day:") ? "day" : rawMode === "calendar" ? "calendar" : "salary";
-  let day = rawMode.startsWith("day:") ? Number(rawMode.slice(4)) || 1 : 1;
+// ---------------------------------------------------------------------------- Berechnung
 
-  const root = page(view, html`
-    ${pageHead("Einstellungen", "Änderungen werden sofort gespeichert")}
-    <div class="settings-grid">
-      <div class="stack">
-        <section class="card">
-          <div class="card-head"><h2>${icon("calendar")} Frei verfügbar</h2></div>
-          <div class="field"><span>Zeitraum für „frei verfügbar“</span>
-            <div class="segmented full" role="group" aria-label="Zeitraum">
-              <button type="button" data-period="salary">Gehaltsmonat</button>
-              <button type="button" data-period="calendar">Kalendermonat</button>
-              <button type="button" data-period="day">Fester Tag</button>
-            </div>
-            <div class="day-row ${mode === "day" ? "" : "hidden"}" data-day-row>
-              <label for="set-day">Ab dem</label>
-              <input class="input day-input" id="set-day" type="number" inputmode="numeric" min="1" max="28" value="${day}" data-day>
-              <span>. des Monats</span>
-            </div>
-            <small class="help" data-period-help>${periodHelp(mode, day)}</small>
-          </div>
-          ${field("Puffer", html`<div class="input-suffix"><input class="input" id="set-buffer" inputmode="decimal" placeholder="0,00" value="${settings.buffer_cents ? centsToInput(settings.buffer_cents) : ""}" data-setting="buffer_cents" data-kind="euro"><span>€</span></div>`,
-            { id: "set-buffer", help: "Diesen Betrag rechnet Kassensturz nie als frei verfügbar – deine Reserve für Unvorhergesehenes." })}
-        </section>
+async function renderBerechnung(view, route, app) {
+  const settings = await api.get("/api/settings");
+  const state = {
+    period: String(settings?.period_mode || "salary"),
+    buffer: isCents(settings?.buffer_cents) ? settings.buffer_cents : 0,
+    reserve: settings?.reserve_in_free === true,
+    months: Number.isInteger(settings?.emergency_months) ? settings.emergency_months : 3,
+    saver: settings?.saver_allowance_cents === 200000 ? 200000 : 100000,
+  };
+  const modeOf = (period) => (period === "calendar" ? "calendar" : /^day:\d{1,2}$/.test(period) ? "day" : "salary");
+  const dayOf = (period) => (/^day:(\d{1,2})$/.test(period) ? Number(period.slice(4)) : 1);
+  const monthsText = (n) => (n === 0 ? "Kein Ziel" : `${count(n)} ${n === 1 ? "Monat" : "Monate"}`);
 
-        <section class="card">
-          <div class="card-head"><h2>${icon("users")} Namen</h2></div>
-          ${field("Dein Name", html`<input class="input" id="set-owner" autocomplete="name" maxlength="80" placeholder="z. B. Max Mustermann" value="${settings.owner_name || ""}" data-setting="owner_name">`,
-            { id: "set-owner", help: "Damit erkennt Kassensturz Überweisungen an dich selbst und setzt ihn in Kündigungsschreiben ein." })}
-          ${field("Name deiner Partnerin / deines Partners", html`<input class="input" id="set-partner" maxlength="80" placeholder="z. B. Lena Schneider" value="${settings.partner_name || ""}" data-setting="partner_name">`,
-            { id: "set-partner", help: "Einzahlungen dieser Person zählen als Einnahme „Beitrag Partner/in“ – etwa ihr Anteil aufs Gemeinschaftskonto. Mehrere Namen mit Komma trennen." })}
-        </section>
-
-        <section class="card">
-          <div class="card-head"><h2>${icon("shield")} Notgroschen & Abruf</h2></div>
-          ${field("Notgroschen-Ziel", html`<div class="input-suffix short"><input class="input" id="set-emergency" type="number" inputmode="numeric" min="1" max="24" step="1" value="${settings.emergency_months ?? 3}" data-setting="emergency_months" data-kind="months"><span>Monate</span></div>`,
-            { id: "set-emergency", help: "So viele Monatsausgaben sollen als Rücklage auf Giro- und Sparkonten liegen. Üblich sind 3 bis 6." })}
-          ${field("Automatisch abrufen alle", html`<div class="input-suffix short"><input class="input" id="set-sync" type="number" inputmode="decimal" min="1" max="168" step="1" placeholder="Standard" value="${settings.sync_hours ?? ""}" data-setting="sync_hours" data-kind="hours"><span>Stunden</span></div>`,
-            { id: "set-sync", help: "Leer lassen für den Standard der jeweiligen Verbindung. Gilt nur für Verbindungen, die ohne Freigabe in der Bank-App abrufen können." })}
-        </section>
-
-        <section class="card push-card">
-          <div class="card-head"><h2>${icon("bell")} Mitteilungen</h2><span data-push-badge></span></div>
-          <div data-push-body>${skeleton(1)}</div>
-        </section>
+  // The header is mounted once (the shell watches its sentinel for the compact bar); changes repaint the content.
+  mount(view, html`${header(route, "Berechnung", "Wie Kassensturz ‚Noch frei‘ rechnet: Zeitraum, Puffer und Rücklagen.")}<div data-ms-content></div>`);
+  const content = $("[data-ms-content]", view);
+  const paint = (focus) => {
+    const mode = modeOf(state.period);
+    const radio = (value, label) => html`<label class="item setting no-lead ms-radio"><span class="body"><span class="title">${label}</span></span>
+      <input type="radio" class="sr-only" name="ms-period" value="${value}" ${mode === value ? raw("checked") : ""}>${icon("check", { size: 20, stroke: 2.4, cls: "ms-check-mark" })}</label>`;
+    mount(content, html`
+      <div class="ms-block">${head("Zeitraum")}
+        <div class="group" role="radiogroup" aria-label="Zeitraum">
+          ${radio("salary", "Bis zum nächsten Gehalt")}${radio("calendar", "Kalendermonat")}${radio("day", "Fester Stichtag")}
+          ${mode === "day" ? menuRow({ title: "Stichtag", value: `${dayOf(state.period)}. des Monats`, action: "ms-day" }) : ""}
+        </div>
+        ${foot("Bestimmt, bis wann ‚Noch frei‘ rechnet und was ein Gehaltsmonat ist. Ohne erkanntes Gehalt rechnet Kassensturz im Kalendermonat.")}
       </div>
-
-      <div class="stack">
-        <section class="card">
-          <div class="card-head"><h2>${icon("lock")} Sicherheit</h2></div>
-          <label class="check"><input type="checkbox" ${settings.auto_unlock ? "checked" : ""} data-auto-unlock><span><b>Automatisch entsperren</b><br>
-            <span class="small muted">Nach einem Neustart ruft Kassensturz sofort wieder automatisch ab, ohne dass du dich erst anmelden musst.</span></span></label>
-          <div class="callout tradeoff">${icon("info")}<div class="text"><b>Die Abwägung:</b> Dafür liegt der Schlüssel zu deinen Bank-Zugangsdaten als Datei im Datenordner. Wer an diesen Ordner kommt, kann die Zugangsdaten auch ohne dein Passwort entschlüsseln.
-            Ausgeschaltet bleibt alles gesperrt, bis du dich nach einem Neustart einmal anmeldest. Zum Einschalten fragt Kassensturz einmal nach deinem Passwort.</div></div>
-
-          <form data-password class="pw-form" novalidate>
-            <div class="sheet-sub">Passwort ändern</div>
-            ${field("Aktuelles Passwort", html`<input class="input" id="pw-old" type="password" name="old" autocomplete="current-password" required>`, { id: "pw-old" })}
-            ${field("Neues Passwort", html`<input class="input" id="pw-new" type="password" name="new" autocomplete="new-password" minlength="8" required>`, { id: "pw-new", help: "Mindestens 8 Zeichen." })}
-            ${field("Neues Passwort wiederholen", html`<input class="input" id="pw-repeat" type="password" name="repeat" autocomplete="new-password" required>`, { id: "pw-repeat" })}
-            <p class="small neg hidden" data-pw-error role="alert"></p>
-            <div class="row wrap pw-actions"><button class="btn">${icon("lock")} Passwort ändern</button><span class="tiny faint">Danach sind alle anderen Geräte abgemeldet, dieses bleibt angemeldet.</span></div>
-          </form>
-        </section>
-
-        <section class="card">
-          <div class="card-head"><h2>${icon("sparkle")} Beispieldaten</h2>${demo ? html`<span class="badge accent">geladen</span>` : ""}</div>
-          <p class="small muted">Ein ausgedachter Haushalt mit DKB-Konten, Gemeinschaftskonto, Kreditkarte und Trade Republic – zum Ausprobieren, bevor echte Daten drin sind.</p>
-          ${realAccounts && !demo ? html`<p class="small faint">Geht nur, solange keine echten Konten verbunden sind.</p>` : ""}
-          <div class="row wrap">
-            <button class="btn" data-action="demo-load">${icon("sparkle")} ${demo ? "Beispieldaten neu laden" : "Beispieldaten laden"}</button>
-            ${demo ? html`<button class="btn danger" data-action="demo-remove">${icon("trash")} Beispieldaten entfernen</button>` : ""}
-          </div>
-        </section>
-
-        <section class="card">
-          <div class="card-head"><h2>${icon("file")} Daten</h2></div>
-          <div class="field"><span>Deine Daten liegen in</span>
-            <div class="copybox"><code>${settings.data_dir}</code><button type="button" class="btn ghost icon small" data-copy aria-label="Pfad kopieren" title="Kopieren">${icon("copy")}</button></div>
-            <small class="help">Datenbank und Schlüssel bleiben auf diesem Rechner. Eine Sicherung bekommst du unter <a href="#/mehr/import">Import & Export</a>.</small>
-          </div>
-          <div class="setting-action">
-            <div><b>Alles neu auswerten</b><div class="small muted">Kategorien, Umbuchungen, Verträge und Hinweise neu aus allen Buchungen berechnen – hilfreich, wenn etwas falsch zugeordnet wirkt.</div></div>
-            <button class="btn" data-action="refresh">${icon("refresh")} Neu auswerten</button>
-          </div>
-          <div class="setting-action">
-            <div><b>Abmelden</b><div class="small muted">Meldet dich auf diesem Gerät ab.</div></div>
-            <button class="btn" data-action="logout">${icon("logout")} Abmelden</button>
-          </div>
-          <div class="setting-action">
-            <div><b>Auf allen Geräten abmelden</b><div class="small muted">Etwa wenn ein Handy weg ist: Alle Geräte, auch dieses, müssen sich danach neu anmelden.</div></div>
-            <button class="btn danger" data-action="logout-everywhere">${icon("logout")} Überall abmelden</button>
-          </div>
-        </section>
+      ${block("Noch frei", [row({ title: "Puffer", value: state.buffer ? eur(state.buffer) : "Kein Puffer", action: "ms-buffer", kind: "setting" })],
+        { footer: "Betrag, unter den deine Alltagskonten nie fallen sollen. Er wird von ‚Noch frei‘ abgezogen." })}
+      ${block("", [switchRow({ name: "reserve_in_free", label: "Rücklage für Jahresverträge abziehen", checked: state.reserve })],
+        { footer: "Zieht jeden Gehaltsmonat die Rücklage aus Verträge von ‚Noch frei‘ ab." })}
+      ${block("Vermögen", [menuRow({ title: "Notgroschen-Ziel", value: monthsText(state.months), action: "ms-months" })],
+        { footer: "So viele Monatsausgaben sollen als Rücklage bereitliegen. Üblich sind 3 bis 6." })}
+      <div class="ms-block">${head("Sparer-Pauschbetrag")}
+        <div class="group ms-seg-cell">${segmented({ name: "ms-saver", label: "Sparer-Pauschbetrag", value: String(state.saver), options: [{ value: "100000", label: "1.000 €" }, { value: "200000", label: "2.000 €" }] })}</div>
+        ${foot("So viel Kapitalertrag im Jahr ist steuerfrei. 2.000 € bei Zusammenveranlagung.")}
       </div>
-    </div>`);
+      ${block("", [row({ title: "Alles neu einordnen", action: "ms-refresh", kind: "setting", cls: "ms-tint" })],
+        { footer: "Ordnet alle Buchungen neu ein und erkennt Verträge, Umbuchungen und Hinweise noch einmal. Hilft, wenn etwas falsch zugeordnet wirkt." })}`);
+    if (focus) $(focus, content)?.focus({ preventScroll: true });
+    $('[data-seg="ms-saver"]', content)?.addEventListener("change", (event) => {
+      const value = Number(event.detail?.value) === 200000 ? 200000 : 100000;
+      save({ saver_allowance_cents: value }, () => (state.saver = value), "[data-seg=ms-saver] [aria-selected=true]");
+    });
+  };
 
-  const saved = { ...settings };
-  async function save(patch, message = "Gespeichert.") {
+  /** PATCH one setting; on success update the state, on failure show the error; repaint either way. */
+  async function save(patch, apply, focus) {
     try {
       await api.patch("/api/settings", patch);
-      Object.assign(saved, patch);
+      apply();
       invalidateCaches();
-      toast(message);
-      return true;
     } catch (error) {
-      showError(error);
-      return false;
+      if (!error?.cancelled) showError(error);
     }
+    if (view.isConnected) paint(focus);
   }
 
-  const paintPeriod = () => {
-    root.querySelectorAll("[data-period]").forEach((b) => {
-      b.classList.toggle("active", b.dataset.period === mode);
-      b.setAttribute("aria-pressed", String(b.dataset.period === mode));
-    });
-    $("[data-day-row]", root).classList.toggle("hidden", mode !== "day");
-    $("[data-period-help]", root).textContent = periodHelp(mode, day);
-  };
-  paintPeriod();
-  const periodValue = () => (mode === "day" ? `day:${day}` : mode);
+  paint();
 
-  on(root, "click", "[data-period]", async (_e, button) => {
-    if (button.dataset.period === mode) return;
-    const previous = mode;
-    mode = button.dataset.period;
-    paintPeriod();
-    if (!(await save({ period_mode: periodValue() }, "Zeitraum gespeichert."))) {
-      mode = previous;
-      paintPeriod();
-    }
-    if (mode === "day") $("[data-day]", root).focus();
-  });
-
-  on(root, "change", "[data-day]", async (_e, input) => {
-    const value = Number(input.value);
-    if (!Number.isInteger(value) || value < 1 || value > 28) {
-      toast("Bitte einen Tag von 1 bis 28 wählen.", { error: true });
-      input.value = day;
+  on(view, "change", "input[name=ms-period]", async (_event, input) => {
+    const mode = input.value;
+    if (mode === "day") {
+      const next = `day:${dayOf(state.period)}`;
+      await save({ period_mode: next }, () => (state.period = next), "[data-action=ms-day]");
+      const anchor = $("[data-action=ms-day]", view);
+      if (anchor) anchor.click();
       return;
     }
-    if (value === day && saved.period_mode === periodValue()) return;
-    day = value;
-    paintPeriod();
-    await save({ period_mode: periodValue() }, "Zeitraum gespeichert.");
+    const next = mode === "calendar" ? "calendar" : "salary";
+    await save({ period_mode: next }, () => (state.period = next), `input[name=ms-period][value=${next}]`);
   });
-
-  on(root, "change", "[data-setting]", async (_e, input) => {
-    const key = input.dataset.setting;
-    const kind = input.dataset.kind || "text";
-    let value;
-    if (kind === "euro") {
-      const cents = input.value.trim() ? parseEuro(input.value) : 0;
-      if (cents === null || cents < 0) {
-        toast("Bitte einen Betrag wie 200 oder 150,50 eingeben.", { error: true });
-        input.value = saved[key] ? centsToInput(saved[key]) : "";
-        return;
-      }
-      value = cents;
-      input.value = cents ? centsToInput(cents) : "";
-    } else if (kind === "months") {
-      value = Number(input.value);
-      if (!Number.isInteger(value) || value < 1 || value > 24) {
-        toast("Bitte 1 bis 24 Monate eingeben.", { error: true });
-        input.value = saved[key] ?? 3;
-        return;
-      }
-    } else if (kind === "hours") {
-      const text = input.value.trim().replace(",", ".");
-      value = text ? Number(text) : null;
-      if (value !== null && (!Number.isFinite(value) || value < 1 || value > 168)) {
-        toast("Bitte 1 bis 168 Stunden eingeben oder leer lassen.", { error: true });
-        input.value = saved[key] ?? "";
-        return;
-      }
-    } else if (kind === "check") {
-      value = input.checked;
-    } else {
-      value = input.value.trim();
-      input.value = value;
-    }
-    if (value === saved[key]) return;
-    const names = key === "owner_name" || key === "partner_name";
-    const message = names ? "Gespeichert und Buchungen neu ausgewertet." : "Gespeichert.";
-    input.disabled = true;
-    const ok = await save({ [key]: value }, message);
-    input.disabled = false;
-    if (!ok && kind === "check") input.checked = !value;
+  on(view, "click", "[data-action=ms-day]", async (_event, button) => {
+    const current = dayOf(state.period);
+    const picked = await menu(button, Array.from({ length: 28 }, (_, i) => ({ value: i + 1, label: `${i + 1}. des Monats`, checked: i + 1 === current })), { label: "Stichtag" });
+    if (!Number.isInteger(picked) || picked < 1 || picked > 28 || picked === current) return;
+    await save({ period_mode: `day:${picked}` }, () => (state.period = `day:${picked}`), "[data-action=ms-day]");
   });
-
-  on(root, "change", "[data-auto-unlock]", async (_e, input) => {
-    if (input.checked) {
-      input.checked = false; // only on once the password is confirmed
-      input.checked = await enableAutoUnlock();
-      return;
-    }
-    input.disabled = true;
-    const ok = await save({ auto_unlock: false }, "Automatisches Entsperren ist aus.");
-    input.disabled = false;
-    if (!ok) input.checked = true;
+  on(view, "change", "input[name=reserve_in_free]", (_event, input) => {
+    const value = input.checked;
+    save({ reserve_in_free: value }, () => (state.reserve = value), "input[name=reserve_in_free]");
   });
-
-  paintPush(root);
-  on(root, "change", "[data-push-toggle]", async (_e, input) => {
-    const wanted = input.checked;
-    input.disabled = true;
+  on(view, "click", "[data-action=ms-months]", async (_event, button) => {
+    const options = Array.from({ length: 12 }, (_, i) => i + 1);
+    if (!options.includes(state.months)) options.push(state.months);
+    options.sort((a, b) => a - b);
+    const picked = await menu(button, options.map((n) => ({ value: n, label: monthsText(n), checked: n === state.months })), { label: "Notgroschen-Ziel" });
+    if (!Number.isInteger(picked) || picked === state.months) return;
+    await save({ emergency_months: picked }, () => (state.months = picked), "[data-action=ms-months]");
+  });
+  on(view, "click", "[data-action=ms-buffer]", () => bufferSheet(state.buffer, (value) => save({ buffer_cents: value }, () => (state.buffer = value), "[data-action=ms-buffer]")));
+  on(view, "click", "[data-action=ms-refresh]", (_event, button) => busy(button, async () => {
     try {
-      if (wanted) {
-        await enablePush();
-        toast("Mitteilungen sind auf diesem Gerät an.");
-      } else {
-        await disablePush();
-        toast("Mitteilungen sind auf diesem Gerät aus.");
-      }
+      await api.post("/api/refresh");
     } catch (error) {
-      // Browser errors (permission, push service) come in English: say it in German.
-      const fromBrowser = error instanceof DOMException || !error?.status && /registration|permission denied|push service|not supported|failed|abort/i.test(error?.message || "");
-      showError(fromBrowser ? new Error("Der Browser hat Mitteilungen nicht zugelassen. Prüfe die Mitteilungs-Einstellungen für diese Seite.") : error);
+      if (!error?.cancelled) showError(error);
+      return;
     }
-    paintPush(root);
-  });
-  on(root, "click", "[data-push-test]", (_e, button) =>
-    busy(button, async () => {
-      try {
-        const result = await api.post("/api/push/test");
-        toast(result?.sent > 1 ? `Testmitteilung an ${result.sent} Geräte gesendet.` : "Testmitteilung gesendet.");
-      } catch (error) {
-        showError(error);
-      }
-    }));
+    invalidateCaches();
+    toast("Fertig – alles ist neu eingeordnet.");
+  }));
+  return null;
+}
 
-  // Enter in a text field saves it (fields are not inside a form).
-  on(root, "keydown", "[data-setting], [data-day]", (event, input) => {
-    if (event.key === "Enter" && input.type !== "checkbox") {
+function bufferSheet(current, onSave) {
+  const uid = ++seq;
+  const s = sheet("Puffer", html`<form class="ms-form" data-ms-buffer novalidate>
+      <div class="ms-amount"><input class="amount-input" name="amount" inputmode="decimal" autocomplete="off" enterkeyhint="done" placeholder="0,00 €" aria-label="Puffer" value="${current ? centsToInput(current) : ""}"></div>
+      <p class="field-error ms-center" id="ms-buffer-err-${uid}" data-ms-err hidden>${icon("exclamation-circle", { size: 13 })}<span>Bitte einen Betrag wie 200 oder 150,50 eingeben.</span></p>
+      <p class="section-foot">Betrag, unter den deine Alltagskonten nie fallen sollen. Er wird von ‚Noch frei‘ abgezogen. Leer oder 0 heißt: kein Puffer.</p>
+    </form>`, {
+    detent: "auto",
+    lead: { label: "Abbrechen" },
+    trail: { label: "Sichern", strong: true, action: () => save() },
+  });
+  const root = $("[data-ms-buffer]", s.element);
+  const input = $("input[name=amount]", root);
+  const err = $("[data-ms-err]", root);
+  input.setAttribute("aria-describedby", `ms-buffer-err-${uid}`);
+  const cents = () => {
+    if (!input.value.trim()) return 0;
+    const value = parseEuro(input.value);
+    return value !== null && value >= 0 && value <= MAX_CENTS ? value : null;
+  };
+  const showErr = (show) => {
+    err.hidden = !show;
+    if (show) input.setAttribute("aria-invalid", "true");
+    else input.removeAttribute("aria-invalid");
+  };
+  root.addEventListener("submit", (event) => event.preventDefault());
+  input.addEventListener("input", () => cents() !== null && showErr(false));
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      save();
+    }
+  });
+  function save() {
+    const value = cents();
+    if (value === null) {
+      showErr(true);
+      input.focus();
+      return;
+    }
+    s.markClean();
+    s.close();
+    if (value !== current) onSave(value);
+  }
+}
+
+// ---------------------------------------------------------------------------- Angaben
+
+async function renderAngaben(view, route) {
+  const settings = await api.get("/api/settings");
+  const saved = { owner_name: text(settings?.owner_name), partner_name: text(settings?.partner_name) };
+  mount(view, html`
+    ${header(route, "Angaben", "Damit erkennt Kassensturz Überweisungen an dich und deine Partnerin oder deinen Partner.")}
+    <div class="ms-block">
+      <div class="form-group"><div class="form-row"><label for="ms-owner">Dein Name</label><input id="ms-owner" name="owner_name" maxlength="80" value="${saved.owner_name}" placeholder="Vor- und Nachname" autocomplete="name" enterkeyhint="done"></div></div>
+      ${foot("Steht unter deinen Kündigungsschreiben. Deine Adresse trägst du dort selbst ein – Kassensturz speichert sie nicht.")}
+    </div>
+    <div class="ms-block">
+      <div class="form-group"><div class="form-row"><label for="ms-partner">Partner/in</label><input id="ms-partner" name="partner_name" maxlength="80" value="${saved.partner_name}" placeholder="Optional" autocomplete="off" enterkeyhint="done"></div></div>
+      ${foot("Daran erkennt Kassensturz Überweisungen deiner Partnerin oder deines Partners aufs Gemeinschaftskonto. Mehrere Namen trennst du mit Komma.")}
+    </div>`);
+
+  on(view, "keydown", "input", (event, input) => {
+    if (event.key === "Enter") {
       event.preventDefault();
       input.blur();
     }
   });
+  on(view, "change", "input[name=owner_name], input[name=partner_name]", async (_event, input) => {
+    const key = input.name;
+    const value = input.value.split(/\s+/).filter(Boolean).join(" ").slice(0, 80);
+    input.value = value;
+    if (value === saved[key]) return;
+    input.disabled = true;
+    try {
+      await api.patch("/api/settings", { [key]: value });
+      saved[key] = value;
+      invalidateCaches();
+      toast("Gespeichert.");
+    } catch (error) {
+      input.value = saved[key];
+      if (!error?.cancelled) showError(error);
+    } finally {
+      input.disabled = false;
+    }
+  });
+  return null;
+}
 
-  const pwForm = $("[data-password]", root);
-  pwForm.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const error = $("[data-pw-error]", root);
-    const data = formData(pwForm);
-    const fail = (text) => {
-      error.textContent = text;
-      error.classList.remove("hidden");
-    };
-    error.classList.add("hidden");
-    if (!data.old) return fail("Bitte dein aktuelles Passwort eingeben.");
-    if (data.new.length < 8) return fail("Das neue Passwort braucht mindestens 8 Zeichen.");
-    if (data.new !== data.repeat) return fail("Die neuen Passwörter stimmen nicht überein.");
-    await busy(event.submitter, async () => {
+// ---------------------------------------------------------------------------- Sicherheit
+
+// Notfall-Sperre steps (api-contract §3.1): [text, ok] per value; null = show nothing. Same wording as the shell.
+const EMERGENCY_STEPS = {
+  bank: { revoked: ["Bankfreigabe beendet", true], no_session: ["Es bestand keine Bankfreigabe", true], none: null, not_revoked: ["Bankfreigabe konnte nicht beendet werden", false] },
+  sessions: { ended: ["Alle Anmeldungen beendet", true], failed: ["Anmeldungen ließen sich nicht beenden", false] },
+  push: { removed: ["Alle Geräte für Mitteilungen entfernt", true], failed: ["Geräte für Mitteilungen ließen sich nicht entfernen", false] },
+  wallet: { rotated: ["Apple-Pay-Link erneuert (der alte funktioniert nicht mehr)", true], failed: ["Apple-Pay-Link ließ sich nicht erneuern", false] },
+  vault: { locked: ["Tresor gesperrt", true] },
+  keychain: { deleted: ["Schlüssel aus dem Schlüsselbund gelöscht", true], absent: ["Kein Schlüssel im Schlüsselbund", true], unavailable: null, failed: ["Schlüssel ließ sich nicht löschen", false] },
+  remote_lock: { set: ["Kassensturz auf allen Geräten gesperrt", true], failed: ["Die Sperre ließ sich nicht setzen", false] },
+};
+const STEP_ORDER = ["bank", "sessions", "push", "wallet", "vault", "keychain", "remote_lock"];
+const IDLE_CHOICES = [1, 2, 3, 5, 10, 15];
+
+function checkDot(state) {
+  if (state === "ok") return statusDot("good");
+  if (state === "fail") return statusDot("critical");
+  if (state === "warn") return statusDot("warning");
+  return html`<span class="status-dot ms-dot-unknown" aria-hidden="true">?</span>`;
+}
+
+function checkRow(c) {
+  const state = checkState(c);
+  const detail = text(c.detail);
+  const fix = state === "ok" ? "" : text(c.fix);
+  const word = { ok: "In Ordnung", warn: "Zum Ansehen", fail: "Problem", unknown: "Unklar" }[state];
+  return html`<div class="item ms-check" role="listitem">${checkDot(state)}<span class="body">
+      <span class="title">${c.title}<span class="sr-only">: ${word}</span></span>
+      ${detail ? html`<span class="meta wrap">${detail}</span>` : ""}
+      ${fix ? html`<span class="ms-fix"><span class="ms-fix-label">Lösung:</span> ${fix}</span>` : ""}
+    </span></div>`;
+}
+
+function summaryCard(s, mode) {
+  let tone;
+  let title;
+  let line;
+  if (!s.readable) {
+    tone = "warning";
+    title = "Selbstprüfung nicht lesbar";
+    line = "Kassensturz konnte das Ergebnis gerade nicht anzeigen. Am Mac zeigt es dir „kassensturz check“.";
+  } else if (s.fails.length) {
+    tone = "critical";
+    title = plural(s.fails.length, "Problem", "Probleme");
+    line = "Behebe das bald am Mac. Wie, steht bei jedem Punkt.";
+  } else if (s.looks.length) {
+    tone = "warning";
+    title = `${count(s.looks.length)} ${s.looks.length === 1 ? "Punkt" : "Punkte"} zum Ansehen`;
+    line = "Kassensturz läuft. Sieh dir die Punkte unten an, wenn du Zeit hast.";
+  } else {
+    tone = "good";
+    title = "Alles in Ordnung";
+    line = `Alle ${count(s.oks.length)} Prüfungen ohne Befund.`;
+  }
+  const modeLine = mode === "mac" ? "" : mode === "test-instance"
+    ? "Das ist die Testversion mit Beispieldaten. Die Schutzmaßnahmen des Macs gelten hier nicht."
+    : "Das ist eine Entwicklungsversion. Die Schutzmaßnahmen des Macs gelten hier nicht.";
+  return html`<section class="card ms-summary ${tone}" aria-labelledby="ms-summary-title">
+    <span class="ms-summary-icon ${tone}" aria-hidden="true">${icon(tone === "good" ? "shield" : tone === "critical" ? "exclamation-circle" : "triangle", { size: 28 })}</span>
+    <div class="ms-summary-body"><p class="ms-summary-title" id="ms-summary-title">${title}</p><p class="ms-summary-text">${line}</p>${modeLine ? html`<p class="ms-summary-text">${modeLine}</p>` : ""}</div>
+  </section>`;
+}
+
+function emergencyBlock(emergency) {
+  const last = emergency && typeof emergency === "object" ? emergency.last : null;
+  const rows = [];
+  let warning = "";
+  if (last && typeof last === "object") {
+    const steps = last.steps && typeof last.steps === "object" ? last.steps : {};
+    const items = STEP_ORDER.map((key) => EMERGENCY_STEPS[key]?.[steps[key]]).filter(Boolean)
+      .map(([label, ok]) => html`<div class="item ms-step-result">${statusDot(ok ? "good" : "critical")}<span class="body"><span class="title">${label}</span></span></div>`);
+    const meta = [whenText(last.since), last.by === "terminal" ? "am Mac" : "in der App", last.lifted_at ? "aufgehoben" : ""].filter(Boolean).join(" · ");
+    rows.push(disclosure({ title: "Letzte Notfall-Sperre", meta, body: items.length ? items : html`<div class="item no-lead"><span class="body"><span class="meta">Keine Einzelheiten gespeichert.</span></span></div>`, id: "ms-emergency-steps" }));
+    if (last.bank_pending === true && !last.bank_finished_at) {
+      warning = html`<div class="callout warn ms-callout">${icon("triangle")}<div><div class="title">Bankfreigabe konnte nicht beendet werden</div>
+        <div class="text">Beende sie unter Bankverbindungen mit „Freigabe beenden“ oder lösche die Application im Enable-Banking-Kontrollzentrum.</div>
+        <a class="btn small ms-callout-link" href="#/konten/verbindungen">Zu den Bankverbindungen</a></div></div>`;
+    }
+  }
+  rows.push(row({ title: "Notfall-Sperre auslösen", action: "ms-emergency", kind: "danger", cls: "center" }));
+  return html`<div class="ms-block">${head("Notfall-Sperre")}${warning}${group(rows, {
+    footer: "Für den Notfall: Handy verloren, Verdacht auf Schadsoftware oder eine Anfrage in deiner Bank-App, die du nicht selbst ausgelöst hast. Sie beendet alle Anmeldungen und Mitteilungen, sperrt den Tresor und beendet die Bankfreigabe. Aufheben geht nur am Mac: kassensturz entsperren.",
+  })}</div>`;
+}
+
+async function renderSicherheit(view, route, app) {
+  // The self-check, the sessions and the settings must load: no guessing on this page.
+  const [status, sessionsRaw, settings, emergency, push] = await Promise.all([
+    api.get("/api/security/status"),
+    api.get("/api/sessions"),
+    api.get("/api/settings"),
+    api.get("/api/emergency").catch(() => null),
+    api.get("/api/push").catch(() => null),
+  ]);
+  const s = checkSummary(status);
+  const mode = text(status?.mode);
+  const sessions = list(sessionsRaw).filter((x) => x && SESSION_ID.test(String(x.id)));
+  const devicesCheck = s.checks.find((c) => c.id === "devices");
+  const pushList = list(push?.devices);
+  const unconfirmed = pushList.filter((d) => d && d.confirmed !== true).length;
+  let idle = Number.isInteger(settings?.idle_lock_minutes) ? settings.idle_lock_minutes : 5;
+  const autoUnlock = settings?.auto_unlock === true;
+
+  const sessionRow = (x) => {
+    const meta = [x.current === true ? "Dieses Gerät" : "", text(x.device), x.last_used ? `zuletzt ${agoShort(x.last_used)}` : "", x.locked === true ? "gesperrt" : ""].filter(Boolean).join(" · ");
+    return html`<div class="item no-lead ms-session"><span class="body"><span class="title">${text(x.label) || "Gerät"}</span>${meta ? html`<span class="meta wrap">${meta}</span>` : ""}</span>
+      <button type="button" class="btn small" data-ms-end="${x.id}" data-current="${x.current === true ? "1" : "0"}">Abmelden</button></div>`;
+  };
+
+  const idleRow = () => menuRow({ title: "Automatisch sperren", value: plural(idle, "Minute", "Minuten"), action: "ms-idle", lead: iconTile("clock") });
+
+  mount(view, html`
+    ${header(route, "Sicherheit", "Kassensturz prüft sich selbst. Was hier fehlt, behebst du am Mac – die App kann nichts davon ändern.")}
+    ${summaryCard(s, mode)}
+    ${s.fails.length ? html`<div class="ms-block">${head("Muss behoben werden")}<div class="group" role="list">${s.fails.map(checkRow)}</div></div>` : ""}
+    ${s.looks.length ? html`<div class="ms-block">${head("Zum Ansehen")}<div class="group" role="list">${s.looks.map(checkRow)}</div></div>` : ""}
+    ${s.oks.length ? html`<div class="ms-block">${s.fails.length || s.looks.length ? "" : head("Selbstprüfung")}<div class="group ms-oks">${disclosure({
+      title: s.fails.length || s.looks.length ? "Alles andere ist in Ordnung" : "Alle Prüfungen",
+      lead: statusDot("good"),
+      meta: plural(s.oks.length, "Prüfung", "Prüfungen"),
+      body: html`<div role="list">${s.oks.map(checkRow)}</div>`,
+      id: "ms-oks",
+    })}</div></div>` : ""}
+    ${foot("Kassensturz prüft das alle 10 Minuten. Dieselbe Prüfung zeigt dir der Mac mit „kassensturz check“.", "ms-footer-tight")}
+
+    <div class="ms-block">${head("Anmeldung")}${group([
+      idleRow(),
+      row({ lead: iconTile("lock"), title: "Passwort ändern", value: "Am Mac", kind: "setting" }),
+      cmdRow("kassensturz passwort", "Im Terminal eingeben:"),
+    ], { footer: "Ohne Eingabe sperrt sich Kassensturz nach dieser Zeit und löscht die Anzeige. Eine längere Zeit bestätigst du mit deinem Passwort. Dein Passwort änderst du nur am Mac – so kann es niemand mit deinem Handy ändern." })}</div>
+
+    ${block("Nach einem Neustart", [
+      row({ lead: iconTile("refresh"), title: "Automatisch entsperren", value: autoUnlock ? "An" : "Aus", kind: "setting" }),
+      settings?.auto_unlock_text ? html`<div class="item no-lead ms-note"><span class="body"><span class="meta wrap">${text(settings.auto_unlock_text)}</span></span></div>` : "",
+      mode === "mac" ? cmdRow(`kassensturz auto-entsperren ${autoUnlock ? "aus" : "an"}`, "Umstellen nur am Mac:") : "",
+    ])}
+
+    <div class="ms-block">${head("Angemeldete Geräte")}${group(sessions.length ? sessions.map(sessionRow) : [html`<div class="item no-lead"><span class="body"><span class="meta">Keine Anmeldung gefunden.</span></span></div>`])}
+      <div class="group ms-gap">${row({ title: "Auf allen Geräten abmelden", action: "ms-everywhere", kind: "danger", cls: "center" })}</div>
+      ${foot("Nach 30 Tagen meldet sich jedes Gerät von selbst ab. Abmelden löscht auf dem Gerät alles, was Kassensturz dort hatte.")}
+    </div>
+
+    ${block("Freigegebene Geräte", [
+      row({ lead: iconTile("shield"), title: "Wer Kassensturz erreicht", meta: devicesCheck ? text(devicesCheck.detail) : mode === "mac" ? "Noch nicht geprüft." : "Gibt es nur in der Installation auf deinem Mac.", cls: "ms-multi" }),
+      mode === "mac" ? cmdRow("kassensturz geraete", "Liste und Freigaben am Mac:") : "",
+    ], { footer: "Nur Geräte, die du am Mac freigegeben hast, erreichen Kassensturz überhaupt. Ein neues Gerät gibst du am Mac frei: kassensturz geraete hinzufuegen." })}
+
+    ${block("Mitteilungen", [
+      row({ lead: iconTile("bell"), title: "Geräte", value: unconfirmed ? "" : pushList.length ? count(pushList.length) : "Keine", end: unconfirmed ? tag("warning", `${count(unconfirmed)} unbestätigt`) : undefined, href: "#/einstellungen/mitteilungen", kind: "setting" }),
+    ], { footer: "Beträge zeigen nur Geräte, die du dort bestätigt hast." })}
+
+    ${emergencyBlock(emergency)}
+
+    ${settings?.data_dir ? html`<div class="ms-block ms-desktop">${head("Datenordner")}${group([html`<div class="item no-lead ms-cmd-row"><span class="body"><span class="ms-cmd-head"><span class="meta wrap">Ordner auf deinem Mac:</span><button type="button" class="btn small" data-ms-copy="${text(settings.data_dir)}" aria-label="Pfad kopieren">Kopieren</button></span><code class="ms-cmd">${text(settings.data_dir)}</code></span></div>`],
+      { footer: "Hier liegen deine Datenbank und die Protokolle, nur auf deinem Mac." })}</div>` : ""}`);
+
+  on(view, "click", "[data-action=ms-idle]", async (_event, button) => {
+    const options = IDLE_CHOICES.includes(idle) ? IDLE_CHOICES : [...IDLE_CHOICES, idle].sort((a, b) => a - b);
+    const picked = await menu(button, options.map((n) => ({ value: n, label: `nach ${plural(n, "Minute", "Minuten")}`, checked: n === idle })), { label: "Automatisch sperren" });
+    if (!Number.isInteger(picked) || picked === idle) return;
+    try {
+      await api.patch("/api/settings", { idle_lock_minutes: picked }, { confirmText: "Eine längere Sperrzeit bestätigst du mit deinem Passwort." });
+    } catch (error) {
+      if (!error?.cancelled) showError(error);
+      return;
+    }
+    idle = picked;
+    replaceRow(button, idleRow());
+    toast(`Sperrt nach ${plural(idle, "Minute", "Minuten")}.`);
+  });
+
+  on(view, "click", "[data-ms-end]", async (_event, button) => {
+    const id = button.dataset.msEnd;
+    if (!SESSION_ID.test(String(id))) return;
+    const own = button.dataset.current === "1";
+    const answer = await actionSheet({
+      title: own ? "Dieses Gerät abmelden?" : "Gerät abmelden?",
+      message: own
+        ? "Kassensturz löscht dann alles, was es auf diesem Gerät gespeichert hat. Wieder hinein kommst du mit deinem Passwort."
+        : "Das Gerät muss sich danach mit dem Passwort neu anmelden. Seine Mitteilungen enden auch.",
+      actions: [{ label: "Abmelden", value: true, danger: true }],
+    });
+    if (answer !== true) return;
+    await busy(button, async () => {
       try {
-        await api.post("/api/password", { old: data.old, new: data.new });
-        pwForm.reset();
-        toast("Passwort geändert. Andere Geräte wurden abgemeldet.");
-      } catch (e) {
-        fail(e.message || "Das hat nicht geklappt.");
+        await endSession(id); // the own session wipes this device and never settles
+      } catch (error) {
+        if (!error?.cancelled) showError(error);
+        return;
       }
+      toast("Abgemeldet.");
+      app.refresh();
     });
   });
 
-  on(root, "click", "[data-copy]", () => copyText(settings.data_dir));
-  on(root, "click", "[data-action=refresh]", (_e, button) =>
-    busy(button, async () => {
-      try {
-        await api.post("/api/refresh");
-        invalidateCaches();
-        toast("Fertig – alles neu ausgewertet.");
-      } catch (error) {
-        showError(error);
-      }
-    }));
-  on(root, "click", "[data-action=demo-load]", (_e, button) =>
-    busy(button, async () => {
-      try {
-        await api.post("/api/demo/load");
-        toast("Beispieldaten geladen.");
-        app.refresh();
-      } catch (error) {
-        showError(error);
-      }
-    }));
-  on(root, "click", "[data-action=demo-remove]", async (_e, button) => {
-    const ok = await confirmDialog("Beispieldaten entfernen?", "Alle Beispielkonten und -buchungen werden gelöscht. Echte Daten bleiben unberührt.", { confirm: "Entfernen", danger: true });
-    if (!ok) return;
-    await busy(button, async () => {
-      try {
-        await api.post("/api/demo/remove");
-        toast("Beispieldaten entfernt.");
-        app.refresh();
-      } catch (error) {
-        showError(error);
-      }
+  on(view, "click", "[data-action=ms-everywhere]", () => everywhereSheet());
+
+  on(view, "click", "[data-action=ms-emergency]", async (_event, button) => {
+    const answer = await actionSheet({
+      title: "Notfall-Sperre auslösen?",
+      message: "Beendet sofort alle Anmeldungen und Mitteilungen auf allen Geräten, sperrt den Tresor und beendet die Bankfreigabe. Aufheben kannst du sie nur am Mac im Terminal.",
+      actions: [{ label: "Notfall-Sperre auslösen", value: true, danger: true }],
     });
-  });
-  on(root, "click", "[data-action=logout]", (_e, button) => logout(button));
-  on(root, "click", "[data-action=logout-everywhere]", async (_e, button) => {
-    const ok = await confirmDialog("Auf allen Geräten abmelden?",
-      "Alle Geräte, auch dieses, werden abgemeldet und müssen sich mit dem Passwort neu anmelden. Deine Daten und Bank-Zugänge bleiben erhalten.",
-      { confirm: "Überall abmelden", danger: true });
-    if (!ok) return;
+    if (answer !== true) return;
     await busy(button, async () => {
       try {
-        await api.post("/api/logout-everywhere");
-        location.reload();
+        await emergencyLock(); // on success the shell shows the result with every step; never settles
       } catch (error) {
-        showError(error);
+        if (!error?.cancelled) showError(error);
       }
     });
   });
   return null;
 }
 
-/** Ask for the app password, then switch automatic unlocking on. Resolves true when it is on. */
-function enableAutoUnlock() {
-  const s = sheet("Automatisch entsperren", html`
-    <form data-unlock-form novalidate>
-      <p class="muted small">Der Schlüssel zu deinen Bank-Zugangsdaten wird dann als Datei im Datenordner gespeichert.
-        Wer Zugriff auf diesen Ordner hat, kann die Zugangsdaten ohne dein Passwort entschlüsseln. Bestätige das mit deinem Passwort.</p>
-      ${field("Dein Kassensturz-Passwort", html`<input class="input" id="unlock-pw" type="password" name="password" autocomplete="current-password" required>`, { id: "unlock-pw" })}
-      <p class="small neg hidden" data-unlock-error role="alert"></p>
-      <div class="sheet-actions"><button type="button" class="btn" data-close>Abbrechen</button><button class="btn primary">${icon("lock")} Einschalten</button></div>
-    </form>`);
-  const form = $("[data-unlock-form]", s.element);
-  const error = $("[data-unlock-error]", s.element);
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    error.classList.add("hidden");
-    const password = form.password.value;
-    if (!password) {
-      error.textContent = "Bitte dein Passwort eingeben.";
-      error.classList.remove("hidden");
-      return;
-    }
-    await busy(event.submitter, async () => {
-      try {
-        await api.patch("/api/settings", { auto_unlock: true, password });
-        toast("Automatisches Entsperren ist an.");
-        s.close(true);
-      } catch (e) {
-        error.textContent = e.message || "Das hat nicht geklappt.";
-        error.classList.remove("hidden");
-        form.password.value = "";
-        form.password.focus();
-      }
-    });
+function everywhereSheet() {
+  const s = sheet("Auf allen Geräten abmelden", html`<div class="ms-form">
+      <p class="ms-sheet-text">Alle Geräte, auch dieses, werden abgemeldet und müssen sich mit dem Passwort neu anmelden. Alle Geräte für Mitteilungen werden entfernt. Deine Daten bleiben erhalten.</p>
+      <div class="group">${switchRow({ name: "rotate", label: "Apple-Pay-Link erneuern", help: "Der alte Link im Kurzbefehl funktioniert dann nicht mehr. Den neuen holst du dir unter Apple Pay.", checked: true })}</div>
+    </div>`, {
+    detent: "auto",
+    foot: html`<button type="button" class="btn danger filled block" data-ms-everywhere-go>Überall abmelden</button>`,
   });
-  return s.done.then((value) => value === true);
+  on(s.element, "click", "[data-ms-everywhere-go]", (_event, button) => busy(button, async () => {
+    const rotate = $("input[name=rotate]", s.element)?.checked !== false;
+    try {
+      await logoutEverywhere({ rotateWallet: rotate }); // wipes this device and reloads
+    } catch (error) {
+      if (!error?.cancelled) showError(error);
+    }
+  }));
 }
 
-async function currentPushEndpoint() {
-  try {
-    const registration = await navigator.serviceWorker?.getRegistration();
-    const subscription = registration && (await registration.pushManager?.getSubscription());
-    return subscription?.endpoint || null;
-  } catch {
-    return null;
-  }
+// ---------------------------------------------------------------------------- Hilfe
+
+const TERMS = [
+  ["Noch frei", "Was bis zum nächsten Gehalt übrig ist, nachdem Miete, Abos und Sparraten bis dahin abgezogen sind."],
+  ["Gehaltsmonat", "Die Zeit von einem Gehaltseingang bis zum Tag vor dem nächsten, zum Beispiel 27. Nov. – 23. Dez."],
+  ["Alltagskonten", "Die Konten, von denen du im Alltag bezahlst. Sie zählen für ‚Noch frei‘."],
+  ["Rücklagen", "Tagesgeld und anderes Erspartes. Es zählt zum Vermögen, aber nicht zu ‚Noch frei‘."],
+  ["Feste Kosten", "Alles, was regelmäßig abgebucht wird: Miete, Versicherungen, Abos."],
+  ["Flexible Ausgaben", "Alles außerhalb deiner Verträge, zum Beispiel Einkäufe und Essen."],
+  ["Puffer", "Betrag, unter den deine Alltagskonten nie fallen sollen. Er wird von ‚Noch frei‘ abgezogen."],
+  ["Rücklage für Jahresverträge", "Was du jeden Monat für Verträge beiseitelegst, die nur ein paar Mal im Jahr abgebucht werden."],
+  ["Zwischen deinen Konten", "Geld, das von einem deiner Konten auf ein anderes geht. Es zählt weder als Einnahme noch als Ausgabe."],
+  ["Gemeinschaftskonto", "Ein Konto, das du mit deiner Partnerin oder deinem Partner teilst. Es trägt das Zeichen ‚Gemeinsam‘."],
+  ["üblich", "Der Schnitt der letzten 6 Gehaltsmonate bis zum gleichen Tag."],
+  ["vorgemerkt", "Eine Buchung, die die Bank schon kennt, aber noch nicht abgeschlossen hat."],
+];
+
+async function renderHilfe(view, route) {
+  const rule = (sample, title, meta) => html`<div class="item ms-rule"><span class="ms-sample">${sample}</span><span class="body"><span class="title">${title}</span><span class="meta wrap">${meta}</span></span></div>`;
+  mount(view, html`
+    ${header(route, "So funktioniert Kassensturz", "Drei Regeln und die wichtigsten Begriffe. Mehr musst du nicht wissen.")}
+    ${block("Die drei Regeln", [
+      rule(html`<button type="button" class="btn small" data-ms-sample>Tippen</button>`, "Blau heißt: Hier kannst du tippen.", "Knöpfe, Links, Schalter und der aktive Tab sind blau – sonst nichts."),
+      rule(tag("good", "im Plan"), "Ein Symbol mit einem Wort zeigt einen Zustand.", "Zum Beispiel ✓ „Reicht bis zum Gehalt“ oder ! „wird knapp“. Nie nur eine Farbe."),
+      rule(html`<span class="ms-sample-row"><span>Mehr</span>${CHEVRON}</span>`, "Ein Pfeil › heißt: Dahinter gibt es mehr.", "Eine Zeile ohne Pfeil öffnet ein Fenster über der Seite."),
+    ], { footer: "Ein grauer „−“-Betrag ist Geld, das rausgeht, ein grüner „+“-Betrag Geld, das reinkommt. Rot erscheint nur, wenn ein Konto im Minus ist oder ein Budget überschritten." })}
+    ${block("Begriffe", TERMS.map(([term, meaning]) => html`<div class="item no-lead ms-term"><span class="body"><span class="title">${term}</span><span class="meta wrap">${meaning}</span></span></div>`))}
+    ${block("Darauf kannst du dich verlassen", [
+      row({ lead: iconTile("lock"), title: "Kassensturz kann kein Geld bewegen.", meta: "Es liest deine Konten nur. Kein Auftrag an deine Bank geht von hier aus.", cls: "ms-multi" }),
+      row({ lead: iconTile("shield"), title: "Kassensturz fragt nie nach PIN, Code oder Bank-Passwort.", meta: "Fragt etwas danach, ist es nicht Kassensturz: nichts eingeben und die Notfall-Sperre auslösen.", cls: "ms-multi" }),
+      row({ lead: iconTile("home"), title: "Deine Daten bleiben bei dir.", meta: "Sie liegen auf deinem Mac. Die App lädt nichts von fremden Servern und speichert auf dem Handy keine Kontodaten.", cls: "ms-multi" }),
+    ])}
+    <div class="ms-block"><button type="button" class="btn block" data-action="ms-welcome">Einführung noch einmal ansehen</button></div>`);
+  on(view, "click", "[data-ms-sample]", () => toast("Genau so sieht ein Knopf aus."));
+  on(view, "click", "[data-action=ms-welcome]", () => showWelcome({ replay: true }));
+  return null;
 }
 
-const PUSH_TEXT = {
-  on: "Dieses Gerät bekommt Mitteilungen bei wichtigen Hinweisen.",
-  off: "Bekomme wichtige Hinweise als Mitteilung: Gehalt ist da, es wird knapp, ein Vertrag wird teurer, doppelte Abbuchung. Freitags dazu, was fürs Wochenende noch frei ist.",
-};
-
-const PUSH_BADGE = {
-  on: html`<span class="badge good">${icon("check")} an</span>`,
-  off: html`<span class="badge">aus</span>`,
-  denied: html`<span class="badge warn">blockiert</span>`,
-  "needs-install": html`<span class="badge">nicht verfügbar</span>`,
-  unsupported: html`<span class="badge">nicht verfügbar</span>`,
-};
-
-/** Fill the "Mitteilungen" card: status of this device, switch, test and the registered devices. */
-async function paintPush(root) {
-  const [status, server, endpoint] = await Promise.all([
-    pushStatus().catch(() => "unsupported"),
-    api.get("/api/push").catch(() => null),
-    currentPushEndpoint(),
-  ]);
-  const body = $("[data-push-body]", root);
-  if (!body || !root.isConnected) return;
-  const devices = server?.devices || [];
-  const missing = server && !server.available;
-  const canSwitch = (status === "on" || status === "off") && !missing;
-  mount($("[data-push-badge]", root), PUSH_BADGE[status] || "");
-  mount(body, html`
-    <p class="small muted">${PUSH_TEXT[status] || PUSH_HELP[status] || ""}</p>
-    ${status === "needs-install" ? html`<ol class="steps small"><li>Kassensturz über https öffnen, z. B. über Tailscale.</li>
-      <li>In Safari: Teilen → „Zum Home-Bildschirm“.</li><li>Kassensturz vom Home-Bildschirm öffnen und hier einschalten.</li></ol>` : ""}
-    ${missing ? html`<div class="callout warn small">${icon("alert")}<div class="text">Auf dem Server fehlt das Paket für Mitteilungen (pywebpush). Ohne es kann Kassensturz nichts senden.</div></div>` : ""}
-    <label class="check push-switch ${canSwitch ? "" : "disabled"}"><input type="checkbox" data-push-toggle ${status === "on" ? "checked" : ""} ${canSwitch ? "" : "disabled"}>
-      <span><b>Mitteilungen auf diesem Gerät</b><br><span class="small muted">Du kannst sie jederzeit wieder ausschalten.</span></span></label>
-    <div class="sheet-sub">Angemeldete Geräte</div>
-    ${devices.length ? html`<div class="list push-devices">${devices.map((d) => html`<div class="item">
-        <span class="avatar sm">${icon(/iphone|android/i.test(d.label || "") ? "phone" : "bell")}</span>
-        <span class="body"><span class="title">${d.label || "Gerät"}${endpoint && d.endpoint === endpoint ? html` <span class="badge accent">dieses Gerät</span>` : ""}</span>
-          <span class="meta">angemeldet am ${d.created ? dateDE(d.created) : "–"}</span></span>
-      </div>`)}</div>
-      <button type="button" class="btn small mt-2" data-push-test>${icon("bell")} Testmitteilung senden</button>`
-    : html`<p class="small faint">Noch kein Gerät angemeldet.</p>`}`);
-}
-
-const PAGES = {
-  "": renderMenu,
-  konten: renderKonten,
-  kategorien: renderKategorien,
-  import: renderImport,
-  einstellungen: renderEinstellungen,
-};
+// Exported for pages/mitteilungen.js (same package): the shared look of this package.
+export { block, cmdRow, foot, head, header, menuRow };

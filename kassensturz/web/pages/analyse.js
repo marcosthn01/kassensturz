@@ -35,10 +35,10 @@ export const plural = (n, one, many) => `${count(n)} ${n === 1 ? one : many}`;
 /** „487" – whole euros without the sign, for „487 von 650 €". */
 export const wholeNumber = (cents) => eurWhole(cents).replace(/\s?€$/, "");
 
-/** „Gehaltsmonat" in salary mode, „Monat" otherwise (vocabulary §1.4). */
+/** „Gehaltsmonat" in salary mode, „Monat" otherwise (vocabulary §1.4); `dat` = „in den … Gehaltsmonaten". */
 export function periodWords(mode) {
   const salary = mode === "salary";
-  return { one: salary ? "Gehaltsmonat" : "Monat", many: salary ? "Gehaltsmonate" : "Monate" };
+  return { one: salary ? "Gehaltsmonat" : "Monat", many: salary ? "Gehaltsmonate" : "Monate", dat: salary ? "Gehaltsmonaten" : "Monaten" };
 }
 
 /** „November" for 2026-11; the year only when it is not this year („Dezember 2025"). */
@@ -62,6 +62,8 @@ function timesText(factor) {
  */
 export function compareDelta(value, base, { higherIsGood = false } = {}) {
   if (!isCents(value) || !isCents(base) || base <= 0) return null;
+  // Nothing at all: „100 % weniger als üblich" is a riddle, the usual amount is the answer.
+  if (value <= 0 && eurWhole(base) !== "0 €") return { dir: "down", good: !higherIsGood, text: `üblich: ${eurWhole(base)}` };
   const ratio = value / base - 1;
   if (Math.abs(ratio) <= 0.05) return { dir: "flat", good: null, text: "wie üblich" };
   const up = ratio > 0;
@@ -74,6 +76,26 @@ export function amountVsTypical(total, typical) {
   const diff = total - typical;
   if (Math.abs(diff) < Math.max(100, Math.abs(typical) * 0.05) || eurWhole(Math.abs(diff)) === "0 €") return "wie üblich";
   return `${eurWhole(Math.abs(diff))} ${diff > 0 ? "mehr" : "weniger"} als üblich`;
+}
+
+/**
+ * The running period compares with the earlier periods „bis zum gleichen Tag". A payment that comes
+ * once per period (rent, a monthly ticket) falls on day 5 this time and on day 6 last time, so
+ * „1.650 € mehr als üblich" on day 5 would be an alarm about a date, not about spending. When the
+ * total so far still lies within a whole usual period, the row says „im üblichen Rahmen" instead.
+ */
+function runningVsTypical(total, typical, average) {
+  const plain = amountVsTypical(total, typical);
+  if (/mehr als üblich$/.test(plain) && isCents(average) && average > 0 && total <= average * 1.05) return "im üblichen Rahmen";
+  return plain;
+}
+
+/** Same rule for a hero delta that says „mehr" on the running period. */
+function runningDelta(delta, total, average) {
+  if (delta?.dir === "up" && isCents(average) && average > 0 && isCents(total) && total <= average * 1.05) {
+    return { dir: "flat", good: null, text: "im üblichen Rahmen" };
+  }
+  return delta;
 }
 
 /** Stat tile (§4.15): label, whole-euro value, delta {text, dir, good}. */
@@ -164,6 +186,38 @@ function node(template) {
   return box.firstElementChild;
 }
 
+/**
+ * Page lifetime, safe against an early cleanup call. app.js (shared) assigns a page's cleanup before
+ * the view transition has swapped that page in, and the swap then runs the *new* page's cleanup.
+ * A cleanup call while the view is still being swapped in (`.is-pending`) is therefore ignored, and
+ * `live()` also turns false once the view has left the document, so nothing keeps running (or
+ * fetching) for a page that is gone, even when the real cleanup call never comes.
+ */
+function lifetime(view) {
+  let stopped = false;
+  const stops = [];
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    for (const fn of stops.splice(0)) {
+      try {
+        fn();
+      } catch {
+        /* keep stopping the rest */
+      }
+    }
+  };
+  return {
+    live: () => !stopped && view.isConnected,
+    onStop: (fn) => stops.push(fn),
+    stop,
+    cleanup: () => {
+      if (view.isConnected && view.classList.contains("is-pending")) return;
+      stop();
+    },
+  };
+}
+
 // ---------------------------------------------------------------------------- period stepper (§5.6 filter row)
 
 function filterRow({ start, end, p, first, scope, accountList, menu }) {
@@ -221,11 +275,19 @@ function overviewHero(c) {
   if (n < 2) explain = `Für einen Vergleich fehlt noch Verlauf – nach dem ersten vollen ${c.words.one} geht es los.`;
   else if (r.running) explain = `Üblich = Schnitt der letzten ${n} ${c.words.many} bis zum gleichen Tag.`;
   else explain = `Üblich = Schnitt der ${n} ${c.words.many} davor.`;
+  let delta = n >= 2 ? compareDelta(r.expenses, r.typical_spent) : null;
+  // Running period: contract payments (rent, insurance) that came a few days earlier than in the
+  // periods before make „11-mal so viel wie üblich" out of an ordinary month. When the flexible
+  // spending alone is not above the usual, say exactly that.
+  if (r.running && delta?.dir === "up" && isCents(r.fixed) && r.fixed > 0) {
+    const flexible = compareDelta(Math.max(0, r.expenses - r.fixed), r.typical_spent);
+    if (!flexible || flexible.dir !== "up") delta = { dir: "flat", good: null, text: "mehr als üblich – nur durch feste Kosten" };
+  }
   return hero({
     label,
     cents: isCents(r.expenses) ? r.expenses : 0,
     size: "md",
-    delta: n >= 2 ? compareDelta(r.expenses, r.typical_spent) : null,
+    delta,
     explain,
   });
 }
@@ -241,8 +303,13 @@ function overviewTiles(c) {
   // „davon" only when the savings fit into what was left; otherwise they came from the balance.
   else if (saved > 0) leftDelta = { text: saved <= left ? `davon ${eurWhole(saved)} gespart` : `${eurWhole(saved)} gespart` };
   else leftDelta = { text: "Eingenommen minus ausgegeben" };
+  let incomeDelta = n >= 2 ? compareDelta(income, r.typical_income, { higherIsGood: true }) : null;
+  // Running period, nothing in yet (e.g. the partner pays on the 25th): name the usual whole amount.
+  if (r.running && income <= 0 && incomeDelta && isCents(r.avg_income) && r.avg_income > 0) {
+    incomeDelta = { dir: "flat", good: null, text: `üblich: ${eurWhole(r.avg_income)} pro ${c.words.one}` };
+  }
   return html`<div class="tiles an-tiles">
-    ${tile("Eingenommen", eurWhole(income), n >= 2 ? compareDelta(income, r.typical_income, { higherIsGood: true }) : null)}
+    ${tile("Eingenommen", eurWhole(income), incomeDelta)}
     ${tile("Übrig", eurWhole(left), leftDelta)}
   </div>`;
 }
@@ -269,11 +336,11 @@ function rankRow(g, max, c) {
   } else {
     const parts = [plural(Number(g.count) || 0, "Buchung", "Buchungen")];
     if (refund) parts.push("mehr erstattet als ausgegeben");
-    else if (c.history && isCents(g.typical)) parts.push(amountVsTypical(total, g.typical));
+    else if (c.history && isCents(g.typical)) parts.push(r.running ? runningVsTypical(total, g.typical, g.average) : amountVsTypical(total, g.typical));
     meta = parts.filter(Boolean).join(" · ");
   }
   const share = shareText(total, r.expenses);
-  const tipLabel = c.history && isCents(g.typical) ? `deiner Ausgaben · üblich ${eurWhole(g.typical)}` : "deiner Ausgaben";
+  const tipLabel = `${eurWhole(total)} von ${eurWhole(r.expenses)} deiner Ausgaben`;
   return html`<a class="item an-rank" href="${href}">
     ${avatar(g.key || "ohne", g.icon || "dots")}
     <span class="body">
@@ -300,18 +367,21 @@ function categoriesSection(c) {
   const max = Math.max(1, ...groups.map((g) => g.total));
   const rows = groups.map((g) => rankRow(g, max, c));
   const top = groups.find((g) => g.total > 0);
-  const answer = top ? `Am meisten ging für ${top.name} raus: ${eurWhole(top.total)}, ${shareText(top.total, expenses)} deiner Ausgaben.` : "";
+  const answer = top
+    ? `Ausgaben nach Kategorien: am meisten für ${top.name || "Ohne Kategorie"}, ${eurWhole(top.total)}, das sind ${shareText(top.total, expenses)} deiner Ausgaben.`
+    : "Ausgaben nach Kategorien";
+  const typicalCell = (g) => (c.history && isCents(g.typical) ? eurWhole(g.typical) : "–");
+  // On the running period „üblich" means „bis zum gleichen Tag": the header says so.
   const table = tableView(
-    ["Kategorie", "Ausgegeben", "Üblich", "Anteil"],
-    groups.map((g) => [g.name || "Ohne Kategorie", eur(g.total), c.history && isCents(g.typical) ? eurWhole(g.typical) : "–", shareText(g.total, expenses)]),
+    ["Kategorie", r.running ? "Bisher" : "Ausgegeben", r.running ? "Üblich bis heute" : "Üblich", "Anteil"],
+    groups.map((g) => [g.name || "Ohne Kategorie", eur(g.total), typicalCell(g), shareText(g.total, expenses)]),
     [1, 2, 3],
   );
   return section({
     title: "Nach Kategorien",
     count: eurWhole(expenses),
     cls: "an-cats",
-    body: html`${answer ? html`<p class="sr-only">${answer}</p>` : ""}
-      <div class="group an-ranked">${rows.slice(0, 6)}${rows.length > 6 ? disclosure({ title: `Alle ${groups.length} Kategorien`, body: rows.slice(6), id: "an-more", open: c.ui.allOpen }) : ""}</div>
+    body: html`<div class="group an-ranked" role="group" aria-label="${answer}">${rows.slice(0, 6)}${rows.length > 6 ? disclosure({ title: `Alle ${groups.length} Kategorien`, body: rows.slice(6), id: "an-more", open: c.ui.allOpen }) : ""}</div>
       ${table}`,
   });
 }
@@ -360,7 +430,8 @@ function budgetsSection(c) {
       body: group([row({
         lead: iconTile("target"),
         title: `${count(kept)} von ${plural(n, "Budget", "Budgets")} eingehalten`,
-        end: over.length ? tag("critical", `${count(over.length)} überschritten`) : tag("good", "eingehalten"),
+        meta: over.length ? `Drüber: ${over.map((b) => b.name || "Budget").join(", ")}` : "Alle im Rahmen geblieben.",
+        cls: "an-budget-sum",
         href: MONTH_RE.test(period.label_month || "") ? `#/ausgaben/rueckblick/${period.label_month}` : "#/ausgaben/budgets",
       })]),
     });
@@ -459,10 +530,72 @@ function merchantsSection(c) {
 }
 
 function overviewBody(c) {
+  // Two columns from 1200 px (§2.7). The Verlauf moves to the wide left column there: its 12 periods
+  // need 12 × 44 px, more than the 380 px right column has. On the phone the order stays §5.6.
+  const trend = trendSection(c);
   return html`<div class="an-grid">
-    <div class="an-main">${reviewRow(c)}${overviewHero(c)}${overviewTiles(c)}${categoriesSection(c)}</div>
-    <div class="an-side">${budgetsSection(c)}${trendSection(c)}${splitSection(c)}${incomesSection(c)}${merchantsSection(c)}</div>
+    <div class="an-main">${reviewRow(c)}${overviewHero(c)}${overviewTiles(c)}${categoriesSection(c)}${c.trendInMain ? trend : ""}</div>
+    <div class="an-side">${budgetsSection(c)}${c.trendInMain ? "" : trend}${splitSection(c)}${incomesSection(c)}${merchantsSection(c)}</div>
   </div>`;
+}
+
+/**
+ * Columns for the Verlauf (§4.13): 6 below 1000 px, 12 above when every slot keeps ≥ 44 px
+ * (chart width minus the card padding and the axis band). Measured, not guessed from the window.
+ */
+function chartLayout(view, { wide = false } = {}) {
+  const desk = matches("(min-width: 1000px)");
+  const twoColumns = wide && matches("(min-width: 1200px)");
+  let width = view.clientWidth || document.documentElement.clientWidth - (desk ? 324 : 32);
+  if (desk && !twoColumns) width = Math.min(width, 680);
+  const column = twoColumns ? width - 380 - 24 : width;
+  return { slots: desk && column - 32 - 48 >= 12 * 44 ? 12 : 6, trendInMain: twoColumns };
+}
+
+/**
+ * The selected column's value label and the „Ø" label of the average line sit at the same spot when
+ * the running period (the last column) is close to the average. Move the „Ø" label to the left end of
+ * its line then (or under it). Runs again after every redraw of the chart (it redraws on resize).
+ */
+function keepLabelsApart(el) {
+  const fix = () => {
+    const svg = el.querySelector("svg");
+    const avg = svg?.querySelector("text.mark-label");
+    const val = svg?.querySelector("text.value-label");
+    // The average line is drawn after the value label and would strike through it: label on top,
+    // and lifted just above the line when the column ends right at the average.
+    if (val && svg.lastElementChild !== val) svg.append(val);
+    if (!avg || !val || avg.dataset.moved) return;
+    let a;
+    let v;
+    try {
+      const line = svg.querySelector("line.avg-line");
+      const ay = line ? Number(line.getAttribute("y1")) : NaN;
+      v = val.getBBox();
+      if (Number.isFinite(ay) && ay > v.y - 2 && ay < v.y + v.height + 2) {
+        val.setAttribute("y", String(Math.round(ay - 5)));
+        v = val.getBBox();
+      }
+      a = avg.getBBox();
+    } catch {
+      return;
+    }
+    const hits = (b) => b.x < v.x + v.width + 4 && v.x < b.x + b.width + 4 && b.y < v.y + v.height + 2 && v.y < b.y + b.height + 2;
+    if (!a.width) return;
+    avg.dataset.moved = "1";
+    if (!hits(a)) return;
+    avg.setAttribute("text-anchor", "start");
+    avg.setAttribute("x", "2");
+    try {
+      if (hits(avg.getBBox())) avg.setAttribute("y", String(Number(avg.getAttribute("y")) + a.height + 6));
+    } catch {
+      /* not rendered */
+    }
+  };
+  fix();
+  const observer = new MutationObserver(fix);
+  observer.observe(el, { childList: true });
+  return () => observer.disconnect();
 }
 
 function trendAria(rows, selected, average, words, what) {
@@ -472,7 +605,7 @@ function trendAria(rows, selected, average, words, what) {
   if (isCents(average)) parts.push(`üblich ${eurWhole(average)}`);
   const complete = rows.filter((t) => !t.running);
   const top = complete.length ? complete.reduce((a, b) => (b.value > a.value ? b : a)) : null;
-  const tail = top && top !== sel ? ` Am meisten im ${monthName(top.label_month)}: ${eurWhole(top.value)}.` : "";
+  const tail = top && top !== sel && (!sel || top.value > sel.value) && top.value > 0 ? ` Am meisten im ${monthName(top.label_month)}: ${eurWhole(top.value)}.` : "";
   return `${what} pro ${words.one}: ${parts.join(", ")}.${tail}`;
 }
 
@@ -495,21 +628,16 @@ async function renderOverview(view, route, app) {
   let accountList = [];
   let limits = { first: 0 };
   let token = 0;
-  let alive = true;
+  const life = lifetime(view);
   let framed = false;
-  let slots = slotCount();
-
-  function slotCount() {
-    // 6 columns on the phone and in the 380 px side column (≥ 1200 px), 12 in the single
-    // 680 px column between 1000 and 1199 px: every slot stays ≥ 44 px wide (§4.13).
-    return matches("(min-width: 1000px)") && !matches("(min-width: 1200px)") ? 12 : 6;
-  }
+  let layout = chartLayout(view, { wide: true });
+  let unlabel = null;
 
   async function fetchAll() {
     accountList = list(await accounts()).filter((a) => a && !a.hidden);
     if (!accountList.length) return { empty: true };
     state.scope = validScope(state.scope, accountList);
-    const n = slots;
+    const n = layout.slots;
     const periodRequest = api.get(`/api/analysis/period${qs(state.month ? { month: state.month, accounts: state.scope } : { offset: state.p || "", accounts: state.scope })}`);
     let p = state.p;
     if (state.month) p = offsetFrom((await periodRequest)?.offset);
@@ -568,12 +696,13 @@ async function renderOverview(view, route, app) {
       .map((t) => ({ ...t, value: t.expenses, income: isCents(t.income) ? t.income : 0, left: isCents(t.left) ? t.left : (t.income || 0) - t.expenses }));
     const c = {
       r, p: state.p, scope: state.scope, words: periodWords(r.mode), history: (Number(r.history_periods) || 0) >= 2,
-      trend: rows, budgets, ui,
+      trend: rows, budgets, ui, trendInMain: layout.trendInMain,
     };
     if (!framed) frame(r);
     else syncFilter(view, { start: r.start, end: r.end, p: state.p, first: limits.first, scope: state.scope, accountList });
     const content = view.querySelector("[data-an-content]");
     mount(content, overviewBody(c));
+    content.classList.remove("is-stale");
     drawTrend(content, c);
   }
 
@@ -582,7 +711,9 @@ async function renderOverview(view, route, app) {
     if (!el) return;
     const rows = c.trend;
     const selected = rows.findIndex((t) => t.offset === c.p);
-    const average = completeAverage(rows);
+    // Ø = „üblich" for the shown period: the server's average of the ≤ 6 whole periods before it,
+    // so phone (6 columns) and desktop (12) show the same number; else the chart's complete periods.
+    const average = c.history && isCents(c.r.avg_expenses) && c.r.avg_expenses > 0 ? c.r.avg_expenses : completeAverage(rows);
     columnChart(el, {
       data: rows.map((t) => ({
         label: t.label_short || monthName(t.label_month, { year: false }).slice(0, 3),
@@ -603,6 +734,8 @@ async function renderOverview(view, route, app) {
         load();
       },
     });
+    unlabel?.();
+    unlabel = keepLabelsApart(el);
     if (ui.refocus !== null) {
       const index = rows.findIndex((t) => t.offset === ui.refocus);
       ui.refocus = null;
@@ -617,11 +750,11 @@ async function renderOverview(view, route, app) {
     let data;
     try {
       data = await fetchAll();
-      if (my !== token || !alive) return;
+      if (my !== token || !life.live()) return;
       if (data.empty) return showEmpty();
       paint(data);
     } catch (error) {
-      if (my !== token || !alive) return;
+      if (my !== token || !life.live()) return;
       content?.classList.remove("is-stale");
       if (error?.cancelled) {
         if (shown) Object.assign(state, shown);
@@ -649,7 +782,7 @@ async function renderOverview(view, route, app) {
   });
   on(view, "click", "[data-scope]", async (_e, button) => {
     const value = await accountMenu(button, state.scope);
-    if (value === undefined || !alive) return;
+    if (value === undefined || !life.live()) return;
     const scope = validScope(value, accountList);
     if (scope === state.scope) return;
     state.scope = scope;
@@ -675,22 +808,29 @@ async function renderOverview(view, route, app) {
   };
   view.addEventListener("keydown", onKey, true);
 
-  const media = ["(min-width: 1000px)", "(min-width: 1200px)"].map((q) => window.matchMedia?.(q)).filter(Boolean);
-  const onMedia = () => {
-    const next = slotCount();
-    if (next !== slots && alive && framed) {
-      slots = next;
+  // A wider or narrower window can change the number of columns or where the Verlauf sits.
+  let resizeTimer = 0;
+  const onResize = () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      if (!view.isConnected) return life.stop();
+      if (!life.live() || !framed) return;
+      const next = chartLayout(view, { wide: true });
+      if (next.slots === layout.slots && next.trendInMain === layout.trendInMain) return;
+      layout = next;
       load();
-    }
+    }, 250);
   };
-  media.forEach((m) => m.addEventListener?.("change", onMedia));
+  window.addEventListener("resize", onResize);
+  life.onStop(() => {
+    clearTimeout(resizeTimer);
+    unlabel?.();
+    view.removeEventListener("keydown", onKey, true);
+    window.removeEventListener("resize", onResize);
+  });
 
   await load({ first: true });
-  return () => {
-    alive = false;
-    view.removeEventListener("keydown", onKey, true);
-    media.forEach((m) => m.removeEventListener?.("change", onMedia));
-  };
+  return life.cleanup;
 }
 
 // ---------------------------------------------------------------------------- Kategorie (§5.7)
@@ -700,15 +840,20 @@ function categoryHero(c) {
   const verb = c.income ? "Eingenommen" : "Ausgegeben";
   const label = period.running ? `${verb} seit ${dateShortDE(period.start)}` : `${verb} vom ${dateShortDE(period.start)} bis ${dateShortDE(period.end)}`;
   const typical = isCents(data.typical) ? data.typical : null;
+  const total = isCents(data.current_total) ? data.current_total : 0;
   let explain;
-  if (!isCents(c.average)) explain = `Für einen Vergleich fehlt noch Verlauf – nach dem ersten vollen ${words.one} geht es los.`;
-  else if (period.running && typical !== null) explain = `Üblich: ${eurWhole(c.average)} pro ${words.one}, bis zum gleichen Tag ${eurWhole(typical)}.`;
+  const what = c.income ? "Einnahmen" : "Ausgaben";
+  if (c.never) explain = `In den letzten ${count(c.series.length)} ${words.dat} gab es hier keine ${what}.`;
+  else if (!isCents(c.average)) explain = `Für einen Vergleich fehlt noch Verlauf – nach dem ersten vollen ${words.one} geht es los.`;
+  else if (c.average === 0) explain = `In den ${words.dat} davor gab es hier keine ${what}.`;
   else explain = `Üblich: ${eurWhole(c.average)} pro ${words.one}.`;
+  let delta = typical !== null ? compareDelta(total, typical, { higherIsGood: c.income }) : null;
+  if (period.running && !c.income) delta = runningDelta(delta, total, c.average);
   return hero({
     label,
-    cents: isCents(data.current_total) ? data.current_total : 0,
+    cents: total,
     size: "md",
-    delta: typical !== null ? compareDelta(data.current_total, typical, { higherIsGood: c.income }) : null,
+    delta,
     explain,
     id: `an-cat-${cat.id}`,
   });
@@ -739,7 +884,8 @@ function categoryBudget(c) {
 }
 
 function categoryTrend(c) {
-  if (c.series.length < 2) return "";
+  // Nothing in any period: an empty chart with „0 €" twice and „Ø 0 €" says nothing (see categoryBody).
+  if (c.series.length < 2 || !c.series.some((s) => s.value !== 0)) return "";
   const w = c.words;
   const table = tableView(
     [w.one, c.income ? "Eingenommen" : "Ausgegeben"],
@@ -773,9 +919,13 @@ function subcategoriesSection(c) {
       ${s.total > 0 ? rankTip(shareText(s.total, total), `von ${c.cat.name}`) : ""}
     </a>`;
   });
+  const top = subs.reduce((a, b) => (b.total > a.total ? b : a));
+  const answer = top.total > 0
+    ? `Unterkategorien: am meisten für ${top.name}, ${eurWhole(top.total)}, das sind ${shareText(top.total, total)}.`
+    : "Unterkategorien";
   return section({
     title: "Unterkategorien",
-    body: html`<div class="group an-ranked">${rows}</div>
+    body: html`<div class="group an-ranked" role="group" aria-label="${answer}">${rows}</div>
       ${tableView(["Unterkategorie", verb, "Anteil"], subs.map((s) => [s.name, eur(s.total), shareText(s.total, total)]), [1, 2])}`,
   });
 }
@@ -808,7 +958,8 @@ function categoryBookings(c) {
 
 function categoryBody(c) {
   const empty = !(c.data.current_total) && !list(c.data.bookings).length;
-  const quiet = group([row({ title: `In diesem Zeitraum keine ${c.income ? "Einnahmen" : "Ausgaben"} in ${c.cat.name}.`, kind: "plain", cls: "an-quiet" })], { cls: "an-cat-empty" });
+  // Never anything in the whole Verlauf: the hero explain line says so, no extra row.
+  const quiet = c.never ? "" : group([row({ title: `In diesem Zeitraum keine ${c.income ? "Einnahmen" : "Ausgaben"} in ${c.cat.name}.`, kind: "plain", cls: "an-quiet" })], { cls: "an-cat-empty" });
   return html`${categoryHero(c)}${categoryBudget(c)}${empty ? quiet : ""}${categoryTrend(c)}
     ${empty ? "" : html`${subcategoriesSection(c)}${categoryMerchants(c)}${categoryBookings(c)}`}`;
 }
@@ -823,23 +974,26 @@ async function renderCategory(view, route, app) {
   let accountList = [];
   let limits = { first: 0 };
   let token = 0;
-  let alive = true;
+  const life = lifetime(view);
   let framed = false;
+  let unlabel = null;
   const back = () => ({ label: "Ausgaben", href: `#/ausgaben${qs({ p: state.p || "", accounts: state.scope })}` });
 
-  const slotCount = () => (matches("(min-width: 1000px)") ? 12 : 6);
-  let slots = slotCount();
+  let slots = chartLayout(view).slots;
 
   async function fetchAll() {
     const [accountData, groups] = await Promise.all([accounts(), categories().catch(() => [])]);
     accountList = list(accountData).filter((a) => a && !a.hidden);
+    if (!accountList.length) return { empty: true };
     state.scope = validScope(state.scope, accountList);
     const n = slots;
     const end = state.p > -n ? 0 : state.p;
     const get = (offset, months) => api.get(`/api/analysis/category/${id}${qs({ by: "period", months, offset: offset || "", accounts: state.scope })}`);
     // The Verlauf keeps its window while you tap through it: the window ends at the running period
-    // as long as the chosen one is inside, otherwise at the chosen one.
-    const [data, windowData] = await Promise.all([get(state.p, end === state.p ? n : 1), end === state.p ? null : get(end, n)]);
+    // as long as the chosen one is inside, otherwise at the chosen one. At least 7 periods are read,
+    // so „üblich" on the running period is always the last 6 whole periods (phone and desktop alike).
+    const months = Math.max(n, 7);
+    const [data, windowData] = await Promise.all([get(state.p, end === state.p ? months : 1), end === state.p ? null : get(end, months)]);
     return { data, series: list((windowData || data)?.series), groups: list(groups) };
   }
 
@@ -865,6 +1019,18 @@ async function renderCategory(view, route, app) {
       <div class="an-empty">${emptyState({ icon: iconName, title, text, action: { label: "Zu den Ausgaben", href: "#/ausgaben" } })}</div>`);
   }
 
+  /** No accounts at all (§6.5): the same empty state as the Ausgaben page, with its one action. */
+  function showNoData() {
+    framed = false;
+    mount(view, html`${pageHeader({ title: "Kategorie", back: back() })}
+      <div class="an-empty">${emptyState({
+        icon: "chart",
+        title: "Noch keine Ausgaben",
+        text: "Sobald Buchungen da sind, siehst du hier, wofür dein Geld draufgeht.",
+        action: { label: "Konto verbinden", href: "#/konten/verbinden", primary: true },
+      })}</div>`);
+  }
+
   function showFailure(error) {
     framed = false;
     mount(view, html`${pageHeader({ title: "Kategorie", back: back() })}${errorCard("Diese Kategorie konnte nicht geladen werden.", error)}`);
@@ -879,16 +1045,30 @@ async function renderCategory(view, route, app) {
     limits = { first: Math.min(0, Number.isInteger(d.first_offset) ? d.first_offset : state.p) };
     shown = { p: state.p, scope: state.scope };
     app.setQuery({ p: state.p || "", accounts: state.scope });
-    const rows = series.filter((s) => s && Number.isInteger(s.offset) && isCents(s.total) && MONTH_RE.test(s.label_month || ""))
+    const all = series.filter((s) => s && Number.isInteger(s.offset) && isCents(s.total) && MONTH_RE.test(s.label_month || ""))
       .map((s) => ({ ...s, value: s.total }));
+    const rows = all.slice(-slots);
+    // „Üblich" (hero): the running period → the last 6 whole periods; a past one → the server's
+    // average of the ≤ 6 periods before it (api-contract §3.5 `typical`, uncut for past periods).
+    let usual = null;
+    if (period.running) {
+      const done = all.filter((s) => !s.running && s.offset < state.p).slice(-6);
+      if (done.length) usual = Math.round(done.reduce((sum, s) => sum + s.value, 0) / done.length);
+    } else if (isCents(d.typical)) {
+      usual = d.typical;
+    }
     const c = {
       data: d, cat, period, words: periodWords(period.mode), income: cat.kind === "income", series: rows, scope: state.scope, p: state.p,
-      average: completeAverage(rows, 1),
+      average: usual,
+      // The Ø line is the same „üblich" as in the hero explain line (one number per screen).
+      chartAverage: isCents(usual) && usual > 0 ? usual : completeAverage(rows),
+      never: rows.length >= 2 && !rows.some((s) => s.value !== 0) && !(d.current_total) && !list(d.bookings).length,
     };
     if (!framed) frameFor(cat, groups, period);
     else syncFilter(view, { start: period.start, end: period.end, p: state.p, first: limits.first, scope: state.scope, accountList });
     const content = view.querySelector("[data-an-content]");
     mount(content, categoryBody(c));
+    content.classList.remove("is-stale");
     drawCategoryTrend(content, c);
   }
 
@@ -905,9 +1085,9 @@ async function renderCategory(view, route, app) {
         running: Boolean(s.running),
       })),
       selected: selected >= 0 ? selected : null,
-      average: isCents(c.average) ? { value: c.average, label: `Ø ${eurWhole(c.average)}` } : null,
+      average: isCents(c.chartAverage) ? { value: c.chartAverage, label: `Ø ${eurWhole(c.chartAverage)}` } : null,
       height: 160,
-      ariaLabel: trendAria(rows, selected, c.average, c.words, c.cat.name),
+      ariaLabel: trendAria(rows, selected, c.chartAverage, c.words, c.cat.name),
       onSelect: (i) => {
         const s = rows[i];
         if (!s || s.offset === state.p) return;
@@ -916,6 +1096,8 @@ async function renderCategory(view, route, app) {
         load();
       },
     });
+    unlabel?.();
+    unlabel = keepLabelsApart(el);
     if (ui.refocus !== null) {
       const index = rows.findIndex((s) => s.offset === ui.refocus);
       ui.refocus = null;
@@ -929,10 +1111,11 @@ async function renderCategory(view, route, app) {
     content?.classList.add("is-stale");
     try {
       const result = await fetchAll();
-      if (my !== token || !alive) return;
+      if (my !== token || !life.live()) return;
+      if (result.empty) return showNoData();
       paint(result);
     } catch (error) {
-      if (my !== token || !alive) return;
+      if (my !== token || !life.live()) return;
       content?.classList.remove("is-stale");
       if (error?.cancelled) {
         if (shown) Object.assign(state, shown);
@@ -940,7 +1123,7 @@ async function renderCategory(view, route, app) {
       }
       if (error instanceof ApiError && error.status === 404) {
         const known = list(await categories().catch(() => [])).some((g) => g && (g.id === id || list(g.children).some((ch) => ch && ch.id === id)));
-        if (my !== token || !alive) return;
+        if (my !== token || !life.live()) return;
         if (!known) return showMessage({ title: "Kategorie nicht gefunden", text: "Diese Kategorie gibt es nicht mehr.", iconName: "tag" });
         if (state.p !== 0) {
           state.p = 0;
@@ -963,32 +1146,38 @@ async function renderCategory(view, route, app) {
   });
   on(view, "click", "[data-retry]", (_e, button) => busy(button, () => load({ first: true })));
   on(view, "click", "[data-tx]", (_e, button) => {
-    if (idOk(button.dataset.tx)) openTransaction(Number(button.dataset.tx), { onChange: () => alive && load() });
+    if (idOk(button.dataset.tx)) openTransaction(Number(button.dataset.tx), { onChange: () => life.live() && load() });
   });
   const onKey = () => {
     ui.lastKey = performance.now();
   };
   view.addEventListener("keydown", onKey, true);
-  const media = window.matchMedia?.("(min-width: 1000px)");
-  const onMedia = () => {
-    const next = slotCount();
-    if (next !== slots && alive && framed) {
+  let resizeTimer = 0;
+  const onResize = () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      if (!view.isConnected) return life.stop();
+      if (!life.live() || !framed) return;
+      const next = chartLayout(view).slots;
+      if (next === slots) return;
       slots = next;
       load();
-    }
+    }, 250);
   };
-  media?.addEventListener?.("change", onMedia);
+  window.addEventListener("resize", onResize);
+  life.onStop(() => {
+    clearTimeout(resizeTimer);
+    unlabel?.();
+    view.removeEventListener("keydown", onKey, true);
+    window.removeEventListener("resize", onResize);
+  });
 
   if (!Number.isInteger(id) || id <= 0) {
     showMessage({ title: "Kategorie nicht gefunden", text: "Diese Kategorie gibt es nicht mehr.", iconName: "tag" });
-    return null;
+    return life.cleanup;
   }
   await load({ first: true });
-  return () => {
-    alive = false;
-    view.removeEventListener("keydown", onKey, true);
-    media?.removeEventListener?.("change", onMedia);
-  };
+  return life.cleanup;
 }
 
 // ---------------------------------------------------------------------------- entry
