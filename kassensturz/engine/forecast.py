@@ -266,7 +266,8 @@ def build_forecast(db: Database, today: Optional[date] = None, horizon_days: int
     day_events: dict[str, list[dict]] = {}
     for event in events:
         by_day[event["date"]] = by_day.get(event["date"], 0) + event["amount"]
-        day_events.setdefault(event["date"], []).append({"name": event["name"], "amount": event["amount"]})
+        day_events.setdefault(event["date"], []).append({"name": event["name"], "amount": event["amount"],
+                                                         "is_salary": event["is_salary"]})
     curve = [{"date": today.isoformat(), "balance": start_balance}]
     running = start_balance
     runway_date = None

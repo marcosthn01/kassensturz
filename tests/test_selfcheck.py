@@ -222,6 +222,109 @@ def test_tailnet_lock_off_blocks_until_the_owner_decides_in_setup(mac):
     assert service.results["tailnet_lock"].status == "ok" and service.blocked() is None
 
 
+def _lock_decision(home):
+    from kassensturz import setup_mac
+
+    return setup_mac.tailnet_lock_waiver(home)
+
+
+def test_kassensturz_check_ends_the_decision_once_tailnet_lock_is_on(mac):
+    """Recorded `tailscale lock status` output: once it reports „on“, `kassensturz check` in the Terminal removes
+    the stored „ohne Tailnet Lock“ (one German line), so switching it off later is red again."""
+    terminal_setup(mac)
+    _accept_without_tailnet_lock(mac.home)
+    # Still off: the decision stays, the row is yellow, nothing is said about it.
+    mac.responses[(TS, "lock", "status", "--json")] = json.dumps({"Enabled": False})
+    lines = []
+    selfcheck.terminal(mac.config, say=lines.append, tools=tools(mac.responses), home=mac.home, db=mac.db, me="max")
+    assert _lock_decision(mac.home) is not None and selfcheck.LOCK_WAIVER_ENDED not in lines
+    assert any(line.startswith(" ! Tailnet Lock") for line in lines)
+    # Unreadable: kept as well (only a clear „on“ ends it).
+    mac.responses[(TS, "lock", "status", "--json")] = "§§§"
+    mac.responses[(TS, "lock", "status")] = "§§§"
+    selfcheck.terminal(mac.config, say=lines.append, tools=tools(mac.responses), home=mac.home, db=mac.db, me="max")
+    assert _lock_decision(mac.home) is not None
+    # Locked out (on, but this Mac not signed): not „on“ for this Mac, kept.
+    mac.responses[(TS, "lock", "status", "--json")] = json.dumps({"Enabled": True, "NodeKeySigned": False})
+    selfcheck.terminal(mac.config, say=lines.append, tools=tools(mac.responses), home=mac.home, db=mac.db, me="max")
+    assert _lock_decision(mac.home) is not None and selfcheck.LOCK_WAIVER_ENDED not in lines
+    # On: the decision ends, said in exactly one line.
+    mac.responses[(TS, "lock", "status", "--json")] = json.dumps({"Enabled": True, "PublicKey": "tlpub:abc",
+                                                                   "NodeKeySigned": True})
+    lines = []
+    selfcheck.terminal(mac.config, say=lines.append, tools=tools(mac.responses), home=mac.home, db=mac.db, me="max")
+    assert lines.count(selfcheck.LOCK_WAIVER_ENDED) == 1 and _lock_decision(mac.home) is None
+    from kassensturz import setup_mac
+
+    stored = setup_mac.load_state(setup_mac.Paths(mac.home))["tailnet_lock"]
+    assert "owner_accepted_without" not in stored and stored["on_since"]
+    lines = []
+    selfcheck.terminal(mac.config, say=lines.append, tools=tools(mac.responses), home=mac.home, db=mac.db, me="max")
+    assert selfcheck.LOCK_WAIVER_ENDED not in lines  # nothing left to end: no line
+    # Switched off again later: blocks (red) instead of yellow.
+    mac.responses[(TS, "lock", "status", "--json")] = json.dumps({"Enabled": False})
+    service = mac.service()
+    service.run_full()
+    assert service.results["tailnet_lock"].status == "fail" and service.results["tailnet_lock"].blocks
+    lines = []
+    assert selfcheck.terminal(mac.config, say=lines.append, tools=tools(mac.responses), home=mac.home, db=mac.db,
+                              me="max") == 2
+    assert any(line.startswith(" ✗ Tailnet Lock") for line in lines)
+
+
+def test_the_server_never_ends_the_decision(mac):
+    """The sandboxed server only reads setup.json: its self-check with Tailnet Lock on leaves the file alone."""
+    _accept_without_tailnet_lock(mac.home)
+    before = (mac.home / ".config" / "kassensturz").iterdir()
+    snapshot = {p.name: p.read_bytes() for p in before}
+    service = mac.service()
+    service.run_full()
+    assert service.results["tailnet_lock"].status == "ok"
+    assert {p.name: p.read_bytes() for p in (mac.home / ".config" / "kassensturz").iterdir()} == snapshot
+    assert _lock_decision(mac.home) is not None
+
+
+def test_a_decision_that_cannot_be_ended_is_said_too(mac, monkeypatch):
+    terminal_setup(mac)
+    _accept_without_tailnet_lock(mac.home)
+
+    def broken(home=None):
+        raise OSError("schreibgeschützt")
+
+    monkeypatch.setattr("kassensturz.setup_mac.end_tailnet_lock_waiver", broken)
+    lines = []
+    selfcheck.terminal(mac.config, say=lines.append, tools=tools(mac.responses), home=mac.home, db=mac.db, me="max")
+    assert lines.count(selfcheck.LOCK_WAIVER_KEPT) == 1
+
+
+def test_a_neutral_note_is_marked_in_the_api(mac):
+    """`neutral`: an optional part that is not set up (Yahoo receipts) is ok with nothing to do."""
+    results = {r.id: r for r in mac.service().run_full()}
+    mail = results["mail"]
+    assert mail.status == "ok" and mail.as_dict()["neutral"] is True and "Nicht eingerichtet" in mail.detail
+    assert results["filevault"].as_dict()["neutral"] is False
+    assert selfcheck.Result("mail", "warn", "x", neutral=True).as_dict()["neutral"] is False  # only an ok can be neutral
+    snapshot = {item["id"]: item for item in mac.service().snapshot()}
+    assert all(isinstance(item["neutral"], bool) for item in snapshot.values())
+    # The report file carries it, and the Terminal reads it back from there.
+    report = json.loads((mac.config.data_dir / "run" / "selfcheck.json").read_text())
+    assert next(r for r in report["results"] if r["id"] == "mail")["neutral"] is True
+    env = selfcheck.Env(config=mac.config, db=mac.db, tools=tools(mac.responses), home=mac.home, terminal=True,
+                        server_pid=os.getpid(), report=selfcheck.read_report(mac.config.data_dir))
+    assert selfcheck._report_result(env, "mail").neutral is True
+    assert selfcheck._report_result(env, "filevault").neutral is False
+
+
+def test_outside_the_mac_the_mail_row_is_neutral(tmp_path):
+    from kassensturz.config import Config as PlainConfig
+
+    db = Database(":memory:")
+    service = selfcheck.SelfCheckService(PlainConfig(data_dir=tmp_path), db)
+    rows = {item["id"]: item for item in service.snapshot()}
+    assert rows["mail"]["status"] == "ok" and rows["mail"]["neutral"] is True
+    db.close()
+
+
 def test_unreadable_tailnet_lock_without_a_decision_blocks(mac):
     mac.responses[(TS, "lock", "status", "--json")] = "§§§"
     mac.responses[(TS, "lock", "status")] = "§§§"
@@ -297,8 +400,9 @@ def test_red_results_show_and_push_weekly_but_never_block(mac):
         red = c.get("/api/overview").json()["security"]["red"]
         assert [r["id"] for r in red] == ["migration"] and "umstieg erledigt" in red[0]["fix"]
         status = c.get("/api/security/status").json()
-        assert status["red"] == 1 and status["mode"] == "mac" and set(status) == {"mode", "checks", "red", "warnings"}
-        assert all(set(item) == {"id", "status", "title", "detail", "fix", "effect"} for item in status["checks"])
+        assert status["red"] == 1 and status["mode"] == "mac"
+        assert set(status) == {"mode", "checks", "red", "warnings", "devices", "devices_note"}
+        assert all(set(item) == {"id", "status", "title", "detail", "fix", "effect", "neutral"} for item in status["checks"])
         assert [item["id"] for item in status["checks"]] == [s.id for s in selfcheck.SPECS if not s.terminal_only]
 
 

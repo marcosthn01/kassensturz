@@ -31,15 +31,8 @@
   .an-page .stepper-btn:hover:not(:disabled) { background: var(--fill-pressed); }
 }
 
-/* „Alle" is short: the shared .section-link has no minimum width (44 × 44 target) */
-.an-page .section-link { min-width: 44px; justify-content: flex-end; }
-
 /* the content keeps its place while the next period loads (§5.6, §4.13 refetch) */
 .an-page .is-stale { opacity: 0.5; transition: opacity var(--dur-fast); }
-
-/* „Als Tabelle" closed: the table takes no box at all (it would otherwise keep a hidden layout box
-   that reaches under the tab bar at the end of a short page) */
-.an-page .table-toggle:not([open]) > .table-scroll { display: none; }
 
 /* ---------------- Ausgaben: Rückblick row, hero, tiles ---------------- */
 .an-page .an-review-row { margin-top: 16px; }
@@ -78,12 +71,8 @@
 
 /* ---------------- Verlauf (emphasis columns) ---------------- */
 .an-page .an-chart { margin-top: 4px; }
-/* the column title („Gehaltsmonat November · 27. Okt. – 26. Nov.") is longer than the shared
-   tooltip's 240 px: let it wrap instead of running out of the box */
+/* the column title („Gehaltsmonat November · 27. Okt. – 26. Nov.") wraps in a slightly wider tooltip */
 .an-page .an-chart .chart-tip { max-width: min(260px, 100%); }
-.an-page .an-chart .chart-tip .tip-label { white-space: normal; }
-/* labels drawn on top of the tap areas must not catch the taps */
-.an-page .an-chart svg text { pointer-events: none; }
 
 /* ---------------- Feste und flexible Kosten ---------------- */
 .an-page .an-split-head { padding: 14px 16px 16px; }

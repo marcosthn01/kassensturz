@@ -4,8 +4,16 @@ Every report here uses the periods of `engine.forecast` (design-spec §7.2), so 
 Ausgaben, Budgets and Rückblick never show two different figures for "this month".
 
 "Üblich" (typical) is the average of up to six previous periods that lie completely inside the
-imported history. For the running period each of them is cut to the same number of days that
-have passed so far ("bis zum gleichen Tag"); for a past period whole periods are compared.
+imported history. For a past period whole periods are compared.
+
+For the running period the flexible part (bookings without a contract) is compared "bis zum gleichen
+Tag": each earlier period is cut to the number of days that have passed so far. Contract bookings
+(rent, insurance, subscriptions) are not: rent on day 5 this time and on day 6 last time would turn
+an ordinary month into "11-mal so viel wie üblich". They count as usual up to the whole-period
+average of the earlier periods (`typical_fixed`), so only fixed costs above a whole usual period
+make the running period "mehr als üblich":
+
+    typical = typical_variable (same day count) + min(fixed so far, typical_fixed (whole periods))
 """
 
 from __future__ import annotations
@@ -47,6 +55,18 @@ def _history(db: Database, periods: list[Period], index: int) -> list[Period]:
 
 def _avg(values: list[int]) -> Optional[int]:
     return int(round(sum(values) / len(values))) if values else None
+
+
+def _fair_typical(typical_variable: Optional[int], typical_fixed: Optional[int], fixed_now: int) -> Optional[int]:
+    """„Üblich bis heute“ of the running period: the flexible part to the same day, plus the fixed costs so far
+    as long as they stay within a whole usual period (module docstring)."""
+    if typical_variable is None or typical_fixed is None:
+        return None
+    return typical_variable + min(fixed_now, typical_fixed)
+
+
+def _group_part(summary: dict, key: str, field: str = "total") -> int:
+    return next((g[field] for g in summary["groups"] if g["key"] == key), 0)
 
 
 def _index_of(periods: list[Period], period: Period) -> int:
@@ -107,14 +127,26 @@ def period_report(db: Database, period: Period, account_ids: Optional[list[int]]
     if index + 1 < len(periods) and history and history[0] == periods[index + 1]:
         previous = _summary(db, history[0], today, classifier, account_ids)
     for group in summary["groups"]:
-        group["typical"] = _avg([next((g["total"] for g in s["groups"] if g["key"] == group["key"]), 0) for s in cut_summaries])
-        group["average"] = _avg([next((g["total"] for g in s["groups"] if g["key"] == group["key"]), 0) for s in full_summaries])
-        group["previous"] = (next((g["total"] for g in previous["groups"] if g["key"] == group["key"]), 0)
-                             if previous else None)
+        key = group["key"]
+        # Flexible part: to the same day (running) or whole periods (past); fixed part: always whole periods.
+        group["typical_variable"] = _avg([_group_part(s, key, "variable") for s in cut_summaries])
+        group["typical_fixed"] = _avg([_group_part(s, key, "fixed") for s in full_summaries])
+        if running:
+            group["typical"] = _fair_typical(group["typical_variable"], group["typical_fixed"], group["fixed"])
+        else:
+            group["typical"] = _avg([_group_part(s, key) for s in cut_summaries])
+        group["average"] = _avg([_group_part(s, key) for s in full_summaries])
+        group["previous"] = _group_part(previous, key) if previous else None
         budget = budgets.get(group["id"])
         group["budget"] = ({"available": budget["available"], "spent": budget["spent"], "left": budget["left"],
                             "state": budget["state"]} if budget else None)
 
+    typical_variable = _avg([s["variable"] for s in cut_summaries]) if enough else None
+    typical_fixed = _avg([s["fixed"] for s in full_summaries]) if enough else None
+    if running:
+        typical_spent = _fair_typical(typical_variable, typical_fixed, summary["fixed"])
+    else:
+        typical_spent = _avg([s["expenses"] for s in cut_summaries]) if enough else None
     end = _end_for(period, today)
     summary.update(period.as_dict(today))
     summary.update({
@@ -123,7 +155,9 @@ def period_report(db: Database, period: Period, account_ids: Optional[list[int]]
         "end": period.end.isoformat(),
         "counted_until": end.isoformat(),
         "left": summary["income"] - summary["expenses"],
-        "typical_spent": _avg([s["expenses"] for s in cut_summaries]) if enough else None,
+        "typical_spent": typical_spent,
+        "typical_fixed": typical_fixed,
+        "typical_variable": typical_variable,
         "typical_income": _avg([s["income"] for s in cut_summaries]) if enough else None,
         "history_periods": len(pairs),
         "merchants": _top_merchants(classifier, load_transactions(db, period.start, end, account_ids), 10),
@@ -194,17 +228,29 @@ def category_period_report(db: Database, category_id: int, today: date, count: i
             return tx["amount_cents"]
         return 0
 
-    def total(period: Period, cut_days: Optional[int] = None) -> int:
+    def total(period: Period, cut_days: Optional[int] = None, part: Optional[str] = None) -> int:
+        """Sum in the period; `part` "fixed" = contract bookings only, "variable" = the others."""
         start, end = period.start.isoformat(), _end_for(period, today, cut_days).isoformat()
-        return sum(value(tx) for tx in txs if start <= tx["booking_date"] <= end)
+        return sum(value(tx) for tx in txs if start <= tx["booking_date"] <= end
+                   and (part is None or bool(tx["contract_id"]) == (part == "fixed")))
 
     series = [{"start": p.start.isoformat(), "end": p.end.isoformat(), "label_month": p.label_month,
                "label_short": month_short_de(p.label_month), "offset": -periods.index(p), "total": total(p),
                "running": p.running(today)} for p in reversed(window)]
     current = total(selected)
+    current_fixed = total(selected, part="fixed")
     others = [total(p) for p in window if p is not selected and not p.running(today) and first is not None and p.start >= first]
-    cut = selected.days_elapsed(today) if selected.running(today) else None
+    running = selected.running(today)
+    cut = selected.days_elapsed(today) if running else None
     typical_values = [total(p, cut) for p in history]
+    enough = len(typical_values) >= 2
+    # The same fair rule as the period report: flexible part to the same day, fixed part by whole periods.
+    typical_variable = _avg([total(p, cut, "variable") for p in history]) if enough else None
+    typical_fixed = _avg([total(p, None, "fixed") for p in history]) if enough else None
+    if running:
+        typical = _fair_typical(typical_variable, typical_fixed, current_fixed)
+    else:
+        typical = _avg(typical_values) if enough else None
 
     in_selected = [tx for tx in txs if selected.start.isoformat() <= tx["booking_date"] <= _end_for(selected, today).isoformat()]
     subcategories = []
@@ -231,8 +277,11 @@ def category_period_report(db: Database, category_id: int, today: date, count: i
         "first_offset": first_offset(db, today, periods),
         "series": series,
         "current_total": current,
+        "current_fixed": current_fixed,
         "average": _avg(others),
-        "typical": _avg(typical_values) if len(typical_values) >= 2 else None,
+        "typical": typical,
+        "typical_fixed": typical_fixed,
+        "typical_variable": typical_variable,
         "subcategories": subcategories,
         "merchants": sorted(merchants.values(), key=lambda m: m["total"], reverse=True)[:5],
         "bookings": bookings,
@@ -289,7 +338,8 @@ def review_report(db: Database, month: str, today: date) -> Optional[dict]:
                                         "per_month_diff": int(round(per_year / 12))})
 
     budgets = [{"category_id": b["category_id"], "name": b["name"], "group_key": b["group_key"], "icon": b["icon"],
-                "available": b["available"], "spent": b["spent"], "left": b["left"], "state": b["state"]}
+                "available": b["available"], "spent": b["spent"], "left": b["left"], "state": b["state"],
+                "nested_in": b["nested_in"]}
                for b in budget_status(db, today, period)]
     return {
         "period": period.as_dict(today),

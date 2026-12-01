@@ -22,8 +22,6 @@
 .vt-count { font-weight: 400; color: var(--ink-2); font-variant-numeric: tabular-nums; }
 .vt-tools { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; margin-top: 10px; min-width: 0; }
 .vt-tools > .chips { margin: 0; padding: 0; flex: 0 1 auto; min-width: 0; overflow: visible; -webkit-mask-image: none; mask-image: none; }
-.vt-tools .chip-main { min-width: 44px; }
-.vt-tools .chip-x::after { inset: -5px -10px -5px 0; }
 .vt-sort { flex: none; margin-left: auto; }
 .vt-sort .vt-sort-glyph { width: 15px; height: 15px; color: var(--ink-2); }
 
@@ -31,8 +29,6 @@
 .vt-results > .group:first-child { margin-top: 12px; }
 .vt-group-head > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .vt-list-group + .group-head { margin-top: 24px; }
-/* rows sorted by the next payment carry a date tile (44 px): 8 px above and below */
-.vt-list-group .item.date-lead { padding-top: 8px; padding-bottom: 8px; }
 
 /* one quiet line instead of an empty list */
 .vt-quiet .title { font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); white-space: normal; }
@@ -80,7 +76,6 @@
 .vt-buttons .btn.plain { align-self: center; }
 
 /* Demnächst, Zahlungen */
-.vt-upcoming .item.date-lead { padding-top: 8px; padding-bottom: 8px; }
 .vt-pay .title { font: var(--t-body); letter-spacing: var(--ls-body); }
 .vt-pay .title > .tag { flex: none; margin-left: 4px; }
 .vt-all .title { font: var(--t-body); letter-spacing: var(--ls-body); color: var(--tint); }
@@ -102,9 +97,6 @@
 .vt-undo .body { flex: none; align-items: center; }
 
 /* ---------------- sheets ---------------- */
-/* with large text the head buttons keep their width, the title shortens */
-.vt-sheet .sheet-head { grid-template-columns: minmax(max-content, 1fr) minmax(0, auto) minmax(max-content, 1fr); }
-.vt-sheet .sheet-title { min-width: 0; max-width: none; }
 
 /* new contract */
 .vt-add > .segmented { margin: 4px 0 0; }

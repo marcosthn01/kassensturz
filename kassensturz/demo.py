@@ -24,6 +24,10 @@ IBAN_JOINT = "DE02120300000055667788"
 IBAN_PARTNER = "DE91500105175407324931"
 IBAN_TAGESGELD = "DE02120300000087654321"
 IBAN_TR = "DE48100123450000112233"
+# Budgets of the sample household: (main category, amount in cents, carry the rest over). The two in
+# TIGHT_BUDGETS are fitted to the spending on the day the demo is loaded (tighten_budgets).
+DEMO_BUDGETS = (("lebensmittel", 65000, 1), ("essen", 24000, 0), ("shopping", 30000, 0), ("freizeit", 25000, 0))
+TIGHT_BUDGETS = ("essen", "freizeit")
 
 
 def _prev_business_day(d: date) -> date:
@@ -346,7 +350,7 @@ def load_demo(db: Database, today: Optional[date] = None) -> dict:
     # Budgets and one contract with a notice period.
     groups = {row["key"]: row["id"] for row in db.all("SELECT id, key FROM categories WHERE parent_id IS NULL")}
     demo_budgets = []
-    for key, amount, rollover in (("lebensmittel", 65000, 1), ("essen", 24000, 0), ("shopping", 30000, 0), ("freizeit", 25000, 0)):
+    for key, amount, rollover in DEMO_BUDGETS:
         db.execute(
             "INSERT OR REPLACE INTO budgets(category_id, amount_cents, rollover, created_at) VALUES(?, ?, ?, ?)",
             (groups[key], amount, rollover, add_months(today.replace(day=1), -3).isoformat()),
@@ -369,6 +373,7 @@ def load_demo(db: Database, today: Optional[date] = None) -> dict:
     db.set_setting("demo_goals", [goal_id])
 
     stats = refresh(db, today, full=True)
+    tighten_budgets(db, today)
     db.execute("UPDATE contracts SET user_name='Kfz-Versicherung' WHERE name LIKE 'Allianz%' AND interval='yearly'")
     o2 = db.one("SELECT id FROM contracts WHERE merchant_key='o2' LIMIT 1")
     if o2:
@@ -377,8 +382,34 @@ def load_demo(db: Database, today: Optional[date] = None) -> dict:
                    "provider_address=? WHERE id=?",
                    ((today + timedelta(days=41)).isoformat(), "Telefónica Germany GmbH & Co. OHG\nKundenbetreuung\n90345 Nürnberg",
                     o2["id"]))
-        refresh(db, today)
+    refresh(db, today)  # the Hinweise for the fitted budgets and the notice period
     return {"transactions": counts, "pipeline": stats}
+
+
+def tight_amount(spent: int, projected: int) -> Optional[int]:
+    """A budget in whole 10 € that reads „wird knapp“ (engine/budgets.py): not over (spent ≤ amount), and either
+    at least 80 % used or the usual spending until the period end goes over it. None when there is no such
+    amount of at least 50 € (nothing spent and nothing usual)."""
+    upper = max(spent / 0.8 if spent > 0 else 0, projected - 1)  # every amount up to here is „wird knapp“
+    amount = int(upper // 1000) * 1000
+    if amount < spent:
+        amount = -(-spent // 1000) * 1000  # the next 10 € above what was spent
+    if amount < 5000 or spent > amount or not (spent >= 0.8 * amount or projected > amount):
+        return None
+    return amount
+
+
+def tighten_budgets(db: Database, today: date) -> None:
+    """Fit the two „wird knapp“ budgets of the sample household to its spending on the day it is loaded, so the
+    warning look shows on any day of the period (api-contract §3.13). Lebensmittel (with carry-over) and Shopping
+    keep their fixed amounts."""
+    from .engine.budgets import budget_status
+
+    for item in budget_status(db, today):
+        if item["key"] in TIGHT_BUDGETS and not item["rollover"]:
+            amount = tight_amount(item["spent"], item["projected"])
+            if amount is not None:
+                db.execute("UPDATE budgets SET amount_cents=? WHERE category_id=?", (amount, item["category_id"]))
 
 
 def remove_demo(db: Database) -> None:

@@ -11,7 +11,7 @@ globalThis.window = { addEventListener: (type, fn) => ((windowListeners[type] ||
 const calls = [];
 let respond = () => ({ status: 200, body: "{}" });
 globalThis.fetch = async (path, options = {}) => {
-  calls.push({ path, method: options.method, headers: { ...(options.headers || {}) }, body: options.body });
+  calls.push({ path, method: options.method, headers: { ...(options.headers || {}) }, body: options.body, keepalive: options.keepalive, signal: options.signal });
   const answer = await respond(path, options);
   if (answer === "network") throw new TypeError("Failed to fetch");
   const { status = 200, body = "" } = answer;
@@ -205,6 +205,41 @@ test("api.js", async (t) => {
     assert.equal(epoch(), before + 1);
     release({ status: 200, body: "{\"x\": 1}" });
     assert.equal(await pending(request), "pending");
+    respond = () => ({ status: 200, body: "{}" });
+  });
+
+  await t.test("lockSession(): one passive POST /api/auth/lock that the wipe cannot abort and whose answer never surfaces", async () => {
+    for (const answer of [json(200, { ok: true }), json(503, { blocked: "filevault", detail: "x" }), json(401, { detail: "Bitte anmelden.", login: true }),
+      json(401, { locked: true }), "network"]) {
+      input("keydown"); // right after a real input: still no activity header
+      calls.length = 0;
+      const before = { login: events.login.length, locked: events.locked.length, blocked: events.blocked.length };
+      let release;
+      respond = () => new Promise((r) => (release = r));
+      assert.equal(mod.lockSession(), undefined, "nothing to await");
+      mod.endEpoch(); // the wipe follows at once
+      release(answer);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(calls.length, 1);
+      const [call] = calls;
+      assert.equal(call.path, "/api/auth/lock");
+      assert.equal(call.method, "POST");
+      assert.equal(call.headers["X-Kassensturz"], "1");
+      assert.equal(call.headers["X-Kassensturz-Activity"], undefined);
+      assert.equal(call.body, undefined);
+      assert.equal(call.signal, undefined, "not abortable by the wipe");
+      assert.equal(call.keepalive, true);
+      assert.deepEqual({ login: events.login.length, locked: events.locked.length, blocked: events.blocked.length }, before, "no screen from its answer");
+    }
+    const real = globalThis.fetch;
+    globalThis.fetch = () => {
+      throw new TypeError("no network stack");
+    };
+    try {
+      assert.doesNotThrow(() => mod.lockSession());
+    } finally {
+      globalThis.fetch = real;
+    }
     respond = () => ({ status: 200, body: "{}" });
   });
 

@@ -5,7 +5,7 @@
 // Labels and values in tooltips are written with textContent (they can come from bank data).
 
 import { esc, html, icon, raw } from "./dom.js";
-import { dateShortDE, eur, eurAxis, eurWhole, todayISO, weekdayShort } from "./format.js";
+import { dateShortDE, eur, eurAxis, eurWhole, parseISO, todayISO, weekdayShort } from "./format.js";
 
 const SERIES = ["var(--series-1)", "var(--series-2)", "var(--series-3)", "var(--series-4)", "var(--series-5)", "var(--series-6)", "var(--series-7)", "var(--series-8)"];
 const CATEGORY_KEYS = ["wohnen", "lebensmittel", "essen", "mobilitaet", "shopping", "freizeit", "reisen", "versicherungen"];
@@ -32,6 +32,16 @@ function niceStep(range, targetTicks) {
   const unit = rough / power;
   const nice = unit <= 1 ? 1 : unit <= 2 ? 2 : unit <= 2.5 ? 2.5 : unit <= 5 ? 5 : 10;
   return nice * power;
+}
+
+/** The smallest „nice" value ≥ value (> 0): 1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8 × 10^k – a tight axis top. */
+const NICE_LADDER = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
+function niceCeil(value) {
+  if (!(value > 0)) return 0;
+  const power = Math.pow(10, Math.floor(Math.log10(value)));
+  const unit = value / power;
+  const nice = NICE_LADDER.find((n) => n >= unit - 1e-9) ?? 10;
+  return Math.round(nice * power);
 }
 
 /** Nice ticks covering [min, max] (cents): 3–4 values, whole euros. */
@@ -163,9 +173,18 @@ const textEl = (cls, x, y, anchor, text, extra = "") => `<text class="${cls}" x=
 
 // ---------------------------------------------------------------------------- line chart
 
-function defaultXLabel(point, index) {
+const AXIS_DAY = new Intl.DateTimeFormat("de-DE", { day: "numeric", month: "short" });
+const AXIS_DAY_YEAR = new Intl.DateTimeFormat("de-DE", { day: "numeric", month: "short", year: "numeric" });
+const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * Axis date „30. Jan." – without the year, so three labels fit a phone. Only when the range crosses a
+ * year boundary does the last label carry the year („31. März 2027"); a first point today reads „heute".
+ */
+function defaultXLabel(point, index, { last = false, crossesYear = false } = {}) {
   if (index === 0 && point.x === todayISO()) return "heute";
-  return dateShortDE(point.x);
+  if (!ISO_DAY.test(String(point.x || ""))) return point.label || point.title || String(point.x ?? "");
+  return (last && crossesYear ? AXIS_DAY_YEAR : AXIS_DAY).format(parseISO(point.x));
 }
 
 function scrubText(point, format) {
@@ -184,9 +203,13 @@ function scrubText(point, format) {
  */
 export function lineChart(element, options = {}) {
   const {
-    points = [], height = 180, markers = [], format = eur, onScrub = null, onTap = null, ariaLabel = "",
-    xLabel = defaultXLabel, zero = false,
+    points = [], height = 180, markers = [], format = eur, onScrub = null, onTap = null, ariaLabel = "", zero = false,
   } = options;
+  const years = points.filter((p) => ISO_DAY.test(String(p?.x || ""))).map((p) => p.x.slice(0, 4));
+  const crossesYear = years.length > 1 && years[0] !== years[years.length - 1];
+  const xLabel = typeof options.xLabel === "function"
+    ? options.xLabel
+    : (point, index) => defaultXLabel(point, index, { last: index === points.length - 1, crossesYear });
   const axis = options.axis || (height <= 110 ? "none" : "right");
   const compact = axis === "none";
   let threshold = options.threshold;
@@ -289,11 +312,19 @@ export function lineChart(element, options = {}) {
       svg += textEl("mark-label", lx, Math.min(baseY - 3, Math.max(top + 10, ly)), anchor, marker.label);
     }
     if (!compact) {
+      // First, middle and last date; the middle one is left out when it would touch a neighbour.
       const idx = [...new Set([0, Math.round((points.length - 1) / 2), points.length - 1])];
-      idx.forEach((i, n) => {
+      const labels = idx.map((i, n) => {
         const anchor = n === 0 ? "start" : n === idx.length - 1 ? "end" : "middle";
-        svg += textEl("tick-label x", x(i) + (anchor === "start" ? -4 : anchor === "end" ? 4 : 0), height - 6, anchor, xLabel(points[i], i));
+        const text = String(xLabel(points[i], i) ?? "");
+        const lx = x(i) + (anchor === "start" ? -4 : anchor === "end" ? 4 : 0);
+        const w = captionWidth(text);
+        const left = anchor === "start" ? lx : anchor === "end" ? lx - w : lx - w / 2;
+        return { anchor, text, lx, left, right: left + w };
       });
+      const kept = labels.length === 3 && (labels[1].left < labels[0].right + 8 || labels[1].right > labels[2].left - 8)
+        ? [labels[0], labels[2]] : labels;
+      for (const l of kept) svg += textEl("tick-label x", l.lx, height - 6, l.anchor, l.text);
     }
     svg += `<line class="crosshair" x1="0" x2="0" y1="${fmt(top)}" y2="${fmt(baseY)}" visibility="hidden"/>`;
     svg += `<circle class="cross-dot" r="4" fill="${color}" visibility="hidden"/>`;
@@ -462,10 +493,10 @@ export function columnChart(element, options = {}) {
     }
     const width = Math.max(240, element.clientWidth || 320);
     const maxValue = Math.max(0, ...data.map((d) => d.value), average && isNum(average.value) ? average.value : 0);
-    const minValue = Math.min(0, ...data.map((d) => d.value));
-    const step = niceStep(Math.max(1, maxValue - minValue), 4);
-    const topValue = Math.max(step, Math.ceil(maxValue / step) * step);
-    const bottomValue = Math.min(0, Math.floor(minValue / step) * step);
+    const minValue = Math.min(0, ...data.map((d) => d.value), average && isNum(average.value) ? average.value : 0);
+    // A tight, round top (4.066 € → 5.000 €, not 6.000 €), so the columns use the height.
+    const topValue = maxValue > 0 ? niceCeil(maxValue) : minValue < 0 ? 0 : 10000;
+    const bottomValue = minValue < 0 ? -niceCeil(-minValue) : 0;
     const band = Math.min(64, Math.max(40, captionWidth(eurAxis(topValue)) + 8));
     const labelBand = 22;
     const top = 20;
@@ -480,6 +511,7 @@ export function columnChart(element, options = {}) {
       svg += textEl("tick-label", width, y(t) + 4, "end", eurAxis(t));
     }
     if (bottomValue < 0) svg += `<line class="axis-line" x1="0" x2="${fmt(plotW)}" y1="${fmt(y(0))}" y2="${fmt(y(0))}"/>`;
+    let valueLabel = null;
     data.forEach((d, i) => {
       const cx = slot * i + slot / 2;
       const base = y(0);
@@ -487,14 +519,37 @@ export function columnChart(element, options = {}) {
       const path = d.value >= 0 ? roundedTop(cx - colW / 2, base - h, colW, h, 4) : roundedBottom(cx - colW / 2, base, colW, h, 4);
       const isSel = selected === i;
       if (path) svg += `<path class="col ${isSel ? "sel" : ""}" d="${path}"/>`;
-      if (isSel) svg += textEl("value-label", cx, (d.value >= 0 ? base - h : base) - 6, "middle", eurWhole(d.value));
+      if (isSel) valueLabel = { x: cx, y: (d.value >= 0 ? base - h : base) - 6, text: eurWhole(d.value) };
       svg += textEl(`tick-label x ${isSel ? "sel" : ""}`, cx, height - 6, "middle", d.label);
     });
+    // Text boxes (estimated): a caption is about 12 px high, its baseline 3 px above the bottom.
+    const labelBox = (lx, ly, text, anchor, bold = false) => {
+      const w = captionWidth(text) * (bold ? 1.08 : 1);
+      const left = anchor === "start" ? lx : anchor === "end" ? lx - w : lx - w / 2;
+      return { left, right: left + w, top: ly - 10, bottom: ly + 3 };
+    };
+    const touches = (a, b) => a.left < b.right + 4 && b.left < a.right + 4 && a.top < b.bottom + 2 && b.top < a.bottom + 2;
+    let avgLabel = null;
     if (average && isNum(average.value)) {
+      // The Ø line lies under the selected column's value label …
       const ay = y(average.value);
       svg += `<line class="avg-line" x1="0" x2="${fmt(plotW)}" y1="${fmt(ay)}" y2="${fmt(ay)}"/>`;
-      svg += textEl("mark-label", plotW - 2, ay - 5, "end", average.label || `Ø ${eurWhole(average.value)}`);
+      // … which moves just above the line when the line would strike through it.
+      if (valueLabel && ay > valueLabel.y - 12 && ay < valueLabel.y + 5) valueLabel.y = Math.max(12, ay - 5);
+      const text = average.label || `Ø ${eurWhole(average.value)}`;
+      // „Ø …" sits at the right end of its line; at the left end when that would touch the value
+      // label, and under the line when both ends would.
+      avgLabel = { x: plotW - 2, y: ay - 5, anchor: "end", text };
+      if (valueLabel) {
+        const value = labelBox(valueLabel.x, valueLabel.y, valueLabel.text, "middle", true);
+        if (touches(labelBox(avgLabel.x, avgLabel.y, text, "end"), value)) {
+          avgLabel = { x: 2, y: ay - 5, anchor: "start", text };
+          if (touches(labelBox(avgLabel.x, avgLabel.y, text, "start"), value)) avgLabel = { x: plotW - 2, y: Math.min(height - labelBand - 2, ay + 15), anchor: "end", text };
+        }
+      }
     }
+    if (valueLabel) svg += textEl("value-label", valueLabel.x, valueLabel.y, "middle", valueLabel.text);
+    if (avgLabel) svg += textEl("mark-label", avgLabel.x, avgLabel.y, avgLabel.anchor, avgLabel.text);
     data.forEach((d, i) => {
       const label = `${d.title || d.label}: ${format(d.value)}${d.running ? ", läuft noch" : ""}`;
       svg += `<rect class="hit${onSelect ? " pick" : ""}" data-i="${i}" x="${fmt(slot * i)}" y="0" width="${fmt(slot)}" height="${height}" tabindex="0" role="${onSelect ? "button" : "img"}" aria-label="${esc(label)}"${selected === i ? ' aria-current="true"' : ""}/>`;
@@ -627,12 +682,29 @@ export function segmentedBar(parts, { legendItems = true } = {}) {
 
 /**
  * "Als Tabelle" (§4.13): tableView(headers, rows, numericCols). rows = [[cell, …]]; numeric
- * columns are right-aligned and tabular.
+ * columns are right-aligned and tabular. The rows wait in an inert <template> and are filled in
+ * when the table is opened (a 120-row table costs no layout while it is closed).
  */
 export function tableView(headers, rows, numeric = []) {
+  const body = (Array.isArray(rows) ? rows : []).map((row) => html`<tr>${row.map((cell, i) => html`<td class="${numeric.includes(i) ? "r" : ""}">${cell}</td>`)}</tr>`);
   return html`<details class="table-toggle"><summary>${icon("table", { size: 16 })}<span>Als Tabelle</span></summary>
     <div class="table-scroll"><table class="data"><thead><tr>${headers.map((h, i) => html`<th scope="col" class="${numeric.includes(i) ? "r" : ""}">${h}</th>`)}</tr></thead>
-    <tbody>${rows.map((row) => html`<tr>${row.map((cell, i) => html`<td class="${numeric.includes(i) ? "r" : ""}">${cell}</td>`)}</tr>`)}</tbody></table></div></details>`;
+    <tbody></tbody></table></div>${body.length ? html`<template data-table-rows>${body}</template>` : ""}</details>`;
+}
+
+/** Fill a „Als Tabelle" when it opens (the `toggle` event does not bubble: listen in the capture phase). */
+function fillTable(event) {
+  const details = event.target;
+  if (!(details instanceof HTMLDetailsElement) || !details.open || !details.classList.contains("table-toggle")) return;
+  const rows = details.querySelector(":scope > template[data-table-rows]");
+  const body = details.querySelector(":scope > .table-scroll tbody");
+  if (!rows || !body) return;
+  body.append(rows.content);
+  rows.remove();
+}
+if (typeof document !== "undefined" && !document.documentElement.dataset.ksTables) {
+  document.documentElement.dataset.ksTables = "1";
+  document.addEventListener("toggle", fillTable, true);
 }
 
 const METER_STATES = { ok: "", good: "", warn: "warn", warning: "warn", over: "over", critical: "over", neutral: "neutral" };

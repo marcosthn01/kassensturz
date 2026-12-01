@@ -96,12 +96,16 @@ def summarize(db: Database, start: date, end: date, classifier: Optional[Classif
                     "name": group["name"] if group else "Ohne Kategorie",
                     "icon": group["icon"] if group else "dots",
                     "total": 0,
+                    "fixed": 0,
+                    "variable": 0,
                     "count": 0,
                     "categories": defaultdict(int),
                     "merchants": defaultdict(int),
                 },
             )
             entry["total"] += spend
+            # Contract bookings (rent, insurance, subscriptions) are the group's fixed part, the rest is flexible.
+            entry["fixed" if tx["contract_id"] else "variable"] += spend
             entry["count"] += 1
             entry["categories"][tx["category_id"]] += spend
             entry["merchants"][tx["merchant"] or "Unbekannt"] += spend

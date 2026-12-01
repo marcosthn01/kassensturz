@@ -16,6 +16,7 @@ import {
   avatar, busy, emptyState, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section, sheet, showError, skeleton, tag, toast,
 } from "../lib/dom.js";
 import { ACCOUNT_TYPES, agoShort, eur, eurWhole, isoDate, MONTHS, parseEuro, relDay, todayISO } from "../lib/format.js";
+import { attentionRows, needsAttention } from "../lib/shared.js";
 import { goalRow, openGoalSheet } from "./ziele.js";
 
 export const css = "vermoegen";
@@ -96,23 +97,6 @@ export function errorCard(title, error) {
     <p class="kt-error-text">${text}</p>
     <button type="button" class="btn small" data-retry>${icon("refresh", { size: 16 })}Erneut versuchen</button>
   </div>`;
-}
-
-// ---------------------------------------------------------------------------- attention rows (§4.22)
-
-const ATTENTION = { auth_needed: "Freigabe nötig", error: "Abruf fehlgeschlagen", setup: "Einrichtung fehlt" };
-
-/** One row per connection that needs the owner (same rows as on the Übersicht). „Ansehen" only opens the list. */
-function attentionGroup(connections) {
-  const items = connections.filter((c) => c && idOk(c.id) && ATTENTION[c.status_kind]);
-  if (!items.length) return "";
-  return html`<div class="group attention" role="region" aria-label="Bankverbindungen mit Problemen">${items.map((c) => html`
-    <div class="item">
-      ${iconTile("triangle", { tone: "warning" })}
-      <span class="body"><span class="title">${c.name || c.bank || "Bankverbindung"}: ${ATTENTION[c.status_kind]}</span>
-        ${c.error_text ? html`<span class="meta">${c.error_text}</span>` : ""}</span>
-      <a class="btn small" href="#/konten/verbindungen?login=${Number(c.id)}">Ansehen</a>
-    </div>`)}</div>`;
 }
 
 // ---------------------------------------------------------------------------- hero and chart
@@ -388,7 +372,8 @@ export async function render(view, _route, app) {
   accounts = list(accounts).filter((a) => a && idOk(a.id));
   const goals = list(goalsOut.value).filter((g) => g && idOk(g.id) && isCents(g.target) && g.target > 0);
   const connections = list(connOut.value).filter((c) => c && idOk(c.id));
-  const attention = connections.filter((c) => c.status_kind === "auth_needed").length;
+  // The gear dot counts every connection that needs the owner, like the attention rows below.
+  const attention = connections.filter(needsAttention).length;
 
   const header = pageHeader({
     title: "Konten",
@@ -398,13 +383,13 @@ export async function render(view, _route, app) {
   });
 
   if (!accounts.length) {
-    mount(view, html`${header}${attentionGroup(connections)}${emptyBlock(app.state)}
+    mount(view, html`${header}${attentionRows(connections)}${emptyBlock(app.state)}
       ${goals.length ? goalsSection(goals, Boolean(goalsOut.error)) : ""}`);
   } else {
     const points = historyPoints(wealth);
     mount(view, html`
       ${header}
-      ${attentionGroup(connections)}
+      ${attentionRows(connections)}
       <div class="kt-grid">
         <div class="kt-main">
           ${heroBlock(wealth)}

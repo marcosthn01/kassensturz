@@ -109,7 +109,8 @@ class Result:
     # Terminal only: the server has just started and not written its first report yet („wird noch geprüft“).
     # Shown as pending, counted like a warning (exit 1); the server itself blocks on its own result.
     pending: bool = False
-    # Terminal only: a neutral note (e.g. an optional part that is not set up), shown with „–“; its status is ok.
+    # A neutral note (e.g. an optional part that is not set up): status ok, nothing to do; the Terminal shows „–“
+    # and the API reports `neutral: true`, so the Sicherheit page can show a neutral symbol instead of ✓.
     neutral: bool = False
 
     @property
@@ -136,7 +137,7 @@ class Result:
 
     def as_dict(self) -> dict:
         return {"id": self.id, "status": self.status, "title": self.title, "detail": self.detail, "fix": self.fix,
-                "effect": self.effect}
+                "effect": self.effect, "neutral": bool(self.neutral and self.status == "ok")}
 
 
 def _r(check_id: str, status: str, detail: str, fix: str = "") -> Result:
@@ -896,7 +897,8 @@ def _report_result(env: Env, check_id: str) -> Optional[Result]:
         return None
     for item in report.get("results") or []:
         if isinstance(item, dict) and item.get("id") == check_id and item.get("status") in STATUSES:
-            return _r(check_id, item["status"], str(item.get("detail") or "")[:400], str(item.get("fix") or "")[:200])
+            return Result(check_id, item["status"], str(item.get("detail") or "")[:400], str(item.get("fix") or "")[:200],
+                          neutral=item.get("neutral") is True and item["status"] == "ok")
     return None
 
 
@@ -1136,6 +1138,27 @@ def exit_code(results: list[Result]) -> int:
     return 0
 
 
+LOCK_WAIVER_ENDED = ("Tailnet Lock ist an: Deine frühere Entscheidung „ohne Tailnet Lock“ ist gelöscht – geht es "
+                     "wieder aus, zeigt Kassensturz keine Daten, bis es wieder an ist.")
+LOCK_WAIVER_KEPT = ("Tailnet Lock ist an, aber deine frühere Entscheidung „ohne Tailnet Lock“ ließ sich nicht löschen. "
+                    "Am Mac: kassensturz setup")
+
+
+def _end_lock_waiver(results: list[Result], home: Path) -> Optional[str]:
+    """Terminal only (outside the sandbox): once Tailnet Lock is on, a stored „ohne Tailnet Lock“ ends, so that
+    turning it off later is red again (security-model §8, V13). Returns the one German line to show, or None."""
+    lock = next((r for r in results if r.id == "tailnet_lock"), None)
+    if lock is None or lock.status != "ok":
+        return None
+    try:
+        from .setup_mac import end_tailnet_lock_waiver
+
+        return LOCK_WAIVER_ENDED if end_tailnet_lock_waiver(home) else None
+    except Exception:  # noqa: BLE001 - setup.json not writable: the next `kassensturz setup` ends it
+        log.warning("Die Entscheidung „ohne Tailnet Lock“ ließ sich nicht löschen")
+        return LOCK_WAIVER_KEPT
+
+
 def terminal(config: Config, *, say: Callable[[str], Any] = print, tools: Optional[macos.Tools] = None,
              home: Optional[Path] = None, db: Optional[Database] = None, me: Optional[str] = None) -> int:
     """`kassensturz check`: 0 everything fine, 1 warnings, 2 something blocks Kassensturz."""
@@ -1173,6 +1196,9 @@ def terminal(config: Config, *, say: Callable[[str], Any] = print, tools: Option
         say(f" {symbol} {result.title}: {result.detail}")
         if result.fix and result.status != "ok":
             say(f"     → {result.fix}")
+    lock_note = _end_lock_waiver(results, home or Path.home())
+    if lock_note:
+        say(lock_note)
     code = exit_code(results)
     say({0: "Alles in Ordnung.", 1: "Kassensturz läuft; die Hinweise oben solltest du dir ansehen.",
          2: "Kassensturz zeigt keine Daten, bis die mit ✗ (oder ?) markierten Punkte erledigt sind."}[code])

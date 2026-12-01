@@ -10,6 +10,7 @@
 
 import { api } from "../lib/api.js";
 import { followJob } from "../lib/jobs.js";
+import { attentionMeta } from "../lib/shared.js";
 import {
   $, actionSheet, amountInput, busy, chips, emptyState, group, html, icon, iconTile, monogram, mount, on, pageHeader, row, section,
   segmented, sheet, showError, skeleton, switchRow, tag, toast,
@@ -49,8 +50,9 @@ function walletCard(a) {
   const state = accountState(a);
   const [euros, cents] = isCents(a.balance_cents) ? eurParts(a.balance_cents) : ["–", ""];
   const iban = ibanText(a.iban);
-  // Accounts made by hand carry the placeholder institution „Manuell“.
-  const institution = a.institution && a.institution !== "Manuell" ? a.institution : !a.connection_id ? "Von Hand angelegt" : typeLabel(a);
+  // An account made by hand has no institution (api-contract §2.2: `""`, older „Manuell" rows are migrated).
+  const own = typeof a.institution === "string" ? a.institution.trim() : "";
+  const institution = own || (!a.connection_id ? "Von Hand angelegt" : typeLabel(a));
   return html`<section class="wallet-card" style="--acct: ${accountColor(a)}" aria-labelledby="kt-card-name">
     <p class="wc-top">${icon(accountGlyph(a), { size: 17 })}<span class="wc-inst">${institution}</span>
       ${flag(a.shared) ? html`<span class="tag wc-tag">Gemeinsam</span>` : ""}</p>
@@ -325,6 +327,7 @@ function connectionBlock(a, connection) {
   }
   const c = connection;
   let meta;
+  let detail = "";
   let action = "";
   if (!c) {
     meta = a.connection_last_sync_at ? `Aktualisiert ${agoShort(a.connection_last_sync_at)}` : "Noch nicht abgerufen";
@@ -334,6 +337,8 @@ function connectionBlock(a, connection) {
     meta = html`Am Mac einrichten: <span class="mono">kassensturz bank</span>`;
   } else if (CONNECTION_STATE[c.status_kind]) {
     meta = CONNECTION_STATE[c.status_kind]();
+    // As on the attention rows (§4.22): how old the bookings are, else the server's fixed text.
+    detail = attentionMeta(c);
     action = c.status_kind === "auth_needed"
       ? html`<a class="btn small" href="#/konten/verbindungen?login=${Number(c.id)}">Ansehen</a>`
       : html`<button type="button" class="btn small" data-kt-sync="${Number(c.id)}">Aktualisieren</button>`;
@@ -345,7 +350,7 @@ function connectionBlock(a, connection) {
   return html`<div class="group-head"><span>Verbindung</span></div>
     ${group([
       html`<div class="item kt-conn-row">${monogram(c?.bank || a.institution || name)}<span class="body"><span class="title">${name}</span>
-        <span class="meta">${meta}</span></span>${action}</div>`,
+        <span class="meta">${meta}</span>${detail ? html`<span class="meta wrap kt-conn-detail">${detail}</span>` : ""}</span>${action}</div>`,
       importRow,
     ])}`;
 }

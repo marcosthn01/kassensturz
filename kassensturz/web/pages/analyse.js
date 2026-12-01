@@ -17,7 +17,7 @@ import {
   skeleton, tag, toast,
 } from "../lib/dom.js";
 import { dateShortDE, eur, eurWhole, isoDate, MONTHS, pct, pctWords, periodLabel, timeHM, todayISO } from "../lib/format.js";
-import { accountMenu, accounts, categories, openTransaction, txRow } from "../lib/shared.js";
+import { accountMenu, accounts, budgetTotal, categories, openTransaction, txRow } from "../lib/shared.js";
 
 export const css = "analyse";
 export const shell = 2;
@@ -78,24 +78,36 @@ export function amountVsTypical(total, typical) {
   return `${eurWhole(Math.abs(diff))} ${diff > 0 ? "mehr" : "weniger"} als üblich`;
 }
 
-/**
- * The running period compares with the earlier periods „bis zum gleichen Tag". A payment that comes
- * once per period (rent, a monthly ticket) falls on day 5 this time and on day 6 last time, so
- * „1.650 € mehr als üblich" on day 5 would be an alarm about a date, not about spending. When the
- * total so far still lies within a whole usual period, the row says „im üblichen Rahmen" instead.
- */
-function runningVsTypical(total, typical, average) {
-  const plain = amountVsTypical(total, typical);
-  if (/mehr als üblich$/.test(plain) && isCents(average) && average > 0 && total <= average * 1.05) return "im üblichen Rahmen";
-  return plain;
+/** More than `base` by the page's own rule: over 5 % above it, or at least 1 € when nothing is usual. */
+function isAbove(value, base) {
+  if (!isCents(value) || !isCents(base)) return false;
+  if (base <= 0) return value >= 100;
+  return value > base * 1.05;
 }
 
-/** Same rule for a hero delta that says „mehr" on the running period. */
-function runningDelta(delta, total, average) {
-  if (delta?.dir === "up" && isCents(average) && average > 0 && isCents(total) && total <= average * 1.05) {
-    return { dir: "flat", good: null, text: "im üblichen Rahmen" };
-  }
-  return delta;
+/**
+ * „Mehr als üblich – nur durch feste Kosten" (api-contract §3.5, page rule): the total lies above
+ * „üblich" while the flexible part (bookings without a contract) is not above its own usual part, so
+ * the extra comes only from contract payments. Both numbers come from the server (`variable` /
+ * `typical_variable`); without them the plain comparison stays (fail closed: no excuse is invented).
+ */
+export function onlyFixedMore(variable, typicalVariable) {
+  return isCents(variable) && isCents(typicalVariable) && !isAbove(variable, typicalVariable);
+}
+
+export const FIXED_ONLY = Object.freeze({ dir: "flat", good: null, text: "mehr als üblich – nur durch feste Kosten" });
+
+/** Hero delta against „üblich", with the fixed-costs rule for an „up". */
+export function spendDelta(total, typical, variable, typicalVariable) {
+  const delta = compareDelta(total, typical);
+  return delta?.dir === "up" && onlyFixedMore(variable, typicalVariable) ? FIXED_ONLY : delta;
+}
+
+/** Row meta of a group against its „üblich": „wie üblich", „79 € mehr als üblich", „1.650 € mehr durch feste Kosten". */
+export function groupVsTypical(g) {
+  const plain = amountVsTypical(g.total, g.typical);
+  if (/ mehr als üblich$/.test(plain) && onlyFixedMore(g.variable, g.typical_variable)) return plain.replace(/ als üblich$/, " durch feste Kosten");
+  return plain;
 }
 
 /** Stat tile (§4.15): label, whole-euro value, delta {text, dir, good}. */
@@ -187,11 +199,9 @@ function node(template) {
 }
 
 /**
- * Page lifetime, safe against an early cleanup call. app.js (shared) assigns a page's cleanup before
- * the view transition has swapped that page in, and the swap then runs the *new* page's cleanup.
- * A cleanup call while the view is still being swapped in (`.is-pending`) is therefore ignored, and
- * `live()` also turns false once the view has left the document, so nothing keeps running (or
- * fetching) for a page that is gone, even when the real cleanup call never comes.
+ * Page lifetime: the shell runs the page's cleanup once its view has left the screen; `live()` also
+ * turns false once the view has left the document, so nothing keeps running (or fetching) for a page
+ * that is gone.
  */
 function lifetime(view) {
   let stopped = false;
@@ -211,10 +221,7 @@ function lifetime(view) {
     live: () => !stopped && view.isConnected,
     onStop: (fn) => stops.push(fn),
     stop,
-    cleanup: () => {
-      if (view.isConnected && view.classList.contains("is-pending")) return;
-      stop();
-    },
+    cleanup: stop,
   };
 }
 
@@ -273,16 +280,12 @@ function overviewHero(c) {
   const label = r.running ? `Ausgegeben seit ${dateShortDE(r.start)}` : `Ausgegeben vom ${dateShortDE(r.start)} bis ${dateShortDE(r.end)}`;
   let explain;
   if (n < 2) explain = `Für einen Vergleich fehlt noch Verlauf – nach dem ersten vollen ${c.words.one} geht es los.`;
-  else if (r.running) explain = `Üblich = Schnitt der letzten ${n} ${c.words.many} bis zum gleichen Tag.`;
+  // Running period (api-contract §3.5): flexible spending is compared „bis zum gleichen Tag", contract
+  // payments by whole periods, so rent paid a day earlier than last time is never „11-mal so viel".
+  else if (r.running) explain = `Üblich = Schnitt der letzten ${n} ${c.words.many} bis zum gleichen Tag, Verträge nach ganzen ${c.words.dat}.`;
   else explain = `Üblich = Schnitt der ${n} ${c.words.many} davor.`;
-  let delta = n >= 2 ? compareDelta(r.expenses, r.typical_spent) : null;
-  // Running period: contract payments (rent, insurance) that came a few days earlier than in the
-  // periods before make „11-mal so viel wie üblich" out of an ordinary month. When the flexible
-  // spending alone is not above the usual, say exactly that.
-  if (r.running && delta?.dir === "up" && isCents(r.fixed) && r.fixed > 0) {
-    const flexible = compareDelta(Math.max(0, r.expenses - r.fixed), r.typical_spent);
-    if (!flexible || flexible.dir !== "up") delta = { dir: "flat", good: null, text: "mehr als üblich – nur durch feste Kosten" };
-  }
+  const variable = isCents(r.variable) ? r.variable : isCents(r.expenses) && isCents(r.fixed) ? r.expenses - r.fixed : null;
+  const delta = n >= 2 ? spendDelta(r.expenses, r.typical_spent, variable, r.typical_variable) : null;
   return hero({
     label,
     cents: isCents(r.expenses) ? r.expenses : 0,
@@ -336,7 +339,7 @@ function rankRow(g, max, c) {
   } else {
     const parts = [plural(Number(g.count) || 0, "Buchung", "Buchungen")];
     if (refund) parts.push("mehr erstattet als ausgegeben");
-    else if (c.history && isCents(g.typical)) parts.push(r.running ? runningVsTypical(total, g.typical, g.average) : amountVsTypical(total, g.typical));
+    else if (c.history && isCents(g.typical)) parts.push(groupVsTypical(g));
     meta = parts.filter(Boolean).join(" · ");
   }
   const share = shareText(total, r.expenses);
@@ -436,14 +439,17 @@ function budgetsSection(c) {
       })]),
     });
   }
-  const leftTotal = items.reduce((sum, b) => sum + (isCents(b.left) ? b.left : b.available - b.spent), 0);
+  // The sum exactly as the server gives it (every booking once, nested budgets not again).
+  const total = budgetTotal(data);
+  const leftTotal = total.left;
+  const counted = total.count || n;
   let state;
   if (over.length) state = tag("critical", `${count(over.length)} überschritten`);
   else if (warn.length) state = tag("warning", `${count(warn.length)} ${warn.length === 1 ? "wird" : "werden"} knapp`);
   else state = tag("good", "im Plan");
   const first = row({
     lead: iconTile("target"),
-    title: leftTotal >= 0 ? `Noch ${eurWhole(leftTotal)} in ${plural(n, "Budget", "Budgets")}` : `${eurWhole(-leftTotal)} über deinen Budgets`,
+    title: leftTotal >= 0 ? `Noch ${eurWhole(leftTotal)} in ${plural(counted, "Budget", "Budgets")}` : `${eurWhole(-leftTotal)} über deinen Budgets`,
     end: state,
     href: "#/ausgaben/budgets",
     cls: "an-budget-sum",
@@ -552,52 +558,6 @@ function chartLayout(view, { wide = false } = {}) {
   return { slots: desk && column - 32 - 48 >= 12 * 44 ? 12 : 6, trendInMain: twoColumns };
 }
 
-/**
- * The selected column's value label and the „Ø" label of the average line sit at the same spot when
- * the running period (the last column) is close to the average. Move the „Ø" label to the left end of
- * its line then (or under it). Runs again after every redraw of the chart (it redraws on resize).
- */
-function keepLabelsApart(el) {
-  const fix = () => {
-    const svg = el.querySelector("svg");
-    const avg = svg?.querySelector("text.mark-label");
-    const val = svg?.querySelector("text.value-label");
-    // The average line is drawn after the value label and would strike through it: label on top,
-    // and lifted just above the line when the column ends right at the average.
-    if (val && svg.lastElementChild !== val) svg.append(val);
-    if (!avg || !val || avg.dataset.moved) return;
-    let a;
-    let v;
-    try {
-      const line = svg.querySelector("line.avg-line");
-      const ay = line ? Number(line.getAttribute("y1")) : NaN;
-      v = val.getBBox();
-      if (Number.isFinite(ay) && ay > v.y - 2 && ay < v.y + v.height + 2) {
-        val.setAttribute("y", String(Math.round(ay - 5)));
-        v = val.getBBox();
-      }
-      a = avg.getBBox();
-    } catch {
-      return;
-    }
-    const hits = (b) => b.x < v.x + v.width + 4 && v.x < b.x + b.width + 4 && b.y < v.y + v.height + 2 && v.y < b.y + b.height + 2;
-    if (!a.width) return;
-    avg.dataset.moved = "1";
-    if (!hits(a)) return;
-    avg.setAttribute("text-anchor", "start");
-    avg.setAttribute("x", "2");
-    try {
-      if (hits(avg.getBBox())) avg.setAttribute("y", String(Number(avg.getAttribute("y")) + a.height + 6));
-    } catch {
-      /* not rendered */
-    }
-  };
-  fix();
-  const observer = new MutationObserver(fix);
-  observer.observe(el, { childList: true });
-  return () => observer.disconnect();
-}
-
 function trendAria(rows, selected, average, words, what) {
   const sel = rows[selected];
   const parts = [];
@@ -631,7 +591,6 @@ async function renderOverview(view, route, app) {
   const life = lifetime(view);
   let framed = false;
   let layout = chartLayout(view, { wide: true });
-  let unlabel = null;
 
   async function fetchAll() {
     accountList = list(await accounts()).filter((a) => a && !a.hidden);
@@ -734,8 +693,6 @@ async function renderOverview(view, route, app) {
         load();
       },
     });
-    unlabel?.();
-    unlabel = keepLabelsApart(el);
     if (ui.refocus !== null) {
       const index = rows.findIndex((t) => t.offset === ui.refocus);
       ui.refocus = null;
@@ -824,7 +781,6 @@ async function renderOverview(view, route, app) {
   window.addEventListener("resize", onResize);
   life.onStop(() => {
     clearTimeout(resizeTimer);
-    unlabel?.();
     view.removeEventListener("keydown", onKey, true);
     window.removeEventListener("resize", onResize);
   });
@@ -848,7 +804,8 @@ function categoryHero(c) {
   else if (c.average === 0) explain = `In den ${words.dat} davor gab es hier keine ${what}.`;
   else explain = `Üblich: ${eurWhole(c.average)} pro ${words.one}.`;
   let delta = typical !== null ? compareDelta(total, typical, { higherIsGood: c.income }) : null;
-  if (period.running && !c.income) delta = runningDelta(delta, total, c.average);
+  // Same rule as the Ausgaben hero: the extra only from contract payments (current_fixed vs typical_variable).
+  if (!c.income && delta?.dir === "up" && isCents(data.current_fixed) && onlyFixedMore(total - data.current_fixed, data.typical_variable)) delta = FIXED_ONLY;
   return hero({
     label,
     cents: total,
@@ -976,7 +933,6 @@ async function renderCategory(view, route, app) {
   let token = 0;
   const life = lifetime(view);
   let framed = false;
-  let unlabel = null;
   const back = () => ({ label: "Ausgaben", href: `#/ausgaben${qs({ p: state.p || "", accounts: state.scope })}` });
 
   let slots = chartLayout(view).slots;
@@ -1096,8 +1052,6 @@ async function renderCategory(view, route, app) {
         load();
       },
     });
-    unlabel?.();
-    unlabel = keepLabelsApart(el);
     if (ui.refocus !== null) {
       const index = rows.findIndex((s) => s.offset === ui.refocus);
       ui.refocus = null;
@@ -1167,7 +1121,6 @@ async function renderCategory(view, route, app) {
   window.addEventListener("resize", onResize);
   life.onStop(() => {
     clearTimeout(resizeTimer);
-    unlabel?.();
     view.removeEventListener("keydown", onKey, true);
     window.removeEventListener("resize", onResize);
   });

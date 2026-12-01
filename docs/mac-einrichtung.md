@@ -59,7 +59,8 @@ Passwörter erscheinen beim Tippen nicht, auch keine Punkte; das ist richtig so.
 ### 5. Tailnet Lock einschalten (dringend empfohlen)
 
 Tailnet Lock sorgt dafür, dass niemand ein fremdes Gerät in dein Tailscale-Netz schmuggeln kann, auch Tailscale
-selbst nicht.
+selbst nicht. Ohne Tailnet Lock zeigt Kassensturz keine Daten, außer du entscheidest bei der Installation, ohne
+weiterzumachen (Schritt 7).
 
 - **Tun:** login.tailscale.com → **Settings → Device management → Tailnet lock** → einschalten. Als vertrauenswürdige
   Geräte (signing nodes) deinen Mac wählen, und das iPhone, wenn es angeboten wird. Die Verwaltung zeigt dir einen
@@ -102,7 +103,7 @@ selbst nicht.
 | „Automatisch weiter abrufen? (ja/nein) [ja]“ | Enter (= ja). Dann ruft Kassensturz auch nach einem Neustart des Macs weiter ab. |
 | „Lokale Schnappschüsse jetzt löschen?“ (nur bei alten Daten) | Enter (= ja), dann dein **Mac-Passwort** (das zum Anmelden am Mac). |
 | „Ohne Sandbox weitermachen?“ (nur wenn die Sandbox nicht klappt) | Im Zweifel `nein`, siehe „Wenn etwas nicht klappt“. |
-| „Ohne Tailnet Lock weitermachen?“ (nur wenn Tailnet Lock aus ist) | Geht Tailnet Lock bei dir nicht: `ja`, die Selbstprüfung zeigt das dann gelb. Sonst `nein`, Tailnet Lock einschalten (Schritt 5), fertig. |
+| „Ohne Tailnet Lock weitermachen?“ (nur wenn Tailnet Lock aus ist) | Am besten `nein`: Dann zeigt Kassensturz Daten, sobald Tailnet Lock an ist (Schritt 5); sonst musst du nichts tun. Geht Tailnet Lock bei dir nicht: `ja`. Kassensturz merkt sich das, und die Selbstprüfung zeigt es gelb an. |
 | „Alle Tailscale-Freigaben auf diesem Mac zurücksetzen?“ (nur wenn dort schon etwas freigegeben ist) | `ja`, wenn du auf diesem Mac sonst nichts über Tailscale teilst. |
 
 - ✓ Kurz vor Schluss steht „Kassensturz prüft sich jetzt selbst (bis zu einer Minute) …“. Am Ende steht „== Fertig ==“
@@ -115,7 +116,7 @@ selbst nicht.
 
 - **Tun:** ein **neues** Terminal-Fenster öffnen (⌘ + N) und `kassensturz check` eingeben.
 - ✓ Jede Zeile beginnt mit ✓ und am Ende steht „Alles in Ordnung.“ Zeilen mit `!` sind Hinweise; Kassensturz läuft
-  trotzdem.
+  trotzdem. `–` heißt: freiwillig und nicht eingerichtet (zum Beispiel die Yahoo-Belege).
 - ✗ Eine Zeile mit ✗ oder `?`: Darunter steht nach dem Pfeil (→), was du tun musst.
 - Eine Zeile mit `…` („Wird noch geprüft“) ist kein Fehler: Kassensturz ist gerade erst gestartet. Ein paar Minuten
   warten und `kassensturz check` noch einmal.
@@ -136,8 +137,8 @@ selbst nicht.
 
 **Tun:**
 
-1. In Kassensturz: Zahnrad (oben rechts) → Mitteilungen → „Mitteilungen auf diesem Gerät“ an → Passwort bestätigen →
-   Mitteilungen erlauben.
+1. In Kassensturz: Zahnrad (oben rechts) → Mitteilungen → „Mitteilungen auf diesem Gerät“ an → Mitteilungen
+   erlauben → Passwort bestätigen, falls Kassensturz danach fragt.
 2. iPhone-Einstellungen → Mitteilungen → Kassensturz → Vorschauen zeigen: **„Wenn entsperrt“**.
 3. iPhone-Einstellungen → Face ID & Code → **Schutz für gestohlene Geräte**: an.
 
@@ -187,12 +188,12 @@ selbst nicht.
 
 ### 14. Freigabe für Kassensturz (iPhone)
 
-- **Tun:** In Kassensturz → Konten → Bankverbindungen → DKB → „Bei der Bank freigeben“ → Passwort bestätigen → bei der DKB
-  anmelden → in der DKB-App bestätigen → zurück zu Kassensturz.
+- **Tun:** In Kassensturz → Konten → Bankverbindungen → DKB → „Bei der Bank freigeben“ → „Weiter zur DKB“ → Passwort
+  bestätigen → „Zur DKB“ → bei der DKB anmelden → in der DKB-App bestätigen → zurück zu Kassensturz.
 - ✓ Nach ein paar Minuten erscheinen deine DKB-Konten und Umsätze. Die DKB liefert beim ersten Mal meist nur 90 Tage;
   ältere Umsätze holst du per CSV (Schritt 15). Ab jetzt ruft Kassensturz alle 6 Stunden selbst ab.
 - ✗ Die DKB-App zeigt einen Betrag oder einen Empfänger: **ablehnen**, dann in Kassensturz die Notfall-Sperre
-  (Zahnrad → Sicherheit).
+  (Zahnrad → Sicherheit → „Notfall-Sperre auslösen“).
 
 ---
 
@@ -213,8 +214,8 @@ selbst nicht.
 
 **Tun:**
 
-1. In Kassensturz: Zahnrad → Apple Pay → „Link erneuern“ → Passwort bestätigen → den Link kopieren. **Er erscheint nur
-   dieses eine Mal.**
+1. In Kassensturz: Zahnrad → Apple Pay → „Link erstellen“ (oder „Link erneuern“, falls schon einer besteht) → Passwort
+   bestätigen → „Link kopieren“. **Er erscheint nur dieses eine Mal.**
 2. App Kurzbefehle → Automation → „+“ → **Wallet** (bei älteren iOS-Versionen „Transaktion“) → deine Karten wählen →
    „Sofort ausführen“.
 3. Aktion **„Inhalte von URL abrufen“**: URL = dein Link, Methode **POST**, Anfragetext **JSON** mit drei Textfeldern,
@@ -289,7 +290,7 @@ kannst du Schritt 7 einfach wiederholen.
 | „Es gibt noch keine freigegebene Version von Kassensturz“ | Auf GitHub ist noch keine Version freigegeben. Erst danach geht es weiter. |
 | Git fragt nach „Username“ und „Password“ für github.com | Das Projekt ist auf GitHub privat. Benutzername: dein GitHub-Name. Passwort: **nicht** dein GitHub-Passwort, sondern ein Zugangs-Token: github.com → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token → nur das Repository `kassensturz`, Berechtigung Contents: Read-only. Den Token einfügen (er bleibt unsichtbar), Enter. |
 | „Ohne Sandbox weitermachen?“ | Die Sandbox ist eine Schutzhülle: Kassensturz kommt dann nicht an deine übrigen Dateien (Browser-Anmeldungen, SSH-Schlüssel). Sie hat auf deinem Mac nicht geklappt; den Grund nennt die Zeile darüber. Mit `nein` bricht die Einrichtung ab, nichts ist kaputt. Mit `ja` läuft Kassensturz ohne, die Selbstprüfung zeigt das gelb an; bleib dann auf diesem Mac nicht dauerhaft im Browser bei Broker oder PayPal angemeldet. |
-| ✗ Tailnet Lock in `kassensturz check` | Tailnet Lock einschalten (Schritt 5); danach wird es von selbst grün. Geht das bei dir nicht: `kassensturz setup` und bei „Ohne Tailnet Lock weitermachen?“ `ja`. |
+| ✗ oder `!` bei Tailnet Lock in `kassensturz check` | Tailnet Lock einschalten (Schritt 5); danach wird es von selbst grün. Hattest du „ohne Tailnet Lock“ gewählt, löscht `kassensturz check` diese Entscheidung, sobald Tailnet Lock an ist, und sagt dir das. Geht Tailnet Lock bei dir nicht: `kassensturz setup` und bei „Ohne Tailnet Lock weitermachen?“ `ja`. |
 | „Kassensturz antwortet noch nicht“ | Ein paar Minuten warten, dann `kassensturz check`. Hilft das nicht: Schritt 7 wiederholen. Was schiefging, steht in `~/Kassensturz-Daten/logs/launchd.log` (ohne Passwörter und IBANs). |
 | Das iPhone erreicht Kassensturz unterwegs nicht | Tailscale am iPhone an? Der Mac muss wach und angemeldet sein (Tabelle unten: Ruhezustand). |
 | Die Selbstprüfung meldet „Neues Gerät in deinem Tailscale“ | Ist es deins und soll es Kassensturz öffnen: `kassensturz geraete hinzufuegen`. Sonst in login.tailscale.com entfernen. |
@@ -310,7 +311,8 @@ kannst du Schritt 7 einfach wiederholen.
 ## Später
 
 - **Von selbst:** Kassensturz ruft alle 6 Stunden ab und schreibt jeden Tag nach 3 Uhr eine verschlüsselte Sicherung
-  nach `~/Kassensturz-Sicherungen`, solange der Mac läuft.
+  nach `~/Kassensturz-Sicherungen`, solange der Mac läuft. Seltener oder gar nicht von selbst abrufen: Konten →
+  Bankverbindungen → „Abrufen“.
 - **Alle 180 Tage:** die Bankfreigabe erneuern. Kassensturz erinnert dich 14 Tage vorher; dann Konten →
   Bankverbindungen → DKB → „Erneuern“. **Nur dann.** Eine Aufforderung zu einem anderen Zeitpunkt kommt nicht von
   Kassensturz.

@@ -178,6 +178,15 @@ def mask_iban(iban: Optional[str]) -> Optional[str]:
     return f"{text[:2]}…{text[-4:]}"
 
 
+# Something that looks like an IBAN inside a text (any letter case, with or without the usual spaces).
+_IBAN_IN_TEXT = re.compile(r"(?i)\b([a-z]{2})\d{2}(?: ?[a-z0-9]{4}){2,7}(?: ?[a-z0-9]{1,3})?\b")
+
+
+def mask_ibans_in_text(text: Optional[str]) -> str:
+    """Every IBAN-like run in a text masked like `mask_iban` ('DE…1234'); the rest unchanged."""
+    return _IBAN_IN_TEXT.sub(lambda m: f"{m.group(1).upper()}…{m.group(0).replace(' ', '')[-4:].upper()}", text or "")
+
+
 def subject_text(text: Optional[str], limit: int = 40) -> str:
     """A third-party name as the separate `subject` of a Hinweis: one line, at most `limit` characters."""
     clean = squash("".join(ch if ch.isprintable() else " " for ch in str(text or "")))

@@ -309,28 +309,57 @@ function listBody(ctx) {
 
 // ---------------------------------------------------------------------------- automatic syncing
 
+// What the backend offers (api-contract §3.16): a global switch `auto_sync` („Aus") and the rhythm
+// `sync_hours` 6, 12 or 24 (null = 6). PSD2 allows at most four unattended fetches a day, so nothing shorter.
 const RHYTHMS = [6, 12, 24];
+const OFF = "off";
 
+/** The rhythm in use: 6, 12 or 24 hours (anything else counts as the default 6). */
 function currentHours(ctx) {
-  const value = Number(ctx.settings?.sync_hours);
-  return Number.isFinite(value) && value >= 6 ? Math.round(value) : 6;
+  const value = ctx.settings?.sync_hours;
+  return RHYTHMS.includes(value) ? value : 6;
+}
+
+/** „Aus" only when the server says so (auto_sync false); a missing value is the default „an". */
+const autoOff = (ctx) => ctx.settings?.auto_sync === false;
+
+/** Hours of a connection's own unattended fetches (`auto_hours`), or null when automatic fetching is off for all. */
+function connectionHours(c, ctx) {
+  if (autoOff(ctx) || c.auto_hours === null) return null;
+  return RHYTHMS.includes(c.auto_hours) ? c.auto_hours : currentHours(ctx);
 }
 
 function rhythmRow(ctx) {
-  return row({ title: "Abrufen", value: html`alle ${currentHours(ctx)} Std.${icon("chevron-down", { size: 13, stroke: 2.4 })}`, action: "rhythm", kind: "setting", cls: "vb-pick" });
+  const value = autoOff(ctx) ? "Aus" : `alle ${currentHours(ctx)} Std.`;
+  return row({ title: "Abrufen", value: html`${value}${icon("chevron-down", { size: 13, stroke: 2.4 })}`, action: "rhythm", kind: "setting", cls: "vb-pick" });
 }
 
 async function chooseRhythm(button, ctx) {
-  const now = currentHours(ctx);
-  const choice = await menu(button, RHYTHMS.map((h) => ({ value: h, label: `Alle ${h} Stunden`, checked: h === now })), { label: "Abrufen" });
+  const now = autoOff(ctx) ? OFF : currentHours(ctx);
+  const choice = await menu(button, [
+    { value: OFF, label: "Aus", checked: now === OFF },
+    ...RHYTHMS.map((h, i) => ({ value: h, label: `Alle ${h} Stunden`, checked: h === now, separatorBefore: i === 0 })),
+  ], { label: "Abrufen" });
   if (choice === undefined || choice === now) return;
+  if (choice !== OFF && !RHYTHMS.includes(choice)) return;
   try {
-    await api.patch("/api/settings", { sync_hours: choice });
-    toast(`Kassensturz ruft jetzt alle ${choice} Stunden ab.`);
+    if (choice === OFF) {
+      await api.patch("/api/settings", { auto_sync: false });
+      toast("Automatisch abrufen ist aus. Aktualisieren kannst du weiter von Hand.");
+    } else {
+      await api.patch("/api/settings", { auto_sync: true, sync_hours: choice });
+      toast(`Kassensturz ruft jetzt alle ${choice} Stunden ab.`);
+    }
   } catch (error) {
     if (!error?.cancelled) showError(error);
   }
   await ctx.reload();
+}
+
+/** How long a consent may last at this bank: `consent_max_days` (1–180) when known, else the 180 days Kassensturz asks for. */
+function consentDays(c) {
+  const days = c?.consent_max_days;
+  return Number.isInteger(days) && days >= 1 && days <= 180 ? days : 180;
 }
 
 // ---------------------------------------------------------------------------- E-Mail-Belege (api-contract §3.20)
@@ -378,7 +407,7 @@ function accountRow(a) {
 }
 
 function consentFoot(c, k) {
-  if (!k.until) return "Ohne Freigabe kann Kassensturz nichts abrufen. Sie gilt höchstens 180 Tage, und Kassensturz kann damit nur lesen.";
+  if (!k.until) return `Ohne Freigabe kann Kassensturz nichts abrufen. Sie gilt höchstens ${consentDays(c)} Tage, und Kassensturz kann damit nur lesen.`;
   if (k.expired) return "Die Freigabe ist abgelaufen. Erneuere sie, damit Kassensturz wieder abrufen kann.";
   if (k.renewable) return `Die Freigabe endet ${onDay(k.until)}. Erneuere sie, damit Kassensturz weiter abrufen kann.`;
   return `Erneuern kannst du sie ab ${dateShortDE(isoDate(k.renewFrom))}. Zu einem anderen Zeitpunkt bittet dich Kassensturz nie um eine Freigabe.`;
@@ -388,7 +417,8 @@ function manageBody(c, ctx) {
   const k = consentInfo(c);
   const setup = c.status_kind === "setup";
   const accounts = list(c.accounts).filter((a) => a && idOk(a.id));
-  const hours = Number(c.auto_hours) >= 6 ? currentHours(ctx) : null;
+  const hours = connectionHours(c, ctx);
+  const allOff = autoOff(ctx) || c.auto_hours === null;
   const consentRows = [row({ title: "Gültig bis", value: k.until ? dateShortDE(isoDate(k.until)) : "Keine Freigabe", kind: "setting" })];
   if (k.until && !k.expired && !ctx.test) consentRows.push(row({ title: "Freigabe beenden", action: "revoke", kind: "danger", cls: "center" }));
   return html`
@@ -401,7 +431,13 @@ function manageBody(c, ctx) {
     ${accounts.length ? html`${groupHead("Konten")}${group(accounts.map(accountRow))}` : ""}
     ${groupHead(setup ? "Verbindung" : "Abruf")}
     ${group([
-      setup ? "" : switchRow({ name: "auto_sync", label: "Automatisch abrufen", help: hours ? `Alle ${hours} Stunden, solange dein Mac wach ist` : "Solange dein Mac wach ist", checked: c.auto_sync === true, disabled: ctx.test }),
+      setup ? "" : switchRow({
+        name: "auto_sync",
+        label: "Automatisch abrufen",
+        help: allOff ? "Zurzeit für alle Bankverbindungen aus (unter „Automatisch aktualisieren“)." : hours ? `Alle ${hours} Stunden, solange dein Mac wach ist` : "Solange dein Mac wach ist",
+        checked: c.auto_sync === true,
+        disabled: ctx.test,
+      }),
       row({ title: "Name", value: nameOf(c), action: "rename", kind: "setting", cls: "vb-name-row" }),
     ])}
     ${ctx.test ? "" : group([row({ title: "Verbindung entfernen", action: "remove", kind: "danger", cls: "center" })], { cls: "vb-remove" })}`;
@@ -661,7 +697,7 @@ function openConsent(c, ctx) {
   });
   const body = s.element.querySelector("[data-consent-body]");
   const hero = html`<div class="vb-hero">${monogram(bankMark(bank), { size: 56 })}<p class="vb-hero-name">${bank}</p>
-    <p class="vb-hero-status"><span>Nur lesen · gilt höchstens 180 Tage</span></p></div>`;
+    <p class="vb-hero-status"><span>Nur lesen · gilt höchstens ${consentDays(c)} Tage</span></p></div>`;
 
   const intro = () => {
     mount(body, html`${hero}
@@ -777,7 +813,7 @@ function assistantList(banks, ctx) {
   const others = items.filter((b) => !b.popular);
   return html`
     ${ctx.test ? notice({ tone: "warn", glyph: "info", body: html`<p class="vb-notice-text">${TEST_OFF}</p>`, cls: "vb-test" }) : ""}
-    <div class="vb-search" role="search"><label class="vb-search-band">${searchField({ name: "bank-search", placeholder: "Bank suchen", cancel: false })}</label></div>
+    <div class="vb-search" role="search">${searchField({ name: "bank-search", placeholder: "Bank suchen", cancel: false })}</div>
     <div data-bank-group>${groupHead("Beliebt")}<div class="group">${popular.map((b) => bankRow(b, ctx))}</div></div>
     <div data-bank-group>${groupHead("Weitere Banken")}<div class="group">${others.map((b) => bankRow(b, ctx))}</div>
       <p class="section-foot">Alle über die offizielle Bank-Schnittstelle – nur zum Lesen.</p></div>

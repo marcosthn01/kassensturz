@@ -69,7 +69,21 @@ class Detected:
 
     @property
     def amount(self) -> int:
+        """Per payment: the median of the last three. After a price increase of an outgoing contract (the latest
+        `price_history` entry costs more) the newest price counts at once, from the payments since the change,
+        so the monthly and yearly sums and the forecast do not lag behind the bank."""
         recent = self.amounts[-3:]
+        if self.direction == "out" and self.price_history:
+            change = self.price_history[-1]
+            try:
+                increased = abs(int(change["new"])) > abs(int(change["old"]))
+                since = to_date(str(change["date"]))
+            except (KeyError, TypeError, ValueError):
+                increased = False
+            if increased:
+                segment = [a for d, a in zip(self.dates, self.amounts) if d >= since]
+                if segment:
+                    recent = segment[-3:]
         return int(statistics.median(recent))
 
     @property
@@ -364,6 +378,7 @@ def detect_contracts(db: Database, today: Optional[date] = None) -> dict:
             "UPDATE transactions SET contract_id=NULL WHERE contract_id IS NOT NULL AND contract_id NOT IN (SELECT id FROM contracts WHERE manual=1)"
         )
         db.executemany("UPDATE transactions SET contract_id=? WHERE id=?", links)
+        roll_manual_contracts(db, today)
     return {"contracts": len(detected), "new": new_count}
 
 
@@ -407,24 +422,87 @@ def notice(contract: dict, today: date) -> dict:
     kind = contract.get("notice_kind")
     days = contract.get("cancel_notice_days")
     term_end = contract.get("term_end")
+    cancelled = contract.get("user_state") == "cancelled"
     out = {"notice_kind": kind, "cancel_by": None, "cancel_text": None, "effective_term_end": None}
     if kind == "monthly":
         out["cancel_text"] = MONTHLY_NOTICE_TEXT
         return out
-    if not term_end or days is None:
+    if not term_end or (days is None and not cancelled):
         return out
     try:
         end = to_date(str(term_end))
-        days = int(days)
+        notice_days = int(days) if days is not None else 0
     except (TypeError, ValueError):
         return out
+    # A running contract renews: the next term end whose deadline has not passed. A cancelled one does not: it
+    # ends at the first term end its cancellation was in time for (`cancelled_at`; unknown for contracts marked
+    # before that date was kept: then today), and that end stays, also once it has passed.
+    reference = today
+    if cancelled and contract.get("cancelled_at"):
+        try:
+            reference = to_date(str(contract["cancelled_at"])[:10])
+        except (TypeError, ValueError):
+            reference = today
     for _ in range(200):
-        if end >= today and end - timedelta(days=days) >= today:
+        if end - timedelta(days=notice_days) >= reference:
             break
         end = add_months(end, 12)
     out["effective_term_end"] = end.isoformat()
-    out["cancel_by"] = (end - timedelta(days=days)).isoformat()
+    out["cancel_by"] = (end - timedelta(days=notice_days)).isoformat() if days is not None else None
     return out
+
+
+def end_of_contract(contract: dict, today: date) -> tuple[bool, Optional[date]]:
+    """(cancelled, last day). A contract marked as cancelled runs until its effective term end and has no
+    further payments without one; any other contract has no end here (it renews)."""
+    if contract.get("user_state") != "cancelled":
+        return False, None
+    end = notice(contract, today)["effective_term_end"]
+    return True, to_date(end) if end else None
+
+
+def _scheduled(first: date, anchor: date, interval: Interval, due_day: int, direction: str, step: int) -> date:
+    if step == 0:
+        return first
+    if interval.months:
+        # Step from the nominal due date, then shift for weekends, so no month is skipped.
+        return roll(month_date(anchor.year, anchor.month + interval.months * step, due_day), direction)
+    return roll(first + timedelta(days=round(interval.days * step)), direction)
+
+
+def next_on_or_after(contract: dict, today: date) -> Optional[str]:
+    """The contract's next date in its rhythm that is not in the past (today counts), starting from `next_date`.
+    For contracts added by hand: without bookings nothing moves their date forward otherwise."""
+    interval = BY_KEY.get(contract.get("interval") or "")
+    if interval is None or not contract.get("next_date"):
+        return contract.get("next_date")
+    try:
+        first = to_date(str(contract["next_date"]))
+    except (TypeError, ValueError):
+        return contract.get("next_date")
+    if first >= today:
+        return first.isoformat()
+    direction = contract.get("direction") or "out"
+    due_day = contract.get("due_day") or first.day
+    anchor = nominal_date(first, due_day) if interval.months else first
+    for step in range(1, 5000):
+        scheduled = _scheduled(first, anchor, interval, due_day, direction, step)
+        if scheduled >= today:
+            return scheduled.isoformat()
+    return first.isoformat()
+
+
+def roll_manual_contracts(db: Database, today: date) -> int:
+    """Contracts added by hand that have no bookings keep the date the owner entered. Once it has passed, the
+    next date in their rhythm becomes `next_date` (instead of „Erwartet am …“ forever). Returns how many moved."""
+    moved = 0
+    for row in db.all("""SELECT * FROM contracts c WHERE manual=1 AND next_date IS NOT NULL AND next_date<?
+                         AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.contract_id=c.id)""", (today.isoformat(),)):
+        new = next_on_or_after(row, today)
+        if new and new != row["next_date"]:
+            db.execute("UPDATE contracts SET next_date=? WHERE id=?", (new, row["id"]))
+            moved += 1
+    return moved
 
 
 def price_increase(contract: dict, today: date) -> Optional[dict]:
@@ -491,7 +569,10 @@ def occurrences(contract: dict, start: date, end: date, today: date) -> list[dat
     interval = BY_KEY.get(contract["interval"])
     if interval is None or not contract.get("next_date"):
         return []
-    term_end = to_date(contract["term_end"]) if contract.get("term_end") and contract["user_state"] == "cancelled" else None
+    # A cancelled contract: nothing after its effective term end, nothing at all without one or once it has passed.
+    cancelled, term_end = end_of_contract(contract, today)
+    if cancelled and (term_end is None or term_end < today):
+        return []
     first = to_date(contract["next_date"])
     direction = contract.get("direction") or "out"
     due_day = contract.get("due_day") or first.day
@@ -500,13 +581,7 @@ def occurrences(contract: dict, start: date, end: date, today: date) -> list[dat
     overdue_counted = False
     step = 0
     while step < 600:
-        if step == 0:
-            scheduled = first
-        elif interval.months:
-            # Step from the nominal due date, then shift for weekends, so no month is skipped.
-            scheduled = roll(month_date(anchor.year, anchor.month + interval.months * step, due_day), direction)
-        else:
-            scheduled = roll(first + timedelta(days=round(interval.days * step)), direction)
+        scheduled = _scheduled(first, anchor, interval, due_day, direction, step)
         step += 1
         if scheduled > end:
             break

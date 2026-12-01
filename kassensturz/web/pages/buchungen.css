@@ -14,9 +14,6 @@
 @media (min-width: 1000px) {
   .bk-search { top: 0; }
 }
-/* The whole 52 px band is the target (a label around the field focuses it); the clear button gets 44 px. */
-.bk-search-band { display: block; margin: -8px 0; padding: 8px 0; cursor: text; }
-.bk-search .search-clear::after { inset: -4px -4px; }
 
 /* ---------- chips: kind chips scroll, the filter chip stays in view ---------- */
 .bk-controls { margin-top: 2px; }
@@ -28,9 +25,8 @@
 .bk-active { margin-top: 2px; min-width: 0; }
 .bk-active[hidden] { display: none; }
 .bk-active .chips { gap: 0 8px; }
-.bk-active .chip-x::after { inset: -5px -6px -5px -4px; } /* 44 px wide, into the gap between chips */
 .bk-active .chip.removable { max-width: 100%; min-width: 0; }
-.bk-active .chip-main { min-width: 44px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } /* short labels („Lidl") still 44 px */
+.bk-active .chip-main { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* ---------- summary line and the Stichwort collection ---------- */
 .bk-status { margin-top: 4px; }
@@ -63,8 +59,6 @@
 @media (min-width: 1000px) {
   .bk-day > .group-head { top: 52px; }
 }
-.item .end .bk-receipt { display: inline-flex; align-items: center; color: var(--ink-2); }
-.item .end .bk-receipt svg { width: 13px; height: 13px; margin: 0; }
 @media (prefers-reduced-motion: no-preference) {
   .tx-row.bk-flash { animation: bk-flash 2.4s var(--ease-standard); }
 }
@@ -86,10 +80,6 @@
 .bk-empty-foot { margin: -28px 0 0; text-align: center; font: var(--t-subhead); letter-spacing: var(--ls-subhead); }
 .bk-empty-foot a { display: inline-flex; align-items: center; min-height: 44px; padding: 0 8px; color: var(--tint); text-decoration: none; }
 .bk-empty-foot a:active { opacity: 0.5; }
-
-/* ---------- the page's sheets: with large text the head buttons keep their width, the title shortens ---------- */
-.bk-sheet .sheet-head { grid-template-columns: minmax(max-content, 1fr) minmax(0, auto) minmax(max-content, 1fr); }
-.bk-sheet .sheet-title { min-width: 0; max-width: none; }
 
 /* ---------- filter sheet (§5.5.1) ---------- */
 .bk-filter [hidden], .bk-add [hidden] { display: none !important; }

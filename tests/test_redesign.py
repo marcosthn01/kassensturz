@@ -375,7 +375,7 @@ def test_the_overview_has_every_new_field(demo):
     forecast = overview["forecast"]
     assert forecast["reserve"] == 0 and forecast["reserve_monthly"] > 0
     with_events = [p for p in forecast["curve"] if "events" in p]
-    assert with_events and set(with_events[0]["events"][0]) == {"name", "amount"}
+    assert with_events and set(with_events[0]["events"][0]) == {"name", "amount", "is_salary"}
     assert overview["budgets_left"] == sum(b["left"] for b in overview["budgets"])
 
 
@@ -528,7 +528,7 @@ def test_connection_status_kinds(api):
     assert items[no_consent]["status_kind"] == "auth_needed"
     overview = api.get("/api/overview").json()
     assert {a["id"] for a in overview["attention"]} == {incomplete, no_consent}
-    assert set(overview["attention"][0]) == {"id", "name", "bank", "status", "status_kind", "error"}
+    assert set(overview["attention"][0]) == {"id", "name", "bank", "status", "status_kind", "error", "last_sync_at"}
     assert overview["connections_count"] == 2 and overview["last_sync_at"] == "2026-11-29T08:00:00Z"
 
 
@@ -895,7 +895,8 @@ def test_the_review_of_the_previous_period(demo):
     assert review["net_rank"]["of"] == review["typical"]["periods"] and 0 <= review["net_rank"]["better_than"] <= review["net_rank"]["of"]
     assert review["left"] == review["income"] - review["expenses"]
     assert len(review["budgets"]) == 4
-    assert set(review["budgets"][0]) == {"category_id", "name", "group_key", "icon", "available", "spent", "left", "state"}
+    assert set(review["budgets"][0]) == {"category_id", "name", "group_key", "icon", "available", "spent", "left", "state",
+                                         "nested_in"}
     for item in review["price_increases"]:
         assert set(item) == {"id", "name", "old", "new", "date", "per_month_diff"}
         assert "2026-10-27" <= item["date"] <= "2026-11-26"
@@ -1355,13 +1356,13 @@ SHAPES = {
     "period": {"start", "end", "mode", "label_month", "label", "label_short", "salary_date", "days_total", "days_elapsed", "running"},
     "summary": {"start", "end", "income", "expenses", "saved", "net", "fixed", "variable", "count", "savings_rate", "groups", "incomes"},
     "budget": {"category_id", "key", "name", "icon", "group_key", "amount", "rollover", "carry", "available", "spent", "left",
-               "projected", "per_day", "ratio", "state"},
+               "projected", "per_day", "ratio", "state", "nested_in"},
     "contract": {"id", "name", "merchant_key", "account_id", "account_name", "account_shared", "direction", "interval",
                  "interval_label", "amount_cents", "monthly", "yearly", "variable", "first_date", "last_date", "next_date", "due_day",
                  "occurrences", "status", "is_salary", "user_salary", "user_state", "user_name", "user_category_id", "notice_kind",
                  "cancel_notice_days", "term_end", "effective_term_end", "cancel_by", "cancel_text", "provider_email",
-                 "provider_address", "price_history", "price_increase", "reserve", "note", "manual", "created_at",
-                 "updated_at"} | CATEGORY_INFO,
+                 "provider_address", "price_history", "price_increase", "reserve", "note", "manual", "cancelled_at",
+                 "created_at", "updated_at"} | CATEGORY_INFO,
     "insight": {"id", "type", "kind", "severity", "title", "subject", "body", "date", "dismissed", "data", "url"},
     "goal": {"id", "name", "icon", "target", "saved", "saved_manual", "account_id", "account_name", "deadline", "deadline_month",
              "created_at", "progress", "months_left", "per_month_needed", "expected_now", "status", "archived", "sort"},
@@ -1370,14 +1371,15 @@ SHAPES = {
                  "budgets_ok_count", "budgets_left", "liquid", "goal_top", "setup", "last_sync_at", "connections_count",
                  "unlocked", "jobs", "accounts", "insights", "budgets", "emergency", "security"},
     "settings": {"period_mode", "buffer_cents", "owner_name", "partner_name", "emergency_months", "sync_hours",
-                 "reserve_in_free", "low_balance_cents", "push_types", "saver_allowance_cents", "intro_seen", "setup_dismissed",
+                 "auto_sync", "version", "reserve_in_free", "low_balance_cents", "push_types", "saver_allowance_cents", "intro_seen", "setup_dismissed",
                  "salary_confirmed", "push_details", "idle_lock_minutes", "auto_unlock", "auto_unlock_text", "data_dir"},
     "review": {"period", "offset", "income", "expenses", "saved", "net", "left", "savings_rate", "typical", "net_rank",
                "groups_top", "contracts_new", "price_increases", "budgets"},
     "wealth": {"total", "groups", "history", "change_30", "change_since_start", "positions", "emergency", "capital_income_ytd",
                "capital_income_year", "saver_allowance"},
-    "category_report": {"category", "period", "offset", "first_offset", "series", "current_total", "average", "typical",
-                        "subcategories", "merchants", "bookings", "budget"},
+    "category_report": {"category", "period", "offset", "first_offset", "series", "current_total", "current_fixed",
+                        "average", "typical", "typical_fixed", "typical_variable", "subcategories", "merchants", "bookings",
+                        "budget"},
     "trend_row": {"start", "end", "label_month", "label_short", "offset", "income", "expenses", "saved", "net", "left", "fixed",
                   "running"},
 }
@@ -1402,7 +1404,8 @@ def test_response_shapes_match_the_contract(demo):
     assert set(demo.get(f"/api/contracts/{contracts['items'][0]['id']}").json()) == SHAPES["contract"] | {"bookings", "upcoming"}
     assert all(set(i) == SHAPES["insight"] for i in demo.get("/api/insights").json())
     budgets = demo.get("/api/budgets").json()
-    assert set(budgets) == {"period", "offset", "items", "suggestions"} and set(budgets["period"]) == SHAPES["period"]
+    assert set(budgets) == {"period", "offset", "items", "total", "suggestions"} and set(budgets["period"]) == SHAPES["period"]
+    assert set(budgets["total"]) == {"available", "spent", "left", "count"}
     assert set(demo.get("/api/settings").json()) == SHAPES["settings"]
     review = demo.get("/api/review?month=2026-11").json()
     assert set(review) == SHAPES["review"] and set(review["period"]) == SHAPES["period"]

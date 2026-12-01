@@ -41,7 +41,7 @@
 
 /* ---------------- section heads: „+ Neu" is a button that looks like the shared link ---------------- */
 .kt-page button.section-link {
-  position: relative; gap: 2px; min-width: 44px; justify-content: flex-end; padding: 0; border: 0; background: none; cursor: pointer;
+  position: relative; gap: 2px; padding: 0; border: 0; background: none; cursor: pointer;
 }
 .kt-page button.section-link svg { width: 17px; height: 17px; }
 .kt-page .section-link:focus-visible { outline-offset: 2px; border-radius: 6px; }
@@ -153,9 +153,6 @@
 .kt-sheet .kt-presets { display: flex; justify-content: center; margin: 8px 0 4px; }
 .kt-sheet .kt-alarm-fields { margin-top: 8px; }
 .kt-sheet .item.switch-row .title { font: var(--t-body); letter-spacing: var(--ls-body); }
-/* The shared grabber's hit area is 44 × 24 (styles.css §4.18); here it reaches 44 × 44, from the sheet's
-   top edge into the non-interactive middle of the title row. Workaround until the shared rule changes. */
-.kt-sheet .sheet-grabber::after { top: -6px; bottom: -33px; }
 /* „Abbrechen" is the way out of a new goal; the close circle would be a second one. */
 .kt-sheet.kt-new-goal .sheet-close { display: none; }
 /* the amount field sits in a form row here: right-aligned body text like the other rows */
@@ -165,7 +162,6 @@
 }
 .kt-goal-sheet .form-row .kt-unit { flex: none; margin-left: -8px; font: var(--t-body); letter-spacing: var(--ls-body); color: var(--ink-2); }
 .kt-goal-sheet .chips[role="radiogroup"] { gap: 8px; }
-.kt-goal-sheet .chip > span { display: inline-flex; align-items: center; gap: 6px; }
 .kt-goal-sheet .chip svg:not(.chip-check) { width: 17px; height: 17px; flex: none; }
 .kt-goal-sheet .chip .chip-check { display: none; }
 .kt-goal-sheet .kt-where { margin-top: 12px; }

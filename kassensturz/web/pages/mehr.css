@@ -29,18 +29,14 @@
 
 /* ---------- menu rows (value + up-down glyph) ---------- */
 .item.ms-menu-row > svg.icon.ms-menu-chev:last-child { width: 13px; height: 13px; flex: none; color: var(--glyph); margin-left: -6px; }
-/* The title keeps its width; the value gives way first (ellipsis) – also at large text sizes.
-   (The shared .body has flex-basis 0, which lets a long value cut the title.) */
-.ms-page .item.setting > .body { flex: 1 0.001 auto; } /* not even a sub-pixel off the title while the value can give */
-.ms-page .item.setting > .value { flex: 0 100 auto; min-width: 0; max-width: none; }
+/* The title keeps its width and the value gives way first (shared .item.setting); here a value may
+   also use more than the shared 55 % when the title is short. */
+.ms-page .item.setting > .value { max-width: none; }
 .form-row .ms-menu-chev { width: 13px; height: 13px; flex: none; color: var(--glyph); }
 
 /* ---------- segmented control inside a group (8 × 16) ---------- */
 .ms-seg-cell { padding: 8px 16px; }
 .ms-seg-cell .segmented { margin: 0; }
-/* „Automatisch" fits a third of the row: 15 px normally, capped by the cell width at large text sizes */
-.ms-seg-cell { container-type: inline-size; }
-.ms-seg-cell .segmented button { padding: 0 4px; font-size: min(0.882rem, 4.8cqi); }
 .ms-tabs { margin-top: 16px; }
 
 /* Darstellung: on the desktop the sidebar has the control (one per screen). */
@@ -102,8 +98,7 @@
 .ms-result-body { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .ms-result .ms-file-name { color: var(--ink); overflow-wrap: anywhere; }
 .ms-result .text { overflow-wrap: anywhere; }
-/* buttons inside a status callout stay buttons (the shared rule underlines plain links there) */
-.callout a.btn.ms-result-link, .callout a.btn.ms-callout-link { align-self: flex-start; margin-top: 8px; color: var(--tint); text-decoration: none; }
+.callout a.btn.ms-result-link, .callout a.btn.ms-callout-link { align-self: flex-start; margin-top: 8px; }
 
 .ms-guide .group-head:first-child { margin-top: 8px; }
 .ms-steps { counter-reset: none; }
@@ -151,6 +146,9 @@
 .ms-page .group .ms-check + .ms-check::before,
 .ms-oks .disclosure-inner .ms-check + .ms-check::before { left: 48px; }
 .ms-dot-unknown { background: var(--fill-2); color: var(--ink); font: var(--t-caption); font-weight: 700; letter-spacing: 0; }
+/* „Nichts zu tun" (api-contract §3.19 neutral): a calm dash, neither ✓ nor a warning. */
+.ms-dot-neutral { background: var(--fill-2); color: var(--ink-2); font: var(--t-footnote); font-weight: 700; letter-spacing: 0; }
+.ms-device .title { font: var(--t-body); letter-spacing: var(--ls-body); }
 .ms-oks .disclosure .title { font: var(--t-body); letter-spacing: var(--ls-body); }
 .ms-oks .disclosure > .status-dot { margin: 0 4px; }
 

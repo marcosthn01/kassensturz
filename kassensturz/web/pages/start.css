@@ -5,7 +5,7 @@
 .st-banners { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; }
 .st-banner .text + .text { margin-top: 4px; }
 .st-banner .st-fix { color: var(--ink); }
-.st-banner a.st-banner-link { margin-top: 10px; background: var(--surface); color: var(--tint); text-decoration: none; }
+.st-banner a.st-banner-link { margin-top: 10px; background: var(--surface); }
 .st-error { margin-top: 20px; }
 .st-error-actions { margin-top: 10px; }
 
@@ -20,14 +20,6 @@
 .st-forecast { margin-top: 12px; }
 .st-forecast .card-link .chev { width: 9px; height: 15px; flex: none; color: var(--glyph); }
 .st-chart { margin-top: 2px; }
-/* a single caption (no salary in the window) may use the whole line */
-.st-chart .chart-captions > span:only-child { max-width: none; }
-
-/* „Alle" is short: the shared .section-link has no minimum width (44 × 44 target) */
-.st-page .section-link, .st-prognose .section-link { min-width: 44px; justify-content: flex-end; }
-
-/* upcoming rows are 60 px (§5.2): the 44 px date tile plus 8 px above and below */
-.st-page .item.date-lead, .st-prognose .item.date-lead { padding-top: 8px; padding-bottom: 8px; }
 
 /* quiet one-line rows („Diese Woche wird nichts Festes abgebucht.") */
 .st-quiet .title { font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); white-space: normal; }

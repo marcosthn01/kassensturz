@@ -385,6 +385,25 @@ export async function wipeDevice({ reload = true } = {}) {
 // ---------------------------------------------------------------------------- protective actions
 
 /**
+ * Lock this browser's session on the server right now (POST /api/auth/lock, api-contract §1.5 step 3).
+ * app.js calls it when its own idle timer wipes the screen, just before the wipe. Passive and best
+ * effort: no activity header, no body, never in the in-flight set (so the wipe's endEpoch() cannot
+ * abort it before it leaves), and the answer is ignored – no event, no screen, nothing to await.
+ * It never throws and returns nothing, so it can never delay or block the wipe; without an answer the
+ * server still locks on its own timer.
+ */
+export function lockSession() {
+  try {
+    if (typeof fetch !== "function") return;
+    fetch("/api/auth/lock", {
+      method: "POST", headers: { "X-Kassensturz": "1" }, credentials: "same-origin", cache: "no-store", keepalive: true,
+    }).then(() => {}, () => {});
+  } catch {
+    /* best effort: the wipe goes on regardless */
+  }
+}
+
+/**
  * „Abmelden": ends this session on the server, then wipes the device and reloads. If the Mac
  * cannot be reached, the device is wiped anyway and the lock screen says so (the session cookie
  * can only be removed by the server). Never needs step-up. Resolves only if nothing happened.

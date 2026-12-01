@@ -37,11 +37,15 @@ def budget_status(db: Database, today: Optional[date] = None, period: Optional[P
     history = load_transactions(db, period.start - timedelta(days=90), period.start - timedelta(days=1))
     days_left = max(0, (period.end - min(today, period.end)).days)
     previous = periods_before(db, period, 12, today) if any(b["rollover"] for b in budgets) else []
+    with_budget = {b["category_id"] for b in budgets if b["category_id"] in classifier.categories.by_id}
     out = []
     for budget in budgets:
         category = classifier.categories.by_id.get(budget["category_id"])
         if category is None:
             continue
+        # A sub-category whose main category has a budget too: the main budget already counts its spending.
+        parent = category["parent_id"]
+        nested_in = parent if parent is not None and parent in with_budget else None
         ids = _subtree(classifier, budget["category_id"])
         spent = _spent(classifier, txs, ids)
         carry = 0
@@ -76,10 +80,20 @@ def budget_status(db: Database, today: Optional[date] = None, period: Optional[P
                 "per_day": int((available - spent) / remaining_days) if remaining_days and available > spent else 0,
                 "ratio": round(ratio, 3),
                 "state": "over" if spent > available else ("warn" if ratio >= 0.8 or projected > available else "ok"),
+                "nested_in": nested_in,
             }
         )
     out.sort(key=lambda b: b["ratio"], reverse=True)
     return out
+
+
+def budget_total(items: list[dict]) -> dict:
+    """The budgets together, every booking counted once: a sub-category budget inside a main-category budget
+    (`nested_in`) is left out, because the main budget already contains its spending and its amount."""
+    top = [b for b in items if b.get("nested_in") is None]
+    available = sum(b["available"] for b in top)
+    spent = sum(b["spent"] for b in top)
+    return {"available": available, "spent": spent, "left": available - spent, "count": len(top)}
 
 
 def suggestions(db: Database, today: Optional[date] = None) -> list[dict]:

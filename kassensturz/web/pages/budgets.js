@@ -20,7 +20,7 @@ import {
   sheet, showError, skeleton, switchRow, tag, toast,
 } from "../lib/dom.js";
 import { eur, eurWhole, parseEuro, pct, periodLabel } from "../lib/format.js";
-import { categories, pickCategory } from "../lib/shared.js";
+import { budgetTotal, categories, pickCategory } from "../lib/shared.js";
 
 export const css = "budgets";
 export const shell = 2;
@@ -82,6 +82,7 @@ function cleanItems(items) {
         left: isCents(b.left) ? b.left : b.available - spent,
         per_day: isCents(b.per_day) ? b.per_day : 0,
         state: STATES.has(b.state) ? b.state : "ok",
+        nested_in: idOk(b.nested_in) ? Number(b.nested_in) : null,
       };
     });
 }
@@ -116,10 +117,10 @@ const isExpense = (entry) => Boolean(entry && entry.group && entry.group.kind ==
 
 // ---------------------------------------------------------------------------- hero (§5.9.2, §4.14)
 
-function heroBlock(items, period) {
-  const available = items.reduce((sum, b) => sum + b.available, 0);
-  const spent = items.reduce((sum, b) => sum + b.spent, 0);
-  const left = items.reduce((sum, b) => sum + b.left, 0);
+function heroBlock(items, total, period) {
+  // The sums exactly as the server gives them (GET /api/budgets → total): every booking once, so a
+  // sub-category budget inside a main-category budget (nested_in) is not counted twice.
+  const { available, spent, left } = total;
   const over = items.filter((b) => b.state === "over").length;
   const warn = items.filter((b) => b.state === "warn").length;
   let status;
@@ -151,7 +152,7 @@ function leftText(b) {
   return b.left >= 0 ? `noch ${eurWhole(b.left)}` : `${eurWhole(-b.left)} drüber`;
 }
 
-function budgetRow(b, tick) {
+function budgetRow(b, tick, items = []) {
   const ratio = b.available > 0 ? Math.max(0, b.spent) / b.available : b.spent > 0 ? 1 : 0;
   const end = b.state === "over" ? tag("critical", "überschritten") : b.state === "warn" ? tag("warning", "wird knapp") : html`<span class="bu-left">${leftText(b)}</span>`;
   // Each part stays on one line („31,11 € pro Tag"); the lines may only break at the dots.
@@ -161,6 +162,10 @@ function budgetRow(b, tick) {
   if (b.spent < 0) meta.push(`${eurWhole(-b.spent)} erstattet`);
   if (b.per_day > 0) meta.push(`${eur(b.per_day)} pro Tag`);
   if (b.rollover && b.carry !== 0) meta.push(`mit Übertrag ${eurWhole(b.carry)}`);
+  // A sub-category budget inside a main-category budget: its spending already counts there (the hero
+  // adds it once). Say so, so the sum above never looks wrong.
+  const main = b.nested_in !== null ? items.find((x) => x.id === b.nested_in) : null;
+  if (main) meta.push(`zählt bei ${main.name} mit`);
   const metaText = meta.map(keep).join(" · ");
   const spoken = `${wholeNumber(Math.max(0, b.spent))} von ${eurWhole(b.available)} ausgegeben, ${b.left >= 0 ? `noch ${eurWhole(b.left)} übrig` : `${eurWhole(-b.left)} drüber`}`;
   const stateWord = b.state === "over" ? "überschritten. " : b.state === "warn" ? "wird knapp. " : "";
@@ -178,7 +183,7 @@ function budgetsSection(items, period) {
   const tick = period.total && period.elapsed !== null ? clamp01(period.elapsed / period.total) : null;
   return section({
     title: "Deine Budgets",
-    body: group(items.map((b) => budgetRow(b, tick)), { cls: "bu-list" }),
+    body: group(items.map((b) => budgetRow(b, tick, items)), { cls: "bu-list" }),
     foot: tick !== null ? "Der Strich zeigt, wo du heute stehen dürftest." : "",
     id: "bu-budgets",
   });
@@ -288,11 +293,11 @@ export async function render(view, route, app) {
   const query = route.query || {};
   let token = 0;
   let queue = Promise.resolve();
-  let state = { items: [], suggestions: [], period: cleanPeriod(null), index: new Map(), w: words(null) };
+  let state = { items: [], total: budgetTotal(null), suggestions: [], period: cleanPeriod(null), index: new Map(), w: words(null) };
 
   // The page lives exactly as long as its view is in the document: the shell removes the view on
   // every navigation, refresh, idle lock and logout. Listeners sit on the view and go with it, so the
-  // page needs no cleanup function (see the report: app.js may run a new page's cleanup right away).
+  // page needs no cleanup function.
   const live = () => view.isConnected;
   /** Changes run one after the other, so two quick taps never draw over each other. */
   const serial = (task) => {
@@ -307,16 +312,16 @@ export async function render(view, route, app) {
     const d = data && typeof data === "object" ? data : {};
     const items = cleanItems(d.items);
     const period = cleanPeriod(d.period);
-    return { items, suggestions: cleanSuggestions(d.suggestions, items), period, index: categoryIndex(groups), w: words(period) };
+    return { items, total: budgetTotal(d), suggestions: cleanSuggestions(d.suggestions, items), period, index: categoryIndex(groups), w: words(period) };
   }
 
   /** No bookings at all (§6.5): one empty state with one action, nothing to add yet. */
   const noData = () => !state.items.length && !state.suggestions.length && app.state?.has_data === false;
 
   function content() {
-    const { items, suggestions, period, w } = state;
+    const { items, total, suggestions, period, w } = state;
     if (noData()) return noDataBlock(Boolean(app.state?.test_instance));
-    return html`${items.length ? html`${heroBlock(items, period)}${budgetsSection(items, period)}` : emptyBlock()}
+    return html`${items.length ? html`${heroBlock(items, total, period)}${budgetsSection(items, period)}` : emptyBlock()}
       ${suggestionsSection(suggestions, w)}`;
   }
 

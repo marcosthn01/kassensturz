@@ -10,7 +10,8 @@
 // Security (security-model §3.6–§3.12, api-contract §1.4/§1.5), all fail-closed:
 // - Start: GET /api/auth/state decides: blocked screen, login, lock screen or the app.
 // - Client idle lock: after `idle_lock_minutes` (default 5) without real input, and on returning
-//   to the app after that time, the view DOM and all in-memory data are wiped first, then the
+//   to the app after that time, the server session is locked (POST /api/auth/lock, best effort, never
+//   awaited), the view DOM and all in-memory data are wiped first, then the
 //   lock screen shows. The server locks on its own as well (401 {locked}).
 // - Privacy cover while the app is in the background.
 // - Blocked screens for every blocked reason, the network gate (empty 403) and an unreachable Mac.
@@ -19,7 +20,7 @@
 // No inline handlers, no inline scripts, nothing from other servers (CSP, §3.8).
 
 import {
-  api, ApiError, endEpoch, idleSince, lastContact, logout, onApi, setPasswordPrompt, setSessionActive,
+  api, ApiError, endEpoch, idleSince, lastContact, lockSession, logout, onApi, setPasswordPrompt, setSessionActive,
 } from "./lib/api.js";
 import {
   $, busy, closeAllSheets, closeMenus, emptyState, html, icon, LOGO, mount, noteNavigation, segmented, sheet, shellState, showError,
@@ -132,7 +133,9 @@ function resolveRoute() {
 /** "boot" | "auth" | "lock" | "blocked" | "shell" – pages render only in "shell". */
 let mode = "boot";
 const loadedCss = new Set();
-let cleanup = null;
+/** The page on screen (#view): {view, cleanup, settled, swapped, retired, dead}; see renderRoute(). */
+let shown = null;
+let navMark = 0;
 let current = null;
 let renderToken = 0;
 let navIdx = 0;
@@ -216,7 +219,8 @@ function tabIcon(name) {
   return html`${icon(name, { cls: "ti-line" })}${icon(name, { filled: true, cls: "ti-fill" })}`;
 }
 
-function themeValue() {
+/** The in-app „Darstellung": "auto" | "light" | "dark" (pages read it, e.g. Einstellungen). */
+export function themeValue() {
   const theme = document.documentElement.dataset.theme;
   return theme === "light" || theme === "dark" ? theme : "auto";
 }
@@ -232,7 +236,7 @@ function shell() {
         <div class="side-spacer"></div>
         <a class="side-link" href="#/einstellungen" data-nav="einstellungen">${icon("gear", { cls: "ti-line" })}${icon("gear", { cls: "ti-fill" })}<span>Einstellungen</span></a>
         <div class="side-foot">
-          ${segmented({ name: "theme", label: "Darstellung", value: themeValue(), options: [{ value: "auto", label: "Automatisch" }, { value: "light", label: "Hell" }, { value: "dark", label: "Dunkel" }] })}
+          ${segmented({ name: "theme", label: "Darstellung", fit: true, value: themeValue(), options: [{ value: "auto", label: "Automatisch" }, { value: "light", label: "Hell" }, { value: "dark", label: "Dunkel" }] })}
           <div class="trust-line side-trust" data-trust></div>
         </div>
       </nav>
@@ -266,7 +270,11 @@ async function syncAll() {
   }
 }
 
-function setTheme(value) {
+/**
+ * Set the „Darstellung" (the only localStorage key: „ks-theme"). Anything but "light"/"dark" means
+ * "auto". Updates the theme-color metas and the sidebar control; the one implementation for every page.
+ */
+export function setTheme(value) {
   const root = document.documentElement;
   try {
     if (value === "light" || value === "dark") {
@@ -346,15 +354,43 @@ function loadCss(module, name) {
   loadedCss.add(file);
 }
 
-function runCleanup() {
-  if (typeof cleanup === "function") {
-    try {
-      cleanup();
-    } catch {
-      /* ignore */
-    }
+// Page lifetime. Every render gets a record; its cleanup runs exactly once, when its view leaves:
+// when the next page is swapped in, when it is dropped before it was shown (a newer navigation won),
+// or on a wipe. It never runs while the view is still on screen, also not with view transitions
+// (whose swap runs later), overlapping navigations or skipped transitions.
+
+/** Run the page's cleanup once (only after render resolved; else settle() runs it). */
+function runPageCleanup(record) {
+  const fn = record.cleanup;
+  record.cleanup = null;
+  if (typeof fn !== "function") return;
+  try {
+    fn();
+  } catch (error) {
+    console.error(error);
   }
-  cleanup = null;
+}
+
+/** The record's view has left (or will never show): its cleanup runs now, or as soon as render resolves. */
+function retire(record) {
+  if (!record || record.retired) return;
+  record.retired = true;
+  if (record.settled) runPageCleanup(record);
+}
+
+/** render() resolved with `result`; a record that already left runs its cleanup at once. */
+function settle(record, result) {
+  if (record.settled) return;
+  record.settled = true;
+  record.cleanup = typeof result === "function" ? result : null;
+  if (record.retired) runPageCleanup(record);
+}
+
+/** Drop a record that will never be shown. */
+function discard(record) {
+  record.dead = true;
+  record.view.remove();
+  retire(record);
 }
 
 function notFound(view, { missing = false } = {}) {
@@ -440,26 +476,56 @@ async function renderRoute({ keepScroll = false, refresh = false } = {}) {
   const view = document.createElement("div");
   view.className = "page is-pending";
   old.after(view);
+  const record = { view, cleanup: null, settled: false, swapped: false, retired: false, dead: false };
 
   let revealed = false;
+  /** Put the new view on screen; the previous page's cleanup runs once its view is gone. */
+  const swap = () => {
+    if (record.swapped || record.dead) return;
+    // A newer navigation (or a wipe) won while this swap waited for its view transition.
+    if (token !== renderToken || !view.isConnected) {
+      discard(record);
+      return;
+    }
+    record.swapped = true;
+    const previous = shown;
+    shown = record;
+    document.querySelectorAll("#main > .page:not(.is-pending)").forEach((el) => el !== view && el.remove());
+    view.classList.remove("is-pending");
+    view.id = "view";
+    if (previous !== record) retire(previous);
+    if (fromOutside && !wide()) view.classList.add("modal-enter");
+    const y = keepScroll ? scrollY : restore ? scrollMemory.get(route.path) || 0 : 0;
+    window.scrollTo(0, y);
+  };
   const reveal = () => {
     if (revealed || token !== renderToken) return;
     revealed = true;
-    const swap = () => {
-      runCleanup();
-      document.querySelectorAll("#main > .page:not(.is-pending)").forEach((el) => el !== view && el.remove());
-      view.classList.remove("is-pending");
-      view.id = "view";
-      if (fromOutside && !wide()) view.classList.add("modal-enter");
-      const y = keepScroll ? scrollY : restore ? scrollMemory.get(route.path) || 0 : 0;
-      window.scrollTo(0, y);
-    };
     const animate = dir && !refresh && !fromOutside && !firstRender && typeof document.startViewTransition === "function" && !reducedMotion();
-    if (animate) {
-      document.documentElement.dataset.nav = dir;
-      const transition = document.startViewTransition(swap);
-      transition.finished.finally(() => delete document.documentElement.dataset.nav).catch(() => {});
-    } else swap();
+    if (!animate) {
+      swap();
+      return;
+    }
+    const mark = ++navMark;
+    const root = document.documentElement;
+    root.dataset.nav = dir;
+    let transition = null;
+    try {
+      transition = document.startViewTransition(swap);
+    } catch {
+      transition = null;
+    }
+    if (!transition) {
+      swap();
+      if (navMark === mark) delete root.dataset.nav;
+      return;
+    }
+    // The browser calls swap() even for a skipped transition; call it again (a no-op) in case it did not.
+    Promise.resolve(transition.ready).catch(() => {});
+    Promise.resolve(transition.updateCallbackDone).catch(() => {}).then(() => swap());
+    Promise.resolve(transition.finished).catch(() => {}).then(() => {
+      if (navMark === mark) delete root.dataset.nav;
+    });
   };
   const staleTimer = refresh ? setTimeout(() => old.classList.add("is-stale"), 150) : null;
   const revealTimer = refresh ? null : setTimeout(() => token === renderToken && reveal(), 300);
@@ -467,10 +533,17 @@ async function renderRoute({ keepScroll = false, refresh = false } = {}) {
     clearTimeout(staleTimer);
     clearTimeout(revealTimer);
   };
+  /** A newer navigation won: this page leaves now (or when its successor is swapped in, if on screen). */
+  const superseded = (result) => {
+    finish();
+    settle(record, result);
+    if (!record.swapped) discard(record);
+  };
 
   if (!route.module) {
     finish();
     notFound(view);
+    settle(record, null);
     reveal();
     firstRender = false;
     return;
@@ -479,42 +552,31 @@ async function renderRoute({ keepScroll = false, refresh = false } = {}) {
   try {
     module = await import(`./pages/${route.module}.js`);
   } catch (error) {
+    if (token !== renderToken) return superseded(null);
     finish();
-    if (token !== renderToken) return view.remove();
     console.warn(error);
     notFound(view, { missing: true });
+    settle(record, null);
     reveal();
     firstRender = false;
     return;
   }
-  if (token !== renderToken) {
-    finish();
-    if (!revealed) view.remove();
-    return;
-  }
+  if (token !== renderToken) return superseded(null);
   loadCss(module, route.module);
   let result = null;
   try {
     result = await module.render(view, pageRoute(route, module), app);
   } catch (error) {
-    if (token !== renderToken) {
-      finish();
-      if (!revealed) view.remove();
-      return;
-    }
+    if (token !== renderToken) return superseded(null);
     console.error(error);
     errorView(view, error);
   }
+  if (token !== renderToken) return superseded(result);
   finish();
-  if (token !== renderToken) {
-    if (!revealed) view.remove();
-    if (typeof result === "function") result();
-    return;
-  }
+  settle(record, result);
   legacyShim(view, route, module);
   wireHeader(view);
   reveal();
-  cleanup = typeof result === "function" ? result : null;
   firstRender = false;
   // A page that finished rendering after the swap may need the header wired again.
   requestAnimationFrame(() => token === renderToken && wireHeader(view));
@@ -613,7 +675,8 @@ function wipeDom() {
   clearTimeout(retryTimer);
   retryTimer = null;
   renderToken += 1;
-  runCleanup();
+  const leaving = shown;
+  shown = null;
   headerObserver?.disconnect();
   headerObserver = null;
   try {
@@ -628,6 +691,7 @@ function wipeDom() {
   root.dataset.presentation = "";
   delete root.dataset.nav;
   document.getElementById("app")?.replaceChildren();
+  retire(leaving); // the page's own cleanup (timers, observers, window listeners), once its view is gone
   current = null;
   firstRender = true;
   modalReturn = "#/start";
@@ -660,7 +724,11 @@ function lockNow(message = "") {
 }
 
 function checkIdle() {
-  if (mode === "shell" && idleExpired()) lockNow();
+  if (mode !== "shell" || !idleExpired()) return;
+  // The client's own idle timer: lock the server session at the same moment (api-contract §1.5 step 3).
+  // lockSession() only starts a request and returns at once; the wipe below never waits for it.
+  lockSession();
+  lockNow();
 }
 
 // ---------------------------------------------------------------------------- privacy cover (§3.12, V11)
@@ -896,28 +964,40 @@ const BLOCKED = {
   },
 };
 
-// Notfall-Sperre steps (api-contract §3.1): [text, ok] per value; null = show nothing.
-const EMERGENCY_STEPS = {
+// Notfall-Sperre steps (api-contract §3.1): [text, ok] per value; null = show nothing. One table for the
+// shell's result screen and the Einstellungen › Sicherheit page (frozen: no page can change it).
+const freezeSteps = (table) => Object.freeze(Object.fromEntries(Object.entries(table).map(([key, values]) => [
+  key, Object.freeze(Object.fromEntries(Object.entries(values).map(([value, entry]) => [value, entry ? Object.freeze(entry) : null]))),
+])));
+export const EMERGENCY_STEPS = freezeSteps({
+  bank: { revoked: ["Bankfreigabe beendet", true], no_session: ["Es bestand keine Bankfreigabe", true], none: null, not_revoked: ["Bankfreigabe konnte nicht beendet werden", false] },
   sessions: { ended: ["Alle Anmeldungen beendet", true], failed: ["Anmeldungen ließen sich nicht beenden", false] },
   push: { removed: ["Alle Geräte für Mitteilungen entfernt", true], failed: ["Geräte für Mitteilungen ließen sich nicht entfernen", false] },
   wallet: { rotated: ["Apple-Pay-Link erneuert (der alte funktioniert nicht mehr)", true], failed: ["Apple-Pay-Link ließ sich nicht erneuern", false] },
   vault: { locked: ["Tresor gesperrt", true] },
   keychain: { deleted: ["Schlüssel aus dem Schlüsselbund gelöscht", true], absent: ["Kein Schlüssel im Schlüsselbund", true], unavailable: null, failed: ["Schlüssel ließ sich nicht löschen", false] },
-  bank: { revoked: ["Bankfreigabe beendet", true], no_session: ["Es bestand keine Bankfreigabe", true], none: null, not_revoked: ["Bankfreigabe konnte nicht beendet werden", false] },
   remote_lock: { set: ["Kassensturz auf allen Geräten gesperrt", true], failed: ["Die Sperre ließ sich nicht setzen", false] },
-};
-const STEP_ORDER = ["bank", "sessions", "push", "wallet", "vault", "keychain", "remote_lock"];
+});
+export const EMERGENCY_STEP_ORDER = Object.freeze(["bank", "sessions", "push", "wallet", "vault", "keychain", "remote_lock"]);
+
+/**
+ * The steps of a Notfall-Sperre result, in display order: [{key, text, ok}]. Unknown keys or values and
+ * steps that show nothing (null) are left out, so only our own fixed texts ever reach the screen.
+ */
+export function emergencyStepItems(steps) {
+  const given = steps && typeof steps === "object" ? steps : {};
+  return EMERGENCY_STEP_ORDER.flatMap((key) => {
+    const value = given[key];
+    const table = EMERGENCY_STEPS[key];
+    const entry = typeof value === "string" && Object.prototype.hasOwnProperty.call(table, value) ? table[value] : null;
+    return entry ? [{ key, text: entry[0], ok: entry[1] === true }] : [];
+  });
+}
 
 let lastEmergency = null; // the result of a Notfall-Sperre from this device, in memory only
 
 function emergencySteps(result) {
-  const steps = result && typeof result.steps === "object" && result.steps ? result.steps : {};
-  const rows = STEP_ORDER.map((key) => {
-    const entry = EMERGENCY_STEPS[key]?.[steps[key]];
-    if (!entry) return "";
-    const [text, ok] = entry;
-    return html`<li class="item gate-step"><span class="gate-step-icon ${ok ? "good" : "bad"}">${icon(ok ? "check" : "exclamation", { size: 16, stroke: 2.4 })}</span><span class="body"><span class="title">${text}</span></span></li>`;
-  });
+  const rows = emergencyStepItems(result?.steps).map(({ text, ok }) => html`<li class="item gate-step"><span class="gate-step-icon ${ok ? "good" : "bad"}">${icon(ok ? "check" : "exclamation", { size: 16, stroke: 2.4 })}</span><span class="body"><span class="title">${text}</span></span></li>`);
   return html`<ul class="group gate-steps" aria-label="Ergebnis der Notfall-Sperre">${rows}</ul>`;
 }
 

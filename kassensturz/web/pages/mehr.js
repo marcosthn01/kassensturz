@@ -14,6 +14,7 @@
 // - Step-up and the vault password are asked for by lib/api.js; protective actions (Abmelden,
 //   Überall abmelden, Notfall-Sperre) use the helpers of lib/api.js, which wipe the device.
 
+import { emergencyStepItems, setTheme, themeValue } from "../app.js";
 import { api, emergencyLock, endSession, logout, logoutEverywhere, qs } from "../lib/api.js";
 import {
   $, actionSheet, avatar, busy, CHEVRON, chips, copyText, disclosure, emptyState, group, html, icon, iconTile, menu, mount, on,
@@ -142,39 +143,12 @@ function checkSummary(status) {
   return { checks, fails, looks, oks, readable: checks.length > 0 };
 }
 
-// ---------------------------------------------------------------------------- theme
-
-function themeValue() {
-  const theme = document.documentElement.dataset.theme;
-  return theme === "light" || theme === "dark" ? theme : "auto";
-}
-
-/**
- * Darstellung: the shell owns the theme (data-theme, localStorage „ks-theme", theme-color metas,
- * sidebar control). We drive its own segmented control so there is exactly one implementation.
- */
-function setTheme(value) {
-  const choice = value === "light" || value === "dark" ? value : "auto";
-  const shellButton = document.querySelector(`.sidebar [data-seg="theme"] > button[data-value="${choice}"]`);
-  if (shellButton) {
-    shellButton.click();
-    return;
-  }
-  const root = document.documentElement;
-  try {
-    if (choice === "auto") {
-      delete root.dataset.theme;
-      localStorage.removeItem("ks-theme");
-    } else {
-      root.dataset.theme = choice;
-      localStorage.setItem("ks-theme", choice);
-    }
-  } catch {
-    /* storage unavailable: the choice holds until reload */
-  }
-}
-
 // ---------------------------------------------------------------------------- root
+
+// The program version from GET /api/settings (read-only `version`, e.g. "0.1.0"); anything that does not
+// look like a version is left out rather than shown.
+const VERSION = /^\d{1,4}(?:\.\d{1,4}){0,3}(?:[-+][0-9A-Za-z.]{1,20})?$/;
+const versionName = (settings) => (typeof settings?.version === "string" && VERSION.test(settings.version) ? `Kassensturz ${settings.version}` : "Kassensturz");
 
 async function renderRoot(view, route, app) {
   const soft = () => null;
@@ -231,7 +205,7 @@ async function renderRoot(view, route, app) {
       row({ lead: iconTile("bell"), title: "Mitteilungen", value: pushValue, href: "#/einstellungen/mitteilungen", kind: "setting" }),
     ])}
     <div class="ms-block ms-theme-block">${head("Darstellung")}
-      <div class="group ms-seg-cell">${segmented({ name: "ms-theme", label: "Darstellung", value: themeValue(), options: [{ value: "auto", label: "Automatisch" }, { value: "light", label: "Hell" }, { value: "dark", label: "Dunkel" }] })}</div>
+      <div class="group ms-seg-cell">${segmented({ fit: true, name: "ms-theme", label: "Darstellung", value: themeValue(), options: [{ value: "auto", label: "Automatisch" }, { value: "light", label: "Hell" }, { value: "dark", label: "Dunkel" }] })}</div>
     </div>
     ${block("Über dich", [
       row({ lead: iconTile("shared"), title: "Angaben", value: owner, href: "#/einstellungen/angaben", kind: "setting" }),
@@ -246,7 +220,7 @@ async function renderRoot(view, route, app) {
       state.demo ? row({ title: "Beispieldaten entfernen", action: "ms-demo-remove", kind: "danger", cls: "center" }) : "",
       row({ title: "Abmelden", action: "ms-logout", kind: "danger", cls: "center" }),
     ])}</div>
-    ${foot("Kassensturz · Deine Daten liegen nur auf deinem Server. Die App lädt nichts von fremden Servern.", "ms-footer")}`);
+    ${foot(`${versionName(settings)} · Deine Daten liegen nur auf deinem Server. Die App lädt nichts von fremden Servern.`, "ms-footer")}`);
 
   const seg = $('[data-seg="ms-theme"]', view);
   seg?.addEventListener("change", (event) => setTheme(event.detail?.value));
@@ -641,7 +615,7 @@ function ruleSheet({ info, onSaved }) {
       </div>
       <p class="section-foot ms-preview" data-ms-preview aria-live="polite">Gesucht wird in Händler, Verwendungszweck und Buchungstext. Groß- und Kleinschreibung ist egal.</p>
       ${head("Gilt für")}
-      <div class="group ms-seg-cell">${segmented({ name: `ms-sign-${uid}`, label: "Gilt für", value: "0", options: [{ value: "0", label: "Alle" }, { value: "-1", label: "Ausgaben" }, { value: "1", label: "Einnahmen" }] })}</div>
+      <div class="group ms-seg-cell">${segmented({ fit: true, name: `ms-sign-${uid}`, label: "Gilt für", value: "0", options: [{ value: "0", label: "Alle" }, { value: "-1", label: "Ausgaben" }, { value: "1", label: "Einnahmen" }] })}</div>
     </form>`, {
     detent: "auto",
     lead: { label: "Abbrechen" },
@@ -888,7 +862,7 @@ async function renderBerechnung(view, route, app) {
       ${block("Vermögen", [menuRow({ title: "Notgroschen-Ziel", value: monthsText(state.months), action: "ms-months" })],
         { footer: "So viele Monatsausgaben sollen als Rücklage bereitliegen. Üblich sind 3 bis 6." })}
       <div class="ms-block">${head("Sparer-Pauschbetrag")}
-        <div class="group ms-seg-cell">${segmented({ name: "ms-saver", label: "Sparer-Pauschbetrag", value: String(state.saver), options: [{ value: "100000", label: "1.000 €" }, { value: "200000", label: "2.000 €" }] })}</div>
+        <div class="group ms-seg-cell">${segmented({ fit: true, name: "ms-saver", label: "Sparer-Pauschbetrag", value: String(state.saver), options: [{ value: "100000", label: "1.000 €" }, { value: "200000", label: "2.000 €" }] })}</div>
         ${foot("So viel Kapitalertrag im Jahr ist steuerfrei. 2.000 € bei Zusammenveranlagung.")}
       </div>
       ${block("", [row({ title: "Alles neu einordnen", action: "ms-refresh", kind: "setting", cls: "ms-tint" })],
@@ -1049,20 +1023,11 @@ async function renderAngaben(view, route) {
 
 // ---------------------------------------------------------------------------- Sicherheit
 
-// Notfall-Sperre steps (api-contract §3.1): [text, ok] per value; null = show nothing. Same wording as the shell.
-const EMERGENCY_STEPS = {
-  bank: { revoked: ["Bankfreigabe beendet", true], no_session: ["Es bestand keine Bankfreigabe", true], none: null, not_revoked: ["Bankfreigabe konnte nicht beendet werden", false] },
-  sessions: { ended: ["Alle Anmeldungen beendet", true], failed: ["Anmeldungen ließen sich nicht beenden", false] },
-  push: { removed: ["Alle Geräte für Mitteilungen entfernt", true], failed: ["Geräte für Mitteilungen ließen sich nicht entfernen", false] },
-  wallet: { rotated: ["Apple-Pay-Link erneuert (der alte funktioniert nicht mehr)", true], failed: ["Apple-Pay-Link ließ sich nicht erneuern", false] },
-  vault: { locked: ["Tresor gesperrt", true] },
-  keychain: { deleted: ["Schlüssel aus dem Schlüsselbund gelöscht", true], absent: ["Kein Schlüssel im Schlüsselbund", true], unavailable: null, failed: ["Schlüssel ließ sich nicht löschen", false] },
-  remote_lock: { set: ["Kassensturz auf allen Geräten gesperrt", true], failed: ["Die Sperre ließ sich nicht setzen", false] },
-};
-const STEP_ORDER = ["bank", "sessions", "push", "wallet", "vault", "keychain", "remote_lock"];
 const IDLE_CHOICES = [1, 2, 3, 5, 10, 15];
 
-function checkDot(state) {
+function checkDot(state, neutral = false) {
+  // A note with nothing to do (api-contract §3.19 `neutral`, only with status ok): „–" instead of ✓.
+  if (state === "ok" && neutral) return html`<span class="status-dot ms-dot-neutral" aria-hidden="true">–</span>`;
   if (state === "ok") return statusDot("good");
   if (state === "fail") return statusDot("critical");
   if (state === "warn") return statusDot("warning");
@@ -1073,8 +1038,9 @@ function checkRow(c) {
   const state = checkState(c);
   const detail = text(c.detail);
   const fix = state === "ok" ? "" : text(c.fix);
-  const word = { ok: "In Ordnung", warn: "Zum Ansehen", fail: "Problem", unknown: "Unklar" }[state];
-  return html`<div class="item ms-check" role="listitem">${checkDot(state)}<span class="body">
+  const neutral = state === "ok" && c.neutral === true;
+  const word = neutral ? "Nichts zu tun" : { ok: "In Ordnung", warn: "Zum Ansehen", fail: "Problem", unknown: "Unklar" }[state];
+  return html`<div class="item ms-check" role="listitem">${checkDot(state, neutral)}<span class="body">
       <span class="title">${c.title}<span class="sr-only">: ${word}</span></span>
       ${detail ? html`<span class="meta wrap">${detail}</span>` : ""}
       ${fix ? html`<span class="ms-fix"><span class="ms-fix-label">Lösung:</span> ${fix}</span>` : ""}
@@ -1116,9 +1082,8 @@ function emergencyBlock(emergency) {
   const rows = [];
   let warning = "";
   if (last && typeof last === "object") {
-    const steps = last.steps && typeof last.steps === "object" ? last.steps : {};
-    const items = STEP_ORDER.map((key) => EMERGENCY_STEPS[key]?.[steps[key]]).filter(Boolean)
-      .map(([label, ok]) => html`<div class="item ms-step-result">${statusDot(ok ? "good" : "critical")}<span class="body"><span class="title">${label}</span></span></div>`);
+    const items = emergencyStepItems(last.steps)
+      .map(({ text: label, ok }) => html`<div class="item ms-step-result">${statusDot(ok ? "good" : "critical")}<span class="body"><span class="title">${label}</span></span></div>`);
     const meta = [whenText(last.since), last.by === "terminal" ? "am Mac" : "in der App", last.lifted_at ? "aufgehoben" : ""].filter(Boolean).join(" · ");
     rows.push(disclosure({ title: "Letzte Notfall-Sperre", meta, body: items.length ? items : html`<div class="item no-lead"><span class="body"><span class="meta">Keine Einzelheiten gespeichert.</span></span></div>`, id: "ms-emergency-steps" }));
     if (last.bank_pending === true && !last.bank_finished_at) {
@@ -1131,6 +1096,27 @@ function emergencyBlock(emergency) {
   return html`<div class="ms-block">${head("Notfall-Sperre")}${warning}${group(rows, {
     footer: "Für den Notfall: Handy verloren, Verdacht auf Schadsoftware oder eine Anfrage in deiner Bank-App, die du nicht selbst ausgelöst hast. Sie beendet alle Anmeldungen und Mitteilungen, sperrt den Tresor und beendet die Bankfreigabe. Aufheben geht nur am Mac: kassensturz entsperren.",
   })}</div>`;
+}
+
+/**
+ * The devices that may open Kassensturz (api-contract §3.19 `devices`), read-only: they change only in the
+ * Mac's Terminal, so there is no button here. The names are the owner's own device names (data, escaped).
+ * Without devices the server's one sentence (`devices_note`) stands instead; nothing is guessed.
+ */
+function deviceRows(status, devicesCheck, mode) {
+  const devices = list(status?.devices).filter((d) => d && typeof d === "object" && text(d.name));
+  if (devices.length) {
+    return devices.map((d) => {
+      const os = text(d.os);
+      const mac = d.this_mac === true;
+      const meta = [mac ? "Dieser Mac" : "", os, d.last_seen ? `zuletzt ${agoShort(d.last_seen)}` : ""].filter(Boolean).join(" · ");
+      const glyph = mac || /^mac/i.test(os) ? "laptop" : /^(ios|ipados|android)/i.test(os) ? "phone" : "shield";
+      return html`<div class="item ms-device">${iconTile(glyph)}<span class="body"><span class="title">${text(d.name)}</span>${meta ? html`<span class="meta">${meta}</span>` : ""}</span></div>`;
+    });
+  }
+  const note = text(status?.devices_note)
+    || (devicesCheck ? text(devicesCheck.detail) : mode === "mac" ? "Noch nicht geprüft." : "Gibt es nur in der Installation auf deinem Mac.");
+  return [row({ lead: iconTile("shield"), title: "Wer Kassensturz erreicht", meta: note, cls: "ms-multi" })];
 }
 
 async function renderSicherheit(view, route, app) {
@@ -1191,9 +1177,9 @@ async function renderSicherheit(view, route, app) {
     </div>
 
     ${block("Freigegebene Geräte", [
-      row({ lead: iconTile("shield"), title: "Wer Kassensturz erreicht", meta: devicesCheck ? text(devicesCheck.detail) : mode === "mac" ? "Noch nicht geprüft." : "Gibt es nur in der Installation auf deinem Mac.", cls: "ms-multi" }),
+      ...deviceRows(status, devicesCheck, mode),
       mode === "mac" ? cmdRow("kassensturz geraete", "Liste und Freigaben am Mac:") : "",
-    ], { footer: "Nur Geräte, die du am Mac freigegeben hast, erreichen Kassensturz überhaupt. Ein neues Gerät gibst du am Mac frei: kassensturz geraete hinzufuegen." })}
+    ], { footer: "Nur Geräte, die du am Mac freigegeben hast, erreichen Kassensturz überhaupt. Freigeben und entfernen geht nur am Mac: kassensturz geraete hinzufuegen oder entfernen." })}
 
     ${block("Mitteilungen", [
       row({ lead: iconTile("bell"), title: "Geräte", value: unconfirmed ? "" : pushList.length ? count(pushList.length) : "Keine", end: unconfirmed ? tag("warning", `${count(unconfirmed)} unbestätigt`) : undefined, href: "#/einstellungen/mitteilungen", kind: "setting" }),
@@ -1294,7 +1280,7 @@ const TERMS = [
   ["Rücklage für Jahresverträge", "Was du jeden Monat für Verträge beiseitelegst, die nur ein paar Mal im Jahr abgebucht werden."],
   ["Zwischen deinen Konten", "Geld, das von einem deiner Konten auf ein anderes geht. Es zählt weder als Einnahme noch als Ausgabe."],
   ["Gemeinschaftskonto", "Ein Konto, das du mit deiner Partnerin oder deinem Partner teilst. Es trägt das Zeichen ‚Gemeinsam‘."],
-  ["üblich", "Der Schnitt der letzten 6 Gehaltsmonate bis zum gleichen Tag."],
+  ["üblich", "Der Schnitt der letzten 6 Gehaltsmonate. Im laufenden Gehaltsmonat zählen flexible Ausgaben bis zum gleichen Tag und Verträge nach ganzen Gehaltsmonaten."],
   ["vorgemerkt", "Eine Buchung, die die Bank schon kennt, aber noch nicht abgeschlossen hat."],
 ];
 

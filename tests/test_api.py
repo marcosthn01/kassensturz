@@ -313,7 +313,7 @@ def test_the_connection_list_has_no_secret_and_no_raw_config(owner):
     item = owner.get("/api/connections").json()[0]
     assert set(item) == {"id", "type", "name", "label", "bank", "status", "last_sync_at", "last_error", "auto_sync",
                          "created_at", "needs_authorization", "auto_hours", "setup_complete", "valid_until",
-                         "renewal_allowed", "accounts", "job", "status_kind", "error_text"}
+                         "consent_max_days", "renewal_allowed", "accounts", "job", "status_kind", "error_text"}
     text = json.dumps(item)
     assert "PRIVATE" not in text and "app-1" not in text and "sess-1" not in text
     assert item["setup_complete"] is True and item["auto_hours"] >= 6

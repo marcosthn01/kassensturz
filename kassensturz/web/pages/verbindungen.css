@@ -132,12 +132,6 @@
 
 /* ---------------- connect assistant ---------------- */
 .vb-search { margin: 0 0 4px; }
-/* the whole 52 px band is the target (a label around the field focuses it); the clear button gets 44 px */
-.vb-search-band { display: block; margin: -8px 0; padding: 8px 0; cursor: text; }
-.vb-search .search-clear::after { content: ""; position: absolute; inset: -4px; }
-/* the shared grabber's hit area is 44 × 24: grow it downwards over the title row (see report) */
-.vb-manage .sheet-grabber, .vb-assistant .sheet-grabber, .vb-consent .sheet-grabber { z-index: 3; }
-.vb-manage .sheet-grabber::after, .vb-assistant .sheet-grabber::after, .vb-consent .sheet-grabber::after { top: -10px; bottom: -29px; }
 .vb-bank.vb-off { opacity: 0.4; }
 .vb-none { margin: 16px 16px 0; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); }
 .vb-foot {

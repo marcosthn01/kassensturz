@@ -110,8 +110,9 @@ export function noteNavigation() {
 }
 
 /**
- * Number of bank connections that need a login. Shows the 8 px dot on every gear button and
- * changes its aria-label (§2.2). Pages that know it (Übersicht, Konten) call it after loading.
+ * Number of bank connections that need the owner (a consent, a failed sync or a missing setup).
+ * Shows the 8 px dot on every gear button and changes its aria-label (§2.2). Pages that know it
+ * (Übersicht, Konten) call it after loading, or pass `attention` to pageHeader().
  */
 export function setAttention(count) {
   shellState.attention = Math.max(0, Number(count) || 0);
@@ -121,10 +122,11 @@ export function setAttention(count) {
   });
 }
 
-function gearLabel() {
-  const n = shellState.attention;
+/** „Einstellungen – 1 Bankverbindung braucht deine Aufmerksamkeit" (fits a consent, an error and a missing setup). */
+export function gearLabel(count = shellState.attention) {
+  const n = Math.max(0, Math.floor(Number(count) || 0));
   if (!n) return "Einstellungen";
-  return `Einstellungen – ${n} ${n === 1 ? "Bankverbindung braucht" : "Bankverbindungen brauchen"} eine Anmeldung`;
+  return `Einstellungen – ${n} ${n === 1 ? "Bankverbindung braucht" : "Bankverbindungen brauchen"} deine Aufmerksamkeit`;
 }
 
 // ---------------------------------------------------------------------------- icons
@@ -190,6 +192,7 @@ const PATHS = {
   receipt: '<path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1Z"/><path d="M8 8h8M8 12h8M8 16h5"/>',
   mail: '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>',
   phone: '<rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/>',
+  laptop: '<path d="M18 5a2 2 0 0 1 2 2v8.526a2 2 0 0 0 .212.897l1.068 2.127a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45l1.068-2.127A2 2 0 0 0 4 15.526V7a2 2 0 0 1 2-2z"/><path d="M20.054 15.987H3.946"/>',
   sparkle: '<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/>',
   refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
   trash: '<path d="M3 6h18M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>',
@@ -490,10 +493,23 @@ export function disclosure({ title, lead = null, meta, amount, body, open = fals
 
 // ---------------------------------------------------------------------------- controls
 
-/** Segmented control (§4.12). Emits a bubbling `change` CustomEvent {detail: {value}} on [data-seg=name]. */
-export function segmented({ name, options = [], value, label = "" } = {}) {
+/** Visible length of a label (string or html`` template), for segmented({fit}). */
+function textLength(label) {
+  const text = String(label instanceof Raw ? label.text.replace(/<[^>]*>/g, "").replace(/&(?:#\d+|#x[0-9a-f]+|[a-z]+);/gi, "x") : label ?? "");
+  return text.replace(/\s+/g, " ").trim().length;
+}
+
+/**
+ * Segmented control (§4.12). Emits a bubbling `change` CustomEvent {detail: {value}} on [data-seg=name].
+ * fit: true lets the labels shrink (to 11 px at most) so the longest one fits its segment, like iOS,
+ * instead of ending in „…" (narrow places such as the sidebar, or larger text sizes). The control
+ * must then take its width from its container (a block, a grid cell or a stretched flex item).
+ */
+export function segmented({ name, options = [], value, label = "", fit = false } = {}) {
   const index = Math.max(0, options.findIndex((o) => String(o.value) === String(value)));
-  return html`<div class="segmented" role="tablist" aria-label="${label}" data-seg="${name}" style="--n: ${options.length}; --i: ${index}">
+  const chars = Math.min(40, Math.max(1, ...options.map((o) => textLength(o.label))));
+  const style = fit ? `--n: ${options.length}; --i: ${index}; --chars: ${chars}` : `--n: ${options.length}; --i: ${index}`;
+  return html`<div class="segmented${fit ? " fit" : ""}" role="tablist" aria-label="${label}" data-seg="${name}" style="${style}">
     <span class="seg-thumb" aria-hidden="true"></span>
     ${options.map((o, i) => html`<button type="button" role="tab" aria-selected="${i === index ? "true" : "false"}" tabindex="${i === index ? 0 : -1}" data-value="${o.value}">${o.label}</button>`)}
   </div>`;
@@ -502,13 +518,14 @@ export function segmented({ name, options = [], value, label = "" } = {}) {
 /**
  * Chips (§4.12): chips([{label, value, active, menu, removable}], {name, radio, label}).
  * radio: single choice (role=radiogroup, emits `change` with detail.value on [data-chips=name]).
- * removable: the chip shows a ✕ button with data-remove=value. menu: trailing chevron-down.
+ * removable: an active filter in a calm look (fill, ink, ✕): the label is a button
+ * (.chip-main, data-value) and the ✕ a button with data-remove=value. menu: trailing chevron-down.
  */
 export function chips(items = [], { name = "", radio = false, label = "", wrap = false } = {}) {
   return html`<div class="chips ${wrap ? "wrap" : ""}" data-chips="${name}" ${radio ? raw(`role="radiogroup" aria-label="${esc(label)}"`) : label ? raw(`aria-label="${esc(label)}"`) : ""}>
     ${items.map((item) => {
       if (item.removable) {
-        return html`<span class="chip removable active"><button type="button" class="chip-main" data-value="${item.value ?? ""}">${item.label}</button><button type="button" class="chip-x" data-remove="${item.value ?? ""}" aria-label="Filter entfernen: ${item.label}">${icon("close", { size: 13, stroke: 2.4 })}</button></span>`;
+        return html`<span class="chip removable"><button type="button" class="chip-main" data-value="${item.value ?? ""}">${item.label}</button><button type="button" class="chip-x" data-remove="${item.value ?? ""}" aria-label="Filter entfernen: ${item.label}">${icon("close", { size: 13, stroke: 2.4 })}</button></span>`;
       }
       if (radio) {
         return html`<button type="button" class="chip" role="radio" aria-checked="${item.active ? "true" : "false"}" tabindex="${item.active ? 0 : -1}" data-value="${item.value ?? ""}">${icon("check", { size: 14, stroke: 2.4, cls: "chip-check" })}<span>${item.label}</span></button>`;
@@ -530,13 +547,16 @@ export function amountInput(name, cents, { label = "Betrag", placeholder = "0,00
   return html`<input class="amount-input" name="${name}" inputmode="decimal" autocomplete="off" enterkeyhint="done" placeholder="${placeholder}" aria-label="${label}" value="${value}">`;
 }
 
-/** Search field (§4.19) with clear button and the phone-only "Abbrechen". */
+/**
+ * Search field (§4.19) with clear button and the phone-only "Abbrechen". The field sits in a
+ * <label> that is a 44 px target (pages need no band around it); the ✕ is 44 × 44 as well.
+ */
 export function searchField({ name = "q", placeholder = "Suchen", value = "", cancel = true } = {}) {
   return html`<div class="search-wrap ${value ? "has-value" : ""}">
-    <div class="search-field">${icon("search", { size: 17, cls: "search-glass" })}
+    <label class="search-hit"><span class="search-field">${icon("search", { size: 17, cls: "search-glass" })}
       <input type="search" name="${name}" value="${value}" placeholder="${placeholder}" aria-label="${placeholder}" enterkeyhint="search" autocomplete="off" autocorrect="off" spellcheck="false">
       <button type="button" class="search-clear" aria-label="Suche löschen">${icon("close-circle", { size: 17 })}</button>
-    </div>
+    </span></label>
     ${cancel ? html`<button type="button" class="search-cancel">Abbrechen</button>` : ""}
   </div>`;
 }
@@ -688,6 +708,10 @@ export function menu(anchorEl, items = [], { label = "" } = {}) {
     if (label) pop.setAttribute("aria-label", label);
     const hasChecks = items.some((item) => item.checked !== undefined);
     pop.innerHTML = render(html`${items.map((item, i) => html`${item.separatorBefore ? html`<div class="menu-sep" role="separator"></div>` : ""}<button type="button" class="menu-item ${item.danger ? "danger" : ""}" role="${hasChecks ? "menuitemradio" : "menuitem"}" ${hasChecks ? raw(`aria-checked="${item.checked ? "true" : "false"}"`) : ""} data-i="${i}">${item.checked ? icon("check", { size: 16, stroke: 2.4, cls: "menu-check" }) : ""}<span>${item.label}</span></button>`)}`);
+    // Above the topmost open sheet (overlays stack at 50 + 2n), so a menu inside a sheet can be seen
+    // and tapped; toasts (60) stay above it while fewer than six sheets are open.
+    const sheetLayer = Math.max(0, ...[...document.querySelectorAll(".overlay")].map((el) => Number.parseInt(getComputedStyle(el).zIndex, 10) || 0));
+    if (sheetLayer) pop.style.zIndex = String(sheetLayer + 1);
     document.body.append(pop);
     const box = anchorEl?.getBoundingClientRect?.() || { left: 16, right: 16, top: 80, bottom: 80, width: 0 };
     const width = pop.offsetWidth;
@@ -1133,21 +1157,52 @@ export async function busy(button, action) {
   }
 }
 
-export async function copyText(text) {
+/** The old way, for browsers without the Clipboard API (or when it refuses): true only if it worked. */
+function legacyCopy(text) {
+  const focused = document.activeElement;
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.setAttribute("readonly", "");
+  area.setAttribute("aria-hidden", "true");
+  area.style.position = "fixed";
+  area.style.top = "0";
+  area.style.left = "0";
+  area.style.opacity = "0";
+  document.body.append(area);
+  let ok = false;
   try {
-    await navigator.clipboard.writeText(text);
-  } catch {
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.opacity = "0";
-    document.body.append(area);
     area.select();
-    document.execCommand("copy");
+    area.setSelectionRange(0, area.value.length);
+    ok = document.execCommand("copy") === true;
+  } catch {
+    ok = false;
+  } finally {
     area.remove();
+    if (focused && focused !== document.body && focused.isConnected) focused.focus?.({ preventScroll: true });
   }
-  toast("Kopiert.");
+  return ok;
+}
+
+export const COPY_FAILED = "Kopieren hat nicht geklappt. Markiere den Text und kopiere ihn selbst.";
+
+/**
+ * Copy text to the clipboard (call it from a tap). Resolves true only when the text was copied, and
+ * never reports success when it was not. Toasts `message` on success and `error` on failure;
+ * null leaves the toast to the caller.
+ */
+export async function copyText(text, { message = "Kopiert.", error = COPY_FAILED } = {}) {
+  const value = String(text ?? "");
+  let ok = false;
+  try {
+    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") throw new Error("no clipboard");
+    await navigator.clipboard.writeText(value);
+    ok = true;
+  } catch {
+    ok = legacyCopy(value);
+  }
+  if (ok && message) toast(message);
+  else if (!ok && error) toast(error, { error: true });
+  return ok;
 }
 
 // ---------------------------------------------------------------------------- empty, skeleton

@@ -11,7 +11,14 @@ types), the error codes, and the push kinds.
   §3.15, §3.18, §3.19); **X1** (follow-ups) changed the receipts in the booking detail (§3.4), the strict
   Sparer-Pauschbetrag (§3.16), the contract link of „Preisänderung angekündigt" (§2.10), the Tailnet-Lock
   decision of the self-check (§3.19) and the pins (§7); **M1** (Yahoo receipts) added `GET /api/mail/status` (§3.20),
-  the self-check row `mail` (§3.19) and the Yahoo receipts in `emails` (§7). No entry is „planned" any more.
+  the self-check row `mail` (§3.19) and the Yahoo receipts in `emails` (§7); **I2** (backend integration) added
+  `POST /api/auth/lock` (§1.5, §3.1), the booking `note` on create (§3.4), the fair running-period „üblich"
+  (`typical_fixed`/`typical_variable`, §2.7, §3.5), the budget `total` and `nested_in` (§2.8, §3.6), the contract fixes
+  (price after an increase, `cancelled_at`, the end of a cancelled contract, contracts by hand, the letter's recipient;
+  §2.9, §3.7, §3.8), `version` and the global `auto_sync` with `sync_hours` 6/12/24 (§3.16), masked rule patterns
+  (§3.14), the pinned `devices` and the `neutral` flag (§3.19), `attention[].last_sync_at` (§3.2), `is_salary` in the
+  forecast curve (§2.6) and `consent_max_days` (§2.13), and checked every route against the code. No entry is
+  „planned" any more.
 - Ground truth is `kassensturz/api/app.py`; the shapes here are covered by tests
   (`tests/test_redesign.py`, `tests/test_api.py`).
 - Precedence: `docs/build-plan.md` > `docs/security-model.md` > `docs/design-spec.md`. Every place where
@@ -56,7 +63,7 @@ Every error body is a JSON object with a German `detail` string, plus the extra 
 | 400 | Invalid input: wrong type, unknown key, an amount out of range, broken JSON (`"Ungültige Daten."`), a malformed query parameter (`"Ungültige Anfrage."`) | `{detail}` |
 | 400 | A new password that breaks the policy (dev-mode setup only) | `{detail}` |
 | 401 | Not logged in, or the session ended (30 days, logout, revoked) | `{detail: "Bitte anmelden.", login: true}` → login form |
-| 401 | **Idle lock**: the session exists but had no user activity for 5 minutes (setting `idle_lock_minutes`) | `{detail: "Kassensturz ist gesperrt. Bitte gib dein Passwort ein.", locked: true}` → wipe, unlock form (§1.5) |
+| 401 | **Idle lock**: the session exists but had no user activity for 5 minutes (setting `idle_lock_minutes`), or the client locked it (`POST /api/auth/lock`) | `{detail: "Kassensturz ist gesperrt. Bitte gib dein Passwort ein.", locked: true}` → wipe, unlock form (§1.5) |
 | 401 | Wrong password (`/api/auth/*`, `/api/emergency/bank`) or throttled („Zu viele Fehlversuche …") | `{detail}` (no `login`, no `locked`) |
 | 403 | Missing `X-Kassensturz` header or a foreign `Origin`; an action the test instance refuses; a password endpoint (Terminal only) | `{detail}` |
 | 403 | **Step-up** needed: the last password entry is older than 120 s | `{detail: "Bitte bestätige das mit deinem Passwort.", step_up: true}` → confirm, retry once (§1.5) |
@@ -107,8 +114,14 @@ The server enforces all of this; the client only has to react to the answers (se
    that carried `X-Kassensturz-Activity: 1`. Any data request then answers **401 `{locked: true}`**. The client
    keeps its own timer of real input (pointer, touch, keyboard) and, after the same time — and on `visibilitychange`
    to visible or `pageshow` when that time has passed — **wipes the view's DOM and every in-memory datum first**,
-   then shows the unlock form. `POST /api/auth/unlock {password}` → `{ok: true}`; then reload the current view. A
-   locked session can still `POST /api/emergency`, `POST /api/logout-everywhere` and `POST /api/auth/logout`.
+   then shows the unlock form. When the client's own timer wipes the screen it also calls **`POST /api/auth/lock`**
+   (CSRF header, no body, no step-up, no activity header): the server locks this browser's session at the same moment
+   instead of up to a minute later. It is idempotent and harmless for a session that is already locked (and for a
+   browser without a session: then it changes nothing); it never ends the session and never touches another one.
+   `POST /api/auth/unlock {password}` → `{ok: true}`; then reload the current view. A locked session (idle or by
+   `lock`) can still `POST /api/emergency`, `POST /api/logout-everywhere` and `POST /api/auth/logout`, and only the
+   password opens it again: neither the activity header nor a longer `idle_lock_minutes` does, and a step-up
+   confirmed before the lock no longer counts.
 4. **Step-up.** A sensitive action answers **403 `{step_up: true}`** when the last password entry (login, unlock or
    confirm) is older than 120 seconds. Ask for the password (Face ID), `POST /api/auth/confirm {password}` →
    `{ok: true, valid_seconds: 120}`, then **retry the original request once**. Wrong password: 401 `{detail}`;
@@ -117,8 +130,8 @@ The server enforces all of this; the client only has to react to the answers (se
    `POST /api/push/subscribe`, `POST /api/push/devices/{id}/confirm`, `PATCH /api/settings` with
    `push_details: true` (switching on) or a longer `idle_lock_minutes`. Right after login or unlock no extra prompt
    is needed for 120 seconds (e.g. to switch Mitteilungen back on after a new login).
-5. **Protective actions never need step-up:** logout, logout everywhere, ending a session, removing a push device,
-   „Freigabe beenden", the Notfall-Sperre.
+5. **Protective actions never need step-up:** locking the own session (`POST /api/auth/lock`), logout, logout
+   everywhere, ending a session, removing a push device, „Freigabe beenden", the Notfall-Sperre.
 6. **Not in the app at all:** setting, changing or resetting the password (`kassensturz setup`, `kassensturz
    passwort`, `kassensturz reset-password`), automatic unlocking (`kassensturz auto-entsperren an|aus`), lifting the
    Notfall-Sperre (`kassensturz entsperren`). Show these as text („Am Mac ändern: Terminal → kassensturz passwort").
@@ -165,7 +178,7 @@ so on, back to `-36` at most (salary mode: back to the oldest salary booking).
 | Field | Type | Notes |
 |---|---|---|
 | `id` | int | |
-| `name`, `institution` | string | |
+| `name`, `institution` | string | `institution` is `""` for an account made by hand unless the owner named one (older placeholder „Manuell“ rows are migrated to `""`) |
 | `type` | string | `giro`, `credit`, `cash`, `savings`, `depot`, `other` |
 | `currency` | string | `EUR` |
 | `balance_cents` | int\|null | |
@@ -282,7 +295,7 @@ The raw purpose field `purpose`, `raw` and full IBANs are never part of a bookin
 | `lowest` | `{balance, date}` | Lowest point over the whole horizon |
 | `runway` | `{date, days, horizon_days}` | First day below 0 (`date`/`days` null if never within the horizon) |
 | `monthly_net` | int | Average left over per month in the long run |
-| `curve` | `[{date, balance, events?}]` | Today + 120 days. `events` = `[{name, amount}]`, present only on days with contract bookings. |
+| `curve` | `[{date, balance, events?}]` | Today + 120 days. `events` = `[{name: string, amount: int, is_salary: bool}]`, present only on days with contract bookings. In salary mode the first event with `is_salary: true` lies on `period.salary_date` (a test pins it): place the „Gehalt“ marker by `is_salary`. |
 | `upcoming` | Event[] | Expected bookings in the next 30 days |
 | `has_salary` | bool | |
 | `accounts` | `[{id, name, balance}]` | The Alltagskonten |
@@ -294,10 +307,10 @@ The raw purpose field `purpose`, `raw` and full IBANs are never part of a bookin
 | Field | Type |
 |---|---|
 | `start`, `end` | date |
-| `income`, `expenses`, `saved`, `net`, `fixed`, `variable` | int (`net = income − expenses − saved`; `fixed` = expenses from contracts) |
+| `income`, `expenses`, `saved`, `net`, `fixed`, `variable` | int (`net = income − expenses − saved`; `fixed` = expenses from contracts, `variable = expenses − fixed`) |
 | `count` | int (number of expense bookings) |
 | `savings_rate` | number\|null (percent, one decimal) |
-| `groups` | `[{id, key, name, icon, total, count, categories: [{id, name, total}], merchants: [{name, total}] (≤ 8)}]`, largest first |
+| `groups` | `[{id, key, name, icon, total, fixed, variable, count, categories: [{id, name, total}], merchants: [{name, total}] (≤ 8)}]`, largest first. `fixed` = the group's contract bookings, `variable` = the rest; `fixed + variable = total` |
 | `incomes` | `[{id, name, total}]` |
 
 ### 2.8 Budget status
@@ -317,7 +330,8 @@ The raw purpose field `purpose`, `raw` and full IBANs are never part of a bookin
 | `projected` | int | Spent + usual spending for the days left |
 | `per_day` | int | What may still be spent per remaining day (0 for a past period or when nothing is left) |
 | `ratio` | number | `spent / available` |
-| `state` | `ok`\|`warn`\|`over` | `warn` = „wird knapp", `over` = „überschritten" |
+| `state` | `ok`\|`warn`\|`over` | `over` when `spent > available`; else `warn` („wird knapp") when `ratio ≥ 0.8` or `projected > available`; else `ok` |
+| `nested_in` | int\|null | A sub-category budget whose main category has a budget too: that main category's id (its budget already contains this spending and amount). `null` for a budget that stands on its own. **Leave nested budgets out of every sum** (or use `GET /api/budgets` → `total`). |
 
 ### 2.9 Contract
 
@@ -333,22 +347,23 @@ The raw purpose field `purpose`, `raw` and full IBANs are never part of a bookin
 | `account_shared` | bool | |
 | `direction` | `out`\|`in` | |
 | `interval`, `interval_label` | string | §5.2 |
-| `amount_cents` | int | Per payment, signed |
-| `monthly`, `yearly` | int | Cost per month / year (positive) |
+| `amount_cents` | int | Per payment, signed: the median of the last three payments. After a price increase of an outgoing contract (the latest `price_history` entry is an increase) it is the new price at once (the median of the payments since the change), so it matches `price_increase.new`; a price cut or a change of an income waits for the median |
+| `monthly`, `yearly` | int | Cost per month / year (positive), from `amount_cents` |
 | `variable` | 0\|1 | |
-| `first_date`, `last_date`, `next_date` | date\|null | |
-| `due_day` | int\|null | |
+| `first_date`, `last_date`, `next_date` | date\|null | A contract added by hand has no bookings: once its `next_date` has passed, it moves to the next date of its rhythm (at creation and with the daily refresh), so it never stays „Erwartet am …" in the past |
+| `due_day` | int\|null | Nominal day of month (before weekend shifts). Contracts added by hand keep the day as entered |
 | `occurrences` | int | |
 | `status` | `active`\|`overdue`\|`ended` | |
 | `is_salary` | bool | Effective: the owner's answer (`user_salary`) wins over the detection |
 | `user_salary` | int\|null | `null` = detected, 1 = owner said salary, 0 = owner said not |
 | `user_state` | `""`\|`confirmed`\|`ignored`\|`cancelled` | `ignored` = „Das ist kein Vertrag" |
+| `cancelled_at` | date\|null | The day the owner marked it as cancelled (`user_state` `cancelled`); `null` otherwise. Read-only; it fixes the cancelled contract's end (§3.8) |
 | `user_name` | string\|null | |
 | `user_category_id` | int\|null | |
 | `notice_kind` | `monthly`\|`term_end`\|`custom`\|null | Kündigungsfrist preset (§3.8) |
 | `cancel_notice_days` | int\|null | |
 | `term_end` | date\|null | As entered |
-| `effective_term_end` | date\|null | The term end rolled forward in 12-month steps (see §3.8) |
+| `effective_term_end` | date\|null | The term end rolled forward in 12-month steps (see §3.8); for a cancelled contract the end its cancellation was in time for (it does not roll on, also once it has passed) |
 | `cancel_by` | date\|null | „Spätestens kündigen am" |
 | `cancel_text` | string\|null | `monthly` only: `"jederzeit, mit 1 Monat Frist"` |
 | `provider_email` | string\|null | |
@@ -362,7 +377,10 @@ The raw purpose field `purpose`, `raw` and full IBANs are never part of a bookin
 | + category info | | §2.3 |
 
 `GET /api/contracts/{id}` adds `bookings: [{id, booking_date, amount_cents, sender_text}]` (all, newest first) and
-`upcoming: [date]` (≤ 6 next expected dates).
+`upcoming: [date]` (≤ 6 next expected dates within 370 days). A **cancelled** contract (`user_state` `cancelled`) lists
+no date after its `effective_term_end`, and none at all when it has no term end (e.g. „Monatlich kündbar") or once that
+end has passed; the forecast (§2.6, `overview.upcoming_week`) leaves out the same payments. A contract that is not
+cancelled renews, so its dates go on past `effective_term_end`.
 
 ### 2.10 Insight (Hinweis)
 
@@ -455,12 +473,13 @@ A job **never asks anything**: there is no prompt, no code, no TAN, and no `/ans
 | `error_text` | string\|null | Friendly German line for the status (`last_error`, or the text of `status_kind`) |
 | `last_sync_at` | timestamp\|null | |
 | `last_error` | string\|null | Fixed German text |
-| `auto_sync` | bool | Automatisch abrufen |
-| `auto_hours` | number\|null | Unattended syncs, at least every 6 hours |
+| `auto_sync` | bool | Automatisch abrufen (this connection's own switch) |
+| `auto_hours` | number\|null | The rhythm of unattended fetches in hours: the setting `sync_hours` (6, 12 or 24), else 6. `null` when automatic fetching is off for all connections (setting `auto_sync: false`); this connection's own `auto_sync` is separate |
 | `created_at` | timestamp | |
 | `needs_authorization` | bool | true (Enable Banking needs a consent) |
 | `setup_complete` | bool | `kassensturz bank` finished on the Mac. When false: show „Am Mac einrichten: kassensturz bank". |
 | `valid_until` | timestamp\|null | Consent expiry („Freigabe gültig bis …") |
+| `consent_max_days` | int\|null | The longest consent this bank gives Kassensturz, in days: the bank's `maximum_consent_validity` from Enable Banking's bank list, recorded when the last consent was started, capped at the 180 days Kassensturz asks for. `null` until a consent was started with this version, or when the bank list did not say. For the text „gilt höchstens {n} Tage" (fall back to 180 when `null`). Readable while the vault is locked |
 | `renewal_allowed` | bool | Show „Erneuern" **only** when true (no consent, or it ends within 14 days) |
 | `accounts` | `[{id, name, type, balance_cents, shared, holders, include_liquid, include_networth, hidden}]` | flags as 0/1 |
 | `job` | Job\|null | The running sync, if any |
@@ -504,6 +523,13 @@ or throttled, 415, 413, 429.
 #### `POST /api/auth/confirm`
 Step-up. Needs an open (not idle-locked) session. Body `{password}`. → `{ok: true, valid_seconds: 120}`.
 Errors: 401 `{login: true}`, 401 `{locked: true}` (use unlock instead), 401 `{detail}` wrong password or throttled.
+
+#### `POST /api/auth/lock`
+Locks this browser's own session at once, exactly like the idle lock (§1.5 step 3). CSRF header like every POST; no
+body; no step-up (it only protects); never sends or needs the activity header. → `{ok: true}`, always: also when the
+session is already locked (nothing changes) and when there is no session (nothing to lock). Afterwards every data
+request answers 401 `{locked: true}` until `POST /api/auth/unlock {password}`. Other sessions, the cookie and the push
+devices stay as they are. Blocked mode answers 503/423 like any other path (§1.4).
 
 #### `POST /api/auth/logout`
 → `{ok: true}`; ends this session (and the push devices it added), deletes the cookie, `Clear-Site-Data`.
@@ -583,7 +609,7 @@ Everything the Übersicht needs in one call. **The caps of design-spec §1.2 are
 | `test_instance` | bool | |
 | `forecast` | Forecast\|null | §2.6; null without accounts |
 | `summary` | Summary\|null | §2.7 for the running period up to today. Its `expenses` equals `GET /api/analysis/period?offset=0` → `expenses`. |
-| `attention` | `[{id, name, bank, status, status_kind, error}]` | Connections whose `status_kind` is `auth_needed`, `error` or `setup` (attention rows) |
+| `attention` | `[{id: int, name: string, bank: string, status: string, status_kind: string, error: string\|null, last_sync_at: timestamp\|null}]` | Connections whose `status_kind` is `auth_needed`, `error` or `setup` (attention rows). `error` = the connection's `error_text`; `last_sync_at` = its last successful fetch (for „Umsätze seit 3 Tagen nicht aktualisiert."), `null` when never |
 | `upcoming_week` | Event-lite[] | **≤ 5**, from today to today + 6, sorted by date (§2.5) |
 | `upcoming_week_count` | int | All events in that window |
 | `upcoming_week_sum` | int | Their sum (signed) |
@@ -592,7 +618,7 @@ Everything the Übersicht needs in one call. **The caps of design-spec §1.2 are
 | `budgets_at_risk` | BudgetStatus[] | **≤ 2**, state `over` first, then `warn` |
 | `budgets_count` | int | All budgets (section shown only when > 0) |
 | `budgets_ok_count` | int | Budgets with state `ok` |
-| `budgets_left` | int | Σ `left` over all budgets |
+| `budgets_left` | int | Σ `left` over the budgets that stand on their own (`nested_in` null), so no booking counts twice; equals `GET /api/budgets` → `total.left` |
 | `liquid` | `{total, accounts: [{id, name, type, balance, shared, connection_status, connection_last_sync_at}]}` | Alltagskonten (visible, `include_liquid`) |
 | `goal_top` | Goal\|null | Not archived, not done; earliest deadline, else highest progress |
 | `setup` | object | `{has_real_account: bool, salary_confirmed: bool, salary_candidate: {contract_id, name, amount, day}\|null, dismissed: bool}` (Einrichten) |
@@ -616,8 +642,9 @@ contract with the highest amount.
 
 #### `POST /api/accounts`
 Manual account („Bargeld", „Konto von Hand anlegen").
-Body: `{name: string (1–60), type?: account type (default "cash"), institution?: string, balance?: amount text, shared?: bool, holders?: string, iban?: string}`.
-→ `{id}`. Errors 400 (name, type, unparseable balance); **403** on the test instance when an `iban` is given
+Body: `{name: string (1–60), type?: account type (default "cash"), institution?: string (≤ 60, default ""), balance?: amount text, shared?: bool, holders?: string, iban?: string}`.
+→ `{id}`. Without `institution` the account has none (`""`; show e.g. „Von Hand angelegt"). Errors 400 (name, type,
+unparseable balance, an `iban` that is not a string); **403** on the test instance when an `iban` is given
 („In der Testversion lassen sich keine Konten mit IBAN anlegen …").
 
 #### `PATCH /api/accounts/{id}`
@@ -705,8 +732,11 @@ Body (any subset of these keys; any other key → 400 `"Dieses Feld lässt sich 
 → `{ok: true, changed_others: int}`. Errors 400, 404.
 
 #### `POST /api/transactions`
-Manual booking. Body `{account_id: int, amount: amount text, date?: date (default today), direction: "out"|"in", counterparty?, purpose?, category_id?: int (must exist)}`.
-→ `{id}`. A manual account's balance moves with it. Errors 400 `"Bitte ein Konto wählen."`, `"Bitte Betrag und Datum angeben."`.
+Manual booking. Body `{account_id: int, amount: amount text, date?: date (default today), direction?: "out" (default)|"in", counterparty?: string, purpose?: string, category_id?: int (must exist), note?: string (≤ 500)|null}`.
+→ `{id}`. The note is stored with the booking in the same request (the „Notiz" of the new-booking sheet; no second
+`PATCH` needed). A manual account's balance moves with it. Errors 400 `"Bitte ein Konto wählen."`, `"Bitte Betrag und
+Datum angeben."`, `"Bitte einen Text angeben."` (a `note` that is not a string), `"Die Notiz darf höchstens 500 Zeichen
+lang sein."`; nothing is stored then.
 
 #### `DELETE /api/transactions/{id}`
 Only manual, Apple Pay and CSV bookings. → `{ok: true}`. 400 for bank bookings
@@ -728,9 +758,17 @@ Query: `offset` (int ≤ 0, default 0), `month` (`YYYY-MM`, wins over `offset`),
 | `first_offset` | int | Oldest offset with data (disable ‹ there) |
 | `counted_until` | date | `min(today, end)` |
 | `left` | int | `income − expenses` („Übrig") |
-| `typical_spent`, `typical_income` | int\|null | Average of the ≤ 6 previous complete periods; for the running period each cut to the same number of days („bis zum gleichen Tag"). null when fewer than 2 exist. |
+| `typical_spent` | int\|null | „Üblich" for `expenses`, from the ≤ 6 previous complete periods; null when fewer than 2 exist. **Past period:** their average (whole periods). **Running period:** `typical_variable + min(fixed, typical_fixed)` — the flexible spending compared „bis zum gleichen Tag", the contract payments counted as usual up to a whole usual period. So rent on day 5 this time and on day 6 last time is never „11-mal so viel"; only flexible spending above the usual or fixed costs above a whole usual period make it more. |
+| `typical_variable` | int\|null | Average flexible spending (bookings without a contract) of those periods; for the running period each cut to the same number of days. null with < 2 periods. Compare with `variable`. |
+| `typical_fixed` | int\|null | Average contract spending of those periods, always over **whole** periods. null with < 2 periods. Compare with `fixed`. |
+| `typical_income` | int\|null | Average income of those periods; for the running period each cut to the same number of days. null with < 2 periods. |
 | `history_periods` | int | How many periods „üblich" is based on |
-| `groups[]` | | Summary groups plus `typical` (same-day-count average), `average` (full-period average), `previous` (previous period's total or null), `budget` (`{available, spent, left, state}` or null; running period only) |
+| `groups[]` | | Summary groups (with `fixed`, `variable`, §2.7) plus `typical`, `typical_variable`, `typical_fixed` (the same rules per group; `typical_*` are null without history), `average` (full-period average), `previous` (previous period's total or null), `budget` (`{available, spent, left, state}` or null; running period only) |
+
+Page rule for the running period („mehr als üblich – nur durch feste Kosten"): `expenses > typical_spent` while
+`variable ≤ typical_variable` means the extra comes only from contract payments (`fixed > typical_fixed`); the same per
+group. For a past period `typical_spent` is simply the average of whole periods (`≈ typical_variable + typical_fixed`,
+±1 cent rounding).
 | `merchants` | `[{name, key, total, count, group_key, icon}]` | Top 10 over all groups |
 | `previous` | `{income, expenses, saved}`\|null | The period before |
 | `month`, `history_months`, `avg_expenses`, `avg_income` | | Compatibility with `/api/analysis/month` |
@@ -755,8 +793,11 @@ Query: `by=period`, `months` (1–36, number of periods in `series`), `offset` (
 | `offset`, `first_offset` | int |
 | `series` | `[{start, end, label_month, label_short, offset, total, running}]`, oldest first |
 | `current_total` | int (this period) |
+| `current_fixed` | int (the contract part of `current_total`) |
 | `average` | int\|null (complete periods in the series) |
-| `typical` | int\|null (≤ 6 previous periods, same-day cut for the running one; null with < 2) |
+| `typical` | int\|null (≤ 6 previous periods; null with < 2). Past period: their average. Running period: `typical_variable + min(current_fixed, typical_fixed)`, the rule of `typical_spent` above |
+| `typical_variable` | int\|null (the flexible part of those periods; same-day cut for the running one) |
+| `typical_fixed` | int\|null (the contract part of those periods, whole periods) |
 | `subcategories` | `[{id, name, total}]` (main categories only) |
 | `merchants` | `[{name, key, total, count}]` (≤ 5) |
 | `bookings` | Booking[] (≤ 5, newest first) |
@@ -777,20 +818,25 @@ Rückblick for the period whose `label_month` is `month`.
 | `offset` | int | |
 | `income`, `expenses`, `saved`, `net`, `left` | int | `left = income − expenses` („Übrig im {Monat}"); `expenses` equals `analysis/period?month=` |
 | `savings_rate` | number\|null | |
-| `typical` | `{income, expenses, net, left, periods}`\|null | Average of the ≤ 6 previous complete periods |
+| `typical` | `{income, expenses, net, left, periods}`\|null | Average of the ≤ 6 previous complete periods (for a running period each cut to the same number of days; the page shows „läuft noch" then) |
 | `net_rank` | `{better_than: int, of: int}` | In how many of those periods `left` was lower („mehr als in {k} der letzten {n} Monate") |
 | `groups_top` | `[{id, key, name, icon, total, typical}]` | ≤ 3 |
 | `contracts_new` | `[{id, name, amount, direction, interval, interval_label}]` | First booking inside the period |
 | `price_increases` | `[{id, name, old, new, date, per_month_diff}]` | Increases dated inside the period (`old`/`new` per payment) |
-| `budgets` | `[{category_id, name, group_key, icon, available, spent, left, state}]` | Outcome for that period |
+| `budgets` | `[{category_id, name, group_key, icon, available, spent, left, state, nested_in}]` | Outcome for that period (`nested_in` as in §2.8) |
 
 Errors: 400 missing or bad month (`"Bitte den Monat als JJJJ-MM angeben."`), 404 `"Für diesen Monat gibt es noch keine Daten."`.
 
 ### 3.6 Budgets
 
 #### `GET /api/budgets?offset=0`
-→ `{period: Period, offset: int, items: BudgetStatus[], suggestions: [{category_id, key, name, icon, group_key, average, suggested}]}`.
+→ `{period: Period, offset: int, items: BudgetStatus[], total: {available: int, spent: int, left: int, count: int},
+suggestions: [{category_id, key, name, icon, group_key, average, suggested}]}`.
 `items` are sorted by `ratio`, highest first. For a past period, `projected == spent` and `per_day == 0`.
+`total` is the hero sum with **every booking once**: over the budgets with `nested_in: null` only. When a main
+category and one of its sub-categories both have a budget (Essen & Trinken 240 € and Lieferdienst 60 €), both items
+count the delivery booking in `spent`, but the total counts the main budget alone (its amount and spending contain the
+sub-category). `count` = how many budgets the total covers. `overview.budgets_left == total.left`.
 `suggestions` (main categories without a budget, from the last 3 complete periods; `suggested` rounded up to 10 €) are always for now.
 404 when there is no such period.
 
@@ -818,14 +864,15 @@ Errors 400 `"Bitte einen Betrag angeben."`, 404 unknown category.
 ≤ 60 days ago, `status == "overdue"`.
 
 #### `GET /api/contracts/{id}`
-→ Contract with `bookings` and `upcoming` (§2.9). 404 `"Vertrag nicht gefunden."`.
+→ Contract with `bookings` and `upcoming` (§2.9; a cancelled contract has no dates after its `effective_term_end`).
+404 `"Vertrag nicht gefunden."`.
 
 #### `PATCH /api/contracts/{id}`
 Body (any subset of these keys; any other key → 400 `"Dieses Feld lässt sich hier nicht ändern."`):
 
 | Key | Type | Rule |
 |---|---|---|
-| `user_state` | `""`\|null\|`confirmed`\|`ignored`\|`cancelled` | `ignored` = „Das ist kein Vertrag" |
+| `user_state` | `""`\|null\|`confirmed`\|`ignored`\|`cancelled` | `ignored` = „Das ist kein Vertrag". Setting `cancelled` records today as `cancelled_at` (kept while it stays cancelled); any other value clears it |
 | `user_name` | string\|null | ≤ 80; `""`/null resets |
 | `user_category_id` | int\|null | |
 | `note` | string | ≤ 500 |
@@ -840,7 +887,9 @@ Body (any subset of these keys; any other key → 400 `"Dieses Feld lässt sich 
 
 #### `POST /api/contracts`
 Body `{name: string (≤ 80), amount: amount text, interval: interval key, next_date: date, direction?: "out" (default)|"in", category_id?: int, account_id?: int}`
-(ids must exist). → `{id}`. 400 `"Bitte Name, Betrag, Rhythmus und nächstes Datum angeben."` and other German texts.
+(ids must exist). → `{id}`. The day of month of `next_date` becomes `due_day` (monthly-type rhythms), and a `next_date`
+that has passed is moved to the next date of the rhythm that is not in the past (weekends shift as for bookings:
+20 Dec 2026, a Sunday, → 21 Dec). 400 `"Bitte Name, Betrag, Rhythmus und nächstes Datum angeben."` and other German texts.
 
 #### `DELETE /api/contracts/{id}`
 Only manual contracts (others: nothing happens). → `{ok: true}`.
@@ -854,9 +903,11 @@ Kündigungsschreiben. `reason`: empty or `price` (else 400).
   text and open `mailto:` with the subject only).
 - `reason=price` adds: „Wegen der Preiserhöhung mache ich von meinem Sonderkündigungsrecht Gebrauch und kündige
   zum frühestmöglichen Zeitpunkt, spätestens zum Inkrafttreten der neuen Preise."
-- `provider_address` replaces „[Anschrift des Anbieters]". The owner's own address is **never stored**
-  (security-model §3.21): the letter keeps „[Straße Hausnummer]" and „[PLZ Ort]" for the owner to fill in.
-  The owner's name comes from the setting `owner_name` („[Dein Name]" when empty).
+- The recipient block is the company line (the counterparty of the latest booking, else the contract's name), then the
+  lines of `provider_address`, which replace „[Anschrift des Anbieters]". When the first `provider_address` line equals
+  the company line (ignoring letter case and runs of spaces), the company line is left out, so the name never appears
+  twice. The owner's own address is **never stored** (security-model §3.21): the letter keeps „[Straße Hausnummer]" and
+  „[PLZ Ort]" for the owner to fill in. The owner's name comes from the setting `owner_name` („[Dein Name]" when empty).
 
 ### 3.8 Kündigungsfrist presets (`notice_kind`)
 
@@ -872,6 +923,12 @@ Kündigungsschreiben. `reason`: empty or `price` (else 400).
 `cancel_by = effective_term_end − cancel_notice_days`. The term end rolls forward in 12-month steps while it
 lies in the past, **and once more when its `cancel_by` has passed** (the contract renewed), so `cancel_by` is
 always the next date that still matters. Example: `term_end` 2027-03-31 with 90 days → `cancel_by` 2026-12-31.
+**A cancelled contract** (`user_state` `cancelled`) does not renew: its `effective_term_end` is the first term end whose
+`cancel_by` was not before `cancelled_at` (the cancellation was in time for it), and it stays there, also after
+`cancel_by` and after the end itself have passed (a contract marked before `cancelled_at` existed uses today instead).
+A cancelled contract with a term end but no notice days ends at that term end (rolled while it lies before the
+cancellation), `cancel_by` `null`. Without a term end (or „Monatlich kündbar") it has no `effective_term_end`, and then
+no `upcoming` dates and no forecast payments (§2.9).
 A Hinweis „Kündigungsfrist läuft ab" appears from 30 days before `cancel_by`.
 Newly detected contracts in „Streaming & Abos" start as `monthly`.
 
@@ -1022,7 +1079,12 @@ Set the flags with `PATCH /api/settings` (`intro_seen`, `setup_dismissed`, `sala
 #### `POST /api/demo/load`
 Loads the sample household (14 months). → `{transactions: {…}, pipeline: {…}}`. 400 when real accounts exist.
 The household shows every block: salary, rent and subscriptions, a joint account, a Visa card, Tagesgeld,
-a Trade Republic account and depot; budgets (two „wird knapp"), a yearly and a quarterly contract (Rücklage),
+a Trade Republic account and depot; four budgets: Lebensmittel (650 €, with Übertrag), Shopping (300 €; „überschritten"
+while the MediaMarkt purchase of 10 days ago lies in the period), and Essen & Trinken and Freizeit, whose amounts (whole
+10 €, at least 50 €) are fitted to the generated spending on the day the demo is loaded so that both read „wird knapp"
+— on every day of a period, its first day included (tested for several dates). A test copy loads the demo when it
+starts, so it shows two „wird knapp" budgets on any day; only a server that keeps running for days with the same demo
+drifts (no new bookings come in). Further: a yearly and a quarterly contract (Rücklage),
 a price increase within 60 days (Netflix), O2 with „1 Monat zum Laufzeitende" and `cancel_by` in 11 days,
 the Sparziel „Urlaub Kreta", a Kontowecker on the joint account, the Stichwort „Urlaub Kreta", and a Rückblick
 Hinweis in the first days of the period.
@@ -1049,6 +1111,9 @@ Own sub-categories only (400 `"Eingebaute Kategorien lassen sich nicht löschen.
 
 #### `GET /api/rules`
 → `[{id, field, op, pattern, category_id, amount_sign, source, created_at, category: string, merchant: string|null}]`.
+`pattern` never holds a full IBAN (security-model §3.23): a rule with `field` `iban` shows it masked (`"DE…5678"`),
+and an IBAN typed into a text rule is masked inside the text (`"Miete DE…5678"`). Delete rules by `id`, never by
+`pattern`. `merchant` is the merchant's name for `field` `merchant`, else null.
 
 #### `POST /api/rules`
 Body `{pattern: string (≤ 100), category_id: int, amount_sign?: -1|0|1}`. → `{ok: true}` (re-evaluates). 400.
@@ -1092,7 +1157,8 @@ Terminal → kassensturz export"). `old_password_count` > 0: backups that only t
 | `owner_name` | string ≤ 80 | `""` | Dein Name (letters) |
 | `partner_name` | string ≤ 80 | `""` | Partner/in (joint-account transfers) |
 | `emergency_months` | int 0–24 | 3 | Notgroschen-Ziel |
-| `sync_hours` | number\|null | null | Automatic sync rhythm in hours; null = the connector's own (6 h). Values below 6 count as 6. |
+| `sync_hours` | `6`\|`12`\|`24`\|null | null | „Automatisch abrufen alle": the rhythm of unattended fetches in hours; null = the default (6 h). PSD2 allows at most four unattended fetches a day, so nothing shorter exists. Anything else (`0`, `3`, `8`, `"6"`, `true`) → 400 `"Automatisch abrufen: bitte alle 6, 12 oder 24 Stunden."`; a different value stored by an older version is reported as null and used as 6 h. |
+| `auto_sync` | bool | true | **Global** „Automatisch abrufen": `false` stops every unattended fetch of every connection (the connections keep their own `auto_sync` switch, which counts again once this is `true`). Fetching by hand („Aktualisieren") is not affected. A JSON boolean only. |
 | `reserve_in_free` | bool | false | Rücklage für Jahresverträge von „Noch frei" abziehen |
 | `low_balance_cents` | int ≥ 0\|null | null | Kontowecker for all Alltagskonten (null or 0 = off) |
 | `push_types` | `{kind: bool}` | every switchable kind with its default | Mitteilungen per kind (§4). Always all 16 switchable kinds. |
@@ -1105,13 +1171,15 @@ Terminal → kassensturz export"). `old_password_count` > 0: backups that only t
 | `auto_unlock` | bool | false | **Read-only.** Automatic unlocking after a restart (vault key in the login keychain). Only `kassensturz auto-entsperren an\|aus` changes it; always `false` outside mac mode. |
 | `auto_unlock_text` | string | | **Read-only.** The German status line for it („An: …", „Aus: …", or that this computer has no macOS keychain). Show it as is. |
 | `data_dir` | string | | **Read-only.** The data folder as the owner reads it, without the macOS user name (`~/Kassensturz-Daten`; shown ≥ 1000 px) |
+| `version` | string | | **Read-only.** The program version (`"0.1.0"`), for the footer „Kassensturz {version} · …" |
 
 There is no `wallet_file` any more: the Apple-Pay text file in iCloud Drive is gone (security-model §3.15).
 
 There is **no `owner_address`** (security-model §3.21, §3.23).
 
 #### `PATCH /api/settings`
-Body: any subset of the keys above except `data_dir`, `auto_unlock` and `auto_unlock_text`.
+Body: any subset of the keys above except `data_dir`, `version`, `auto_unlock` and `auto_unlock_text` (`data_dir` and
+`version` count as unknown keys).
 **Unknown keys (including `owner_address`, `password` and `wallet_file`) → 400 `"Unbekannte Einstellung."`; nothing is stored then.**
 `auto_unlock` → 400 („„Automatisch entsperren“ stellst du am Mac um: Terminal → kassensturz auto-entsperren an oder aus").
 Step-up (403 `{step_up: true}`, nothing stored): `push_details: true` while it is off; `idle_lock_minutes` above the current value.
@@ -1195,10 +1263,25 @@ Called by the iPhone Shortcut through Tailscale, not by the web app. No session,
 ### 3.19 Sicherheit: self-check
 
 #### `GET /api/security/status`
-Einstellungen › Sicherheit (security-model §4.7). Login required.
-→ `{mode: "mac"|"dev"|"test-instance", checks: Check[], red: int, warnings: int}` where Check is
-`{id, status: "ok"|"warn"|"fail"|"unknown", title, detail, fix, effect: "block"|"red"|"warn"}` (all German; `fix` may be
-empty). On the Mac the list holds every check below in this order, as of the last run (every 10 minutes; `tailscale`,
+Einstellungen › Sicherheit (security-model §4.7). Login required. No state change.
+→ `{mode: "mac"|"dev"|"test-instance", checks: Check[], red: int, warnings: int, devices: Device[], devices_note: string|null}`
+where Check is `{id, status: "ok"|"warn"|"fail"|"unknown", title, detail, fix, effect: "block"|"red"|"warn", neutral: bool}`
+(all German; `fix` may be empty). `neutral: true` only with `status` `ok`: a note with nothing to do, e.g. the Yahoo
+receipts that are not set up („Nicht eingerichtet (freiwillig) …") or do not exist outside the Mac — show a neutral
+symbol (–) instead of ✓. `red` counts `fail` results with effect `red`; `warnings` counts `warn` and `unknown`.
+
+`devices` are the devices that may open Kassensturz (security-model §3.5), **read-only**: they change only in the Mac's
+Terminal (`kassensturz geraete hinzufuegen | entfernen <name>`); there is no endpoint and no button for them.
+Device = `{name: string, os: string, this_mac: bool, last_seen: timestamp|null}`: `name` as Tailscale names the device
+(the name `kassensturz geraete entfernen` takes), `os` like `"iOS"` or `"macOS"` (`""` when unknown), `this_mac` true for
+the Mac Kassensturz runs on (only when the owner pinned it), `last_seen` the last use of Kassensturz from that device in a
+session that still exists (null when unknown, e.g. after logging out). The names are the owner's own device names: show
+them as data. `devices_note`: `null` when the list has devices; else one German sentence to show instead: outside the Mac
+installation (dev, test copy) „Freigegebene Geräte gibt es nur in der Installation auf deinem Mac.", on a Mac without
+pins „Noch keine Geräte freigegeben. Am Mac im Terminal: kassensturz setup", with an empty list „Kein Gerät freigegeben.
+Hinzufügen am Mac im Terminal: kassensturz geraete hinzufuegen".
+
+On the Mac the check list holds every check below in this order, as of the last run (every 10 minutes; `tailscale`,
 `devices` and `serve` every minute); a check that has not run yet is `unknown` („Noch nicht geprüft."). In dev mode and
 on the test instance only the checks without a Mac tool appear, and `mode` is `warn`.
 
@@ -1212,7 +1295,7 @@ on the test instance only the checks without a Mac tool appear, and `mode` is `w
 | `devices` | Freigegebene Geräte | block (a new, unpinned device of the owner: warn) |
 | `serve` | Tailscale-Freigabe | block |
 | `peers` | Fremde Geräte im Tailscale-Netz | warn |
-| `tailnet_lock` | Tailnet Lock | block; warn when the owner decided in `kassensturz setup` to run without it (stored on the Mac, not in the database). A Mac that is „locked out" (lock on, Mac not signed) stays `fail`. |
+| `tailnet_lock` | Tailnet Lock | block; warn when the owner decided in `kassensturz setup` to run without it (stored on the Mac, not in the database). A Mac that is „locked out" (lock on, Mac not signed) stays `fail`. Once Tailnet Lock is on, `kassensturz check` in the Terminal (or the next `kassensturz setup`) removes that decision and says so in one line, so switching it off later blocks again. |
 | `node_key` | Tailscale-Schlüssel des Macs | warn |
 | `local_users` | Andere Benutzer und Programme | warn |
 | `connectors` | Nur lesende Bankzugänge | block |
@@ -1225,13 +1308,13 @@ on the test instance only the checks without a Mac tool appear, and `mode` is `w
 | `macos` | Mac-Einstellungen | warn |
 | `packages` | Programmversionen | warn |
 | `push` | Mitteilungen | warn |
-| `mail` | Belege aus dem Yahoo-Postfach | warn: an error of the fetcher, no run for 2 hours, or running without its sandbox. Not set up: `ok` with the detail „Nicht eingerichtet (freiwillig). Einrichten am Mac: kassensturz yahoo einrichten" (a neutral note, nothing to do); outside the Mac installation `ok` „Gibt es nur in der Installation auf deinem Mac." |
+| `mail` | Belege aus dem Yahoo-Postfach | warn: an error of the fetcher, no run for 2 hours, or running without its sandbox. Not set up: `ok` with `neutral: true` and the detail „Nicht eingerichtet (freiwillig). Einrichten am Mac: kassensturz yahoo einrichten" (nothing to do); outside the Mac installation `ok`, `neutral: true`, „Gibt es nur in der Installation auf deinem Mac." |
 | `emergency` | Notfall-Sperre | red |
 | `migration` | Umstiegs-Liste | red |
 
-Show a symbol per status (ok ✓, warn !, fail ✗, unknown ?), `title`, `detail` and, unless `ok`, `fix`. There is no
-button to dismiss or change anything here; every fix happens on the Mac. A blocking failure never reaches this page
-(the server is in blocked mode, §1.4).
+Show a symbol per status (ok ✓, warn !, fail ✗, unknown ?; `neutral` –), `title`, `detail` and, unless `ok`, `fix`.
+There is no button to dismiss or change anything here; every fix happens on the Mac. A blocking failure never reaches
+this page (the server is in blocked mode, §1.4).
 
 ### 3.20 Belege aus dem Yahoo-Postfach (status only)
 
@@ -1387,6 +1470,8 @@ disappear on their own when the condition no longer holds.
 | §5.5 booking sheet „Belege aus dem Postfach": row „subject", meta „sender · date" | `emails[]` has `sender_domain` (no sender name, no address) and `subject_text`; the row shows `subject_text` under the label „Betreff (Text des Absenders)", the meta „{sender_domain} · {date}" | security-model §3.23 (data minimisation, third-party text) |
 | §5.12.2 assistant step „E-Mail-Belege" with „E-Mail-Adresse" and „App-Passwort"; „Bankverbindungen › E-Mail-Belege" | No fields: a status sheet from `GET /api/mail/status` with the Terminal command `kassensturz yahoo einrichten`; Yahoo only | build-plan §4, security-model §3.21, §3.24 (the server never holds a mail credential) |
 | §7.1 `saver_allowance_cents` int ≥ 0 | Only `100000` or `200000` | the two legal values (design-spec Einstellungen: segmented [1.000 € \| 2.000 €]) |
+| §5.12.1 „Automatisch abrufen" menu [Aus, 3, 6, 12, 24] | `auto_sync: false` is „Aus"; `sync_hours` only 6, 12 or 24 (no 3) | PSD2 RTS Art. 36(5): at most four unattended fetches a day (security-model §3.4) |
+| §7.2 „üblich" of the running period cut to the same day | Only the flexible part is cut; contract payments count by whole-period averages (`typical_fixed`) | a payment a day earlier must not read as „11-mal so viel wie üblich" |
 
 ---
 
@@ -1396,6 +1481,11 @@ Migration 5 (`kassensturz/db.py`): `contracts.notice_kind`, `contracts.provider_
 `contracts.user_salary`, `accounts.low_balance_cents`, `goals.icon` (default `target`), `goals.archived`, `goals.sort`,
 `insights.subject`. Existing Hinweis titles are rewritten to the fixed wording. A version-3 database migrates
 without data loss (test `test_a_version_3_database_migrates_without_data_loss`).
+Migration 6: `contracts.cancelled_at` (the day a contract was marked as cancelled, §3.8) and accounts made by hand
+(`external_id` `manual:…`, no connection) with the old placeholder institution „Manuell" get `institution = ''`.
+Settings added by I2: `auto_sync` (global „Automatisch abrufen"); `sync_hours` now only 6, 12 or 24. A session record
+may carry `locked: 1` (locked by `POST /api/auth/lock` until the password); a connection's plain `config` may carry
+`consent_max_days`.
 Settings added: `reserve_in_free`, `low_balance_cents`, `push_types`, `saver_allowance_cents`, `intro_seen`,
 `setup_dismissed`, `salary_confirmed`, plus internal `salary_contract_id`, `low_balance_since`, `demo_goals`.
 

@@ -16,7 +16,7 @@ and wins over older notes. Security rules come from `docs/security-model.md` and
 | `lib/format.js` | money, dates, percentages (German rules of §1.5) | foundation |
 | `lib/shared.js` | booking rows, booking sheet, pickers, attention rows, account menu | foundation |
 | `lib/onboarding.js` | welcome sheet, home-screen help | foundation |
-| `app.js` | secure shell (login, lock, blocked screens, privacy cover, idle wipe, password sheet), router, navigation | F2 |
+| `app.js` | secure shell (login, lock, blocked screens, privacy cover, idle wipe, password sheet), router, navigation, page lifetime; exports `app`, `setTheme`, `themeValue`, `EMERGENCY_STEPS`, `EMERGENCY_STEP_ORDER`, `emergencyStepItems` (§4b) | F2 |
 | `lib/api.js`, `lib/jobs.js`, `lib/push.js`, `sw.js` | API client and protective actions, jobs, push, service worker (§4a) | F2 |
 | `pages/<name>.js` + `pages/<name>.css` | one page package each (design-spec §8.1) | page agents |
 
@@ -40,6 +40,14 @@ export async function render(view, route, app) {
 }
 ```
 
+- **Cleanup**: the shell runs the function you return **exactly once, when your view has left the screen**:
+  when the next page (or a refresh of yours) is swapped in, when a newer navigation wins before your page
+  was ever shown, and on every wipe (idle lock, login, blocked screen, logout). It never runs while your
+  view is on screen or still being prepared – also not under view transitions, with fast double taps,
+  skipped transitions or browsers without view transitions. If your page was put on screen by the 300 ms
+  timer and left before `render` resolved, the cleanup runs as soon as `render` resolves. Pages need no
+  guards (`.is-pending` checks, `view.id` checks) around their cleanup.
+
 - Keep page data inside `render()` (closures, the DOM). The shell wipes the view and calls your cleanup
   on every idle lock, login, blocked screen and logout. A module that must keep something outside
   `render()` clears it on `onApi("wipe", fn)` (§4a).
@@ -61,7 +69,8 @@ export async function render(view, route, app) {
 
 - **Tokens only.** No hex colours, no `font-size` in px for text (`grep -E "#[0-9a-fA-F]{3,8}" pages/<yours>.css`
   must find nothing). Text uses `font: var(--t-…)` + `letter-spacing: var(--ls-…)` or a `.t-*` class.
-  Stop using the legacy aliases (`--accent`, `--line`, `--gap`, `--radius`, `--page`, `--positive`, …).
+  The legacy aliases of design-spec §3.5 (`--accent`, `--line`, `--gap`, `--radius`, `--page`, `--positive`, …)
+  are **removed**: they no longer resolve.
 - **Text colours**: `--ink`, `--ink-2`, `--ink-3`, `--tint`, `--money-in`, `--money-alert`, `--*-text`,
   `--ink-inverse`, `--acct-ink*`. Never a series colour as text. Tint only means „tap here".
 - **44 × 44** for every target: use the shared classes (they carry `::after` hit areas).
@@ -94,7 +103,7 @@ Unchanged: `html`, `raw`, `esc`, `mount`, `on(root, type, selector, fn)`, `$`, `
 | `icon(name, {size, filled, cls, stroke})` | inline SVG; unknown names → `dots`; `ICON_NAMES` lists all (§4.27 set + category glyphs, old aliases work) |
 | `CHEVRON`, `LOGO` | 9 × 15 row chevron (rows that open a page); the app mark on `--tint-fill` |
 | `pageHeader({title, subtitle, actions, settings = true, back, inline, modal, attention})` | navbar + title row + subtitle + demo pill + sentinel (§4.4). `subtitle`: string or `{key, explain, context}` (adaptive). `actions: [{icon, label, href \| action}]` (round buttons, `data-action`). Gear added on root pages; `back: {label, href}` makes a detail page; `modal: true` = Einstellungen root with „Fertig" |
-| `setAttention(count)` | gear dot + aria-label for connections that need a login (Übersicht/Konten call it) |
+| `setAttention(count)`, `gearLabel(count)` | gear dot + aria-label for connections that need the owner (Übersicht/Konten call it, or pass `attention` to `pageHeader`). Label: „Einstellungen – 1 Bankverbindung braucht deine Aufmerksamkeit" (fits `auth_needed`, `error` and `setup`) |
 | `hero({label, cents \| whole, size: "lg"\|"md", status: {tone, text, extra}, delta: {dir, good, text}, explain, link: {label, action \| href}, valueLabel, id})` | the one number (§4.5). Cents at half size in `--ink-2`; negative values red; `link.action` → `data-action` |
 | `setHeroExplain(root, text \| null)` | temporary explain text while scrubbing; `null` restores |
 | `section({title, link: {label, href}, count, body, foot, id, cls})` | `.section` with head and footer |
@@ -104,18 +113,23 @@ Unchanged: `html`, `raw`, `esc`, `mount`, `on(root, type, selector, fn)`, `$`, `
 | `monogram("DKB", {size})`, `iconTile(name, {tint, tone})`, `dateTile(iso)`, `statusDot(tone)` | row leads |
 | `tag(tone, text, iconName)` | `good`\|`warning`\|`critical`\|`neutral`\|`shared`, glyph + word |
 | `disclosure({title, lead, meta, amount, body, open, id})` | disclosure row + collapsible body |
-| `segmented({name, options: [{value, label}], value, label})` | emits bubbling `change` CustomEvent (`event.detail.value`) on `[data-seg=name]`; ←/→ work |
-| `chips(items, {name, radio, label, wrap})` | items `{label, value, active, menu, removable}`; radio chips emit `change` on `[data-chips=name]`; removable chips have `[data-remove=value]` |
-| `menu(anchorEl, [{value, label, checked, danger, separatorBefore}], {label})` | popover → Promise<value \| undefined> |
-| `switchRow({name, label, help, checked, disabled})`, `amountInput(name, cents, {label})`, `searchField({name, placeholder, value, cancel})` | form pieces (§4.19); the search field has clear + phone „Abbrechen" built in |
-| `sheet(title, content, {detent = "auto", lead, trail, foot, onClose, wide, dismissible, className, ariaLabel})` | → `{element, body, foot, close(value), done, setTitle, setDetent, markClean, markDirty}`. `lead`/`trail` = `{label, action(sheetApi) \| "close", strong, disabled}`; no trail = close circle. With a `lead`, edits make an overlay tap ask „Änderungen verwerfen?". Old content keeps working: `[data-close]` closes, `.sheet-actions` is styled |
+| `segmented({name, options: [{value, label}], value, label, fit})` | emits bubbling `change` CustomEvent (`event.detail.value`) on `[data-seg=name]`; ←/→ work. `fit: true`: the labels shrink (to 11 px at most, like iOS) so the longest one fits its segment instead of ending in „…" (sidebar „Darstellung", settings cells); the control must take its width from its container (block, grid cell, stretched flex item). `--seg-fs` caps the size (default 15 px) |
+| `chips(items, {name, radio, label, wrap})` | items `{label, value, active, menu, removable}`; radio chips emit `change` on `[data-chips=name]`. A chip's `<span>` label is inline-flex with a 6 px gap (glyph + word). Removable chips (active filters) are calm: fill background, ink text, ✕ in `--ink-2`; the label is `button.chip-main[data-value]` (≥ 44 px wide), the ✕ `button.chip-x[data-remove=value]` (44 × 44) |
+| `menu(anchorEl, [{value, label, checked, danger, separatorBefore}], {label})` | popover → Promise<value \| undefined>. Inside a sheet it lies above the topmost sheet (and below toasts), so it can be used in sheets |
+| `switchRow({name, label, help, checked, disabled})`, `amountInput(name, cents, {label})`, `searchField({name, placeholder, value, cancel})` | form pieces (§4.19); the search field has clear + phone „Abbrechen" built in. The field sits in a `label.search-hit` that is a 44 px target (no band needed around it), the ✕ is 44 × 44 |
+| `sheet(title, content, {detent = "auto", lead, trail, foot, onClose, wide, dismissible, className, ariaLabel})` | → `{element, body, foot, close(value), done, setTitle, setDetent, markClean, markDirty}`. `lead`/`trail` = `{label, action(sheetApi) \| "close", strong, disabled}`; no trail = close circle. With a `lead`, edits make an overlay tap ask „Änderungen verwerfen?". Old content keeps working: `[data-close]` closes, `.sheet-actions` is styled. The grabber is a 44 × 44 target (sheet edge into the middle of the title row; lead/trail buttons stay on top); lead and trail keep their width and a long title ends in „…" (also at 130 % text) – pages need no head or grabber rules |
 | `actionSheet({title, message, actions: [{label, value, danger, bold}], cancel})` | → Promise<value \| undefined>; desktop: centred alert |
 | `confirmDialog(title, text, {confirm, danger})` | → Promise<boolean> (compat) |
 | `toast(message, {error, action: {label, onClick}, timeout})`, `showError(error)` | glass toast, at most 2 |
 | `busy(button, asyncFn)` | spinner replaces the leading glyph, width locked, `aria-busy` |
-| `copyText(text)` | clipboard + toast „Kopiert." |
+| `copyText(text, {message = "Kopiert.", error = COPY_FAILED})` | clipboard (fallback: `execCommand`) → Promise<boolean>: `true` only when it was copied, never a success toast when it was not. Toasts `message` on success and `error` (an error toast) on failure; `null` leaves the toast to you. Call it from a tap |
 | `emptyState({icon, title, text, action})` | `action` = markup or `{label, href \| action, primary}`; compat positional form |
 | `skeleton("list" \| "hero" \| "start" \| n)` | whole-page shapes; a number = only n rows (inside a page) |
+
+Class rules that pages no longer repeat: `.section-link` is ≥ 44 px wide (short „Alle"); `.item.date-lead`
+rows are 60 px (8 px padding); in `.item.setting` the title keeps its width and a long `.value` gives way
+first (ellipsis); callout links are underlined only when they are not `.btn`; `.chips` snap at the gutter
+(`scroll-padding-inline`); `.chart-captions` with one caption uses the whole line; `.item.current` is gone.
 
 ## 4a. API client, security helpers, jobs and push (F2)
 
@@ -211,12 +225,25 @@ notifications show only its own fixed text per `kind` (api-contract §4; unknown
 payload `title`/`body` ignored; `amount_cents` formatted here). A tap opens only `<origin>/#/…`
 (`safeTarget`). Node tests: `tests/web/sw.test.mjs`.
 
+## 4b. Shell exports (`app.js`)
+
+```js
+import { setTheme, themeValue, EMERGENCY_STEPS, EMERGENCY_STEP_ORDER, emergencyStepItems } from "../app.js";
+```
+
+| Export | Does |
+|---|---|
+| `themeValue()` | the „Darstellung": `"auto"` \| `"light"` \| `"dark"` |
+| `setTheme(value)` | sets it (`ks-theme`, theme-color metas, the sidebar control); anything else means `"auto"`. The one implementation for every page |
+| `EMERGENCY_STEPS`, `EMERGENCY_STEP_ORDER` | the frozen Notfall-Sperre step texts (api-contract §3.1): `{key: {value: [text, ok] \| null}}` and their display order |
+| `emergencyStepItems(steps)` | `steps` of a Notfall-Sperre result → `[{key, text, ok}]` in order; unknown keys/values and silent steps are left out |
+
 ## 5. Charts (`lib/charts.js`, dataviz rules, design-spec §4.13)
 
 ```js
 lineChart(el, {points: [{x: "2026-12-10", y: cents, events: [{name, amount}]}], height: 96 | 140 | 200,
   axis: "right" | "none", markers: [{index, label}], threshold: {value, label}, format,
-  onScrub(point | null, index), onTap(), ariaLabel: "Tiefster Stand 4.820 € am 22. Dezember"});
+  onScrub(point | null, index), onTap(), ariaLabel: "Tiefster Stand 4.820 € am 22. Dezember", xLabel(point, i)});
 columnChart(el, {data: [{label: "Nov.", title, value, rows: [{name, value}], running}], selected,
   onSelect(i), average: {value, label}, height: 160, ariaLabel});
 meter(ratio, "ok" | "warn" | "over" | "neutral", tick, {valuetext, dense});
@@ -225,6 +252,18 @@ rankBar(ratio);                     // inside .item .body, one hue for the whole
 tableView(headers, rows, numericCols);  // „Als Tabelle" – every chart needs one
 groupColor(key);                    // "var(--cat-…)"; GROUP_COLORS, OTHER_COLOR, seriesColor, legend, segmentedBar: compat only
 ```
+
+- Line chart x axis: first, middle and last date as „30. Jan." – no year, so they fit a phone. Only when the
+  range crosses a year boundary does the last label carry the year („31. März 2027"). The middle label is
+  left out when it would touch a neighbour. A first point today reads „heute". Pass `xLabel` for other labels.
+- Column chart: the y axis tops out at the next round value (4.066 € → 5.000 €). The Ø line lies under the
+  selected column's value label (which moves just above the line when the line would strike through it);
+  the „Ø …" label sits at the line's right end, at its left end when it would touch the value label, and
+  under the line when both would. Chart texts never catch taps.
+- `tableView()` keeps its rows in an inert `<template>` and fills them in when „Als Tabelle" is opened; a
+  closed table has no layout box. Pass all rows – no page needs its own `toggle` code.
+- `meter(…, "over")` fills its whole track; inside `meterPair` an „over" Geld bar keeps its own width.
+- Tooltip labels (`.chart-tip .tip-label`) wrap instead of running out of the 240 px box.
 
 - Compact line (`axis: "none"`): no ticks; the first and last marker labels become captions under it.
   The threshold is drawn only when the data comes within 10 % of it.
@@ -246,13 +285,25 @@ Unchanged: `eur(cents, {sign, round})`, `eurParts`, `dateDE`, `dateShort`, `dayL
 
 ## 7. Shared pieces (`lib/shared.js`, `lib/onboarding.js`)
 
-- `txRow(tx, {showDate, showAccount})` – `<button class="item tx-row" data-tx>`; `txListByDay(items)` –
-  `.group-head.day-head` + `.group` per day (make the heads sticky in your page CSS).
+- `txRow(tx, {showDate, showAccount})` – `<button class="item tx-row" data-tx>`. Income green with „+";
+  transfers and not-counted bookings grey **without** „+"; a 13 px receipt glyph (`role="img"`,
+  „Beleg vorhanden") under the amount when `tx.emails > 0`. `txListByDay(items)` – `.group-head.day-head`
+  + `.group` per day (make the heads sticky in your page CSS).
 - `openTransaction(id, {onChange})` – the booking sheet of §5.5.2 (category with the learning card,
-  note, tags, „Text des Absenders", details with masked IBAN, switches, rename, delete). Resolves on close.
-- `pickCategory({title, current, kind})` → id · `pickAccount({title, current, filter})` → id ·
-  `accountMenu(anchorEl, current)` → `""`\|`"shared"`\|`"private"`\|`"<id>"`\|undefined.
-- `attentionRows(attention)` – `.group.attention` for connections with `needs_login`/`error`.
+  note, tags, „Belege aus dem Postfach", „Text des Absenders", details with masked IBAN, switches, rename,
+  delete). Receipts (`tx.emails[]`): receipt glyph, the `subject_text` under the label „Betreff (Text des
+  Absenders)" (third-party text, as text only), meta „{sender_domain} · {date}". Resolves on close.
+- `pickCategory({title, current, kind, groups, strict})` → id. `groups: true` adds a selectable „Ganze
+  Kategorie" row per group (the group's own id, e.g. for budgets) and implies `strict`: only groups of
+  exactly `kind`, no neutral group (Sparen & Umbuchungen). Without `strict` the neutral groups stay listed,
+  because a booking may belong there.
+- `pickAccount({title, current, filter})` → id · `accountMenu(anchorEl, current)` →
+  `""`\|`"shared"`\|`"private"`\|`"<id>"`\|undefined.
+- `attentionRows(attention)` – `.group.attention`, one row per connection whose `status_kind` is
+  `auth_needed`, `error` or `setup` (`GET /api/overview` `attention` or `GET /api/connections` items):
+  „{name}: Freigabe nötig" / „… Abruf fehlgeschlagen" / „… Einrichtung fehlt" (the name as text), meta = the
+  server's `error` / `error_text`, button „Ansehen" → `#/konten/verbindungen?login={id}`. Never „Anmelden".
+  `ATTENTION_TITLES`, `needsAttention(connection)` for counts and filters.
 - `categories()`, `accounts()`, `invalidateCaches()`, `accountOptions()` – unchanged.
 - `showWelcome({replay})` → `"connect"`\|`"demo"`\|`"later"` · `showHomeScreenHelp()` → `"now"`\|`"later"` ·
   `isIOSSafariNotInstalled()`. The shell shows the welcome once after login (server flag `intro_seen`).
@@ -268,15 +319,14 @@ Unchanged: `eur(cents, {sign, round})`, `eurParts`, `dateDE`, `dateShort`, `dayL
 - Forms in sheets: `.form-group > .form-row` (`label` + control, or `button.form-row.as-button` with `.label` + `.form-value`), `.section-foot` for explanations, `.field-error` for validation (with `aria-invalid`).
 - Sheet hero (booking/contract): `.sheet-hero` > `avatar(…, {size: 56})`, `.merchant`, `.sheet-amount[.pos]`, `.meta`, `.tag-row`.
 - Buttons: `.btn` (secondary tint), `.primary`, `.block`, `.plain[.strong]`, `.small`, `.danger[.filled]`, `.icon`; `.menu-btn`.
-- Legacy classes still styled (§4.30) – do not use them in rebuilt pages: `.page-head`, `.card-head`, `.section-title`, `.badge.*`, `.callout.*`, `.kpis/.kpi`, `.list-day`, `.btn.ghost`, `.linklike`, `.an-back` …, and the utilities `.muted .faint .small .tiny .row .stack .grid .mt-*`.
+- Legacy classes still styled (§4.30) – do not use them in rebuilt pages: `.page-head`, `.card-head`, `.section-title`, `.badge.*`, `.kpis/.kpi`, `.list-day`, `.btn.ghost`, `.linklike`, `.an-back` …, and the utilities `.muted .faint .small .tiny .row .stack .grid .mt-*`. (`.callout.*` is still used for notices.)
 
 ## 9. Testing your page
 
 - Server with demo data on your own port (password `kassensturz-test`):
-  `…/scratchpad/tools/serve-demo.sh <port> <repo-dir>`. The `.pid` file holds the short-lived start shell,
-  not the server, so `kill $(cat …pid)` does **not** stop it. Stop exactly your own server with
-  `for p in $(pgrep -f "kassensturz serve"); do tr '\0' '\n' < /proc/$p/environ | grep -qx "KASSENSTURZ_PORT=<port>" && kill $p; done`
-  and check with `curl -s localhost:<port>/api/health` (no answer = stopped).
+  `…/scratchpad/tools/serve-demo.sh <port> <repo-dir>` (prefix `KASSENSTURZ_TEST_INSTANCE=1` for a
+  Render-like test copy). Stop it with `kill $(cat …/tools/run/<port>.pid)` and check with
+  `curl -s localhost:<port>/api/health` (no answer = stopped).
   Start it with output redirected (`> /dev/null 2>&1`), otherwise a pipe keeps the shell waiting.
 - **The gate** (design-spec §8.3), one command per page package:
   `NODE_PATH=$(npm root -g) node …/scratchpad/tools/gate.js <port> <outdir> <route…>`
@@ -296,6 +346,9 @@ Unchanged: `eur(cents, {sign, round})`, `eurParts`, `dateDE`, `dateShort`, `dayL
   and then (`page.keyboard.press("Shift")`) if they run longer than 5 minutes.
 - Not covered by the gate: every chart with „Als Tabelle", an answer-sentence `aria-label` and a
   hover/focus tooltip; copy exactly as in the spec; tokens only in page CSS.
+- Shared pieces have their own Chromium test, `tests/web/browser_shared.cjs` (run by
+  `tests/test_web_shell.py`): page lifetime under view transitions, menus in sheets, sheet heads,
+  search field, chips, copy, „Als Tabelle", attention rows, booking rows and receipts.
 
 ## 10. Open decisions (for the lead)
 

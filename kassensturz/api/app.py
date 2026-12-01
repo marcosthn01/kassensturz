@@ -26,6 +26,7 @@ from starlette.datastructures import MutableHeaders
 import anyio
 from fastapi.staticfiles import StaticFiles
 
+from .. import __version__ as PROGRAM_VERSION
 from .. import backup as backup_module
 from .. import emergency, push, security_migration, selfcheck, tailnet
 from .. import keychain as keychain_module
@@ -46,12 +47,14 @@ from ..engine.importer import ensure_account, set_balance, upsert_transactions
 from ..engine.insights import SECURITY_KINDS, count_insights, list_insights, public_insight, refresh_insights, sender_domain
 from ..engine.pipeline import refresh
 from ..engine.taxonomy import Categories, seed_categories
-from ..engine.text import format_date_de, mask_iban, normalize_iban, parse_amount, parse_date, subject_text
+from ..engine.text import (format_date_de, mask_iban, mask_ibans_in_text, normalize_iban, parse_amount, parse_date,
+                           subject_text)
 from ..jobs import Job, JobManager, NeedsUser
 from ..net import NetError
 from ..security import (DEMO_PASSWORD, SESSION_MAX, STEP_UP_SECONDS, AuthError, PasswordPolicyError, Security,
                         SessionInfo, VaultLocked, device_label, idle_seconds, test_instance_password)
-from ..sync import CONNECTORS, LOCKED, CallbackError, RenewalNotAllowed, SyncService, eb_redirect_url
+from ..sync import (CONNECTORS, LOCKED, SYNC_HOURS_TEXT, CallbackError, RenewalNotAllowed, SyncService, eb_redirect_url,
+                    sync_hours_value)
 
 log = logging.getLogger("kassensturz.api")
 
@@ -130,6 +133,11 @@ CONTRACT_PATCH_KEYS = {"user_state", "user_name", "user_category_id", "note", "n
 MAX_CENTS = 100_000_000_00
 SAVER_ALLOWANCES = (100000, 200000)  # Sparer-Pauschbetrag in cents: single, joint assessment
 RECEIPT_SUBJECT_LIMIT = 120  # a linked receipt's subject: one labelled line of third-party text
+NOTE_LIMIT = 500  # the owner's note on a booking
+# GET /api/security/status `devices_note` (the pinned devices are changed only in the Mac's Terminal).
+DEVICES_ONLY_ON_MAC = "Freigegebene Geräte gibt es nur in der Installation auf deinem Mac."
+DEVICES_NOT_SET_UP = "Noch keine Geräte freigegeben. Am Mac im Terminal: kassensturz setup"
+DEVICES_NONE = "Kein Gerät freigegeben. Hinzufügen am Mac im Terminal: kassensturz geraete hinzufuegen"
 MAILTO_MAX_BODY = 1800
 PRICE_SENTENCE = ("Wegen der Preiserhöhung mache ich von meinem Sonderkündigungsrecht Gebrauch und kündige zum "
                   "frühestmöglichen Zeitpunkt, spätestens zum Inkrafttreten der neuen Preise.")
@@ -158,7 +166,8 @@ TX_LIST_FIELDS = ("id", "account_id", "booking_date", "amount_cents", "currency"
 CONTRACT_FIELDS = ("id", "name", "merchant_key", "category_id", "account_id", "direction", "interval", "amount_cents",
                    "variable", "first_date", "last_date", "next_date", "due_day", "occurrences", "status", "is_salary",
                    "user_salary", "user_state", "user_name", "user_category_id", "cancel_notice_days", "term_end",
-                   "notice_kind", "provider_email", "provider_address", "note", "manual", "created_at", "updated_at")
+                   "notice_kind", "provider_email", "provider_address", "note", "manual", "cancelled_at", "created_at",
+                   "updated_at")
 
 
 def error_kind(job: Job) -> Optional[str]:
@@ -741,6 +750,15 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         after_unlock()
         return {"ok": True, "valid_seconds": STEP_UP_SECONDS}
 
+    @app.post("/api/auth/lock")
+    def auth_lock(request: Request):
+        """Lock this browser's own session at once (the client's idle wipe, api-contract §1.5). Protective: no
+        step-up, no body, idempotent. Only the password opens it again; other sessions are not touched."""
+        info = session_of(request)
+        if info is not None:
+            state.security.lock_session(info)
+        return {"ok": True}
+
     @app.post("/api/auth/logout")
     def auth_logout(request: Request):
         state.security.end_session(request.cookies.get(cookie_name()))
@@ -982,7 +1000,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             "budgets": budget_items,
             "emergency": emergency_fund(db, today) if has_data else None,
             "attention": [{"id": c["id"], "name": c["name"], "bank": c["bank"], "status": c["status"],
-                           "status_kind": c["status_kind"], "error": c["error_text"]} for c in attention],
+                           "status_kind": c["status_kind"], "error": c["error_text"], "last_sync_at": c["last_sync_at"]}
+                          for c in attention],
             "unlocked": state.security.unlocked,
             "jobs": [job_payload(j) for j in state.jobs.active()],
             "upcoming_week": [{key: e[key] for key in UPCOMING_FIELDS} for e in week[:UPCOMING_CAP]],
@@ -993,7 +1012,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             "budgets_at_risk": at_risk[:BUDGETS_AT_RISK_CAP],
             "budgets_count": len(budget_items),
             "budgets_ok_count": sum(1 for b in budget_items if b["state"] == "ok"),
-            "budgets_left": sum(b["left"] for b in budget_items),
+            "budgets_left": budgets.budget_total(budget_items)["left"],
             "liquid": {"total": sum(a["balance_cents"] or 0 for a in liquid),
                        "accounts": [{"id": a["id"], "name": a["name"], "type": a["type"], "balance": a["balance_cents"],
                                      "shared": a["shared"], "connection_status": a["connection_status"],
@@ -1029,6 +1048,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         kind = str(data.get("type") or "cash")
         if kind not in ACCOUNT_TYPES:
             raise ValueError("Unbekannte Kontoart.")
+        if data.get("iban") is not None and not isinstance(data["iban"], str):
+            raise ValueError("Bitte die IBAN als Text angeben.")
         if state.config.test_instance and str(data.get("iban") or "").strip():
             raise HTTPException(403, "In der Testversion lassen sich keine Konten mit IBAN anlegen. Nie echte Daten eingeben.")
         balance = None
@@ -1036,8 +1057,10 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             balance = parse_amount(data["balance"]) if isinstance(data["balance"], (str, int, float)) else None
             if balance is None or abs(balance) > MAX_CENTS:
                 raise ValueError("Bitte den Kontostand als Betrag angeben, z. B. 250,00.")
+        # No placeholder institution: an account made by hand has none unless the owner names one.
+        institution = " ".join(data["institution"].split())[:60] if isinstance(data.get("institution"), str) else ""
         account_id = ensure_account(db, connection_id=None, external_id=f"manual:{secrets.token_hex(4)}", name=name,
-                                    institution=str(data.get("institution") or "Manuell")[:60], type=kind,
+                                    institution=institution, type=kind,
                                     iban=data.get("iban"), shared=bool(data.get("shared")), holders=str(data.get("holders") or ""))
         if data.get("shared"):
             db.execute("UPDATE accounts SET shared=1, holders=? WHERE id=?", (str(data.get("holders") or ""), account_id))
@@ -1291,6 +1314,13 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         day = parse_date(str(data.get("date") or date.today().isoformat()))
         if not cents or not day or abs(cents) > MAX_CENTS:
             raise ValueError("Bitte Betrag und Datum angeben.")
+        note = data.get("note")
+        if note is None:
+            note = ""
+        if not isinstance(note, str):
+            raise ValueError("Bitte einen Text angeben.")
+        if len(note) > NOTE_LIMIT:
+            raise ValueError(f"Die Notiz darf höchstens {NOTE_LIMIT} Zeichen lang sein.")
         if data.get("direction", "out") == "out":
             cents = -abs(cents)
         tx = {"uid": secrets.token_hex(8), "booking_date": day, "amount_cents": cents,
@@ -1299,6 +1329,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         new_id = db.scalar("SELECT id FROM transactions WHERE account_id=? AND uid=?", (account_id, f"manual:{tx['uid']}"))
         if category_id:
             db.execute("UPDATE transactions SET category_id=?, category_src='user' WHERE id=?", (category_id, new_id))
+        if note:
+            db.execute("UPDATE transactions SET note=? WHERE id=?", (note, new_id))
         account = db.one("SELECT connection_id, balance_cents FROM accounts WHERE id=?", (account_id,))
         if account and account["connection_id"] is None:
             set_balance(db, account_id, (account["balance_cents"] or 0) + cents, date.today().isoformat())
@@ -1487,6 +1519,12 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             if data["user_state"] not in (None, "", "confirmed", "ignored", "cancelled"):
                 raise ValueError("Unbekannter Status.")
             sets["user_state"] = data["user_state"] or ""
+            # The day of the cancellation decides which term end it was in time for (§3.8); kept while it stays.
+            if sets["user_state"] == "cancelled":
+                if row["user_state"] != "cancelled" or not row.get("cancelled_at"):
+                    sets["cancelled_at"] = date.today().isoformat()
+            else:
+                sets["cancelled_at"] = None
         if "user_name" in data:
             name = " ".join(str(data["user_name"] or "").split())
             if len(name) > 80:
@@ -1583,12 +1621,18 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             raise ValueError("Konto nicht gefunden.")
         direction = data.get("direction", "out")
         amount = abs(cents) if direction == "in" else -abs(cents)
+        # The day of month as entered stays the due day (a weekend shift never moves later dates), and a date that
+        # has passed already becomes the next one in the rhythm (a contract by hand has no bookings).
+        due_day = int(next_date[8:10]) if recurring.BY_KEY[interval].months else None
+        next_date = recurring.next_on_or_after({"interval": interval, "next_date": next_date, "direction": direction,
+                                                "due_day": due_day}, date.today()) or next_date
         now = utcnow()
         new_id = db.execute(
             """INSERT INTO contracts(key, name, direction, interval, amount_cents, next_date, last_date, status, category_id,
-                                     account_id, manual, occurrences, created_at, updated_at)
-               VALUES(?, ?, ?, ?, ?, ?, NULL, 'active', ?, ?, 1, 0, ?, ?)""",
-            (f"manual:{secrets.token_hex(6)}", name, direction, interval, amount, next_date, category_id, account_id, now, now),
+                                     account_id, manual, occurrences, due_day, created_at, updated_at)
+               VALUES(?, ?, ?, ?, ?, ?, NULL, 'active', ?, ?, 1, 0, ?, ?, ?)""",
+            (f"manual:{secrets.token_hex(6)}", name, direction, interval, amount, next_date, category_id, account_id,
+             due_day, now, now),
         ).lastrowid
         return {"id": new_id}
 
@@ -1616,13 +1660,16 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         until = f" zum {format_date_de(term_end)}" if term_end else " zum nächstmöglichen Zeitpunkt"
         # No owner address is stored (security-model §3.21): the owner fills in his own lines.
         provider_lines = (c.get("provider_address") or "").splitlines() or ["[Anschrift des Anbieters]"]
+        recipient = last.get("counterparty") or c["name"]
+        # The owner often starts the address with the company's name: then that name is not written twice.
+        recipient_lines = [] if _same_line(provider_lines[0], recipient) else [recipient]
         if reason == "price":
             body = ["hiermit kündige ich meinen Vertrag.", PRICE_SENTENCE]
         else:
             body = [f"hiermit kündige ich meinen Vertrag fristgerecht{until}."]
         lines = [
             owner, "[Straße Hausnummer]", "[PLZ Ort]", "",
-            last.get("counterparty") or c["name"], *provider_lines, "", f"{date.today().day}.{date.today().month}.{date.today().year}", "",
+            *recipient_lines, *provider_lines, "", f"{date.today().day}.{date.today().month}.{date.today().year}", "",
             f"Kündigung {c['name']}" + (f", Kunden-/Vertragsnummer {number}" if number else ""), "",
             "Sehr geehrte Damen und Herren,", "",
             *body,
@@ -1645,11 +1692,14 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         period = period_at(db, offset, today)
         if period is None:
             raise HTTPException(404, NO_PERIOD)
+        # budget_status clamps the days left itself (min(today, period.end)); a past period has none.
+        items = budgets.budget_status(db, today, period)
         return {
             "period": period.as_dict(today),
             "offset": offset,
-            # budget_status clamps the days left itself (min(today, period.end)); a past period has none.
-            "items": budgets.budget_status(db, today, period),
+            "items": items,
+            # Every booking once: a sub-category budget inside a main-category budget is not added again.
+            "total": budgets.budget_total(items),
             "suggestions": budgets.suggestions(db, today),
         }
 
@@ -1841,6 +1891,11 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         for row in rows:
             row["category"] = cats.name(row["category_id"])
             row["merchant"] = db.scalar("SELECT merchant FROM transactions WHERE merchant_key=? LIMIT 1", (row["pattern"],)) if row["field"] == "merchant" else None
+            # IBANs leave the server only masked (security-model §3.23): an IBAN rule, or one typed into a text rule.
+            if row["field"] == "iban":
+                row["pattern"] = mask_iban(row["pattern"]) or ""
+            else:
+                row["pattern"] = mask_ibans_in_text(row["pattern"])
         return rows
 
     @app.post("/api/rules")
@@ -2071,15 +2126,42 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     def security_status():
         """Einstellungen › Sicherheit: the self-check (security-model §4.7), in table order."""
         checks = state.checks.snapshot()
+        devices, note = pinned_devices()
         return {"mode": state.config.mode, "checks": checks,
                 "red": sum(1 for c in checks if c["effect"] == "red" and c["status"] == "fail"),
-                "warnings": sum(1 for c in checks if c["status"] in ("warn", "unknown"))}
+                "warnings": sum(1 for c in checks if c["status"] in ("warn", "unknown")),
+                "devices": devices, "devices_note": note}
+
+    def pinned_devices() -> tuple[list[dict], Optional[str]]:
+        """The devices that may open Kassensturz (security-model §3.5), read-only: they change only in the Mac's
+        Terminal (`kassensturz geraete`). `last_seen`: the last use of Kassensturz from that device in a session
+        that still exists, else null. Outside the Mac installation: none, with the reason."""
+        if not state.mac_mode:
+            return [], DEVICES_ONLY_ON_MAC
+        pins = tailnet.load_pins(db)
+        if pins is None:
+            return [], DEVICES_NOT_SET_UP
+        raw = db.get_setting(tailnet.SETTING) or {}
+        extra = {item.get("stable_id"): item for item in raw.get("devices") or [] if isinstance(item, dict)}
+        seen: dict[str, str] = {}
+        for session in state.security.list_sessions():
+            name, used = session.get("device"), session.get("last_used")
+            if isinstance(name, str) and isinstance(used, str) and used > seen.get(name, ""):
+                seen[name] = used
+        out = []
+        for device in pins.devices:
+            os_name = extra.get(device.stable_id, {}).get("os")
+            out.append({"name": device.name or device.stable_id,
+                        "os": " ".join(os_name.split())[:40] if isinstance(os_name, str) else "",
+                        "this_mac": pins.self_stable_id is not None and device.stable_id == pins.self_stable_id,
+                        "last_seen": seen.get(device.name) if device.name else None})
+        return out, (None if out else DEVICES_NONE)
 
     # -- settings ----------------------------------------------------------------------------
 
     # Owner settings with their defaults (design-spec §7.1). There is no `owner_address` (security-model §3.21).
     SETTINGS = {"period_mode": "salary", "buffer_cents": 0, "owner_name": "", "partner_name": "", "emergency_months": 3,
-                "sync_hours": None, "reserve_in_free": False, "low_balance_cents": None, "push_types": {},
+                "sync_hours": None, "auto_sync": True, "reserve_in_free": False, "low_balance_cents": None, "push_types": {},
                 "saver_allowance_cents": 100000, "intro_seen": False, "setup_dismissed": False, "salary_confirmed": False,
                 "push_details": False, "idle_lock_minutes": 5}
 
@@ -2119,15 +2201,15 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
                 raise ValueError("Bitte 0 bis 24 Monate angeben.")
             return int(str(value or 0))
         if key == "sync_hours":
-            if value in (None, ""):
+            # PSD2: at most four unattended fetches a day, so every 6, 12 or 24 hours; null = the default (6).
+            if value is None:
                 return None
-            try:
-                hours = float(value)
-            except (TypeError, ValueError):
-                raise ValueError("Bitte eine Stundenzahl angeben.") from None
-            if isinstance(value, bool) or not 0 <= hours <= 24 * 7:
-                raise ValueError("Bitte eine Stundenzahl angeben.")
+            hours = sync_hours_value(value)
+            if hours is None:
+                raise ValueError(SYNC_HOURS_TEXT)
             return hours
+        if key == "auto_sync":
+            return _bool(value, "Automatisch abrufen")
         if key in ("owner_name", "partner_name"):
             text = " ".join(str(value or "").split())
             if len(text) > 80:
@@ -2154,6 +2236,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         values["auto_unlock_text"] = auto["text"]
         # Without the macOS user name (security-model §3.23); there is no Apple Pay file setting any more (§3.15).
         values["data_dir"] = home_relative(state.config.data_dir)
+        values["version"] = PROGRAM_VERSION  # read-only: the program version, for the Einstellungen footer
         return values
 
     # Keys PATCH /api/settings accepts besides SETTINGS; anything else is refused (fail closed), so
@@ -2351,6 +2434,11 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
 def to_day(value: str) -> int:
     return int(str(value)[8:10])
+
+
+def _same_line(a: Any, b: Any) -> bool:
+    """Two address lines that read the same: case and runs of spaces do not count."""
+    return " ".join(str(a or "").split()).casefold() == " ".join(str(b or "").split()).casefold() != ""
 
 
 def _esc(text: str) -> str:

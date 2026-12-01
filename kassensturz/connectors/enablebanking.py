@@ -379,6 +379,7 @@ class EnableBankingConnector(Connector):
         token = secrets.token_urlsafe(16)  # 128 bit
         bank, country = self.config.get("bank") or "DKB", self.config.get("country") or "DE"
         days = MAX_CONSENT_DAYS
+        reported = None  # the bank's own maximum, when Enable Banking's bank list names it
         info = next((b for b in client.banks(country) if str(b.get("name", "")).lower() == bank.lower()), None)
         if info:
             bank = str(info.get("name") or bank)
@@ -388,6 +389,13 @@ class EnableBankingConnector(Connector):
                 seconds = 0
             if seconds > 0:
                 days = max(1, min(MAX_CONSENT_DAYS, seconds // 86400))
+                reported = days
+        # The longest consent this bank gives Kassensturz (never more than MAX_CONSENT_DAYS), for the app's text
+        # „gilt höchstens … Tage“; absent when the bank list did not say.
+        if reported is None:
+            self.state.pop("consent_max_days", None)
+        else:
+            self.state["consent_max_days"] = reported
         url = client.start_authorization(bank, country, redirect_url, token, days)
         self.state["auth_state"] = token
         self.state["auth_state_expires"] = time.time() + STATE_LIFETIME

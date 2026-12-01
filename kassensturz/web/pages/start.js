@@ -19,8 +19,9 @@ import {
 import { ACCOUNT_TYPES, agoShort, dateShortDE, eur, eurWhole, isoDate, relDay, timeHM, todayISO, weekdayShort } from "../lib/format.js";
 import { showHomeScreenHelp } from "../lib/onboarding.js";
 import { enablePush, pushStatus } from "../lib/push.js";
+import { attentionRows, needsAttention } from "../lib/shared.js";
 import { collapse, hintRow, validHint, wireHints } from "./hinweise.js";
-import { dayWord, errorNotice, heroStatus, openCalcSheet, periodText } from "./prognose.js";
+import { dayWord, errorNotice, heroStatus, openCalcSheet, periodText, salaryIndexOf } from "./prognose.js";
 
 export const css = "start";
 export const shell = 2;
@@ -46,29 +47,6 @@ function securityBanners(red) {
     </div></div>`)}</div>`;
 }
 
-const ATTENTION = {
-  auth_needed: "Freigabe nötig",
-  error: "Abruf fehlgeschlagen",
-  setup: "Einrichtung fehlt",
-};
-
-/**
- * Attention rows (§4.22), one per connection whose `status_kind` is auth_needed, error or setup
- * (api-contract §3.2). Built here from the shared classes because lib/shared.js attentionRows()
- * still filters by the old `status` and says „Anmelden" (see the report). „Ansehen" only opens the
- * Bankverbindungen; nothing here asks for a login.
- */
-function attentionGroup(attention) {
-  const items = list(attention).filter((c) => c && idOk(c.id) && ATTENTION[c.status_kind]);
-  if (!items.length) return "";
-  return html`<div class="group attention" role="region" aria-label="Bankverbindungen mit Problemen">${items.map((c) => html`
-    <div class="item">
-      ${iconTile("triangle", { tone: "warning" })}
-      <span class="body"><span class="title">${c.name || c.bank || "Bankverbindung"}: ${ATTENTION[c.status_kind]}</span>
-        ${c.error ? html`<span class="meta">${c.error}</span>` : ""}</span>
-      <a class="btn small" href="#/konten/verbindungen?login=${Number(c.id)}">Ansehen</a>
-    </div>`)}</div>`;
-}
 
 // ---------------------------------------------------------------------------- hero and Prognose card
 
@@ -87,7 +65,7 @@ function curvePoints(f, days) {
   return list(f.curve)
     .filter((p) => p && ISO.test(p.date || "") && isCents(p.balance))
     .slice(0, days + 1)
-    .map((p) => ({ x: p.date, y: p.balance }));
+    .map((p) => ({ x: p.date, y: p.balance, events: list(p.events).filter((e) => e && typeof e === "object") }));
 }
 
 function forecastCard(f) {
@@ -105,14 +83,16 @@ function drawForecast(view, f, words, app) {
   const points = curvePoints(f, 60);
   if (points.length < 2) return;
   const markers = [];
-  const salaryIndex = words.salaryDate ? points.findIndex((p) => p.x === words.salaryDate) : -1;
-  if (salaryIndex >= 0) markers.push({ index: salaryIndex, label: `Gehalt ${dayWord(words.salaryDate)}` });
+  // The salary marker sits on the curve's salary event (is_salary), not on a date guessed here.
+  const salaryIndex = salaryIndexOf(points);
+  const salaryDate = salaryIndex >= 0 ? points[salaryIndex].x : words.salaryDate;
+  if (salaryIndex >= 0) markers.push({ index: salaryIndex, label: `Gehalt ${dayWord(salaryDate)}` });
   const low = f.period_lowest;
   const lowIndex = low && ISO.test(low.date || "") ? points.findIndex((p) => p.x === low.date) : -1;
   if (lowIndex >= 0) markers.push({ index: lowIndex, label: `Tiefster Stand ${eurWhole(low.balance)} · ${dayWord(low.date)}` });
   const parts = [];
   if (lowIndex >= 0) parts.push(`tiefster Stand ${eurWhole(low.balance)} am ${dateShortDE(low.date)}`);
-  if (words.salaryDate) parts.push(`Gehalt am ${dateShortDE(words.salaryDate)}`);
+  if (salaryDate) parts.push(`Gehalt am ${dateShortDE(salaryDate)}`);
   const wide = window.matchMedia?.("(min-width: 1000px)").matches;
   lineChart(host, {
     points,
@@ -459,16 +439,18 @@ export async function render(view, _route, app) {
     return null;
   }
   data = data && typeof data === "object" ? data : {};
-  const attention = list(data.attention).filter((c) => c && ATTENTION[c.status_kind]);
+  // Attention rows (§4.22, lib/shared.js): status_kind auth_needed, error or setup; „Ansehen" only opens the list.
+  const attention = list(data.attention).filter(needsAttention);
   const f = data.has_data ? data.forecast : null;
   const words = periodText(f?.period);
   const header = pageHeader({
     title: "Übersicht",
     subtitle: f ? { key: "start", explain: words.explain, context: words.context } : { key: "start", explain: "So viel Geld ist bis zum nächsten Gehalt noch frei." },
-    // The gear dot means „a connection needs a login" (§2.2): only auth_needed counts for it.
-    attention: attention.filter((c) => c.status_kind === "auth_needed").length,
+    // The gear dot: a connection needs the owner (auth_needed, error or setup), the same connections the
+    // attention rows and the Einstellungen row „Bankverbindungen" show; gearLabel() words it for all three.
+    attention: attention.length,
   });
-  const top = html`${securityBanners(data.security?.red)}${attentionGroup(attention)}`;
+  const top = html`${securityBanners(data.security?.red)}${attentionRows(attention)}`;
 
   if (!data.has_data || !f) {
     mount(view, html`${header}${top}${data.has_data ? errorNotice("Die Übersicht konnte nicht geladen werden.") : noData(data)}`);

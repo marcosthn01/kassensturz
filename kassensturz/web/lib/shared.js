@@ -5,7 +5,7 @@ import { api } from "./api.js";
 import {
   $, actionSheet, avatar, CHEVRON, disclosure, esc, html, icon, iconTile, menu, mount, on, raw, searchField, sheet, showError, switchRow, tag, toast,
 } from "./dom.js";
-import { ACCOUNT_TYPES, agoShort, dateShortDE, dayHead, eur, eurShort, maskIban, MONTHS, weekdayShort } from "./format.js";
+import { ACCOUNT_TYPES, agoShort, dateShortDE, dayHead, eur, eurShort, maskIban, MONTHS, timeHM, weekdayShort } from "./format.js";
 
 let categoryCache = null;
 let accountCache = null;
@@ -25,12 +25,38 @@ export function invalidateCaches() {
   accountCache = null;
 }
 
+const isInt = (value) => typeof value === "number" && Number.isSafeInteger(value);
+
+/**
+ * The sum over all budgets (api-contract §3.6): GET /api/budgets → `total` exactly as the server gives
+ * it – every booking once, because a sub-category budget inside a main-category budget (`nested_in`)
+ * is not added again. Only when `total` is missing or malformed are the budgets that stand on their
+ * own added up here, by the same rule. → {available, spent, left, count}
+ */
+export function budgetTotal(data) {
+  const t = data && typeof data === "object" ? data.total : null;
+  if (t && typeof t === "object" && isInt(t.available) && isInt(t.spent) && isInt(t.left) && isInt(t.count) && t.count >= 0) {
+    return { available: t.available, spent: t.spent, left: t.left, count: t.count };
+  }
+  const own = (Array.isArray(data?.items) ? data.items : [])
+    .filter((b) => b && isInt(b.available) && isInt(b.spent) && (b.nested_in === null || b.nested_in === undefined));
+  const available = own.reduce((sum, b) => sum + b.available, 0);
+  const spent = own.reduce((sum, b) => sum + b.spent, 0);
+  const left = own.reduce((sum, b) => sum + (isInt(b.left) ? b.left : b.available - b.spent), 0);
+  return { available, spent, left, count: own.length };
+}
+
 const SHARED_GLYPH = () => html`<span class="shared-glyph" role="img" aria-label="Gemeinschaftskonto">${icon("shared", { size: 14 })}</span>`;
+const RECEIPT_GLYPH = () => html`<span class="meta tx-receipt" role="img" aria-label="Beleg vorhanden">${icon("receipt", { size: 13 })}</span>`;
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+const validId = (id) => (typeof id === "number" && Number.isSafeInteger(id) && id > 0) || (typeof id === "string" && /^\d{1,12}$/.test(id) && Number(id) > 0);
 
 /**
  * One booking as a list row (§5.5): button with data-tx. Lead avatar, title (merchant, else
  * counterparty, else "Unbekannt") + shared glyph, meta with state prefix · category · account,
- * signed amount (income green, transfers and not-counted grey). No chevron: it opens a sheet.
+ * signed amount (income green with „+"; transfers and not-counted grey, without „+"), and a 13 px
+ * receipt glyph („Beleg vorhanden") under the amount when receipts are linked (tx.emails > 0).
+ * No chevron: it opens a sheet.
  */
 export function txRow(tx, { showDate = false, showAccount = true } = {}) {
   const pending = Boolean(tx.status && tx.status !== "booked");
@@ -47,15 +73,16 @@ export function txRow(tx, { showDate = false, showAccount = true } = {}) {
   }
   if (showAccount && tx.account_name) rest.push(tx.account_name);
   const prefix = tx.is_transfer ? "" : pending ? "vorgemerkt · " : tx.excluded ? "nicht mitgezählt · " : "";
-  const muted = tx.is_transfer || tx.excluded;
+  const muted = Boolean(tx.is_transfer || tx.excluded);
   const tone = muted ? "muted" : tx.amount_cents > 0 ? "pos" : "";
+  const receipts = typeof tx.emails === "number" ? tx.emails : Array.isArray(tx.emails) ? tx.emails.length : 0;
   return html`<button type="button" class="item tx-row" data-tx="${tx.id}">
     ${avatar(tx.group_key, tx.icon)}
     <span class="body">
       <span class="title">${tx.account_shared ? html`<span class="title-text">${name}</span>${SHARED_GLYPH()}` : name}</span>
       <span class="meta">${lead}<span>${prefix}${rest.join(" · ")}</span></span>
     </span>
-    <span class="end"><span class="amount ${tone}">${eur(tx.amount_cents, { sign: true })}</span></span>
+    <span class="end"><span class="amount ${tone}">${eur(tx.amount_cents, { sign: !muted })}</span>${receipts > 0 ? RECEIPT_GLYPH() : ""}</span>
   </button>`;
 }
 
@@ -75,8 +102,16 @@ export function txListByDay(items) {
 
 // ---------------------------------------------------------------------------- pickers
 
-/** Category picker sheet (large). Resolves with a category id or undefined. */
-export async function pickCategory({ title = "Kategorie wählen", current = null, kind = null } = {}) {
+/**
+ * Category picker sheet (large). Resolves with a category id or undefined.
+ * pickCategory({title, current, kind, groups, strict})
+ *   kind: "expense" | "income" | null (all groups).
+ *   strict (default: the value of groups): only groups of exactly that kind. Without it the neutral
+ *     groups (Sparen & Umbuchungen) are listed too, as a booking may belong there.
+ *   groups: true adds a selectable „Ganze Kategorie" row per group, so a main category can be picked
+ *     (budgets); it implies strict unless strict: false is given.
+ */
+export async function pickCategory({ title = "Kategorie wählen", current = null, kind = null, groups: pickGroups = false, strict = pickGroups } = {}) {
   let groups;
   try {
     groups = await categories();
@@ -84,14 +119,17 @@ export async function pickCategory({ title = "Kategorie wählen", current = null
     showError(error);
     return undefined;
   }
-  const visible = groups.filter((g) => !kind || g.kind === kind || g.kind === "neutral");
+  const list = Array.isArray(groups) ? groups.filter((g) => g && typeof g === "object") : [];
+  const visible = list.filter((g) => !kind || g.kind === kind || (!strict && g.kind === "neutral"));
+  const same = (id) => current !== null && current !== undefined && String(id) === String(current);
+  const pickRow = (id, name, searchName, g, cls = "") => html`<button type="button" class="item pick ${cls}" data-pick="${id}" data-name="${searchName.toLowerCase()}" ${same(id) ? raw('aria-current="true"') : ""}>
+          ${avatar(g.key, g.icon, { size: 29 })}<span class="body"><span class="title">${name}</span></span>${same(id) ? icon("check", { size: 20, stroke: 2.4, cls: "check-glyph" }) : ""}</button>`;
   const s = sheet(title, html`
     <div class="pick-search">${searchField({ name: "category-search", placeholder: "Kategorie suchen", cancel: false })}</div>
     <div class="pick-list" data-groups>${visible.map((g) => html`
       <div data-pick-group>
         <div class="group-head">${g.name}</div>
-        <div class="group">${(g.children || []).map((c) => html`<button type="button" class="item pick" data-pick="${c.id}" data-name="${`${c.name} ${g.name}`.toLowerCase()}" ${c.id === current ? raw('aria-current="true"') : ""}>
-          ${avatar(g.key, g.icon, { size: 29 })}<span class="body"><span class="title">${c.name}</span></span>${c.id === current ? icon("check", { size: 20, stroke: 2.4, cls: "check-glyph" }) : ""}</button>`)}</div>
+        <div class="group">${pickGroups && validId(g.id) ? pickRow(g.id, "Ganze Kategorie", `${g.name} ganze kategorie`, g, "pick-whole") : ""}${(g.children || []).map((c) => pickRow(c.id, c.name, `${c.name} ${g.name}`, g))}</div>
       </div>`)}
       <p class="pick-none" hidden>Keine passende Kategorie.</p>
     </div>`, { detent: "large" });
@@ -158,26 +196,100 @@ export async function accountMenu(anchorEl, current = "") {
   return menu(anchorEl, items, { label: "Konten" });
 }
 
-/** Attention rows (§4.22) for connections with status needs_login or error. */
+/** Attention kinds (api-contract §5.5 `status_kind`) and their row titles. Nothing here asks for a login. */
+export const ATTENTION_TITLES = Object.freeze({ auth_needed: "Freigabe nötig", error: "Abruf fehlgeschlagen", setup: "Einrichtung fehlt" });
+
+/** true for a connection that needs the owner: status_kind auth_needed, error or setup, with a valid id. */
+export function needsAttention(connection) {
+  return Boolean(connection && typeof connection === "object" && validId(connection.id)
+    && Object.prototype.hasOwnProperty.call(ATTENTION_TITLES, connection.status_kind));
+}
+
+const SYNC_STAMP = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:?\d{2})?$/;
+const dayStart = (date) => new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+
+/**
+ * How old the bookings of a connection are, from its last successful fetch (`last_sync_at`, UTC):
+ * „Umsätze seit 3 Tagen nicht aktualisiert." (design-spec §4.22), „… seit gestern …", from 30 days
+ * on „… seit dem 3. Okt. …", and on the same day „Zuletzt aktualisiert: heute, 9:12." Calendar days in
+ * local time. "" for no, a malformed or a future time (then the caller shows the server's own text).
+ */
+export function staleText(lastSyncAt, now = new Date()) {
+  const text = typeof lastSyncAt === "string" ? lastSyncAt.trim() : "";
+  if (!SYNC_STAMP.test(text)) return "";
+  const iso = text.replace(" ", "T");
+  const when = new Date(/(?:Z|[+-]\d{2}:?\d{2})$/.test(iso) ? iso : `${iso}Z`);
+  if (Number.isNaN(when.getTime()) || when.getTime() > now.getTime() + 5 * 60000) return "";
+  const days = Math.round((dayStart(now) - dayStart(when)) / 86400000);
+  if (days <= 0) return `Zuletzt aktualisiert: heute, ${timeHM(when.toISOString())}.`;
+  if (days === 1) return "Umsätze seit gestern nicht aktualisiert.";
+  if (days < 30) return `Umsätze seit ${days} Tagen nicht aktualisiert.`;
+  const p = (n) => String(n).padStart(2, "0");
+  return `Umsätze seit dem ${dateShortDE(`${when.getFullYear()}-${p(when.getMonth() + 1)}-${p(when.getDate())}`)} nicht aktualisiert.`;
+}
+
+/**
+ * Meta line of an attention row (§4.22): how old the bookings are (`last_sync_at`), else the
+ * server's fixed German text (`error` / `error_text`, e.g. „Am Mac einrichten: kassensturz bank").
+ */
+export function attentionMeta(connection, now = new Date()) {
+  const c = connection && typeof connection === "object" ? connection : {};
+  return staleText(c.last_sync_at, now) || [c.error, c.error_text].find((v) => typeof v === "string" && v.trim())?.trim() || "";
+}
+
+/**
+ * Attention rows (§4.22): one row per connection whose `status_kind` is auth_needed, error or setup
+ * (GET /api/overview `attention` or GET /api/connections items). Title „{name}: Freigabe nötig |
+ * Abruf fehlgeschlagen | Einrichtung fehlt" (the name as text), meta = attentionMeta() („Umsätze seit
+ * 3 Tagen nicht aktualisiert.", else the server's fixed German text), button „Ansehen" →
+ * #/konten/verbindungen?login={id}. "" when none.
+ */
 export function attentionRows(attention) {
-  const list = (attention || []).filter((c) => c && (c.status === "needs_login" || c.status === "error"));
+  const list = (Array.isArray(attention) ? attention : []).filter(needsAttention);
   if (!list.length) return "";
   return html`<div class="group attention" role="region" aria-label="Bankverbindungen mit Problemen">${list.map((c) => {
-    const login = c.status === "needs_login";
-    const since = c.last_sync_at || c.connection_last_sync_at;
-    const days = since ? Math.floor((Date.now() - new Date(/Z|[+-]\d\d:?\d\d$/.test(since) ? since : `${since}Z`).getTime()) / 86400000) : null;
-    const meta = days !== null && days >= 1
-      ? `Umsätze seit ${days === 1 ? "einem Tag" : `${days} Tagen`} nicht aktualisiert.`
-      : c.error || (login ? "Die Bank möchte, dass du dich neu anmeldest." : "Der letzte Abruf hat nicht geklappt.");
+    const name = [c.name, c.bank].find((v) => typeof v === "string" && v.trim()) || "Bankverbindung";
+    const meta = attentionMeta(c);
     return html`<div class="item">
       ${iconTile("triangle", { tone: "warning" })}
-      <span class="body"><span class="title">${c.name}: ${login ? "Anmeldung nötig" : "Abruf fehlgeschlagen"}</span><span class="meta">${meta}</span></span>
-      <a class="btn small" href="#/konten/verbindungen?login=${encodeURIComponent(c.id)}">${login ? "Anmelden" : "Ansehen"}</a>
+      <span class="body"><span class="title">${name}: ${ATTENTION_TITLES[c.status_kind]}</span>${meta ? html`<span class="meta">${meta}</span>` : ""}</span>
+      <a class="btn small" href="#/konten/verbindungen?login=${Number(c.id)}">Ansehen</a>
     </div>`;
   })}</div>`;
 }
 
 // ---------------------------------------------------------------------------- booking sheet
+
+const RECEIPT_KINDS = { receipt: "Beleg", invoice: "Rechnung", paypal: "PayPal-Beleg" };
+
+/**
+ * „Belege aus dem Postfach" (§5.5.2 item 4; api-contract §3.4 `emails`): one row per linked receipt.
+ * The subject is third-party text: only under the label „Betreff (Text des Absenders)", never in an
+ * app sentence; meta „{sender_domain} · {date}". Everything as escaped text.
+ */
+function receiptGroup(emails) {
+  const list = (Array.isArray(emails) ? emails : []).filter((e) => e && typeof e === "object");
+  if (!list.length) return "";
+  return html`<div class="tx-receipts">
+    <h3 class="group-head">Belege aus dem Postfach</h3>
+    <div class="group">${list.map((e) => {
+      const subject = typeof e.subject_text === "string" ? e.subject_text.trim() : "";
+      const domain = typeof e.sender_domain === "string" ? e.sender_domain.trim() : "";
+      const date = typeof e.date === "string" && ISO_DATE.test(e.date) ? dateShortDE(e.date) : "";
+      const meta = [domain, date].filter(Boolean).join(" · ");
+      const kind = Object.prototype.hasOwnProperty.call(RECEIPT_KINDS, e.kind) ? RECEIPT_KINDS[e.kind] : "Beleg";
+      return html`<div class="item receipt-row">
+        ${iconTile("receipt")}
+        <span class="body">
+          ${subject
+            ? html`<span class="receipt-label">Betreff (Text des Absenders)</span><span class="title receipt-subject">${subject}</span>`
+            : html`<span class="title">${kind} ohne Betreff</span>`}
+          ${meta ? html`<span class="meta">${meta}</span>` : ""}
+        </span>
+      </div>`;
+    })}</div>
+  </div>`;
+}
 
 const splitTags = (text) => String(text || "").split(",").map((t) => t.trim()).filter(Boolean);
 let tagSuggestions = null;
@@ -284,6 +396,7 @@ export async function openTransaction(id, { onChange } = {}) {
         <p>Auch die anderen ${ui.learn.n} Buchungen von ${name()} auf ‚${ui.learn.category}‘ setzen – und alle künftigen?</p>
         <div class="actions"><button type="button" class="btn small" data-tx-action="learn-all">Für alle ${ui.learn.n}</button><button type="button" class="btn plain" data-tx-action="learn-one">Nur diese</button></div>
       </div>` : ""}
+      ${receiptGroup(tx.emails)}
       ${purpose ? html`<div class="sender-text"><p class="label">Text des Absenders</p><p class="text ${ui.purposeOpen ? "" : "clamp"}">${purpose}</p>${!ui.purposeOpen && purpose.length > 80 ? html`<button type="button" class="btn plain" data-tx-action="purpose">Mehr</button>` : ""}</div>` : ""}
       ${details.length ? html`<div class="group tx-more">${disclosure({ title: "Details", body: details, id: `tx-details-${tx.id}`, open: ui.detailsOpen })}</div>` : ""}
       <div class="group tx-more">${disclosure({ title: "Weitere Optionen", body: options, id: `tx-options-${tx.id}`, open: ui.optionsOpen })}</div>`;

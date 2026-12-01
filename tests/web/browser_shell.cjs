@@ -178,6 +178,10 @@ const json = (status, body) => ({ status, contentType: "application/json", body:
     // 3. idle lock with the privacy cover: wipe first, then the lock screen; unlock again
     ({ context, page } = await newPage(browser, { clock: true }));
     await login(page);
+    const lockCalls = [];
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname === "/api/auth/lock") lockCalls.push({ method: request.method(), headers: request.headers(), body: request.postData() });
+    });
     const before = await page.evaluate(() => document.querySelectorAll("#view").length);
     await page.evaluate(() => {
       Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
@@ -203,6 +207,13 @@ const json = (status, body) => ({ status, contentType: "application/json", body:
       text: document.getElementById("app").innerText,
     }));
     check("idle_lock_wipes_view", before === 1 && locked && after.views === 0 && !/€|Übersicht|Buchungen/.test(after.text), JSON.stringify(after));
+    // The client's idle wipe also locks the server session at once (POST /api/auth/lock, passive, no body).
+    await page.waitForTimeout(300);
+    const lockCall = lockCalls[0];
+    check("idle_lock_locks_server_session_request", lockCalls.length === 1 && lockCall.method === "POST" && lockCall.headers["x-kassensturz"] === "1"
+      && lockCall.headers["x-kassensturz-activity"] === undefined && !lockCall.body, JSON.stringify(lockCalls));
+    const serverSide = await page.evaluate(() => fetch("/api/overview", { credentials: "same-origin" }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => null) })));
+    check("idle_lock_locks_server_session", serverSide.status === 401 && serverSide.body?.locked === true, JSON.stringify(serverSide));
     await page.fill("[data-screen=lock] input[name=password]", password);
     await page.click("[data-screen=lock] button[type=submit]");
     check("unlock_brings_the_app_back", await page.waitForSelector("#view:not(.is-pending)", { timeout: 8000 }).then(() => true, () => false));

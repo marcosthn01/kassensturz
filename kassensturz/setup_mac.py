@@ -280,6 +280,21 @@ def tailnet_lock_waiver(home: Optional[Path] = None) -> Optional[dict]:
     return None
 
 
+def end_tailnet_lock_waiver(home: Optional[Path] = None) -> bool:
+    """`kassensturz check` in the Terminal, once Tailnet Lock is on: the stored „ohne Tailnet Lock“ ends, as at the
+    next `kassensturz setup`, so turning Tailnet Lock off later blocks again instead of showing yellow. The server
+    never calls this (its sandbox cannot write setup.json). True when there was a decision to end."""
+    paths = Paths(home or Path.home())
+    state = load_state(paths)
+    lock = state.get("tailnet_lock") if isinstance(state.get("tailnet_lock"), dict) else {}
+    since = lock.get("owner_accepted_without")
+    if not (isinstance(since, str) and since):
+        return False
+    state["tailnet_lock"] = {"on_since": lock.get("on_since") or now_iso(), "checked_at": now_iso()}
+    save_state(paths, state)
+    return True
+
+
 class TerminalUI:
     """Questions and answers in the Terminal, in German."""
 

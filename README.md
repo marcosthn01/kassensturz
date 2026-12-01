@@ -13,6 +13,21 @@ Geräten. Aus dem Internet und aus deinem WLAN ist es nicht erreichbar.
 - **Einrichten:** [Schritt für Schritt am Mac](docs/mac-einrichtung.md), einmalig, etwa eine Stunde.
 - **Sicherheit im Detail:** [docs/security-model.md](docs/security-model.md). Abschnitt 1 ist für dich geschrieben.
 
+## So ist die App aufgebaut
+
+Unten am iPhone (auf breiten Bildschirmen links in der Seitenleiste) gibt es fünf Bereiche:
+
+| Bereich | Was du dort siehst |
+|---|---|
+| **Übersicht** | was bis zum nächsten Gehalt noch frei ist, die Prognose und die Hinweise |
+| **Buchungen** | alle Umsätze mit Suche und Filtern; tippen öffnet eine Buchung mit Kategorie, Notiz und Belegen |
+| **Ausgaben** | der Gehaltsmonat nach Kategorien, im Vergleich zum Üblichen, Budgets und der Monatsrückblick |
+| **Verträge** | Verträge und Abos mit nächstem Termin, Preisverlauf und Kündigungsfrist |
+| **Konten** | Kontostände, Vermögen, Sparziele und die Bankverbindungen |
+
+Das **Zahnrad** oben rechts öffnet die Einstellungen: Konten, Apple Pay, CSV-Import, Kategorien, Mitteilungen und
+„Sicherheit“ (Selbstprüfung, angemeldete Geräte, Notfall-Sperre).
+
 ## Was Kassensturz kann
 
 - **Noch frei bis zum Gehalt:** der Stand deiner Alltagskonten minus alles, was bis zum nächsten Gehalt noch abgeht
@@ -38,6 +53,8 @@ Geräten. Aus dem Internet und aus deinem WLAN ist es nicht erreichbar.
   Notgroschen-Check, Kapitalerträge im Vergleich zum Sparer-Pauschbetrag.
 - **Apple Pay sofort sichtbar:** Ein iPhone-Kurzbefehl meldet jede Apple-Pay-Zahlung. Sie zählt sofort als
   „vorgemerkt“ und wird später mit der Buchung der Bank zusammengeführt.
+- **Belege aus deinem Yahoo-Postfach** (freiwillig): Kaufbelege von Amazon, PayPal & Co. ordnet Kassensturz deinen
+  Buchungen zu. Sie holt ein eigener Abholer, der nur lesen kann ([unten](#e-mail-belege-aus-deinem-yahoo-postfach)).
 - **Verschlüsselte Sicherungen** schreibt der Mac jeden Tag selbst. Öffnen kann sie nur dein Kassensturz-Passwort.
 
 ## Was Kassensturz nie kann
@@ -59,7 +76,8 @@ Das gilt durch den Aufbau des Programms, nicht durch eine Einstellung:
 - **Keine Finanzdaten auf dem iPhone speichern.** Gespeichert ist nur die App selbst. Beim Abmelden löscht
   Kassensturz alles, was es auf dem Gerät hatte.
 - **Keinen kompletten Export in der App anbieten** und kein Passwort in der App ändern lassen. Beides geht nur am Mac
-  im Terminal. Ein Dieb mit deinem iPhone kann also weder alles herunterladen noch dich aussperren.
+  im Terminal (`kassensturz export`, `kassensturz passwort`). Ein Dieb mit deinem iPhone kann also weder alles
+  herunterladen noch dich aussperren.
 - **Sich nicht selbst aktualisieren.** Ein Update installiert Kassensturz nur, wenn du am Mac `ja` tippst.
 
 Was trotzdem passieren kann, steht ehrlich in [Abschnitt 1.3 des Sicherheitsmodells](docs/security-model.md). Kurz:
@@ -74,8 +92,9 @@ Die einzige echte Installation ist **Kassensturz auf deinem Mac, das iPhone übe
 jedem Klick steht in **[docs/mac-einrichtung.md](docs/mac-einrichtung.md)**. Kurzfassung:
 
 1. Am Mac FileVault einschalten. Tailscale auf Mac und iPhone installieren, beide mit demselben Konto. In der
-   Tailscale-Verwaltung HTTPS und Tailnet Lock einschalten. (Gibt es Tailnet Lock in deinem Tarif nicht, fragt dich
-   die Einrichtung einmal, ob es ohne weitergehen soll; die Selbstprüfung zeigt das dann gelb an.)
+   Tailscale-Verwaltung HTTPS einschalten und, dringend empfohlen, Tailnet Lock. (Geht Tailnet Lock bei dir nicht,
+   fragt dich die Einrichtung einmal, ob es ohne weitergehen soll; Kassensturz merkt sich das, und die Selbstprüfung
+   zeigt es gelb an.)
 2. `install-mac.command` herunterladen und im Terminal starten. Es installiert Kassensturz nach
    `~/Kassensturz-Programm` und führt dich durch die Einrichtung (Geräte, Passwort, Hintergrunddienst).
 3. In einem neuen Terminal-Fenster `kassensturz check`: Am Ende soll „Alles in Ordnung.“ stehen. Eine Zeile mit
@@ -104,8 +123,8 @@ PIN ändern“. Abhaken geht nur am Mac mit `kassensturz umstieg erledigt`.
 
 [Enable Banking](https://enablebanking.com) ist ein zugelassener Kontoinformationsdienst, für Privatleute und eigene
 Konten kostenlos. Kassensturz bekommt darüber eine **Lese-Freigabe** für deine DKB-Konten. Sie gilt höchstens 180 Tage
-und lässt sich nur mit deiner Bestätigung in der DKB-App erneuern. Kassensturz ruft dann automatisch ab, höchstens
-alle 6 Stunden.
+und lässt sich nur mit deiner Bestätigung in der DKB-App erneuern. Kassensturz ruft dann von selbst ab, alle 6 Stunden
+(öfter erlaubt die Bankregel nicht; seltener oder aus stellst du unter Konten → Bankverbindungen → „Abrufen“ ein).
 
 1. Am Mac im Terminal: `kassensturz bank`. Es fragt dein Kassensturz-Passwort und erzeugt den Schlüssel selbst. Der
    geheime Teil liegt nur verschlüsselt im Tresor von Kassensturz, nie als Datei. Abgelegt wird nur das Zertifikat
@@ -154,7 +173,8 @@ nichts. Für einen neuen Stand einfach einen neuen Export hochladen.
 
 ### Apple Pay
 
-In Kassensturz: Einstellungen → Apple Pay → „Link erneuern“. Der Link erscheint **nur dieses eine Mal**: kopieren und
+In Kassensturz: Einstellungen → Apple Pay → „Link erstellen“ (oder „Link erneuern“, falls schon einer besteht). Der
+Link erscheint **nur dieses eine Mal**: kopieren und
 in eine Kurzbefehle-Automation eintragen (Kurzbefehle → Automation → Wallet → deine Karten, „Sofort ausführen“ →
 Aktion „Inhalte von URL abrufen“, Methode POST, Anfragetext JSON mit `amount` = Betrag, `merchant` = Händler,
 `card` = Karte oder Ausweis). Jede kontaktlose Apple-Pay-Zahlung erscheint dann sofort als vorgemerkte Buchung.
@@ -186,10 +206,11 @@ So ist es gebaut ([docs/build-plan.md](docs/build-plan.md) §4, [Sicherheitsmode
   Lesen. Wer deinen entsperrten Mac in der Hand hat, könnte es aus dem Schlüsselbund holen – wie bei jedem
   Mail-Programm auf dem Mac. Widerrufen kannst du es jederzeit bei Yahoo.
 
-In der App siehst du unter den Belegen einer Buchung die Absender-Domain und den Betreff als „Text des Absenders“.
-Kündigt eine Mail eine Preisänderung an und passt der Absender zu einem deiner Verträge, öffnet der Hinweis diesen
-Vertrag. Ob der Abholer läuft, zeigt `kassensturz yahoo status` (und die Selbstprüfung). Entfernen:
-`kassensturz yahoo entfernen`, danach das App-Passwort bei Yahoo widerrufen.
+In der App stehen bei einer Buchung unter „Belege aus dem Postfach“ die Absender-Domain und der Betreff, markiert als
+„Betreff (Text des Absenders)“. Kündigt eine Mail eine Preisänderung an und passt der Absender zu einem deiner
+Verträge, öffnet der Hinweis diesen Vertrag. Ob der Abholer läuft, zeigt `kassensturz yahoo status`, die
+Selbstprüfung und in der App Konten → Bankverbindungen → „E-Mail-Belege“ (nur der Stand und der Befehl, kein
+Eingabefeld). Entfernen: `kassensturz yahoo entfernen`, danach das App-Passwort bei Yahoo widerrufen.
 
 ## Befehle am Mac
 
@@ -268,8 +289,8 @@ Die ganze Tabelle steht im [Sicherheitsmodell, Abschnitt 1.5](docs/security-mode
   Neustart weiter abgerufen wird, kann der Tresor-Schlüssel im Schlüsselbund deines Macs liegen
   (`kassensturz auto-entsperren`). Die Sicherungen hängen nicht davon ab.
 - Am iPhone setzt Face ID dein Passwort ein. Nach 5 Minuten ohne Tippen löscht die App die Anzeige und fragt das
-  Passwort wieder. Heikle Schritte (Bankfreigabe, Apple-Pay-Link, neues Gerät für Mitteilungen) brauchen eine frische
-  Passwort-Bestätigung.
+  Passwort wieder (einstellbar unter Einstellungen → Sicherheit; länger nur mit deinem Passwort). Heikle Schritte
+  (Bankfreigabe, Apple-Pay-Link, neues Gerät für Mitteilungen) brauchen eine frische Passwort-Bestätigung.
 - Volle IBANs zeigt die App nicht, nur `DE…1234`. Texte von Fremden (Verwendungszweck) stehen sichtbar als
   „Text des Absenders“ da.
 - Kassensturz läuft am Mac in einer Sandbox und kommt nicht an deine übrigen Dateien heran. Klappt die Sandbox auf

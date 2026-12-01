@@ -248,6 +248,13 @@ def _valid_record(record: Any, now: float) -> bool:
     return -CLOCK_SKEW <= now - record["created"] < SESSION_MAX
 
 
+def _locked_by_hand(record: dict) -> bool:
+    """The session was locked on purpose (`POST /api/auth/lock`). Any value but a plain 0/false/absent counts
+    as locked (fail closed); only `mark_auth` (the password) clears it."""
+    value = record.get("locked", 0)
+    return value not in (0, False, None)
+
+
 def _sessions(db: Database) -> dict:
     value = db.get_setting(SESSIONS, {})
     return value if isinstance(value, dict) else {}
@@ -640,7 +647,8 @@ class Security:
             self._remove([key])
             return None
         seen = max(float(record["seen"]), self._seen.get(key, 0.0))
-        return SessionInfo(key=key, id=record["id"], record=record, locked=now - seen > idle_seconds(self.db))
+        return SessionInfo(key=key, id=record["id"], record=record,
+                           locked=_locked_by_hand(record) or now - seen > idle_seconds(self.db))
 
     def touch(self, info: SessionInfo) -> None:
         """A user-initiated request (activity header): the idle timer starts again. Never for a
@@ -662,9 +670,17 @@ class Security:
         with self._lock:
             self._seen[info.key] = now
             self._seen_written[info.key] = now
-        self._set(info.key, seen=now, last_auth=now, step_up_at=now)
-        info.record.update(seen=now, last_auth=now, step_up_at=now)
+        self._set(info.key, seen=now, last_auth=now, step_up_at=now, locked=0)
+        info.record.update(seen=now, last_auth=now, step_up_at=now, locked=0)
         info.locked = False
+
+    def lock_session(self, info: SessionInfo) -> None:
+        """Lock this one session at once, as if it had been idle (`POST /api/auth/lock`, the client's own idle
+        wipe). Only the password opens it again (`unlock`); a later activity header changes nothing, and a
+        step-up confirmation given before the lock does not count any more. Idempotent; the session stays."""
+        self._set(info.key, locked=1, step_up_at=0)
+        info.record.update(locked=1, step_up_at=0)
+        info.locked = True
 
     def step_up_ok(self, info: Optional[SessionInfo]) -> bool:
         if info is None or info.locked:
@@ -707,7 +723,7 @@ class Security:
                 "device": record.get("device") if isinstance(record.get("device"), str) else None,
                 "created": iso(record["created"]),
                 "last_used": iso(seen),
-                "locked": now - seen > idle,
+                "locked": _locked_by_hand(record) or now - seen > idle,
                 "current": current is not None and key == current.key,
                 "_seen": seen,
             })

@@ -4,8 +4,11 @@ Static guard rails over ``kassensturz/web/**`` (CSP-ready markup, pinned raw-HTM
 allowlist, no network outside the API client), the Node tests in ``tests/web/*.test.mjs`` (sw.js text
 table and safeTarget, lib/api.js activity header, step-up retry and wipe), and one Chromium run of
 ``tests/web/browser_shell.cjs`` against a real server (idle wipe, polling without the activity
-header, step-up sheet, blocked screens, privacy cover, logout wipe, zero CSP violations). The Node
-and browser parts skip when node or Playwright is missing.
+header, step-up sheet, blocked screens, privacy cover, logout wipe, zero CSP violations), plus one of
+``tests/web/browser_shared.cjs`` for the shared pieces (each page's cleanup runs exactly once when its
+view leaves, also under view transitions; menus in sheets; sheet heads; dom.js, charts.js and
+shared.js helpers). Guards for third-party text (Hinweis and receipt subjects). The Node and browser
+parts skip when node or Playwright is missing.
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "kassensturz" / "web"
 NODE_TESTS = sorted((ROOT / "tests" / "web").glob("*.test.mjs"))
 BROWSER_TEST = ROOT / "tests" / "web" / "browser_shell.cjs"
+SHARED_TEST = ROOT / "tests" / "web" / "browser_shared.cjs"
 TEXT_SUFFIXES = {".js", ".mjs", ".css", ".html", ".webmanifest", ".json", ".svg"}
 
 
@@ -110,11 +114,10 @@ def test_nothing_is_loaded_from_another_server():
     assert found == []
 
 
-# Only the API client and the service worker talk to the network. pages/verbindungen.js still has the
-# old Apple-Pay test button (a POST to the wallet hook); its rebuild uses lib/api.js. Stale entries
-# here are harmless; a new file with fetch() fails.
+# Only the API client and the service worker talk to the network. Every page is rebuilt on lib/api.js:
+# no exceptions are left, and a new file with fetch() fails.
 FETCH_ALLOWED = {"kassensturz/web/lib/api.js", "kassensturz/web/sw.js"}
-FETCH_PENDING_REBUILD = {"kassensturz/web/pages/verbindungen.js"}
+FETCH_PENDING_REBUILD: set[str] = set()
 
 
 def test_only_the_api_client_fetches():
@@ -128,6 +131,13 @@ def test_only_the_api_client_fetches():
     assert found == []
 
 
+def test_fetch_allowlist_has_no_stale_entries():
+    for name in FETCH_ALLOWED:
+        assert (ROOT / name).is_file(), name
+        assert re.search(r"(?<![\w.])fetch\(", (ROOT / name).read_text(encoding="utf-8")), f"{name} no longer fetches: drop it"
+    assert FETCH_PENDING_REBUILD == set()
+
+
 # -- pinned raw-HTML sinks (security-model §3.8, T10) ----------------------------------------------------
 #
 # Every line in web/**.js that writes markup without the escaping html`` template is pinned here by the
@@ -138,7 +148,9 @@ SINK = re.compile(r"\braw\(|\.innerHTML\b|\.outerHTML\b|insertAdjacentHTML|docum
                   r"setHTMLUnsafe|parseHTMLUnsafe|\bDOMParser\b")
 CONSTANT_RAW = re.compile(r"""\braw\((?:"[^"\\$`]*"|'[^'\\$`]*'|`[^`\\$]*`)\)""")
 
-# {file: {hash: (how many such statements, why it is safe)}}. Stale entries (a sink that went away) are fine.
+# {file: {hash: (how many such statements, why it is safe)}}. Exact: a sink that went away must leave this
+# table too (test_pinned_sinks_are_exact), so a pin can never cover a later, different line by accident.
+# No page writes raw HTML: every page renders through html`` and mount().
 PINNED_SINKS = {
     "kassensturz/web/lib/charts.js": {
         "ed113a6e9288": (1, "line chart: svg built from numbers and esc(), caption from html``"),
@@ -164,10 +176,6 @@ PINNED_SINKS = {
         "f6b69a8b6538": (1, "sheet overlay: html`` result"),
         "ea9a328c55ae": (1, "sheet aria attributes through esc()"),
         "4c6cc4577844": (1, "action sheet overlay: html`` result"),
-    },
-    "kassensturz/web/pages/verbindungen.js": {
-        "aaca0bbfda07": (1, "old consent pop-up placeholder, a constant (page rebuild pending)"),
-        "42a102d7caaf": (1, "old connect form input attributes (page rebuild pending)"),
     },
 }
 
@@ -208,10 +216,66 @@ def test_raw_html_sinks_are_pinned():
     assert problems == [], "new or changed raw-HTML sink; review it, then pin its hash:\n" + "\n".join(problems)
 
 
+def test_pinned_sinks_are_exact():
+    counts: dict[tuple[str, str], int] = {}
+    for path, _number, _text, digest in _sink_lines():
+        counts[(path, digest)] = counts.get((path, digest), 0) + 1
+    stale = [f"{path}: {digest} pinned {pin[0]}×, found {counts.get((path, digest), 0)}×"
+             for path, pins in PINNED_SINKS.items() for digest, pin in pins.items() if counts.get((path, digest), 0) != pin[0]]
+    assert stale == [], "remove or correct these pins:\n" + "\n".join(stale)
+
+
+def test_no_page_writes_raw_html():
+    assert [entry for entry in _sink_lines() if entry[0].startswith("kassensturz/web/pages/")] == []
+
+
 def test_the_shell_itself_writes_no_raw_html():
     shell = {"kassensturz/web/app.js", "kassensturz/web/lib/api.js", "kassensturz/web/lib/jobs.js", "kassensturz/web/lib/push.js",
              "kassensturz/web/sw.js"}
     assert [entry for entry in _sink_lines() if entry[0] in shell] == []
+
+
+# -- third-party text (security-model §3.23, item third-party-text-ui) ------------------------------------
+#
+# What a bank, a merchant or a mail sender wrote (Hinweis subjects, receipt subjects) is shown as data under
+# its own label, never as the title of a row or inside a sentence of the app.
+
+TITLE_WITH_SUBJECT = re.compile(
+    r"""class=["'][^"']*\btitle\b[^"']*["'][^>]*>[^<]*\$\{[^}]*\bsubject(?:_text)?\b"""  # <span class="title">${x.subject}
+    r"""|\btitle\s*:\s*[^,}]*\.subject(?:_text)?\b""",  # row({title: item.subject})
+)
+
+
+def test_hinweis_subject_is_shown_as_data():
+    text = (WEB / "pages" / "hinweise.js").read_text(encoding="utf-8")
+    assert re.search(r'class="subject">Betrifft: \$\{subject\}<', text), "hinweise.js must render „Betrifft: <subject>“ in its own line"
+    assert "Betrifft: ${subject}" in text
+
+
+def test_no_page_puts_a_subject_into_a_title():
+    found = []
+    for path in sorted((WEB / "pages").glob("*.js")):
+        for number, line in code_lines(path):
+            if "navigator.share(" in line:
+                continue  # the system share sheet's title is the letter's own subject (our text), not a row
+            if TITLE_WITH_SUBJECT.search(line):
+                found.append(f"{rel(path)}:{number}: {line.strip()[:120]}")
+    assert found == []
+
+
+def test_the_guard_sees_a_subject_in_a_title():
+    assert TITLE_WITH_SUBJECT.search('html`<span class="title">${item.subject}</span>`')
+    assert TITLE_WITH_SUBJECT.search("row({ title: hint.subject, meta })")
+    assert TITLE_WITH_SUBJECT.search('<p class="item title big">Neu: ${e.subject_text}</p>')
+    assert not TITLE_WITH_SUBJECT.search('html`<span class="subject">Betrifft: ${subject}</span>`')
+
+
+def test_receipt_subjects_only_under_their_label():
+    # emails[].subject_text is rendered in exactly one place: the booking sheet, under its label.
+    users = [rel(p) for p in web_files(".js") if "subject_text" in p.read_text(encoding="utf-8")]
+    assert users == ["kassensturz/web/lib/shared.js"], users
+    shared = (WEB / "lib" / "shared.js").read_text(encoding="utf-8")
+    assert re.search(r'receipt-label">Betreff \(Text des Absenders\)</span><span class="title receipt-subject">\$\{subject\}', shared)
 
 
 # -- storage (security-model §3.12) -------------------------------------------------------------------
@@ -354,6 +418,34 @@ def live_server(tmp_path):
         except subprocess.TimeoutExpired:
             process.kill()
         log.close()
+
+
+def _run_browser(script: Path, live_server, timeout: int = 240) -> dict:
+    env = _playwright_env()
+    port, password = live_server
+    result = subprocess.run([shutil.which("node"), str(script), str(port), password], capture_output=True, text=True,
+                            env=env, timeout=timeout, cwd=ROOT)
+    assert result.returncode == 0, result.stderr[-3000:]
+    return json.loads(result.stdout)
+
+
+def test_shared_pieces_in_chromium(live_server):
+    """Page lifetime under view transitions, popovers in sheets, sheet heads and the shared helpers."""
+    report = _run_browser(SHARED_TEST, live_server, timeout=300)
+    failed = {name: value for name, value in report["checks"].items() if value is not True}
+    assert report["errors"] == []
+    assert failed == {}
+    assert report["csp"] == []
+    expected = {
+        "lifetime_view_transitions_used", "lifetime_sequential_tabs", "lifetime_page_still_reacts", "lifetime_double_tap_before_render",
+        "lifetime_shown_before_render_finished", "lifetime_tap_during_transition", "lifetime_skipped_transitions",
+        "lifetime_without_transitions", "lifetime_refresh", "lifetime_wipe", "popover_above_sheets", "popover_below_toasts",
+        "popover_tap_in_sheet_picks", "sheet_grabber_44", "sheet_grabber_leaves_buttons", "sheet_long_title", "sheet_long_title_text130",
+        "search_field_target_44", "removable_chip_calm", "gear_label", "table_rows_lazy", "attention_rows", "tx_rows",
+        "copy_text_success", "copy_text_failure", "booking_sheet_receipts", "setting_row_title_whole", "line_axis_labels",
+        "column_chart_axis_and_average", "sidebar_theme_not_cut", "settings_theme_not_cut_text160",
+    }
+    assert expected <= set(report["checks"]), expected - set(report["checks"])
 
 
 def test_the_shell_in_chromium(live_server):

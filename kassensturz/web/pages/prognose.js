@@ -159,6 +159,14 @@ function axisDay(point, index) {
   return AXIS_DAY.format(new Date(y, m - 1, d));
 }
 
+/**
+ * Index of the salary in a curve: the first point with an event `is_salary: true` (api-contract §2.6;
+ * in salary mode it lies on period.salary_date, a server test pins that). -1 without a salary.
+ */
+export function salaryIndexOf(points) {
+  return (Array.isArray(points) ? points : []).findIndex((p) => Array.isArray(p?.events) && p.events.some((e) => e && e.is_salary === true));
+}
+
 function chartPoints(f) {
   return (Array.isArray(f.curve) ? f.curve : [])
     .filter((p) => p && ISO.test(p.date || "") && isCents(p.balance))
@@ -170,7 +178,8 @@ function drawChart(host, f, words, days) {
   const points = all.slice(0, Math.min(all.length, days + 1));
   const wide = window.matchMedia?.("(min-width: 1000px)").matches;
   const markers = [];
-  const salaryIndex = words.salaryDate ? points.findIndex((p) => p.x === words.salaryDate) : -1;
+  const salaryIndex = salaryIndexOf(points);
+  const salaryDate = salaryIndex >= 0 ? points[salaryIndex].x : words.salaryDate;
   const lowDate = f.period_lowest?.date;
   const lowIndex = ISO.test(lowDate || "") ? points.findIndex((p) => p.x === lowDate) : -1;
   if (salaryIndex > 0) markers.push({ index: salaryIndex, label: "Gehalt" });
@@ -180,7 +189,7 @@ function drawChart(host, f, words, days) {
   const buffer = Number(f.buffer) || 0;
   const threshold = buffer > 0 ? { value: buffer, label: `Puffer ${eurWhole(buffer)}` } : { value: 0, label: "0 €" };
   const answer = lowIndex >= 0
-    ? `Tiefster Stand ${eurWhole(f.period_lowest.balance)} am ${dateShortDE(lowDate)}${words.salaryDate ? `, Gehalt am ${dateShortDE(words.salaryDate)}` : ""}`.replace(/\.?$/, ".")
+    ? `Tiefster Stand ${eurWhole(f.period_lowest.balance)} am ${dateShortDE(lowDate)}${salaryDate ? `, Gehalt am ${dateShortDE(salaryDate)}` : ""}`.replace(/\.?$/, ".")
     : "Verlauf deiner Alltagskonten.";
   const chart = document.createElement("div");
   chart.className = "chart";
@@ -188,19 +197,13 @@ function drawChart(host, f, words, days) {
   lineChart(chart, { points, height: wide ? 260 : 200, axis: "right", markers, threshold, format: (v) => eur(v), ariaLabel: answer, xLabel: axisDay });
   const table = host.parentElement?.querySelector("[data-table]");
   if (!table) return;
-  // „Als Tabelle": the rows (up to 121) are filled in only when it is opened.
+  // „Als Tabelle": tableView() fills the rows (up to 121) in only when it is opened.
   const rows = points.map((p) => [
     `${weekdayShort(p.x)} ${dateShortDE(p.x)}`,
     eur(p.y),
     p.events.length ? p.events.map((e) => `${e.name || "Vertrag"} ${eur(e.amount, { sign: true })}`).join(", ") : "–",
   ]);
-  mount(table, tableView(["Datum", "Stand", "Buchungen an dem Tag"], [], [1]));
-  const details = table.querySelector("details");
-  details?.addEventListener("toggle", () => {
-    const body = details.querySelector("tbody");
-    if (!details.open || !body || body.childElementCount) return;
-    mount(body, html`${rows.map((r) => html`<tr><td>${r[0]}</td><td class="r">${r[1]}</td><td>${r[2]}</td></tr>`)}`);
-  });
+  mount(table, tableView(["Datum", "Stand", "Buchungen an dem Tag"], rows, [1]));
 }
 
 /** Notice card for a failed load: fixed title, the German reason from lib/api.js, „Erneut versuchen" (data-retry). */

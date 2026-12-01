@@ -226,7 +226,7 @@ export async function render(view, route, app) {
       subtitle: { key: "buchungen", explain: SUBTITLE_EXPLAIN, context },
       actions: [{ icon: "plus", label: "Buchung hinzufügen", action: "bk-add" }],
     })}
-    <div class="bk-search" role="search"><label class="bk-search-band">${searchField({ name: "q", placeholder: "Händler, Zweck, Notiz oder Betrag", value: state.q })}</label></div>
+    <div class="bk-search" role="search">${searchField({ name: "q", placeholder: "Händler, Zweck, Notiz oder Betrag", value: state.q })}</div>
     <div class="bk-controls" data-bk-controls></div>
     <div class="bk-status" data-bk-status aria-live="polite"></div>
     <div class="bk-results" data-bk-results></div>
@@ -325,18 +325,6 @@ export async function render(view, route, app) {
     return html`<section class="bk-day" data-day="${day}">${txListByDay(dayItems)}</section>`;
   }
 
-  /** txRow has no receipt glyph yet (design-spec §5.5): add it to the end meta of rows with receipts. */
-  function markReceipts(root) {
-    for (const tx of items) {
-      if (!(Number(tx.emails) > 0)) continue;
-      const end = root.querySelector(`[data-tx="${Number(tx.id)}"] .end`);
-      if (!end || end.querySelector(".bk-receipt")) continue;
-      const box = document.createElement("span");
-      mount(box, html`<span class="meta bk-receipt" role="img" aria-label="Beleg vorhanden">${icon("receipt", { size: 13 })}</span>`);
-      end.append(...box.childNodes);
-    }
-  }
-
   function groupByDay(list) {
     const days = [];
     for (const tx of list) {
@@ -353,7 +341,6 @@ export async function render(view, route, app) {
       mount(results, noResults());
     } else {
       mount(results, html`${groupByDay(items).map((d) => dayBlock(d.day, d.items))}`);
-      markReceipts(results);
     }
     renderFoot();
   }
@@ -375,7 +362,6 @@ export async function render(view, route, app) {
       mount(tmp, html`${groupByDay(rest).map((d) => dayBlock(d.day, d.items))}`);
       results.append(...tmp.childNodes);
     }
-    markReceipts(results);
     renderFoot();
   }
 
@@ -1054,17 +1040,12 @@ function addBooking({ accountList, findCategory, preset, kind, onSaved }) {
       counterparty: clip($("input[name=counterparty]", root).value, 120),
     };
     if (form.categoryId) body.category_id = Number(form.categoryId);
+    // The note goes with the booking in the same request (api-contract §3.4): stored together or not at all.
+    if (note) body.note = note;
     try {
       await busy(saveButton, async () => {
         const result = await api.post("/api/transactions", body);
         const newId = Number(result?.id);
-        if (note && ID.test(String(newId))) {
-          try {
-            await api.patch(`/api/transactions/${newId}`, { note });
-          } catch (error) {
-            if (!error?.cancelled) toast("Die Buchung ist gespeichert, die Notiz nicht. Trag sie in der Buchung noch einmal ein.", { error: true });
-          }
-        }
         invalidateCaches();
         s.markClean();
         s.close();

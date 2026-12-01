@@ -300,6 +300,13 @@ MIGRATIONS: list[str] = [
         ELSE title END;
     UPDATE insights SET body = '' WHERE type = 'salary' OR key LIKE 'mailprice:%';
     """,
+    # 6: the day a contract was marked as cancelled (its effective term end stays the one the cancellation was
+    # in time for, api-contract §3.8), and no placeholder institution „Manuell“ for accounts made by hand.
+    """
+    ALTER TABLE contracts ADD COLUMN cancelled_at TEXT;
+    UPDATE accounts SET institution = '' WHERE institution = 'Manuell' AND connection_id IS NULL
+        AND external_id LIKE 'manual:%';
+    """,
 ]
 
 # user_version once the read-only migration has run. Below it the database may still hold the

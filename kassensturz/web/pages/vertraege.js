@@ -19,7 +19,7 @@
 
 import { api, ApiError } from "../lib/api.js";
 import {
-  $, actionSheet, amountInput, avatar, busy, CHEVRON, chips, dateTile, disclosure, emptyState, group, hero, html, icon, iconTile,
+  $, actionSheet, amountInput, avatar, busy, CHEVRON, chips, copyText, dateTile, disclosure, emptyState, group, hero, html, icon, iconTile,
   menu, mount, on, pageHeader, row, section, segmented, sheet, showError, skeleton, switchRow, tag, toast,
 } from "../lib/dom.js";
 import {
@@ -190,30 +190,6 @@ function rowTag(c) {
 function errorState(textLine, error) {
   const reason = error instanceof ApiError && typeof error.message === "string" ? error.message : "";
   return emptyState({ icon: "exclamation-circle", title: textLine, text: reason || "Bitte versuch es gleich noch einmal.", action: { label: "Erneut versuchen", action: "vt-retry" } });
-}
-
-/** Clipboard with a fallback; true when it worked (copyText() in dom.js always says „Kopiert."). */
-async function writeClipboard(value) {
-  try {
-    await navigator.clipboard.writeText(value);
-    return true;
-  } catch {
-    const area = document.createElement("textarea");
-    area.value = value;
-    area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.opacity = "0";
-    document.body.append(area);
-    area.select();
-    let ok = false;
-    try {
-      ok = document.execCommand("copy");
-    } catch {
-      ok = false;
-    }
-    area.remove();
-    return ok;
-  }
 }
 
 /** Mark a contract as cancelled (or back), with „Rückgängig". */
@@ -1472,9 +1448,7 @@ async function openLetter({ c, view, app, later, alive, registerOff }) {
       if (link) {
         go(link);
       } else {
-        const copied = await writeClipboard(letter.text);
-        if (copied) toast("Text kopiert – füge ihn in die E-Mail ein.");
-        else toast("Kopieren hat nicht geklappt. Kopiere den Text aus der Vorschau.", { error: true });
+        await copyText(letter.text, { message: "Text kopiert – füge ihn in die E-Mail ein.", error: "Kopieren hat nicht geklappt. Kopiere den Text aus der Vorschau." });
         go(`mailto:${addressPart(to)}?subject=${encodeURIComponent(letter.subject)}`);
       }
       askWhenBack();
@@ -1495,33 +1469,15 @@ async function openLetter({ c, view, app, later, alive, registerOff }) {
 
   on(s.element, "click", "[data-vt-copy]", async () => {
     if (timer || normAddress(addrInput.value) !== saved.address) await flush();
-    const copied = await writeClipboard(letter.text);
-    if (!copied) {
-      toast("Kopieren hat nicht geklappt. Markiere den Text in der Vorschau.", { error: true });
-      return;
-    }
-    toast("Kopiert.");
+    const copied = await copyText(letter.text, { error: "Kopieren hat nicht geklappt. Markiere den Text in der Vorschau." });
+    if (!copied) return;
     later(ask, 600);
   });
 }
 
 // ---------------------------------------------------------------------------- entry
 
-/**
- * With a view transition the shell swaps the page in after it stored this page's cleanup, and then
- * runs that cleanup at once (app.js renderRoute → reveal → swap → runCleanup; see the report). The
- * cleanup therefore only acts once the page is on screen (#view) or gone, never while it is still
- * being swapped in.
- */
-function guardCleanup(view, cleanup) {
-  return () => {
-    if (view.isConnected && view.id !== "view") return;
-    cleanup();
-  };
-}
-
 export async function render(view, route, app) {
   const id = route.params?.id ?? (route.parts?.length > 1 ? route.parts[1] : null);
-  const result = id !== null && id !== undefined ? await renderDetail(view, route, app) : await renderList(view, route, app);
-  return typeof result === "function" ? guardCleanup(view, result) : result;
+  return id !== null && id !== undefined ? renderDetail(view, route, app) : renderList(view, route, app);
 }

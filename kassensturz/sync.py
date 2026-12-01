@@ -36,7 +36,34 @@ log = logging.getLogger("kassensturz.sync")
 CONNECTORS: dict[str, type[Connector]] = {"enablebanking": EnableBankingConnector}
 
 MIN_SYNC_HOURS = 6.0  # PSD2 RTS Art. 36(5): at most four unattended accesses per 24 hours
+SYNC_HOURS = (6, 12, 24)  # the rhythms the owner can choose (setting `sync_hours`); null = the connector's own
+SYNC_HOURS_TEXT = "Automatisch abrufen: bitte alle 6, 12 oder 24 Stunden."
 SYNC_STATE_KEYS = ("history_loaded", "session_invalid")  # the only consent-state keys a sync changes
+CONSENT_MAX_DAYS_KEY = "consent_max_days"  # in `connections.config`: the bank's longest consent, in days (not secret)
+
+
+def sync_hours_value(value: object) -> Optional[int]:
+    """6, 12 or 24 (a JSON number with that value), else None. Booleans and texts are not hours."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value) if value in SYNC_HOURS else None
+
+
+def chosen_sync_hours(db: Database) -> Optional[int]:
+    """The owner's rhythm (`sync_hours`); None for the default or a stored value that is not 6, 12 or 24."""
+    return sync_hours_value(db.get_setting("sync_hours"))
+
+
+def auto_sync_on(db: Database) -> bool:
+    """The global „Automatisch abrufen“ (setting `auto_sync`, default on). Only an explicit `false` switches it off."""
+    return db.get_setting("auto_sync", True) is not False
+
+
+def consent_max_days(config: dict) -> Optional[int]:
+    value = config.get(CONSENT_MAX_DAYS_KEY) if isinstance(config, dict) else None
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 3650:
+        return None
+    return value
 HOST = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+", re.ASCII)
 
 LOCKED = "Bitte einmal mit deinem Passwort anmelden, damit Kassensturz den Bankzugang entschlüsseln kann."
@@ -119,14 +146,21 @@ class SyncService:
         )
         out = []
         now = datetime.now(timezone.utc)
+        globally_on = auto_sync_on(self.db)
+        chosen = chosen_sync_hours(self.db)
         for row in rows:
             cls = CONNECTORS.get(row["type"])
             try:
                 config = json.loads(row["config"] or "{}")
             except ValueError:
                 config = {}
+            config = config if isinstance(config, dict) else {}
             until = parse_time(row["consent_until"])
             job = self.jobs.running_for(row["id"])
+            # The rhythm of unattended fetches: the owner's choice, else the connector's own; none when off for all.
+            hours = None
+            if globally_on and cls and cls.auto_hours:
+                hours = max(MIN_SYNC_HOURS, float(chosen or cls.auto_hours))
             out.append({
                 "id": row["id"],
                 "type": row["type"],
@@ -139,9 +173,10 @@ class SyncService:
                 "auto_sync": bool(row["auto_sync"]),
                 "created_at": row["created_at"],
                 "needs_authorization": bool(cls and cls.needs_authorization),
-                "auto_hours": max(MIN_SYNC_HOURS, float(cls.auto_hours)) if cls and cls.auto_hours else None,
+                "auto_hours": hours,
                 "setup_complete": bool(config.get("app_id") and config.get("checked_at")),
                 "valid_until": row["consent_until"],
+                "consent_max_days": consent_max_days(config),
                 "renewal_allowed": until is None or until - now <= timedelta(days=RENEWAL_DAYS),
                 "accounts": self.db.all("SELECT id, name, type, balance_cents FROM accounts WHERE connection_id=?", (row["id"],)),
                 "job": job.as_dict() if job else None,
@@ -246,7 +281,26 @@ class SyncService:
                 raise RenewalNotAllowed()
             url = self._connector(ctx).start_authorization(redirect_url)
             self._save(connection_id, ctx.secrets, ctx.state)
+            self._record_consent_max_days(connection_id, ctx.state.get(CONSENT_MAX_DAYS_KEY))
             return url
+
+    def _record_consent_max_days(self, connection_id: int, days: object) -> None:
+        """The bank's longest consent (from Enable Banking's bank list) is public information: a plain copy in
+        `config`, so the connection list can show it while the vault is locked. Unknown values are not stored."""
+        row = self.db.one("SELECT config FROM connections WHERE id=?", (connection_id,))
+        if row is None:
+            return
+        try:
+            config = json.loads(row["config"] or "{}")
+        except ValueError:
+            config = {}
+        config = config if isinstance(config, dict) else {}
+        value = consent_max_days({CONSENT_MAX_DAYS_KEY: days})
+        if value is None:
+            config.pop(CONSENT_MAX_DAYS_KEY, None)
+        else:
+            config[CONSENT_MAX_DAYS_KEY] = value
+        self.db.execute("UPDATE connections SET config=? WHERE id=?", (json.dumps(config), connection_id))
 
     def _find_pending(self, token: str) -> Optional[tuple[int, dict, dict]]:
         for row in self.db.all("SELECT * FROM connections WHERE type='enablebanking' ORDER BY id"):
@@ -383,11 +437,10 @@ class SyncService:
 
     def due(self) -> list[int]:
         out = []
+        if not auto_sync_on(self.db):
+            return out  # „Automatisch abrufen“ is off for every connection
         now = datetime.now(timezone.utc)
-        try:
-            override = float(self.db.get_setting("sync_hours") or 0)
-        except (TypeError, ValueError):
-            override = 0.0
+        override = chosen_sync_hours(self.db) or 0
         for row in self.db.all("SELECT id, type, status, last_sync_at, auto_sync FROM connections WHERE auto_sync=1"):
             cls = CONNECTORS.get(row["type"])
             if cls is None or cls.auto_hours is None or row["status"] in ("needs_login", "new"):
