@@ -1,4 +1,4 @@
-# Testversion im Internet: render.com → New → Blueprint → dieses Repo.
+# Testversion im Internet, ein Klick: https://render.com/deploy?repo=https://github.com/marcosthn01/kassensturz
 # Läuft mit Beispieldaten, Bank-Verbindungen sind aus, nach ~15 Minuten ohne Nutzung wird alles zurückgesetzt.
 # Für deine echten Konten startest du Kassensturz auf deinem Rechner (start.command).
 services:
@@ -13,8 +13,9 @@ services:
         value: "1"
       - key: KASSENSTURZ_DEMO
         value: "1"
+      # Render fragt beim Anlegen danach: das Passwort, mit dem du dich in der Testversion anmeldest.
       - key: KASSENSTURZ_INITIAL_PASSWORD
-        generateValue: true
+        sync: false
       - key: KASSENSTURZ_TRUSTED_PROXIES
         value: "*"
       - key: KASSENSTURZ_PORT
