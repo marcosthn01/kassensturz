@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template for the Kassensturz LaunchAgent (docs/security-model.md §4.6).
+  kassensturz/setup_mac.py parses this file, replaces the {PLACEHOLDERS} inside the parsed strings
+  (never as text, so no value can break the XML) and writes the result to
+  ~/Library/LaunchAgents/de.kassensturz.server.plist. Absolute paths only, no shell.
+  If the owner accepted running without the sandbox (build plan §1.3), setup_mac.py drops everything
+  before {VENV_PYTHON} from ProgramArguments.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>{LABEL}</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/bin/sandbox-exec</string>
+		<string>-D</string>
+		<string>PROGRAM={PROGRAM}</string>
+		<string>-D</string>
+		<string>DATA={DATA}</string>
+		<string>-D</string>
+		<string>BACKUPS={BACKUPS}</string>
+		<string>-D</string>
+		<string>CONFIG={CONFIG}</string>
+		<string>-D</string>
+		<string>KEYCHAINS={KEYCHAINS}</string>
+		<string>-D</string>
+		<string>SOCKET={SOCKET}</string>
+		<string>-D</string>
+		<string>PYTHON={PYTHON}</string>
+		<string>-D</string>
+		<string>PYTHON_PREFIX={PYTHON_PREFIX}</string>
+		<string>-D</string>
+		<string>VENV_PYTHON={VENV_PYTHON}</string>
+		<string>-D</string>
+		<string>TAILSCALE={TAILSCALE}</string>
+		<string>-D</string>
+		<string>TAILSCALE_ROOT={TAILSCALE_ROOT}</string>
+		<string>-f</string>
+		<string>{PROFILE}</string>
+		<string>{VENV_PYTHON}</string>
+		<string>-E</string>
+		<string>-s</string>
+		<string>-m</string>
+		<string>kassensturz</string>
+		<string>serve</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>KASSENSTURZ_MODE</key>
+		<string>mac</string>
+		<key>KASSENSTURZ_DATA</key>
+		<string>{DATA_DIR}</string>
+		<key>KASSENSTURZ_TRANSPORT</key>
+		<string>{TRANSPORT}</string>
+		<key>KASSENSTURZ_SOCKET</key>
+		<string>{SOCKET}</string>
+		<key>KASSENSTURZ_PORT</key>
+		<string>{PORT}</string>
+		<key>KASSENSTURZ_TAILSCALE</key>
+		<string>{TAILSCALE}</string>
+		<key>PATH</key>
+		<string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>TMPDIR</key>
+		<string>{TMP}</string>
+	</dict>
+	<key>WorkingDirectory</key>
+	<string>{PROGRAM_DIR}</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>30</integer>
+	<key>Umask</key>
+	<integer>63</integer>
+	<key>ProcessType</key>
+	<string>Standard</string>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>StandardOutPath</key>
+	<string>{LOG}</string>
+	<key>StandardErrorPath</key>
+	<string>{LOG}</string>
+</dict>
+</plist>

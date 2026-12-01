@@ -60,7 +60,10 @@ def test_test_instance_switches_bank_connections_off(test_client):
     c = test_client
     assert c.get("/api/auth/state").json()["test_instance"] is True
     assert c.post("/api/auth/setup", json={"password": "lang-genug-1"}, headers=H).status_code == 200
+    # No copy accepts a bank connection over the network any more; the test copy also refuses consents.
     r = c.post("/api/connections", json={"type": "fints", "name": "DKB", "values": {}}, headers=H)
+    assert r.status_code in (404, 405)
+    r = c.post("/api/connections/1/authorize", headers=H)
     assert r.status_code == 403 and "Testversion" in r.json()["detail"]
     # The wizard offers no connector at all, so nobody types a PIN into the public copy.
     assert all(c_["available"] for c_ in c.get("/api/connectors").json())

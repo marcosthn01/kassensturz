@@ -1,42 +1,52 @@
-"""Background jobs that can stop and ask the user something (a TAN, an app approval).
+"""Background jobs (a bank sync) whose progress the web page follows.
 
-A sync runs in its own thread. When the bank wants a confirmation, the job publishes a prompt;
-the web page polls the job, shows the prompt and posts the answer back. Jobs started by the
-scheduler run unattended: a prompt there ends the job with NeedsUser instead of waiting.
+A job runs in its own thread and reports short progress lines. It never asks the user anything:
+there is no prompt, no answer channel and no code input (security-model §3.2). Years of syncs
+taught the owner that Kassensturz may ask for bank approvals and codes; any code that could
+publish such a question could also phish one, so the machinery is gone, not switched off.
+
+What a finished job shows is always a fixed German sentence: a `JobError`, `NeedsUser` or
+`Cancelled` message from Kassensturz's own code. Anything else becomes a generic sentence and
+the details go to the log only.
 """
 
 from __future__ import annotations
 
-import queue
+import logging
 import threading
 import time
-import traceback
 import uuid
 from typing import Any, Callable, Optional
 
+log = logging.getLogger("kassensturz.jobs")
+
+UNEXPECTED = "Unerwarteter Fehler. Die Einzelheiten stehen im Protokoll am Mac."
+
 
 class NeedsUser(Exception):
-    """An unattended run needs the user (a new login, a TAN)."""
+    """The owner has to act outside the job (give a new consent at the bank)."""
 
 
 class Cancelled(Exception):
     pass
 
 
+class JobError(Exception):
+    """A failure whose text is a fixed German sentence meant for the owner."""
+
+
 class Job:
     def __init__(self, title: str, *, interactive: bool, connection_id: Optional[int] = None):
         self.id = uuid.uuid4().hex[:12]
         self.title = title
-        self.interactive = interactive
+        self.interactive = interactive  # started by the owner (True) or by the scheduler
         self.connection_id = connection_id
         self.status = "running"
         self.log: list[str] = []
-        self.prompt: Optional[dict] = None
         self.result: Any = None
         self.error: Optional[str] = None
         self.started_at = time.time()
         self.finished_at: Optional[float] = None
-        self._answers: "queue.Queue[Optional[str]]" = queue.Queue()
         self._cancel = threading.Event()
 
     # -- called by connectors ---------------------------------------------------------------
@@ -49,43 +59,6 @@ class Job:
         if self._cancel.is_set():
             raise Cancelled("Abgebrochen.")
 
-    def waiting(self, message: str, **extra: Any) -> None:
-        """Show a message the user acts on elsewhere (approve in the bank's app). No answer needed."""
-        if not self.interactive:
-            raise NeedsUser(message)
-        self.prompt = {"kind": "wait", "message": message, **extra}
-        self.status = "waiting"
-
-    def done_waiting(self) -> None:
-        if self.prompt and self.prompt.get("kind") == "wait":
-            self.prompt = None
-            self.status = "running"
-
-    def ask(self, message: str, *, kind: str = "text", options: Optional[list] = None, image: Optional[str] = None,
-            secret: bool = False, timeout: float = 600, **extra: Any) -> str:
-        if not self.interactive:
-            raise NeedsUser(message)
-        while not self._answers.empty():
-            self._answers.get_nowait()
-        self.prompt = {"kind": kind, "message": message, "options": options, "image": image, "secret": secret, **extra}
-        self.status = "waiting"
-        deadline = time.time() + timeout
-        try:
-            while True:
-                self.check()
-                try:
-                    answer = self._answers.get(timeout=0.5)
-                except queue.Empty:
-                    if time.time() > deadline:
-                        raise Cancelled("Keine Eingabe innerhalb der Zeit.") from None
-                    continue
-                if answer is None:
-                    raise Cancelled("Abgebrochen.")
-                return answer
-        finally:
-            self.prompt = None
-            self.status = "running"
-
     def sleep(self, seconds: float) -> None:
         end = time.time() + seconds
         while time.time() < end:
@@ -94,12 +67,8 @@ class Job:
 
     # -- called by the API ------------------------------------------------------------------
 
-    def answer(self, value: Optional[str]) -> None:
-        self._answers.put(value)
-
     def cancel(self) -> None:
         self._cancel.set()
-        self._answers.put(None)
 
     def as_dict(self) -> dict:
         return {
@@ -107,7 +76,6 @@ class Job:
             "title": self.title,
             "status": self.status,
             "log": self.log[-8:],
-            "prompt": self.prompt,
             "result": self.result,
             "error": self.error,
             "connection_id": self.connection_id,
@@ -136,11 +104,12 @@ class JobManager:
                 job.status, job.error = "cancelled", str(exc)
             except NeedsUser as exc:
                 job.status, job.error = "needs_user", str(exc)
-            except Exception as exc:  # shown to the user, details go to the log
-                job.status, job.error = "error", str(exc) or exc.__class__.__name__
-                job.log.append(traceback.format_exc(limit=3))
+            except JobError as exc:
+                job.status, job.error = "error", str(exc) or UNEXPECTED
+            except Exception:  # details only in the log, never in the API
+                job.status, job.error = "error", UNEXPECTED
+                log.exception("Vorgang „%s“ fehlgeschlagen", title)
             finally:
-                job.prompt = None
                 job.finished_at = time.time()
 
         threading.Thread(target=run, name=f"job-{job.id}", daemon=True).start()
@@ -150,10 +119,10 @@ class JobManager:
         return self._jobs.get(job_id)
 
     def running_for(self, connection_id: int) -> Optional[Job]:
-        for job in self._jobs.values():
+        for job in list(self._jobs.values()):
             if job.connection_id == connection_id and job.finished_at is None:
                 return job
         return None
 
     def active(self) -> list[Job]:
-        return [j for j in self._jobs.values() if j.finished_at is None]
+        return [j for j in list(self._jobs.values()) if j.finished_at is None]

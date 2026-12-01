@@ -1,0 +1,1871 @@
+"""The Mac installation: `kassensturz setup`, device pinning, updates, rollback and removal.
+
+Security model §4.5 (what the installer does), §4.6 (LaunchAgent), §3.22 (sandbox), §3.17 (program
+folder, updates, old copies), §3.5 (pinned values, serve target) and build plan §1.1–§1.3 (no release
+signing; the installed version scans a new one before any of its code runs; sandbox fallback).
+
+`install-mac.command` installs uv, fetches the program and runs ``python -m kassensturz.cli_setup setup``;
+everything after that lives here, so it can be tested on Linux with recorded tool outputs. Every macOS
+and Tailscale call goes through :mod:`kassensturz.macos`.
+
+The account part of the setup (switch to the read-only version, new password, vault) belongs to
+``kassensturz.security_migration``; optional extra steps of other lanes are listed in ``ACCOUNT_STEPS``.
+"""
+
+from __future__ import annotations
+
+import getpass
+import hashlib
+import http.client
+import importlib
+import importlib.util
+import inspect
+import json
+import os
+import plistlib
+import re
+import shlex
+import shutil
+import socket
+import sys
+import tarfile
+import tempfile
+import time
+import tomllib
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Optional, Sequence
+
+from . import macos, update_scan
+from .db import Database
+
+LABEL = "de.kassensturz.server"
+REPO_URL = "https://github.com/marcosthn01/kassensturz.git"
+REPO_API_TAGS = "https://api.github.com/repos/marcosthn01/kassensturz/tags?per_page=100"
+REPO_ARCHIVE = "https://codeload.github.com/marcosthn01/kassensturz/tar.gz/refs/tags/{tag}"
+PORT = 48484  # security model §3.5: no old version, demo or Docker setup uses it
+OLD_PORTS = (8484, 8585, PORT)
+TCP_TARGET = f"http://127.0.0.1:{PORT}"
+MIN_MACOS = (12, 0)
+UV_SYNC = ("sync", "--locked", "--no-dev", "--no-install-project", "--python", "3.12")
+UV_ENV = {"UV_PYTHON_PREFERENCE": "only-managed", "UV_NO_PROGRESS": "1"}
+MACOS_DIR = Path(__file__).resolve().parent.parent / "macos"
+PROFILE_NAME = "kassensturz.sb"
+PLIST_TEMPLATE = "de.kassensturz.server.plist"
+WRAPPER_MARKER = "# kassensturz-wrapper (von kassensturz setup erzeugt)"
+ZPROFILE_BEGIN = "# >>> kassensturz >>>"
+ZPROFILE_END = "# <<< kassensturz <<<"
+CANARY_TEXT = "Kassensturz-Testdatei. Kassensturz darf sie in seiner Sandbox nicht lesen können. Bitte nicht löschen.\n"
+STATE_VERSION = 1
+RESIDUAL_RISK = (
+    "Wer dein GitHub-Konto übernimmt, könnte ein schädliches Update vorbereiten. Aktiv wird es erst, wenn du "
+    "am Mac ja tippst, und die Prüfung meldet verbotene Änderungen."
+)
+MAC_WARNING = (
+    "Achtung: Am Mac können Browser-Erweiterungen mitlesen, was Kassensturz anzeigt. Wenn du den Mac freigibst, "
+    "öffne Kassensturz nur als Safari-Web-App (Safari → Ablage → „Zum Dock hinzufügen“), nicht in einem normalen Browserfenster."
+)
+CLOUD_FOLDERS = ("Library/Mobile Documents", "Library/CloudStorage", "Dropbox", "Google Drive", "OneDrive")
+
+# Extra account steps of other lanes, called after the password is set if the module provides them.
+# Each is called as func(db, data_dir, password=..., ask=..., ask_line=..., say=...) with only the
+# keyword arguments its signature accepts, and returns an exit code (0 = fine).
+ACCOUNT_STEPS = (
+    ("Verschlüsselte Sicherungen", "kassensturz.backup", "setup_interactive"),
+    ("Automatisch weiter abrufen", "kassensturz.keychain", "setup_interactive"),
+)
+
+
+class SetupError(Exception):
+    """A step failed; the message is German and tells the owner what to do."""
+
+
+# ---------------------------------------------------------------------------------------------
+# Paths, state, terminal
+# ---------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Paths:
+    home: Path
+
+    @property
+    def program(self) -> Path:
+        return self.home / "Kassensturz-Programm"
+
+    @property
+    def previous(self) -> Path:
+        return self.home / ".Kassensturz-Programm-vorher"
+
+    @property
+    def staging(self) -> Path:
+        return self.home / ".Kassensturz-Programm-neu"
+
+    @property
+    def data(self) -> Path:
+        return self.home / "Kassensturz-Daten"
+
+    @property
+    def run_dir(self) -> Path:
+        return self.data / "run"
+
+    @property
+    def socket(self) -> Path:
+        return self.run_dir / "ks.sock"
+
+    @property
+    def backups(self) -> Path:
+        return self.home / "Kassensturz-Sicherungen"
+
+    @property
+    def config(self) -> Path:
+        return self.home / ".config" / "kassensturz"
+
+    @property
+    def state_file(self) -> Path:
+        return self.config / "setup.json"
+
+    @property
+    def manifest_file(self) -> Path:
+        return self.config / "programm-dateien.json"
+
+    @property
+    def canary(self) -> Path:
+        return self.home / ".kassensturz-canary"
+
+    @property
+    def plist(self) -> Path:
+        return self.home / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+
+    @property
+    def keychains(self) -> Path:
+        return self.home / "Library" / "Keychains"
+
+    @property
+    def bin_dir(self) -> Path:
+        return self.home / ".local" / "bin"
+
+    @property
+    def wrapper(self) -> Path:
+        return self.bin_dir / "kassensturz"
+
+    @property
+    def uv(self) -> Path:
+        return self.bin_dir / "uv"
+
+    @property
+    def zprofile(self) -> Path:
+        return self.home / ".zprofile"
+
+    @property
+    def trash(self) -> Path:
+        return self.home / ".Trash"
+
+    @property
+    def venv_python(self) -> Path:
+        return self.program / ".venv" / "bin" / "python"
+
+    @property
+    def profile(self) -> Path:
+        return self.program / "macos" / PROFILE_NAME
+
+    @property
+    def private_dirs(self) -> tuple:
+        data = self.data
+        return (data, self.run_dir, data / "import", data / "logs", data / "tmp", self.backups, self.config)
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def load_state(paths: Paths) -> dict:
+    try:
+        with open(paths.state_file, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {"version": STATE_VERSION}
+    return data if isinstance(data, dict) else {"version": STATE_VERSION}
+
+
+def write_private_json(path: Path, data: Any) -> None:
+    """Atomic write, file 0600 in a 0700 folder."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def save_state(paths: Paths, state: dict) -> None:
+    state = dict(state)
+    state["version"] = STATE_VERSION
+    state["updated_at"] = now_iso()
+    write_private_json(paths.state_file, state)
+
+
+def sandbox_waiver(home: Optional[Path] = None) -> Optional[dict]:
+    """For the self-check: the owner's stored decision to run without the sandbox (build plan §1.3).
+
+    Returns ``{"since": iso, "reason": text}`` when the owner accepted running without it, else None.
+    The file lives in ~/.config/kassensturz, which the sandboxed server can read but not change.
+    """
+    state = load_state(Paths(home or Path.home()))
+    sandbox = state.get("sandbox") if isinstance(state.get("sandbox"), dict) else {}
+    if sandbox.get("active") is False and sandbox.get("owner_accepted_without"):
+        return {"since": sandbox["owner_accepted_without"], "reason": sandbox.get("reason", "")}
+    return None
+
+
+class TerminalUI:
+    """Questions and answers in the Terminal, in German."""
+
+    def say(self, text: str = "") -> None:
+        print(text, flush=True)
+
+    def heading(self, text: str) -> None:
+        print(f"\n== {text} ==", flush=True)
+
+    def question(self, prompt: str, default: str = "") -> str:
+        try:
+            answer = input(prompt)
+        except EOFError:
+            return default
+        return answer.strip() or default
+
+    def confirm(self, prompt: str, default: bool = False) -> bool:
+        hint = "(ja/nein, Enter = ja)" if default else "(ja/nein)"
+        for _ in range(5):
+            answer = self.question(f"{prompt} {hint} ", "ja" if default else "").lower()
+            if answer in ("ja", "j"):
+                return True
+            if answer in ("nein", "n", ""):
+                return False
+            self.say("Bitte „ja“ oder „nein“ eingeben.")
+        return False
+
+    def typed(self, prompt: str, word: str) -> bool:
+        """True only if the owner types exactly ``word`` (e.g. „ja“ or „löschen“)."""
+        return self.question(prompt).strip().lower() == word
+
+    def secret(self, prompt: str) -> str:
+        return getpass.getpass(prompt)
+
+
+@dataclass
+class Context:
+    paths: Paths
+    tools: macos.Tools
+    ui: Any
+    user: str
+    sleep: Callable[[float], None] = time.sleep
+    open_db: Callable[[Path], Database] = Database
+    health: Optional[Callable[["Context", str], bool]] = None
+    platform: str = sys.platform
+    check_command: Optional[Sequence[str]] = None
+    clock: Callable[[], float] = time.time
+    notes: list = field(default_factory=list)
+    repo_url: str = REPO_URL
+    tags_url: str = REPO_API_TAGS
+    archive_url: str = REPO_ARCHIVE
+    is_root: Callable[[], bool] = lambda: hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def default_context() -> Context:
+    home = Path.home()
+    return Context(paths=Paths(home), tools=macos.Tools(), ui=TerminalUI(), user=getpass.getuser())
+
+
+# ---------------------------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------------------------
+
+
+def _is_ancestor_or_same(candidate: Path, target: Path) -> bool:
+    try:
+        target.resolve().relative_to(candidate.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def in_cloud_folder(path: Path, home: Path) -> bool:
+    """Data in iCloud Drive or another sync folder would leave the Mac (and FileVault)."""
+    real = os.path.realpath(path)
+    home_real = os.path.realpath(home)
+    if not real.startswith(home_real + os.sep):
+        return False
+    rel = real[len(home_real) + 1:]
+    return any(rel == c or rel.startswith(c + os.sep) for c in CLOUD_FOLDERS)
+
+
+def ensure_private_dir(path: Path) -> bool:
+    """Create with 0700 or repair the mode. True if something was repaired."""
+    if path.is_symlink():
+        raise SetupError(f"{path} ist eine Verknüpfung. Kassensturz braucht dort einen echten Ordner.")
+    existed = path.exists()
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    mode = path.stat().st_mode & 0o777
+    if mode != 0o700:
+        os.chmod(path, 0o700)
+        return existed
+    return False
+
+
+def move_to_trash(path: Path, paths: Paths, stamp: Optional[str] = None) -> Path:
+    """Move a file or folder into the owner's Trash with a recognisable name."""
+    paths.trash.mkdir(exist_ok=True)
+    stamp = stamp or datetime.now().strftime("%Y-%m-%d %H-%M-%S")
+    target = paths.trash / f"{path.name} (Kassensturz alt {stamp})"
+    counter = 1
+    while target.exists():
+        counter += 1
+        target = paths.trash / f"{path.name} (Kassensturz alt {stamp} {counter})"
+    shutil.move(os.fspath(path), os.fspath(target))
+    return target
+
+
+def _read_pyproject_name(path: Path) -> Optional[str]:
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8", errors="replace")[:200_000])
+    except (OSError, ValueError):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")[:200_000]
+        except OSError:
+            return None
+        match = re.search(r'^\s*name\s*=\s*"([^"]+)"', text, re.M)
+        return match.group(1) if match else None
+    project = data.get("project") if isinstance(data.get("project"), dict) else {}
+    name = project.get("name")
+    return name if isinstance(name, str) else None
+
+
+# ---------------------------------------------------------------------------------------------
+# Old copies (security model §3.17, T22)
+# ---------------------------------------------------------------------------------------------
+
+SKIP_DIR_NAMES = {"Library", "node_modules", ".Trash", "__pycache__", ".venv", ".git"}
+
+
+def find_old_copies(home: Path, exclude: Sequence[Path] = (), max_depth: int = 4) -> tuple:
+    """Folders below ``home`` (depth ≤ max_depth) with a pyproject.toml named kassensturz.
+
+    Skips ~/Library, the Trash, hidden folders, symlinks and the ``exclude`` folders. Returns
+    (found, unreadable): folders that could not be listed (macOS privacy prompts) are reported.
+    """
+    found: list = []
+    unreadable: list = []
+    excluded = {os.path.realpath(p) for p in exclude}
+    stack = [(home, 0)]
+    while stack:
+        folder, depth = stack.pop()
+        try:
+            entries = sorted(os.scandir(folder), key=lambda e: e.name)
+        except PermissionError:
+            unreadable.append(folder)
+            continue
+        except OSError:
+            continue
+        names = {e.name for e in entries}
+        if folder != home and "pyproject.toml" in names and os.path.realpath(folder) not in excluded:
+            if _read_pyproject_name(folder / "pyproject.toml") == "kassensturz":
+                found.append(folder)
+                continue
+        if depth >= max_depth:
+            continue
+        for entry in reversed(entries):
+            if entry.name.startswith(".") or entry.name in SKIP_DIR_NAMES:
+                continue
+            try:
+                if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            path = Path(entry.path)
+            if os.path.realpath(path) in excluded:
+                continue
+            stack.append((path, depth + 1))
+    return found, unreadable
+
+
+def find_old_agents(paths: Paths) -> list:
+    """LaunchAgents (other than ours) that start some Kassensturz: [(plist path, label)]."""
+    folder = paths.home / "Library" / "LaunchAgents"
+    result = []
+    try:
+        files = sorted(folder.glob("*.plist"))
+    except OSError:
+        return result
+    for plist_path in files:
+        if plist_path.name == f"{LABEL}.plist":
+            continue
+        try:
+            data = plistlib.loads(plist_path.read_bytes())
+        except Exception:  # noqa: BLE001 - unreadable plists are not ours to judge
+            continue
+        if not isinstance(data, dict):
+            continue
+        text = json.dumps(
+            [data.get("Label"), data.get("Program"), data.get("ProgramArguments"), data.get("WorkingDirectory")],
+            default=str,
+        ).lower()
+        if "kassensturz" in text:
+            result.append((plist_path, str(data.get("Label", plist_path.stem))))
+    return result
+
+
+def find_old_servers(tools: macos.Tools) -> Optional[list]:
+    """Running processes listening on Kassensturz's old ports whose command mentions kassensturz."""
+    listeners = tools.listeners()
+    if listeners is None:
+        return None
+    result = []
+    seen = set()
+    for listener in listeners:
+        if listener.port not in OLD_PORTS or listener.pid in seen:
+            continue
+        command = tools.process_command(listener.pid) or listener.command
+        if "kassensturz" in command.lower() or "uvicorn" in command.lower():
+            seen.add(listener.pid)
+            result.append((listener, command))
+    return result
+
+
+def cleanup_old(ctx: Context, *, include_home_scan: bool = True) -> None:
+    ui, tools, paths = ctx.ui, ctx.tools, ctx.paths
+    ui.heading("Alte Kassensturz-Kopien")
+    agent = tools.agent_state(LABEL)
+    if agent.state == "loaded":
+        tools.agent_bootout(LABEL)
+        ui.say("Der laufende Kassensturz-Dienst ist für die Einrichtung angehalten.")
+    servers = find_old_servers(tools)
+    if servers is None:
+        ui.say("Ob noch ein altes Kassensturz läuft, ließ sich nicht prüfen.")
+    for listener, command in servers or []:
+        ui.say(f"Ein altes Kassensturz läuft noch (Prozess {listener.pid}, {listener.address}).")
+        if ui.confirm("Beenden?", default=True):
+            try:
+                os.kill(listener.pid, 15)
+            except OSError:
+                ui.say("Ließ sich nicht beenden. Schließe das Terminal-Fenster, in dem es läuft.")
+    for plist_path, label in find_old_agents(paths):
+        ui.say(f"Alter Hintergrunddienst gefunden: {label}")
+        if ui.confirm("Anhalten und in den Papierkorb legen?", default=True):
+            tools.agent_bootout(label)
+            where = move_to_trash(plist_path, paths)
+            ui.say(f"Erledigt (im Papierkorb: {where.name}).")
+    containers = tools.docker_containers()
+    if containers.state == "found":
+        for item in containers.data:
+            ui.say(f"Docker-Container mit Kassensturz: {item['name']} ({item['image']}, {item['status']})")
+            if ui.confirm("Entfernen? (Er enthält nur die Testversion.)", default=True):
+                tools.docker_remove(item["id"])
+    elif containers.state == "unknown":
+        ui.say(containers.detail)
+    items = tools.login_items()
+    if items.state == "ok":
+        for name in items.data:
+            if "kassensturz" in name.lower():
+                ui.say(f"Anmeldeobjekt „{name}“ startet ein altes Kassensturz. Entferne es in Systemeinstellungen → "
+                       "Allgemein → Anmeldeobjekte.")
+    if not include_home_scan:
+        return
+    ui.say("Ich suche in deinem Benutzerordner nach alten Kassensturz-Ordnern. macOS fragt dich dabei vielleicht, "
+           "ob das Terminal auf Dokumente, Schreibtisch oder Downloads zugreifen darf: bitte erlauben.")
+    found, unreadable = find_old_copies(paths.home, exclude=(paths.program, paths.previous, paths.staging))
+    for folder in found:
+        ui.say(f"Alte Kopie gefunden: {folder}")
+        ui.say("Eine alte Version könnte wieder nach Bank-PINs fragen oder im WLAN erreichbar sein.")
+        if ui.confirm("In den Papierkorb legen?", default=True):
+            where = move_to_trash(folder, paths)
+            ui.say(f"Erledigt (im Papierkorb: {where.name}). Leere den Papierkorb, wenn alles läuft.")
+    for folder in unreadable:
+        ui.say(f"Nicht durchsucht (kein Zugriff): {folder}")
+    if not found:
+        ui.say("Keine alten Kopien gefunden.")
+
+
+# ---------------------------------------------------------------------------------------------
+# Preflight and Tailscale
+# ---------------------------------------------------------------------------------------------
+
+
+def preflight(ctx: Context) -> bool:
+    ui, tools, paths = ctx.ui, ctx.tools, ctx.paths
+    if ctx.platform != "darwin":
+        ui.say("Die Einrichtung läuft nur auf dem Mac.")
+        return False
+    if ctx.is_root():
+        ui.say("Bitte nicht mit sudo oder als Administrator starten, sondern als du selbst.")
+        return False
+    env_data = os.environ.get("KASSENSTURZ_DATA")
+    if env_data and os.path.realpath(os.path.expanduser(env_data)) != os.path.realpath(paths.data):
+        ui.say(f"KASSENSTURZ_DATA zeigt auf {env_data}. Die Mac-Installation nutzt immer {paths.data}. "
+               "Entferne die Einstellung aus deiner Shell (z. B. ~/.zprofile) und starte neu.")
+        return False
+    version = tools.macos_version()
+    if version.state == "ok" and version.data[:2] < MIN_MACOS:
+        ui.say(f"Dein macOS ist zu alt ({version.detail}). Kassensturz braucht macOS 12 oder neuer.")
+        return False
+    vault = tools.filevault()
+    if vault.state != "on":
+        ui.say(vault.detail)
+        ui.say("Ohne FileVault zeigt Kassensturz keine Daten. Schalte es ein und starte die Einrichtung danach erneut.")
+        return False
+    for folder in (paths.data, paths.backups):
+        if folder.exists() and in_cloud_folder(folder, paths.home):
+            ui.say(f"{folder} liegt in einem Cloud-Ordner. Deine Finanzdaten dürfen den Mac nicht verlassen.")
+            return False
+    return True
+
+
+def tailscale_ready(ctx: Context) -> Optional[macos.TailnetStatus]:
+    ui, tools = ctx.ui, ctx.tools
+    ui.heading("Tailscale")
+    probe = tools.tailscale_status()
+    if probe.state != "running":
+        ui.say(probe.detail)
+        ui.say("Danach die Einrichtung erneut starten.")
+        return None
+    status: macos.TailnetStatus = probe.data
+    problems = macos.tailnet_problems(status)
+    for problem in problems:
+        ui.say(problem)
+    if problems:
+        ui.say("Danach die Einrichtung erneut starten.")
+        return None
+    ui.say(f"Dein Mac heißt im Tailscale-Netz: {status.host}")
+    ui.say(f"Tailscale-Konto: {status.owner_login}")
+    hint = macos.host_name_hint(status.host)
+    if hint:
+        ui.say(hint)
+    foreign = status.foreign_nodes()
+    if foreign:
+        ui.say("In deinem Tailscale-Netz sind auch Geräte anderer Personen oder geteilte Geräte: "
+               + ", ".join(n.label() for n in foreign) + ". Sie kommen nicht an Kassensturz heran; "
+               "die Selbstprüfung warnt aber davor.")
+    return status
+
+
+def mac_settings(ctx: Context) -> None:
+    """The owner's checklist (security model §4.1); hints only, the self-check does the rest."""
+    ui, tools = ctx.ui, ctx.tools
+    ui.heading("Einstellungen deines Macs")
+    probes = [
+        (tools.firewall(), ("on",)),
+        (tools.screen_lock(), ("immediate",)),
+        (tools.auto_login(), ("off",)),
+        (tools.guest_account(), ("off",)),
+        (tools.other_users(ctx.user), ("alone",)),
+        (tools.sip(), ("on",)),
+        (tools.ac_sleep(), ("never",)),
+    ]
+    for probe, good in probes:
+        marker = "[ok]     " if probe.state in good else "[?]      " if probe.unknown else "[ändern] "
+        ui.say(f"  {marker}{probe.detail}")
+    ui.say("([ändern] = bitte in den Systemeinstellungen ändern; [?] = ließ sich nicht prüfen, bitte selbst nachsehen.)")
+
+
+# ---------------------------------------------------------------------------------------------
+# Devices (security model §3.5)
+# ---------------------------------------------------------------------------------------------
+
+
+def candidate_nodes(status: macos.TailnetStatus) -> list:
+    """The owner's own devices, the Mac last."""
+    others = [n for n in status.owner_nodes(include_self=False)]
+    return others + [status.self_node]
+
+
+def default_choice(nodes: Sequence[macos.Node]) -> list:
+    """Suggested devices: the owner's iPhones (never the Mac itself)."""
+    return [i for i, n in enumerate(nodes) if not n.is_self and n.os.lower() == "ios"
+            and "ipad" not in (n.host_name + n.name).lower()]
+
+
+def parse_choice(text: str, count: int) -> Optional[list]:
+    """"1, 3" → [0, 2]. Invalid input → None. "keins" → []."""
+    text = (text or "").strip().lower()
+    if text in ("keins", "keine", "0"):
+        return []
+    picked = []
+    for part in re.split(r"[\s,;]+", text):
+        if not part:
+            continue
+        if not part.isdigit() or not 1 <= int(part) <= count:
+            return None
+        if int(part) - 1 not in picked:
+            picked.append(int(part) - 1)
+    return picked or None
+
+
+def device_entry(node: macos.Node) -> dict:
+    return {"stable_id": node.stable_id, "name": node.name, "label": node.label(), "os": node.os, "ips": list(node.ips)}
+
+
+def base_pins(status: macos.TailnetStatus, devices: Sequence[dict], previous: Optional[dict] = None) -> dict:
+    """The ``settings.tailnet`` record (security model §3.5) plus a few additive keys."""
+    pins = dict(previous or {})
+    pins.update({
+        "host": status.host,
+        "owner_login": status.owner_login,
+        "owner_user_id": status.owner_user_id,
+        "self_stable_id": status.self_node.stable_id,
+        "self_ips": list(status.self_node.ips),
+        "devices": list(devices),
+        "pinned_at": now_iso(),
+    })
+    pins["mac_pinned"] = any(d.get("stable_id") == status.self_node.stable_id for d in devices)
+    return pins
+
+
+def choose_devices(ctx: Context, status: macos.TailnetStatus, already: Sequence[str] = ()) -> list:
+    ui = ctx.ui
+    nodes = [n for n in candidate_nodes(status) if n.stable_id not in set(already)]
+    if not nodes:
+        ui.say("Es gibt keine weiteren Geräte in deinem Tailscale-Konto.")
+        return []
+    ui.say(f"Diese Geräte gehören zu deinem Tailscale-Konto ({status.owner_login}):")
+    for index, node in enumerate(nodes, 1):
+        online = "" if node.online is None else (", online" if node.online else ", gerade offline")
+        mac = " – dieser Mac" if node.is_self else ""
+        ui.say(f"  {index}) {node.name}: {node.label()}{mac}{online}")
+    suggestion = default_choice(nodes)
+    hint = ", ".join(str(i + 1) for i in suggestion) if suggestion else "keins"
+    if not suggestion:
+        ui.say("Kein iPhone gefunden. Melde dich am iPhone in der Tailscale-App mit demselben Konto an; "
+               "danach: kassensturz geraete hinzufuegen")
+    chosen = None
+    for _ in range(5):
+        answer = ui.question(f"Welche Geräte dürfen Kassensturz öffnen? Nummern mit Komma, „keins“ oder Enter für {hint}: ")
+        chosen = suggestion if not answer else parse_choice(answer, len(nodes))
+        if chosen is not None:
+            break
+        ui.say("Das habe ich nicht verstanden. Beispiel: 1 oder 1, 2")
+    if chosen is None:
+        raise SetupError("Keine gültige Auswahl. Die Einrichtung ist abgebrochen.")
+    picked = [nodes[i] for i in chosen]
+    if any(n.is_self for n in picked):
+        ui.say(MAC_WARNING)
+        if not ui.confirm("Den Mac trotzdem freigeben?"):
+            picked = [n for n in picked if not n.is_self]
+    return [device_entry(n) for n in picked]
+
+
+def device_report(pins: dict, status: macos.TailnetStatus) -> dict:
+    """Compare the pinned devices with Tailscale now (the self-check's `devices` logic, for the Terminal)."""
+    problems: list = []
+    updates: dict = {}
+    missing: list = []
+    if pins.get("host") != status.host:
+        problems.append(f"Dein Mac heißt in Tailscale jetzt {status.host} (vorher {pins.get('host')}). "
+                        "Das ändert die Adresse von Kassensturz: kassensturz setup erneut ausführen.")
+    if pins.get("owner_login") != status.owner_login:
+        problems.append(f"Tailscale ist mit einem anderen Konto angemeldet ({status.owner_login}). "
+                        "kassensturz setup erneut ausführen.")
+    owner_of_ip: dict = {}
+    for node in (status.self_node, *status.peers):
+        for ip in node.ips:
+            owner_of_ip[ip] = node
+    pinned_ids = set()
+    for device in pins.get("devices") or []:
+        stable_id = device.get("stable_id")
+        pinned_ids.add(stable_id)
+        node = status.by_stable_id(stable_id)
+        if node is None:
+            problems.append(f"Das freigegebene Gerät „{device.get('name')}“ gibt es in Tailscale nicht mehr.")
+            missing.append(stable_id)
+            continue
+        if sorted(node.ips) != sorted(device.get("ips") or []):
+            problems.append(f"„{device.get('name')}“ hat neue Tailscale-Adressen: {', '.join(node.ips)}.")
+            updates[stable_id] = node
+        if node.user_id != status.owner_user_id or node.tagged or node.shared:
+            problems.append(f"„{device.get('name')}“ gehört nicht mehr zu deinem Konto.")
+            missing.append(stable_id)
+        for ip in device.get("ips") or []:
+            other = owner_of_ip.get(ip)
+            if other is not None and other.stable_id != stable_id:
+                problems.append(f"Die Adresse {ip} von „{device.get('name')}“ gehört jetzt dem Gerät „{other.name}“.")
+    new_nodes = [n for n in status.owner_nodes(include_self=False) if n.stable_id not in pinned_ids]
+    return {"problems": list(dict.fromkeys(problems)), "updates": updates, "missing": missing, "new_nodes": new_nodes}
+
+
+def read_pins(ctx: Context) -> Optional[dict]:
+    db = ctx.open_db(ctx.paths.data / "kassensturz.sqlite")
+    try:
+        pins = db.get_setting("tailnet")
+    finally:
+        db.close()
+    return pins if isinstance(pins, dict) else None
+
+
+def write_pins(ctx: Context, pins: dict) -> None:
+    db = ctx.open_db(ctx.paths.data / "kassensturz.sqlite")
+    try:
+        db.set_setting("tailnet", pins)
+    finally:
+        db.close()
+
+
+def pin_tailnet(ctx: Context, status: macos.TailnetStatus) -> dict:
+    ui = ctx.ui
+    ui.heading("Geräte, die Kassensturz öffnen dürfen")
+    previous = read_pins(ctx) or {}
+    devices = []
+    if previous.get("devices") and previous.get("owner_login") == status.owner_login:
+        report = device_report(previous, status)
+        ui.say("Bisher freigegeben: " + ", ".join(d.get("name", "?") for d in previous["devices"]))
+        if not report["problems"] and ui.confirm("So lassen?", default=True):
+            devices = list(previous["devices"])
+        else:
+            for problem in report["problems"]:
+                ui.say(problem)
+            devices = choose_devices(ctx, status)
+    else:
+        devices = choose_devices(ctx, status)
+    pins = base_pins(status, devices, previous if previous.get("owner_login") == status.owner_login else None)
+    write_pins(ctx, pins)
+    ui.say("Freigegeben: " + (", ".join(d["name"] for d in devices) if devices else "noch kein Gerät"))
+    return pins
+
+
+def devices_command(ctx: Context, action: Optional[str] = None, name: Optional[str] = None) -> int:
+    """`kassensturz geraete [hinzufuegen | entfernen <name>]` (Terminal only)."""
+    ui, tools = ctx.ui, ctx.tools
+    if ctx.platform != "darwin":
+        ui.say("Geräte verwaltest du am Mac.")
+        return 2
+    pins = read_pins(ctx)
+    if not pins:
+        ui.say("Kassensturz ist noch nicht eingerichtet: kassensturz setup")
+        return 2
+    devices = list(pins.get("devices") or [])
+    if action == "entfernen":
+        # Removing only narrows access: it works without Tailscale, e.g. right after a phone was lost.
+        wanted = (name or "").strip().lower()
+        keep = [d for d in devices if wanted not in (str(d.get("name", "")).lower(), str(d.get("stable_id", "")).lower())]
+        if not wanted or len(keep) == len(devices):
+            ui.say(f"Kein freigegebenes Gerät heißt „{name or ''}“. Freigegeben: "
+                   + (", ".join(d.get("name", "?") for d in devices) or "keins"))
+            return 1
+        if not ui.confirm(f"„{name}“ entfernen? Es kommt danach nicht mehr an Kassensturz heran.", default=True):
+            return 1
+        pins = dict(pins)
+        pins["devices"] = keep
+        pins["mac_pinned"] = any(d.get("stable_id") == pins.get("self_stable_id") for d in keep)
+        pins["pinned_at"] = now_iso()
+        write_pins(ctx, pins)
+        ui.say("Entfernt. Freigegeben: " + (", ".join(d.get("name", "?") for d in keep) or "kein Gerät"))
+        ui.say("Entferne das Gerät auch in login.tailscale.com, wenn es verloren ist.")
+        return 0
+    probe = tools.tailscale_status()
+    if probe.state != "running":
+        ui.say(probe.detail)
+        return 2
+    status: macos.TailnetStatus = probe.data
+    report = device_report(pins, status)
+    if any("kassensturz setup" in p for p in report["problems"]):
+        for problem in report["problems"]:
+            ui.say(problem)
+        return 2
+    if action == "hinzufuegen":
+        added = choose_devices(ctx, status, already=[d.get("stable_id") for d in devices])
+        if not added:
+            return 0
+        devices += added
+    else:
+        ui.say("Freigegebene Geräte:")
+        for device in devices:
+            ui.say(f"  - {device.get('name')}: {device.get('label', '')} {', '.join(device.get('ips') or [])}")
+        if not devices:
+            ui.say("  (keins)")
+        for node in report["new_nodes"]:
+            ui.say(f"Neues Gerät in deinem Tailscale, nicht freigegeben: {node.name} ({node.label()}). "
+                   "Freigeben mit: kassensturz geraete hinzufuegen")
+        if not report["problems"]:
+            return 0
+        for problem in report["problems"]:
+            ui.say(problem)
+        if any("kassensturz setup" in p for p in report["problems"]):
+            return 2
+        if not ui.confirm("Den jetzigen Stand aus Tailscale übernehmen? Nur wenn du die Änderung kennst.", default=False):
+            ui.say("Nichts geändert. Kassensturz bleibt gesperrt, bis die Geräte stimmen.")
+            return 2
+        devices = [device_entry(report["updates"][d["stable_id"]]) if d.get("stable_id") in report["updates"] else d
+                   for d in devices if d.get("stable_id") not in report["missing"]]
+    write_pins(ctx, base_pins(status, devices, pins))
+    ui.say("Gespeichert. Freigegeben: " + (", ".join(d["name"] for d in devices) if devices else "kein Gerät"))
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------
+# Account (other lanes), wrapper, folders, Time Machine
+# ---------------------------------------------------------------------------------------------
+
+
+class _CapturingSecret:
+    """Passes through to the real prompt and remembers the answers, so that the new password typed for
+    the migration can be handed to the following account steps instead of asking for it again."""
+
+    def __init__(self, ask: Callable[[str], str]):
+        self.ask = ask
+        self.answers: list = []
+
+    def __call__(self, prompt: str) -> str:
+        answer = self.ask(prompt)
+        self.answers.append(answer)
+        return answer
+
+    def confirmed_password(self) -> Optional[str]:
+        if len(self.answers) >= 2 and self.answers[-1] == self.answers[-2] and self.answers[-1]:
+            return self.answers[-1]
+        return None
+
+
+def _call_step(func: Callable, db: Database, data_dir: Path, **kwargs) -> int:
+    accepted = inspect.signature(func).parameters
+    passed = {k: v for k, v in kwargs.items() if k in accepted}
+    result = func(db, data_dir, **passed)
+    return int(result or 0)
+
+
+def run_account(ctx: Context, migration: Optional[Callable] = None, steps: Sequence = ACCOUNT_STEPS) -> int:
+    """Switch to the read-only version and set the new password (security_migration), then the
+    optional steps of other lanes (backup key pair, auto-unlock)."""
+    ui = ctx.ui
+    ui.heading("Passwort und Umstieg")
+    if migration is None:
+        try:
+            module = importlib.import_module("kassensturz.security_migration")
+            migration = getattr(module, "run_interactive")
+        except (ImportError, AttributeError):
+            ui.say("In dieser Programmversion fehlt der Teil „Passwort und Umstieg“. Die Einrichtung bricht ab, "
+                   "damit kein Kassensturz ohne neues Passwort erreichbar wird.")
+            return 2
+    capture = _CapturingSecret(ui.secret)
+    db = ctx.open_db(ctx.paths.data / "kassensturz.sqlite")
+    try:
+        code = _call_step(migration, db, ctx.paths.data, ask=capture, say=ui.say, tempdir=None)
+        if code:
+            ui.say("Die Einrichtung bricht hier ab. Starte sie danach erneut: kassensturz setup")
+            return code
+        password = capture.confirmed_password()
+        for title, module_name, func_name in steps:
+            try:
+                module = importlib.import_module(module_name)
+                func = getattr(module, func_name)
+            except (ImportError, AttributeError):
+                ctx.notes.append(f"{title}: in dieser Programmversion noch nicht enthalten.")
+                continue
+            ui.heading(title)
+            code = _call_step(func, db, ctx.paths.data, password=password, ask=ui.secret, ask_line=ui.question, say=ui.say)
+            if code:
+                ui.say(f"„{title}“ hat nicht geklappt. Die Einrichtung bricht ab; starte sie danach erneut.")
+                return code
+    finally:
+        db.close()
+        capture.answers.clear()
+    return 0
+
+
+def wrapper_text(paths: Paths) -> str:
+    """~/.local/bin/kassensturz: the installed interpreter, isolated (-I), with the program folder as
+    the only extra import path. The owner's current folder never lands on sys.path."""
+    code = ("import sys; sys.path.insert(0, " + repr(os.fspath(paths.program)) + "); "
+            "from kassensturz.__main__ import main; sys.exit(main(sys.argv[1:]))")
+    return (
+        "#!/bin/sh\n"
+        f"{WRAPPER_MARKER}\n"
+        "# Startet die installierte Kassensturz-Version. Nicht von Hand ändern.\n"
+        f"exec {shlex.quote(os.fspath(paths.venv_python))} -I -c {shlex.quote(code)} \"$@\"\n"
+    )
+
+
+def write_wrapper(ctx: Context) -> None:
+    paths = ctx.paths
+    paths.bin_dir.mkdir(parents=True, exist_ok=True)
+    if paths.wrapper.exists() or paths.wrapper.is_symlink():
+        try:
+            current = paths.wrapper.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            current = ""
+        if WRAPPER_MARKER not in current:
+            moved = move_to_trash(paths.wrapper, paths)
+            ctx.ui.say(f"Ein älterer Befehl „kassensturz“ lag in {paths.bin_dir}; er ist jetzt im Papierkorb ({moved.name}).")
+    fd, tmp = tempfile.mkstemp(dir=paths.bin_dir, prefix=".kassensturz-")
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(wrapper_text(paths))
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, paths.wrapper)
+    block = f'{ZPROFILE_BEGIN}\nexport PATH="$HOME/.local/bin:$PATH"\n{ZPROFILE_END}\n'
+    try:
+        existing = paths.zprofile.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        existing = ""
+    if ZPROFILE_BEGIN not in existing:
+        with open(paths.zprofile, "a", encoding="utf-8") as handle:
+            handle.write(("\n" if existing and not existing.endswith("\n") else "") + block)
+
+
+def remove_zprofile_block(paths: Paths) -> bool:
+    try:
+        text = paths.zprofile.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False
+    pattern = re.compile(rf"\n?{re.escape(ZPROFILE_BEGIN)}\n.*?{re.escape(ZPROFILE_END)}\n?", re.S)
+    new = pattern.sub("\n", text)
+    if new == text:
+        return False
+    paths.zprofile.write_text(new.lstrip("\n") if not text.startswith("\n") else new, encoding="utf-8")
+    return True
+
+
+def prepare_folders(ctx: Context) -> None:
+    ui, paths = ctx.ui, ctx.paths
+    ui.heading("Ordner")
+    repaired = []
+    for folder in paths.private_dirs:
+        if ensure_private_dir(folder):
+            repaired.append(folder)
+    for folder in repaired:
+        ui.say(f"Zugriffsrechte repariert: {folder} (nur du darfst hinein).")
+    if not paths.canary.exists():
+        fd = os.open(paths.canary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(CANARY_TEXT)
+    ui.say(f"Daten: {paths.data}   Sicherungen: {paths.backups}")
+
+
+def time_machine(ctx: Context, state: dict, offer_snapshots: bool) -> None:
+    ui, tools, paths = ctx.ui, ctx.tools, ctx.paths
+    ui.heading("Time Machine")
+    tools.tm_add_exclusion(paths.data)
+    excluded = tools.tm_is_excluded(paths.data)
+    if excluded.state == "excluded":
+        ui.say(f"{paths.data} ist von Time Machine ausgenommen (die verschlüsselten Sicherungen in {paths.backups} nicht).")
+    else:
+        ui.say(excluded.detail)
+        ui.say("Der Datenordner sollte nicht in Time Machine landen. Die Selbstprüfung erinnert dich daran.")
+    if offer_snapshots and not state.get("snapshots_deleted"):
+        ui.say("Lokale Time-Machine-Schnappschüsse können alte Kassensturz-Daten mit Bank-Zugängen enthalten.")
+        if ui.confirm("Lokale Schnappschüsse jetzt löschen? (empfohlen; braucht einmal dein Mac-Passwort)", default=True):
+            result = tools.tm_delete_local_snapshots()
+            if result.ok:
+                state["snapshots_deleted"] = now_iso()
+                ui.say("Lokale Schnappschüsse gelöscht.")
+            else:
+                ui.say("Das hat nicht geklappt. Du kannst es später im Terminal tun: sudo tmutil deletelocalsnapshots /")
+        ui.say("Time-Machine-Sicherungen von vor der Umstellung enthalten alte Zugangsdaten: lösche sie, "
+               "oder ändere zuerst alle Zugangsdaten auf deiner Umstiegs-Liste.")
+    encryption = tools.tm_encryption()
+    if encryption.state != "none":
+        ui.say(encryption.detail)
+
+
+# ---------------------------------------------------------------------------------------------
+# Sandbox (security model §3.22, build plan §1.3)
+# ---------------------------------------------------------------------------------------------
+
+SANDBOX_PROBE = r'''
+import json, os, subprocess, sys
+p = json.loads(sys.argv[1])
+r = {}
+def read(name, path):
+    try:
+        with open(path, "rb") as handle:
+            handle.read(1)
+        r[name] = "readable"
+    except PermissionError:
+        r[name] = "denied"
+    except FileNotFoundError:
+        r[name] = "missing"
+    except OSError as exc:
+        r[name] = "error-%s" % exc.errno
+read("canary", p["canary"])
+try:
+    os.listdir(p["ssh"])
+    r["ssh"] = "readable"
+except PermissionError:
+    r["ssh"] = "denied"
+except FileNotFoundError:
+    r["ssh"] = "missing"
+except OSError as exc:
+    r["ssh"] = "error-%s" % exc.errno
+try:
+    target = os.path.join(p["tmp"], "sandbox-probe")
+    with open(target, "w") as handle:
+        handle.write("x")
+    os.unlink(target)
+    r["data_write"] = "ok"
+except OSError as exc:
+    r["data_write"] = "error-%s" % exc.errno
+try:
+    import kassensturz, uvicorn, fastapi
+    from cryptography.fernet import Fernet
+    r["import"] = "ok"
+except Exception as exc:
+    r["import"] = type(exc).__name__
+def tool(name, argv, ok):
+    try:
+        done = subprocess.run(argv, capture_output=True, timeout=15)
+        r[name] = "ok" if done.returncode in ok else "exit-%d" % done.returncode
+    except Exception as exc:
+        r[name] = type(exc).__name__
+tool("fdesetup", ["/usr/bin/fdesetup", "status"], (0,))
+if p.get("tailscale"):
+    tool("tailscale", [p["tailscale"], "status", "--json"], (0,))
+else:
+    r["tailscale"] = "skipped"
+tool("security", ["/usr/bin/security", "find-generic-password", "-s", p["service"], "-a", p["user"]], (0, 44))
+print(json.dumps(r))
+'''
+
+
+def resolved_python(paths: Paths) -> tuple:
+    """(real interpreter, its installation prefix). The prefix must never contain the home folder."""
+    real = Path(os.path.realpath(paths.venv_python))
+    prefix = real.parent.parent if real.parent.name == "bin" else real.parent
+    if str(prefix) in ("/", "") or _is_ancestor_or_same(prefix, paths.home):
+        raise SetupError(f"Die Python-Installation liegt an einer ungewöhnlichen Stelle ({real}). "
+                         "Installiere Kassensturz neu mit install-mac.command.")
+    return real, prefix
+
+
+def tailscale_root(cli: str) -> str:
+    """The folder the Tailscale CLI may read inside the sandbox: its app bundle or its own folder."""
+    path = Path(cli)
+    for parent in path.parents:
+        if parent.suffix == ".app":
+            return os.fspath(parent)
+    return os.fspath(path.parent)
+
+
+def sandbox_params(paths: Paths, tailscale_cli: str) -> dict:
+    """The -D parameters of the profile. All absolute and resolved; none may contain the home folder."""
+    if not tailscale_cli or not os.path.isabs(tailscale_cli):
+        raise SetupError("Tailscale wurde nicht gefunden. Installiere die Standalone-Version von tailscale.com/download.")
+    python, prefix = resolved_python(paths)
+    params = {
+        "PROGRAM": os.path.realpath(paths.program),
+        "DATA": os.path.realpath(paths.data),
+        "BACKUPS": os.path.realpath(paths.backups),
+        "CONFIG": os.path.realpath(paths.config),
+        "KEYCHAINS": os.path.realpath(paths.keychains),
+        "SOCKET": os.path.join(os.path.realpath(paths.run_dir), paths.socket.name),
+        "PYTHON": os.fspath(python),
+        "PYTHON_PREFIX": os.fspath(prefix),
+        "VENV_PYTHON": os.fspath(paths.venv_python),
+        "TAILSCALE": os.path.realpath(tailscale_cli),
+        "TAILSCALE_ROOT": tailscale_root(os.path.realpath(tailscale_cli)),
+    }
+    home = Path(os.path.realpath(paths.home))
+    for key, value in params.items():
+        if not os.path.isabs(value) or "\n" in value or "\0" in value:
+            raise SetupError(f"Ungültiger Pfad für die Sandbox ({key}).")
+        if key not in ("PYTHON", "VENV_PYTHON", "TAILSCALE", "SOCKET") and _is_ancestor_or_same(Path(value), home):
+            raise SetupError(f"Die Sandbox würde deinen ganzen Benutzerordner freigeben ({key}). Abgebrochen.")
+    return params
+
+
+def profile_params(profile_text: str) -> set:
+    return set(re.findall(r'\(param\s+"([A-Z_]+)"\)', profile_text))
+
+
+def check_sandbox(ctx: Context, params: dict) -> macos.Probe:
+    paths = ctx.paths
+    probe_args = json.dumps({
+        "canary": os.fspath(paths.canary), "ssh": os.fspath(paths.home / ".ssh"),
+        "tmp": os.fspath(paths.data / "tmp"), "tailscale": params["TAILSCALE"],
+        "service": macos.KEYCHAIN_SERVICE, "user": ctx.user,
+    })
+    return ctx.tools.sandbox_probe(paths.profile, params, paths.venv_python, SANDBOX_PROBE, paths.program, [probe_args])
+
+
+def sandbox_decision(ctx: Context, state: dict, params: dict) -> Optional[bool]:
+    """True: run in the sandbox. False: the owner accepted running without it (asked once, stored).
+    None: stop the setup."""
+    ui = ctx.ui
+    ui.heading("Sandbox")
+    probe = check_sandbox(ctx, params)
+    sandbox = state.get("sandbox") if isinstance(state.get("sandbox"), dict) else {}
+    if probe.state == "active":
+        state["sandbox"] = {"active": True, "checked_at": now_iso()}
+        ui.say(probe.detail)
+        return True
+    reason = probe.detail
+    ui.say(reason)
+    ui.say("Die Sandbox schützt deine übrigen Dateien (Browser-Anmeldungen, SSH-Schlüssel, Downloads) vor einem "
+           "gekaperten Kassensturz. Ohne sie läuft Kassensturz trotzdem; die Selbstprüfung zeigt das gelb an.")
+    if sandbox.get("owner_accepted_without"):
+        ui.say(f"Du hattest am {sandbox['owner_accepted_without'][:10]} entschieden, ohne Sandbox weiterzumachen.")
+        state["sandbox"] = {**sandbox, "active": False, "reason": reason, "checked_at": now_iso()}
+        return False
+    if ui.confirm("Ohne Sandbox weitermachen?", default=False):
+        state["sandbox"] = {"active": False, "owner_accepted_without": now_iso(), "reason": reason, "checked_at": now_iso()}
+        return False
+    ui.say("Abgebrochen. Ohne deine Zustimmung läuft Kassensturz nicht ohne Sandbox.")
+    return None
+
+
+# ---------------------------------------------------------------------------------------------
+# LaunchAgent (security model §4.6)
+# ---------------------------------------------------------------------------------------------
+
+
+def load_template(path: Optional[Path] = None) -> dict:
+    data = plistlib.loads((path or MACOS_DIR / PLIST_TEMPLATE).read_bytes())
+    if not isinstance(data, dict):
+        raise SetupError("Die Vorlage für den Hintergrunddienst ist kaputt.")
+    return data
+
+
+def _fill(value: Any, values: dict) -> Any:
+    if isinstance(value, str):
+        def sub(match: re.Match) -> str:
+            key = match.group(1)
+            if key not in values:
+                raise SetupError(f"Unbekannter Platzhalter {{{key}}} in der Vorlage.")
+            return values[key]
+        return re.sub(r"\{([A-Z_]+)\}", sub, value)
+    if isinstance(value, list):
+        return [_fill(v, values) for v in value]
+    if isinstance(value, dict):
+        return {k: _fill(v, values) for k, v in value.items()}
+    return value
+
+
+def build_plist(paths: Paths, params: dict, transport: str, sandbox: bool, template: Optional[dict] = None) -> dict:
+    """The LaunchAgent as a dict: absolute paths, no shell, sandbox-exec first unless the owner
+    accepted running without the sandbox."""
+    if transport not in ("socket", "tcp"):
+        raise SetupError("Unbekannte Verbindungsart.")
+    values = dict(params)
+    values.update({
+        "PROGRAM_DIR": os.fspath(paths.program),
+        "PROFILE": os.fspath(paths.profile),
+        "DATA_DIR": os.fspath(paths.data),
+        "LOG": os.fspath(paths.data / "logs" / "launchd.log"),
+        "TMP": os.fspath(paths.data / "tmp"),
+        "TRANSPORT": transport,
+        "PORT": str(PORT),
+        "LABEL": LABEL,
+    })
+    for key, value in values.items():
+        if "\n" in value or "\0" in value:
+            raise SetupError(f"Ungültiger Wert für {key}.")
+    plist = _fill(template if template is not None else load_template(), values)
+    args = plist.get("ProgramArguments")
+    if not isinstance(args, list) or args[0] != macos.SANDBOX_EXEC or values["VENV_PYTHON"] not in args:
+        raise SetupError("Die Vorlage für den Hintergrunddienst ist kaputt.")
+    if not sandbox:
+        plist["ProgramArguments"] = args[args.index(values["VENV_PYTHON"]):]
+    env = plist.setdefault("EnvironmentVariables", {})
+    if transport == "socket":
+        env.pop("KASSENSTURZ_PORT", None)
+    else:
+        env.pop("KASSENSTURZ_SOCKET", None)
+    return plist
+
+
+def write_agent(ctx: Context, plist: dict) -> None:
+    path = ctx.paths.plist
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".kassensturz-", suffix=".plist")
+    with os.fdopen(fd, "wb") as handle:
+        plistlib.dump(plist, handle)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def load_agent(ctx: Context) -> bool:
+    tools = ctx.tools
+    tools.agent_bootout(LABEL)
+    result = tools.agent_bootstrap(ctx.paths.plist)
+    state = tools.agent_state(LABEL)
+    if not result.ok and state.state != "loaded":
+        ctx.ui.say("Der Hintergrunddienst ließ sich nicht starten. " + (result.stderr or "").strip()[:200])
+        return False
+    return True
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path: str, timeout: float):
+        super().__init__("localhost", timeout=timeout)
+        self.unix_path = path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self.unix_path)
+        self.sock = sock
+
+
+def health_once(ctx: Context, transport: str) -> bool:
+    """GET /api/health directly (no forwarding headers) → {"ok": true}."""
+    if ctx.health is not None:
+        return ctx.health(ctx, transport)
+    try:
+        if transport == "socket":
+            conn: http.client.HTTPConnection = _UnixHTTPConnection(os.fspath(ctx.paths.socket), 2.0)
+        else:
+            conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=2.0)
+        conn.request("GET", "/api/health", headers={"Host": "localhost"})
+        response = conn.getresponse()
+        body = response.read(1024)
+        conn.close()
+        data = json.loads(body or b"{}")
+        return response.status == 200 and isinstance(data, dict) and data.get("ok") is True
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+
+
+def wait_for_health(ctx: Context, transport: str, seconds: int = 45) -> bool:
+    deadline = ctx.clock() + seconds
+    while True:
+        if health_once(ctx, transport):
+            return True
+        if ctx.clock() >= deadline:
+            return False
+        ctx.sleep(1.0)
+
+
+# ---------------------------------------------------------------------------------------------
+# tailscale serve (security model §3.5) and Tailnet Lock
+# ---------------------------------------------------------------------------------------------
+
+
+def socket_target(paths: Paths) -> str:
+    return "unix:" + os.path.join(os.path.realpath(paths.run_dir), paths.socket.name)
+
+
+def target_for(paths: Paths, transport: str) -> str:
+    return socket_target(paths) if transport == "socket" else TCP_TARGET
+
+
+def without_ours(config: dict, host: str, targets: Sequence[str]) -> dict:
+    """A copy of a serve config without our own handler (``<host>:443`` ``/`` → one of ``targets``)."""
+    copy = json.loads(json.dumps(config))
+    wanted = {t.rstrip("/") for t in targets}
+    web = copy.get("Web") if isinstance(copy.get("Web"), dict) else None
+    for hostport in list(web or {}):
+        name, _, port = hostport.rpartition(":")
+        entry = web[hostport]
+        handlers = entry.get("Handlers") if isinstance(entry, dict) else None
+        if name.rstrip(".").lower() != host or port != str(macos.SERVE_PORT) or not isinstance(handlers, dict):
+            continue
+        handler = handlers.get("/")
+        if (isinstance(handler, dict) and {k for k, v in handler.items() if v not in (None, "", False)} == {"Proxy"}
+                and str(handler["Proxy"]).rstrip("/") in wanted):
+            del handlers["/"]
+            if not handlers:
+                del web[hostport]
+    if web is not None and not web:
+        copy.pop("Web")
+    tcp = copy.get("TCP")
+    port_key = str(macos.SERVE_PORT)
+    if "Web" not in copy and isinstance(tcp, dict) and tcp.get(port_key) == {"HTTPS": True}:
+        del tcp[port_key]
+        if not tcp:
+            copy.pop("TCP")
+    return copy
+
+
+def foreign_serve(config: dict, host: str, paths: Paths) -> list:
+    """Everything published on this Mac that is not Kassensturz's own handler (German problem texts)."""
+    stripped = without_ours(config, host, (socket_target(paths), TCP_TARGET))
+    verdict = macos.evaluate_serve_config(stripped, host, socket_target(paths), PORT, os.fspath(paths.socket))
+    return [p for p in verdict.problems if p != macos.SERVE_MISSING]
+
+
+def publish(ctx: Context, status: macos.TailnetStatus, state: dict, force_tcp: bool) -> Optional[str]:
+    """Publish Kassensturz with `tailscale serve`. Returns the transport ("socket" or "tcp") or None."""
+    ui, tools, paths = ctx.ui, ctx.tools, ctx.paths
+    ui.heading("Freigabe in Tailscale")
+    sock = os.fspath(paths.socket)
+    raw = tools.serve_raw()
+    if raw.state != "ok":
+        ui.say(raw.detail)
+        return None
+    transports = ["tcp"] if force_tcp or state.get("socket_unusable") else ["socket", "tcp"]
+    for transport in transports:
+        if macos.evaluate_serve_config(raw.data, status.host, target_for(paths, transport), PORT, sock).ok:
+            ui.say("Kassensturz ist schon richtig freigegeben.")
+            return transport
+    foreign = foreign_serve(raw.data, status.host, paths)
+    if foreign:
+        ui.say("In Tailscale ist auf diesem Mac noch etwas anderes freigegeben:")
+        for problem in foreign:
+            ui.say(f"  - {problem}")
+        ui.say("Solange das so ist, bleibt Kassensturz gesperrt.")
+        if not ui.confirm("Alle Tailscale-Freigaben auf diesem Mac zurücksetzen?", default=False):
+            return None
+        if not tools.serve_reset().ok:
+            ui.say("Das Zurücksetzen hat nicht geklappt. Im Terminal: tailscale serve reset")
+            return None
+    elif without_ours(raw.data, status.host, (socket_target(paths), TCP_TARGET)) != raw.data:
+        tools.serve_off()  # our handler with the other transport
+    for transport in transports:
+        result = tools.serve_publish(target_for(paths, transport))
+        if not result.ok:
+            if transport == "socket":
+                ui.say("Diese Tailscale-Version kann nicht direkt an Kassensturz weiterleiten; "
+                       f"ich nehme stattdessen den Anschluss {PORT} nur auf diesem Mac.")
+            continue
+        check = tools.serve_status(status.host, target_for(paths, transport), PORT, sock)
+        if check.state == "ok":
+            ui.say(f"Freigegeben: https://{status.host}")
+            return transport
+        ui.say(check.detail)
+        tools.serve_off()
+    ui.say("Die Freigabe in Tailscale hat nicht geklappt.")
+    return None
+
+
+def tailnet_lock(ctx: Context) -> None:
+    ui = ctx.ui
+    ui.heading("Tailnet Lock")
+    probe = ctx.tools.lock_status()
+    if probe.state == "on":
+        ui.say(probe.detail)
+        return
+    ui.say(probe.detail)
+    if probe.state in ("off", "locked_out"):
+        ui.say("So schaltest du es ein (einmalig, Anleitung: tailscale.com/kb/1226):")
+        ui.say("  1. login.tailscale.com → Settings → Device management → Tailnet lock.")
+        ui.say("  2. Den Mac (und, wenn angeboten, dein iPhone) als vertrauenswürdige Geräte wählen.")
+        ui.say("  3. Die „Disablement Secrets“ ausdrucken oder im Passwort-Manager ablegen – nicht auf dem Mac.")
+        if probe.data:
+            ui.say(f"  Der Tailnet-Lock-Schlüssel dieses Macs: {probe.data}")
+        ui.say("Ohne Tailnet Lock zeigt Kassensturz keine Daten. Die Einrichtung geht trotzdem weiter.")
+
+
+def probe_through_tailscale(ctx: Context, host: str) -> Optional[bool]:
+    """V15: does `tailscale serve` reach our socket? True / False (Tailscale answered 502/504) / None."""
+    code = ctx.tools.curl_status(f"https://{host}/api/health")
+    if code is None:
+        return None
+    return code not in (502, 504)
+
+
+def run_check(ctx: Context) -> Optional[int]:
+    """`kassensturz check` of the installed version (self-check lane)."""
+    ui, paths = ctx.ui, ctx.paths
+    ui.heading("Selbstprüfung")
+    command = ctx.check_command
+    if command is None:
+        if importlib.util.find_spec("kassensturz.selfcheck") is None:
+            ui.say("Die Selbstprüfung ist in dieser Programmversion noch nicht enthalten.")
+            return None
+        command = [os.fspath(paths.venv_python), "-E", "-s", "-m", "kassensturz", "check"]
+    result = ctx.tools.run(command, cwd=paths.program, interactive=True, timeout=180,
+                           env={"KASSENSTURZ_MODE": "mac", "KASSENSTURZ_DATA": os.fspath(paths.data)})
+    return result.returncode
+
+
+# ---------------------------------------------------------------------------------------------
+# kassensturz setup
+# ---------------------------------------------------------------------------------------------
+
+
+def program_manifest(root: Path) -> dict:
+    entries = update_scan.walk(root, installed=True)
+    return {rel: e.digest or ("link:" + e.link) for rel, e in entries.items()}
+
+
+def record_source(ctx: Context, state: dict, source: Optional[dict]) -> None:
+    paths = ctx.paths
+    if source:
+        state["source"] = source.get("source", state.get("source"))
+        for key in ("tag", "commit", "sha256"):
+            if source.get(key):
+                state["installed_" + key] = source[key]
+    if (paths.program / ".git").is_dir():
+        state["source"] = "git"
+        head = ctx.tools.git(["rev-parse", "HEAD"], cwd=paths.program, timeout=30)
+        if head.ok and re.fullmatch(r"[0-9a-f]{40,64}", head.stdout.strip()):
+            state["installed_commit"] = head.stdout.strip()
+        tag = ctx.tools.git(["describe", "--tags", "--exact-match", "HEAD"], cwd=paths.program, timeout=30)
+        if tag.ok and update_scan.parse_version(tag.stdout.strip()):
+            state["installed_tag"] = tag.stdout.strip()
+    elif state.get("source") == "archiv" and source:
+        write_private_json(paths.manifest_file, program_manifest(paths.program))
+
+
+def run_setup(ctx: Context, *, force_tcp: bool = False, source: Optional[dict] = None,
+              migration: Optional[Callable] = None, account_steps: Sequence = ACCOUNT_STEPS) -> int:
+    """`kassensturz setup` (security model §4.5 steps 1–3 and 7–13; uv and the program folder are
+    the installer's part). Idempotent: run it again whenever something changed."""
+    ui, paths, tools = ctx.ui, ctx.paths, ctx.tools
+    ui.heading("Kassensturz einrichten")
+    if not preflight(ctx):
+        return 2
+    if not paths.venv_python.exists():
+        ui.say("Kassensturz ist nicht vollständig installiert. Starte install-mac.command.")
+        return 2
+    state = load_state(paths)
+    record_source(ctx, state, source)
+    try:
+        status = tailscale_ready(ctx)
+        if status is None:
+            return 2
+        mac_settings(ctx)
+        cleanup_old(ctx)
+        prepare_folders(ctx)
+        had_database = (paths.data / "kassensturz.sqlite").exists()
+        pins = pin_tailnet(ctx, status)
+        code = run_account(ctx, migration, account_steps)
+        if code:
+            save_state(paths, state)
+            return code
+        write_wrapper(ctx)
+        time_machine(ctx, state, offer_snapshots=had_database)
+        cli = tools.find_tailscale() or ""
+        params = sandbox_params(paths, cli)
+        missing = profile_params(paths.profile.read_text(encoding="utf-8")) - set(params)
+        if missing:
+            raise SetupError("Die Sandbox-Regeln passen nicht zu dieser Einrichtung (" + ", ".join(sorted(missing)) + ").")
+        use_sandbox = sandbox_decision(ctx, state, params)
+        if use_sandbox is None:
+            save_state(paths, state)
+            return 2
+        transport = publish(ctx, status, state, force_tcp)
+        if transport is None:
+            save_state(paths, state)
+            return 2
+        tailnet_lock(ctx)
+        ui.heading("Hintergrunddienst")
+        healthy = _start_agent(ctx, params, transport, use_sandbox)
+        if healthy and transport == "socket":
+            reached = probe_through_tailscale(ctx, status.host)
+            if reached is False:
+                ui.say("Tailscale erreicht Kassensturz über die Datei-Verbindung nicht. Ich stelle auf den "
+                       f"Anschluss {PORT} nur auf diesem Mac um.")
+                state["socket_unusable"] = now_iso()
+                tools.serve_off()
+                transport = publish(ctx, status, state, True) or ""
+                if not transport:
+                    save_state(paths, state)
+                    return 2
+                healthy = _start_agent(ctx, params, transport, use_sandbox)
+            elif reached is None:
+                ui.say("Ob Tailscale Kassensturz erreicht, ließ sich vom Mac aus nicht prüfen. Probiere es am iPhone; "
+                       "klappt es nicht: kassensturz setup --tcp")
+        pins.update({"transport": transport, "serve_target": target_for(paths, transport),
+                     "socket": os.fspath(paths.socket) if transport == "socket" else None,
+                     "port": PORT if transport == "tcp" else None})
+        write_pins(ctx, pins)
+        state.update({"transport": transport, "tailscale_cli": cli, "url": f"https://{status.host}",
+                      "host": status.host, "program_dir": os.fspath(paths.program), "data_dir": os.fspath(paths.data)})
+        save_state(paths, state)
+        if not healthy:
+            ui.say(f"Kassensturz antwortet noch nicht. Schau in {paths.data / 'logs' / 'launchd.log'} "
+                   "oder starte die Einrichtung erneut.")
+        check = run_check(ctx)
+        for note in ctx.notes:
+            ui.say(f"Hinweis: {note}")
+        ui.heading("Fertig")
+        ui.say(f"Kassensturz auf dem iPhone: in Safari https://{status.host} öffnen → Teilen → „Zum Home-Bildschirm“.")
+        ui.say("Bankzugang einrichten: kassensturz bank   Geräte: kassensturz geraete   Prüfen: kassensturz check")
+        if not healthy:
+            return 1
+        return 0 if check in (None, 0, 1) else 1
+    except SetupError as exc:
+        ui.say(str(exc))
+        save_state(paths, state)
+        return 2
+
+
+def _start_agent(ctx: Context, params: dict, transport: str, sandbox: bool) -> bool:
+    plist = build_plist(ctx.paths, params, transport, sandbox)
+    write_agent(ctx, plist)
+    if not load_agent(ctx):
+        return False
+    healthy = wait_for_health(ctx, transport)
+    ctx.ui.say("Kassensturz läuft." if healthy else "Kassensturz ist gestartet, antwortet aber noch nicht.")
+    return healthy
+
+
+# ---------------------------------------------------------------------------------------------
+# Updates (build plan §1.1, security model §3.17) and rollback
+# ---------------------------------------------------------------------------------------------
+
+
+class UpdateError(Exception):
+    pass
+
+
+def _git_ok(ctx: Context, args: Sequence[str], cwd: Path, what: str, timeout: float = 120) -> str:
+    result = ctx.tools.git(args, cwd=cwd, timeout=timeout)
+    if not result.ok:
+        detail = (result.stderr or result.stdout or "").strip().splitlines()[-1:] or [""]
+        raise UpdateError(f"{what} hat nicht geklappt. {detail[0][:200]}".strip())
+    return result.stdout.strip()
+
+
+def installed_version(ctx: Context, state: dict) -> tuple:
+    """(source, tag) of the installed program. Refuses a modified ("dirty") program folder."""
+    paths = ctx.paths
+    if (paths.program / ".git").is_dir():
+        dirty = _git_ok(ctx, ["status", "--porcelain", "--untracked-files=all"], paths.program, "Die Prüfung des Programmordners")
+        if dirty:
+            raise UpdateError("Im Programmordner wurde etwas verändert. So installiere ich kein Update. "
+                              "Installiere Kassensturz neu mit install-mac.command.")
+        tag = ctx.tools.git(["describe", "--tags", "--exact-match", "HEAD"], cwd=paths.program, timeout=30)
+        if not tag.ok or not update_scan.parse_version(tag.stdout.strip()):
+            raise UpdateError("Die installierte Version ist keine freigegebene Version. Installiere neu mit install-mac.command.")
+        return "git", tag.stdout.strip()
+    if state.get("source") == "archiv" and update_scan.parse_version(state.get("installed_tag")):
+        try:
+            recorded = json.loads(paths.manifest_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise UpdateError("Die Liste der installierten Dateien fehlt. Installiere neu mit install-mac.command.")
+        if program_manifest(paths.program) != recorded:
+            raise UpdateError("Im Programmordner wurde etwas verändert. So installiere ich kein Update. "
+                              "Installiere Kassensturz neu mit install-mac.command.")
+        return "archiv", state["installed_tag"]
+    raise UpdateError("Der Programmordner ist kein Git-Ordner. Ein Update entpacke ich nie über einen Ordner; "
+                      "installiere neu mit install-mac.command.")
+
+
+def fetch_git_tags(ctx: Context) -> list:
+    paths = ctx.paths
+    # Without "+" in the refspec git refuses to move a tag it already has ("would clobber existing tag").
+    args = ["fetch", "--no-tags", ctx.repo_url, "refs/tags/*:refs/tags/*"]
+    result = ctx.tools.git(args, cwd=paths.program, timeout=300)
+    if not result.ok and re.search(r"Username|Authentication|could not read", result.stderr or "", re.I):
+        result = ctx.tools.git(args, cwd=paths.program, timeout=600, interactive=True)
+    if not result.ok:
+        if "clobber" in (result.stderr or "") or "rejected" in (result.stderr or ""):
+            raise UpdateError("Eine Version, die du schon kennst, wurde auf GitHub nachträglich verändert. Das ist "
+                              "verdächtig: Ich installiere nichts. Prüfe dein GitHub-Konto.")
+        raise UpdateError("Neue Versionen ließen sich nicht abrufen. Bist du mit dem Internet verbunden?")
+    listing = _git_ok(ctx, ["tag", "-l", "v*"], paths.program, "Das Lesen der Versionen")
+    return [t for t in listing.split() if update_scan.parse_version(t)]
+
+
+def stage_git(ctx: Context, tag: str) -> Path:
+    paths = ctx.paths
+    if paths.staging.exists():
+        shutil.rmtree(paths.staging)
+    _git_ok(ctx, ["clone", "--quiet", "--no-hardlinks", "--no-checkout", os.fspath(paths.program),
+                  os.fspath(paths.staging)], paths.home, "Das Vorbereiten der neuen Version", timeout=600)
+    _git_ok(ctx, ["checkout", "--quiet", "--detach", f"refs/tags/{tag}"], paths.staging, "Das Auspacken der neuen Version")
+    _git_ok(ctx, ["remote", "set-url", "origin", ctx.repo_url], paths.staging, "Das Einstellen der Quelle")
+    expected = _git_ok(ctx, ["rev-parse", f"refs/tags/{tag}^{{commit}}"], paths.program, "Das Lesen der Version")
+    actual = _git_ok(ctx, ["rev-parse", "HEAD"], paths.staging, "Das Lesen der Version")
+    if expected != actual:
+        raise UpdateError("Die vorbereitete Version stimmt nicht mit der abgerufenen überein. Abgebrochen.")
+    return paths.staging
+
+
+def fetch_archive_tags(ctx: Context, workdir: Path) -> dict:
+    """{tag: commit} from GitHub's API (archive installs without git)."""
+    target = workdir / "tags.json"
+    result = ctx.tools.download(ctx.tags_url, target, timeout=60)
+    if not result.ok:
+        raise UpdateError("Neue Versionen ließen sich nicht abrufen. Bist du mit dem Internet verbunden?")
+    try:
+        items = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise UpdateError("Die Versionsliste von GitHub ließ sich nicht lesen.")
+    tags = {}
+    for item in items if isinstance(items, list) else []:
+        name = item.get("name") if isinstance(item, dict) else None
+        sha = (item.get("commit") or {}).get("sha") if isinstance(item, dict) else None
+        if update_scan.parse_version(name) and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha):
+            tags[name] = sha
+    return tags
+
+
+def extract_archive(archive: Path, dest: Path, expected_commit: Optional[str]) -> str:
+    """Safely unpack a GitHub tag archive into ``dest``. Checks the commit id git archive embeds
+    (pax header) against the tag's commit, refuses absolute paths, ``..``, links out of the tree and
+    special files. Returns the sha256 of the archive."""
+    if not hasattr(tarfile, "data_filter"):
+        raise UpdateError("Diese Python-Version kann Archive nicht sicher auspacken.")
+    try:
+        return _extract_archive(archive, dest, expected_commit)
+    except (tarfile.TarError, OSError, EOFError) as exc:
+        raise UpdateError(f"Das Archiv ist nicht in Ordnung ({type(exc).__name__}). Ich installiere nichts davon.") from exc
+
+
+def _extract_archive(archive: Path, dest: Path, expected_commit: Optional[str]) -> str:
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    with tarfile.open(archive, "r:gz") as tar:
+        comment = (tar.pax_headers or {}).get("comment", "")
+        if expected_commit and comment != expected_commit:
+            raise UpdateError("Das heruntergeladene Archiv gehört nicht zur erwarteten Version. Abgebrochen.")
+        members = tar.getmembers()
+        tops = {m.name.split("/")[0] for m in members}
+        if len(tops) != 1 or not members:
+            raise UpdateError("Das Archiv ist nicht wie erwartet aufgebaut.")
+        for member in members:
+            if member.name.startswith("/") or ".." in Path(member.name).parts:
+                raise UpdateError("Das Archiv enthält gefährliche Pfade. Abgebrochen.")
+            if not (member.isfile() or member.isdir() or member.issym()):
+                raise UpdateError("Das Archiv enthält Spezialdateien. Abgebrochen.")
+        workdir = Path(tempfile.mkdtemp(dir=dest.parent, prefix=".kassensturz-auspacken-"))
+        try:
+            tar.extractall(workdir, filter="data")
+            top = workdir / tops.pop()
+            if dest.exists():
+                shutil.rmtree(dest)
+            os.rename(top, dest)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+    return digest
+
+
+def stage_archive(ctx: Context, tag: str, commit: str, workdir: Path) -> tuple:
+    archive = workdir / "kassensturz.tar.gz"
+    result = ctx.tools.download(ctx.archive_url.format(tag=tag), archive)
+    if not result.ok:
+        raise UpdateError("Die neue Version ließ sich nicht herunterladen.")
+    digest = extract_archive(archive, ctx.paths.staging, commit)
+    return ctx.paths.staging, digest
+
+
+def swap_in(paths: Paths) -> None:
+    """Old program → .Kassensturz-Programm-vorher, staged version → Kassensturz-Programm."""
+    if paths.previous.exists():
+        shutil.rmtree(paths.previous)
+    os.rename(paths.program, paths.previous)
+    try:
+        os.rename(paths.staging, paths.program)
+    except OSError:
+        os.rename(paths.previous, paths.program)
+        raise
+
+
+def swap_back(paths: Paths) -> None:
+    """Exchange the program and the previous version (rollback; a second rollback goes forward again)."""
+    holding = paths.home / ".Kassensturz-Programm-tausch"
+    if holding.exists():
+        shutil.rmtree(holding)
+    os.rename(paths.program, holding)
+    try:
+        os.rename(paths.previous, paths.program)
+    except OSError:
+        os.rename(holding, paths.program)
+        raise
+    os.rename(holding, paths.previous)
+
+
+def uv_sync(ctx: Context) -> bool:
+    paths = ctx.paths
+    result = ctx.tools.run([os.fspath(paths.uv), *UV_SYNC], cwd=paths.program, timeout=1800, interactive=True, env=UV_ENV)
+    return result.ok
+
+
+def _restart(ctx: Context, state: dict) -> bool:
+    if not ctx.paths.plist.exists():
+        return True
+    ctx.tools.agent_bootout(LABEL)
+    if not ctx.tools.agent_bootstrap(ctx.paths.plist).ok and ctx.tools.agent_state(LABEL).state != "loaded":
+        return False
+    return wait_for_health(ctx, state.get("transport", "socket"), seconds=60)
+
+
+def run_update(ctx: Context, *, version: Optional[str] = None) -> int:
+    """`update-mac.command`: fetch, scan with the installed scanner, ask, install, restart, check."""
+    ui, paths, tools = ctx.ui, ctx.paths, ctx.tools
+    ui.heading("Kassensturz aktualisieren")
+    if ctx.platform != "darwin":
+        ui.say("Updates installierst du am Mac.")
+        return 2
+    state = load_state(paths)
+    workdir = Path(tempfile.mkdtemp(prefix="kassensturz-update-"))
+    try:
+        source, current = installed_version(ctx, state)
+        ui.say(f"Installiert: {current}")
+        if source == "git":
+            tags = fetch_git_tags(ctx)
+            commits = {}
+        else:
+            commits = fetch_archive_tags(ctx, workdir)
+            tags = list(commits)
+        if version is not None:
+            if version not in tags:
+                raise UpdateError(f"Die Version {version} gibt es nicht.")
+            target = version
+        else:
+            target = update_scan.newest(t for t in tags if update_scan.is_newer(t, current))
+        if target is None:
+            ui.say("Du hast schon die neueste Version.")
+            if paths.previous.exists():
+                ui.say("Zur vorherigen Version zurück geht es mit: kassensturz update --zurueck")
+            return 0
+        if not update_scan.is_newer(target, current):
+            raise UpdateError(f"Version {target} ist nicht neuer als {current}. Ältere Versionen installiere ich nie.")
+        ui.say(f"Neue Version: {target}. Ich lade sie und lasse sie von deiner installierten Version prüfen.")
+        sha256 = None
+        if source == "git":
+            stage = stage_git(ctx, target)
+        else:
+            stage, sha256 = stage_archive(ctx, target, commits[target], workdir)
+        report = update_scan.scan(stage, paths.program, target, current)
+        update_scan.add_installed_guard_rails(report, paths.program, stage)
+        ui.say("")
+        ui.say(report.summary())
+        if report.refused:
+            shutil.rmtree(stage, ignore_errors=True)
+            ui.say("Das Update ist abgelehnt. Deine installierte Version bleibt unverändert.")
+            ui.say("Wenn du dieses Update nicht selbst veranlasst hast: prüfe dein GitHub-Konto.")
+            return 2
+        ui.say(RESIDUAL_RISK)
+        if not ui.typed(f"Tippe ja, um {target} zu installieren (alles andere bricht ab): ", "ja"):
+            shutil.rmtree(stage, ignore_errors=True)
+            ui.say("Abgebrochen. Nichts verändert.")
+            return 1
+        tools.agent_bootout(LABEL)
+        try:
+            swap_in(paths)
+        except OSError as exc:
+            _restart(ctx, state)
+            raise UpdateError(f"Die neue Version ließ sich nicht an ihren Platz legen ({exc.strerror or exc}). "
+                              "Deine installierte Version bleibt unverändert.") from exc
+        if not uv_sync(ctx):
+            ui.say("Die Pakete der neuen Version ließen sich nicht installieren. Ich stelle die vorherige Version wieder her.")
+            ui.say("Braucht die neue Version ein neueres Installationsprogramm, lade install-mac.command neu und öffne es.")
+            swap_back(paths)
+            _restart(ctx, state)
+            return 1
+        state.update({"previous_tag": current, "installed_tag": target, "source": source,
+                      "updated_to": target, "updated_at_version": now_iso()})
+        if source == "git":
+            state["installed_commit"] = _git_ok(ctx, ["rev-parse", "HEAD"], paths.program, "Das Lesen der Version")
+        else:
+            state["installed_commit"] = commits[target]
+            state["installed_sha256"] = sha256
+            write_private_json(paths.manifest_file, program_manifest(paths.program))
+        save_state(paths, state)
+        healthy = _restart(ctx, state)
+        check = run_check(ctx) if healthy else 2
+        if any(f.code == "setup_file" for f in report.findings):
+            ui.say("Die Einrichtung hat sich geändert. Führe zum Übernehmen aus: kassensturz setup")
+        if healthy and check in (None, 0, 1):
+            ui.say(f"Fertig: Kassensturz {target} läuft. Die vorherige Version {current} bleibt für den Notfall aufbewahrt.")
+            return 0
+        ui.say("Mit der neuen Version stimmt etwas nicht." if healthy else "Die neue Version startet nicht.")
+        if ui.confirm(f"Zurück zu {current}?", default=True):
+            return _do_rollback(ctx, state)
+        return 1
+    except UpdateError as exc:
+        ui.say(str(exc))
+        return 2
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+        if paths.staging.exists():
+            shutil.rmtree(paths.staging, ignore_errors=True)
+
+
+def _do_rollback(ctx: Context, state: dict) -> int:
+    ui, paths = ctx.ui, ctx.paths
+    ctx.tools.agent_bootout(LABEL)
+    swap_back(paths)
+    state["installed_tag"], state["previous_tag"] = state.get("previous_tag"), state.get("installed_tag")
+    if state.get("source") == "archiv":
+        write_private_json(paths.manifest_file, program_manifest(paths.program))
+    save_state(paths, state)
+    healthy = _restart(ctx, state)
+    ui.say(f"Zurück auf {state.get('installed_tag') or 'die vorherige Version'}." + ("" if healthy else
+           " Kassensturz antwortet aber noch nicht; schau in die Selbstprüfung: kassensturz check"))
+    return 0 if healthy else 1
+
+
+def run_rollback(ctx: Context) -> int:
+    """`kassensturz update --zurueck`: back to the version kept by the last update."""
+    ui, paths = ctx.ui, ctx.paths
+    if ctx.platform != "darwin":
+        ui.say("Das geht nur am Mac.")
+        return 2
+    state = load_state(paths)
+    if not (paths.previous / "pyproject.toml").exists():
+        ui.say("Es gibt keine aufbewahrte vorherige Version.")
+        return 1
+    ui.say(f"Installiert: {state.get('installed_tag') or '?'}   Aufbewahrt: {state.get('previous_tag') or '?'}")
+    ui.say("Hat die neuere Version die Datenbank schon umgebaut, startet die ältere vielleicht gesperrt.")
+    if not ui.typed("Tippe ja, um zur aufbewahrten Version zu wechseln: ", "ja"):
+        ui.say("Abgebrochen. Nichts verändert.")
+        return 1
+    return _do_rollback(ctx, state)
+
+
+def scan_command(ui: Any, new: Path, installed: Optional[Path], as_json: bool = False) -> int:
+    """`kassensturz update-pruefen <ordner>`: only the scan, nothing is installed."""
+    report = update_scan.scan(new, installed)
+    if installed is not None:
+        update_scan.add_installed_guard_rails(report, installed, new)
+    ui.say(report.to_json() if as_json else report.summary())
+    return report.exit_code
+
+
+# ---------------------------------------------------------------------------------------------
+# Removal (security model §4.5, last paragraph)
+# ---------------------------------------------------------------------------------------------
+
+
+def run_uninstall(ctx: Context) -> int:
+    ui, paths, tools = ctx.ui, ctx.paths, ctx.tools
+    ui.heading("Kassensturz von diesem Mac entfernen")
+    if ctx.platform != "darwin":
+        ui.say("Das geht nur am Mac.")
+        return 2
+    if not ui.typed("Tippe ja, um Kassensturz zu entfernen: ", "ja"):
+        ui.say("Abgebrochen. Nichts verändert.")
+        return 1
+    state = load_state(paths)
+    tools.agent_bootout(LABEL)
+    if paths.plist.exists():
+        paths.plist.unlink()
+    ui.say("Hintergrunddienst entfernt.")
+    host = state.get("host")
+    if host:
+        raw = tools.serve_raw()
+        if raw.state == "ok":
+            ours = any(macos.evaluate_serve_config(raw.data, host, target_for(paths, t), PORT, os.fspath(paths.socket)).ours
+                       for t in ("socket", "tcp"))
+            if ours:
+                result = tools.serve_off()
+                ui.say("Freigabe in Tailscale entfernt." if result.ok else
+                       "Die Freigabe in Tailscale ließ sich nicht entfernen. Im Terminal: tailscale serve --https=443 off")
+        else:
+            ui.say("Ob die Freigabe in Tailscale noch besteht, ließ sich nicht prüfen. Im Terminal: tailscale serve status")
+    keychain = tools.keychain_delete(ctx.user)
+    ui.say(keychain.detail)
+    if paths.wrapper.exists():
+        try:
+            if WRAPPER_MARKER in paths.wrapper.read_text(encoding="utf-8", errors="replace"):
+                paths.wrapper.unlink()
+        except OSError:
+            pass
+    remove_zprofile_block(paths)
+    if paths.canary.exists():
+        paths.canary.unlink()
+    for folder in (paths.program, paths.previous, paths.staging):
+        if folder.exists():
+            where = move_to_trash(folder, paths)
+            ui.say(f"Programm in den Papierkorb gelegt: {where.name}")
+    if paths.config.exists():
+        shutil.rmtree(paths.config)
+    ui.say(f"Deine Daten bleiben in {paths.data}, die verschlüsselten Sicherungen in {paths.backups}.")
+    if paths.data.exists() and ui.typed(
+            "Tippe löschen, wenn auch deine Kassensturz-Daten endgültig gelöscht werden sollen (sonst Enter): ", "löschen"):
+        shutil.rmtree(paths.data)
+        ui.say("Daten gelöscht.")
+    if paths.backups.exists() and ui.typed(
+            "Tippe löschen, wenn auch die verschlüsselten Sicherungen gelöscht werden sollen (sonst Enter): ", "löschen"):
+        shutil.rmtree(paths.backups)
+        ui.say("Sicherungen gelöscht.")
+    ui.say("Fertig. In login.tailscale.com kannst du den Mac und das iPhone entfernen, wenn du sie nicht mehr brauchst. "
+           "Die Enable-Banking-Application löschst du im Enable-Banking-Kontrollzentrum.")
+    return 0

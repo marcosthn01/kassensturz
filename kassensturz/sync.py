@@ -1,58 +1,103 @@
-"""Connections: create, store credentials encrypted, run syncs, schedule them."""
+"""Connections: run syncs, keep the bank consent, schedule unattended updates.
+
+The only live connection is Enable Banking's read-only consent for DKB (security-model §3.1).
+Connections are created only in the Mac's Terminal (`kassensturz bank`); over the network a
+connection can be renamed, switched to manual syncing, synced, given a new consent (only in its
+renewal window), have its consent ended, or be deleted. No code path here accepts a credential.
+
+Each connection keeps its private key and its consent in one encrypted `vault_blob`
+({"secrets": {...}, "state": {...}}); `consent_until` holds the consent's expiry date in plain text.
+"""
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
+import re
 import threading
 import time
 from datetime import date, datetime, timedelta, timezone
-from typing import Optional
+from typing import Callable, Optional
 
 from .connectors.base import Connector, SyncContext
-from .connectors.dkb_web import DKBWebConnector
-from .connectors.email_imap import IMAPConnector
-from .connectors.enablebanking import EnableBankingConnector
-from .connectors.fints_dkb import FinTSConnector
-from .connectors.traderepublic import TradeRepublicConnector
+from .connectors.enablebanking import RENEWAL_DAYS, EBError, EnableBankingConnector, STATE_TOKEN, parse_time, renewal_allowed
 from . import push
 from .connectors import wallet
 from .db import Database, utcnow
 from .engine.pipeline import refresh
-from .jobs import Job, JobManager, NeedsUser
-from .security import Security
+from .jobs import Cancelled, Job, JobError, JobManager, NeedsUser
+from .net import NetError
+from .security import Security, VaultLocked
 
 log = logging.getLogger("kassensturz.sync")
 
+# Read-only connectors only. A literal dict, so the update gate can check it without running code.
+CONNECTORS: dict[str, type[Connector]] = {"enablebanking": EnableBankingConnector}
 
-def friendly_error(exc: Exception) -> str:
-    """German message for technical failures; the connectors' own messages are German already."""
-    import requests
+MIN_SYNC_HOURS = 6.0  # PSD2 RTS Art. 36(5): at most four unattended accesses per 24 hours
+SYNC_STATE_KEYS = ("history_loaded", "session_invalid")  # the only consent-state keys a sync changes
+HOST = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+", re.ASCII)
 
-    text = str(exc) or exc.__class__.__name__
-    if isinstance(exc, requests.exceptions.SSLError):
-        return "Die sichere Verbindung zum Server ist fehlgeschlagen (Zertifikat). " + text[:200]
-    if isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout, TimeoutError, OSError)):
-        return "Der Server ist gerade nicht erreichbar. Besteht eine Internetverbindung? " + text[:200]
-    if isinstance(exc, requests.exceptions.HTTPError):
-        status = getattr(exc.response, "status_code", "?")
-        if status in (401, 403):
-            return f"Die Anmeldung wurde abgelehnt (HTTP {status}). Bitte Zugangsdaten prüfen oder neu anmelden."
-        return f"Der Server hat mit einem Fehler geantwortet (HTTP {status})."
-    return text
+LOCKED = "Bitte einmal mit deinem Passwort anmelden, damit Kassensturz den Bankzugang entschlüsseln kann."
+UNEXPECTED_SYNC = "Der Abruf ist mit einem unerwarteten Fehler abgebrochen. Die Einzelheiten stehen im Protokoll am Mac."
 
-CONNECTORS: dict[str, type[Connector]] = {
-    c.type: c for c in (EnableBankingConnector, TradeRepublicConnector, FinTSConnector, DKBWebConnector, IMAPConnector)
-}
+
+class RenewalNotAllowed(Exception):
+    """A new consent is offered only when there is none, or the current one ends within 14 days."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            f"Die Freigabe ist noch länger als {RENEWAL_DAYS} Tage gültig. Erneuern kannst du sie erst in den "
+            f"letzten {RENEWAL_DAYS} Tagen. Eine Aufforderung zu einem anderen Zeitpunkt kommt nicht von Kassensturz."
+        )
+
+
+class CallbackError(Exception):
+    """The bank's redirect could not complete a consent. Fixed German texts, chosen by code."""
+
+    MESSAGES = {
+        "unknown_state": "Diese Freigabe-Adresse ist ungültig oder wurde schon benutzt. Starte die Freigabe in Kassensturz neu.",
+        "expired_state": "Die Freigabe hat zu lange gedauert (mehr als 30 Minuten). Starte sie in Kassensturz neu.",
+        "locked": "Kassensturz war zwischendurch gesperrt. Melde dich in der App an und starte die Freigabe neu.",
+        "failed": "Das hat nicht geklappt. Starte die Freigabe in Kassensturz neu.",
+    }
+
+    def __init__(self, code: str):
+        self.code = code if code in self.MESSAGES else "failed"
+        super().__init__(self.MESSAGES[self.code])
+
+
+def friendly_error(exc: BaseException) -> str:
+    """The fixed German sentence for a failed sync; never the text of a foreign exception."""
+    if isinstance(exc, (EBError, NetError, NeedsUser, JobError, Cancelled)):
+        return str(exc)
+    if isinstance(exc, VaultLocked):
+        return LOCKED
+    return UNEXPECTED_SYNC
+
+
+def eb_redirect_url(db: Database, *, mac_mode: bool, port: int = 8484) -> str:
+    """Where the bank sends the owner back after the consent. Not a setting (security-model §3.3)."""
+    tailnet = db.get_setting("tailnet") or {}
+    host = str(tailnet.get("host") or "").strip().lower().rstrip(".") if isinstance(tailnet, dict) else ""
+    if host and HOST.fullmatch(host):
+        return f"https://{host}/api/eb/callback"
+    if mac_mode:
+        raise ValueError("Kassensturz ist noch nicht fertig eingerichtet. Am Mac im Terminal: kassensturz setup")
+    return f"http://localhost:{int(port)}/api/eb/callback"
 
 
 class SyncService:
-    def __init__(self, db: Database, security: Security, jobs: JobManager, data_dir=None):
+    def __init__(self, db: Database, security: Security, jobs: JobManager, data_dir=None,
+                 blocked: Optional[Callable[[], Optional[str]]] = None):
         self.db = db
         self.data_dir = data_dir
         self.security = security
         self.jobs = jobs
+        self.blocked = blocked or (lambda: None)
         self._run_lock = threading.Lock()
+        self._vault_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -60,136 +105,215 @@ class SyncService:
 
     def connector_class(self, type_: str) -> type[Connector]:
         if type_ not in CONNECTORS:
-            raise ValueError(f"Unbekannte Verbindung: {type_}")
+            raise ValueError("Diese Verbindung gibt es in Kassensturz nicht mehr.")
         return CONNECTORS[type_]
 
     def list(self) -> list[dict]:
-        rows = self.db.all("SELECT id, type, name, config, status, last_sync_at, last_error, auto_sync, created_at FROM connections WHERE type<>'demo' ORDER BY id")
+        """Status of every connection; explicit fields only, no secret and no raw bank data."""
+        rows = self.db.all(
+            """SELECT id, type, name, config, status, last_sync_at, last_error, auto_sync, created_at, consent_until
+               FROM connections WHERE type<>'demo' ORDER BY id"""
+        )
         out = []
+        now = datetime.now(timezone.utc)
         for row in rows:
-            row["config"] = json.loads(row["config"] or "{}")
             cls = CONNECTORS.get(row["type"])
-            row["label"] = cls.label if cls else row["type"]
-            row["needs_authorization"] = bool(cls and cls.needs_authorization)
-            row["auto_hours"] = cls.auto_hours if cls else None
-            row["accounts"] = self.db.all("SELECT id, name, type, balance_cents FROM accounts WHERE connection_id=?", (row["id"],))
+            try:
+                config = json.loads(row["config"] or "{}")
+            except ValueError:
+                config = {}
+            until = parse_time(row["consent_until"])
             job = self.jobs.running_for(row["id"])
-            row["job"] = job.as_dict() if job else None
-            if self.security.unlocked and row["type"] == "enablebanking":
-                state = self._state(row["id"])
-                row["valid_until"] = state.get("valid_until")
-            out.append(row)
+            out.append({
+                "id": row["id"],
+                "type": row["type"],
+                "name": row["name"],
+                "label": cls.label if cls else row["type"],
+                "bank": str(config.get("bank") or "DKB"),
+                "status": row["status"],
+                "last_sync_at": row["last_sync_at"],
+                "last_error": row["last_error"],
+                "auto_sync": bool(row["auto_sync"]),
+                "created_at": row["created_at"],
+                "needs_authorization": bool(cls and cls.needs_authorization),
+                "auto_hours": max(MIN_SYNC_HOURS, float(cls.auto_hours)) if cls and cls.auto_hours else None,
+                "setup_complete": bool(config.get("app_id") and config.get("checked_at")),
+                "valid_until": row["consent_until"],
+                "renewal_allowed": until is None or until - now <= timedelta(days=RENEWAL_DAYS),
+                "accounts": self.db.all("SELECT id, name, type, balance_cents FROM accounts WHERE connection_id=?", (row["id"],)),
+                "job": job.as_dict() if job else None,
+            })
         return out
 
-    def _split(self, cls: type[Connector], values: dict) -> tuple[dict, dict]:
-        config, secrets = {}, {}
-        for f in cls.fields:
-            if f.name not in values:
-                continue
-            value = values[f.name]
-            if isinstance(value, str):
-                value = value.strip() if f.type != "textarea" else value
-            (secrets if f.secret else config)[f.name] = value
-        return config, secrets
-
-    def create(self, type_: str, name: str, values: dict) -> int:
-        cls = self.connector_class(type_)
-        config, secrets = self._split(cls, values)
-        for f in cls.fields:
-            if f.required and not (config.get(f.name) if not f.secret else secrets.get(f.name)) and f.default is None:
-                raise ValueError(f"Bitte „{f.label}“ ausfüllen.")
-            if f.default is not None and not f.secret and not config.get(f.name):
-                config[f.name] = f.default
-        cls.validate(config)
-        return self.db.execute(
-            "INSERT INTO connections(type, name, config, secrets, state, status, created_at) VALUES(?, ?, ?, ?, ?, 'new', ?)",
-            (type_, name or cls.label, json.dumps(config), self.security.encrypt(secrets), self.security.encrypt({}), utcnow()),
-        ).lastrowid
-
-    def update(self, connection_id: int, name: Optional[str], values: dict, auto_sync: Optional[bool] = None) -> None:
-        row = self._row(connection_id)
-        cls = self.connector_class(row["type"])
-        config = json.loads(row["config"] or "{}")
-        secrets = self.security.decrypt(row["secrets"], {})
-        new_config, new_secrets = self._split(cls, values)
-        retargeted = [f for f in cls.secret_bound_fields if f in new_config and new_config[f] != config.get(f)]
-        if retargeted and not any(new_secrets.values()):
-            # Otherwise a changed server or user would receive the stored password.
-            raise ValueError("Wenn du Server, Anbieter, Benutzer oder Nummer änderst, gib bitte auch Passwort bzw. PIN neu ein.")
-        config.update(new_config)
-        cls.validate(config)
-        if retargeted:
-            secrets = {}
-        secrets.update({k: v for k, v in new_secrets.items() if v})  # empty secret field = keep the old one
-        settings_changed = bool(new_config) or any(new_secrets.values())
+    def update(self, connection_id: int, name: Optional[str] = None, auto_sync: Optional[bool] = None) -> None:
+        """Rename or switch automatic syncing. Nothing else can change over the network."""
+        self._row(connection_id)
+        if name is not None:
+            if not isinstance(name, str) or not name.strip() or len(name.strip()) > 60:
+                raise ValueError("Bitte einen Namen mit höchstens 60 Zeichen angeben.")
+            name = name.strip()
+        if auto_sync is not None and not isinstance(auto_sync, bool):
+            raise ValueError("„Automatisch abrufen“ ist entweder an oder aus.")
         self.db.execute(
-            """UPDATE connections SET name=COALESCE(?, name), config=?, secrets=?, auto_sync=COALESCE(?, auto_sync),
-               status=CASE WHEN ? AND status IN ('error', 'needs_login') THEN 'new' ELSE status END WHERE id=?""",
-            (name, json.dumps(config), self.security.encrypt(secrets), None if auto_sync is None else int(auto_sync),
-             int(settings_changed), connection_id),
+            "UPDATE connections SET name=COALESCE(?, name), auto_sync=COALESCE(?, auto_sync) WHERE id=?",
+            (name, None if auto_sync is None else int(auto_sync), connection_id),
         )
 
-    def delete(self, connection_id: int, delete_data: bool) -> None:
+    def delete(self, connection_id: int, delete_data: bool) -> dict:
+        """Remove a connection. Its consent is ended at the bank first when that is possible."""
+        row = self._row(connection_id)
+        try:
+            bank = self.revoke(connection_id)
+        except VaultLocked:
+            # Without the key Kassensturz cannot tell; a connection that never got a consent has none.
+            bank = "no_session" if row["status"] == "new" and not row["consent_until"] else "not_revoked"
+        except (EBError, NetError):
+            bank = "not_revoked"
         with self.db.transaction():
             if delete_data:
                 self.db.execute("DELETE FROM accounts WHERE connection_id=?", (connection_id,))
             else:
                 self.db.execute("UPDATE accounts SET connection_id=NULL WHERE connection_id=?", (connection_id,))
+            self.db.execute("UPDATE connections SET vault_blob=NULL WHERE id=?", (connection_id,))
+            self.db.execute("DELETE FROM sync_log WHERE connection_id=?", (connection_id,))
             self.db.execute("DELETE FROM connections WHERE id=?", (connection_id,))
+        try:
+            self.db.vacuum()
+        except Exception:  # a busy database: the zeroed pages (secure_delete) are enough
+            log.warning("VACUUM nach dem Löschen einer Verbindung übersprungen")
         refresh(self.db, full=True)
+        return {"bank": bank}
 
     def _row(self, connection_id: int) -> dict:
-        row = self.db.one("SELECT * FROM connections WHERE id=?", (connection_id,))
+        row = self.db.one("SELECT * FROM connections WHERE id=? AND type<>'demo'", (connection_id,))
         if row is None:
             raise ValueError("Verbindung nicht gefunden.")
         return row
 
-    def _state(self, connection_id: int) -> dict:
-        return self.security.decrypt(self._row(connection_id)["state"], {}) or {}
+    # -- the vault blob ------------------------------------------------------------------------
+
+    def _vault(self, row: dict) -> tuple[dict, dict]:
+        data = self.security.decrypt(row["vault_blob"], {}) or {}
+        return dict(data.get("secrets") or {}), dict(data.get("state") or {})
+
+    def _save(self, connection_id: int, secrets: dict, state: dict) -> None:
+        blob = self.security.encrypt({"secrets": secrets, "state": state})
+        consent = state.get("valid_until") if state.get("session_id") and not state.get("session_invalid") else None
+        self.db.execute("UPDATE connections SET vault_blob=?, consent_until=? WHERE id=?",
+                        (blob, consent if isinstance(consent, str) else None, connection_id))
+
+    def _merge_sync_state(self, connection_id: int, ctx: SyncContext) -> None:
+        """Write back what a sync learned, without undoing a consent, revoke or authorization that
+        happened while it ran: only its own keys, and only for the session it worked with."""
+        with self._vault_lock:
+            try:
+                row = self._row(connection_id)
+            except ValueError:
+                return  # deleted meanwhile
+            secrets, current = self._vault(row)
+            if current.get("session_id") != ctx.state.get("session_id"):
+                return
+            for key in SYNC_STATE_KEYS:
+                if key in ctx.state:
+                    current[key] = ctx.state[key]
+                else:
+                    current.pop(key, None)
+            self._save(connection_id, secrets, current)
 
     def _context(self, connection_id: int, job: Job) -> SyncContext:
         row = self._row(connection_id)
-        return SyncContext(
-            db=self.db, connection=row, config=json.loads(row["config"] or "{}"),
-            secrets=self.security.decrypt(row["secrets"], {}) or {}, state=self.security.decrypt(row["state"], {}) or {}, job=job,
-        )
-
-    def _save_state(self, connection_id: int, state: dict) -> None:
-        self.db.execute("UPDATE connections SET state=? WHERE id=?", (self.security.encrypt(state), connection_id))
-
-    # -- PSD2 authorisation ------------------------------------------------------------------
-
-    def start_authorization(self, connection_id: int) -> str:
-        ctx = self._context(connection_id, Job("auth", interactive=True))
-        connector = self.connector_class(ctx.connection["type"])(ctx)
+        self.connector_class(row["type"])
+        secrets, state = self._vault(row)
         try:
-            url = connector.start_authorization()
-        except (ValueError, NeedsUser):
-            raise
-        except Exception as exc:
-            raise ValueError(friendly_error(exc)) from exc
-        self._save_state(connection_id, ctx.state)
-        return url
+            config = json.loads(row["config"] or "{}")
+        except ValueError:
+            config = {}
+        return SyncContext(db=self.db, connection=row, config=config, secrets=secrets, state=state, job=job)
 
-    def complete_authorization(self, code_or_url: str, connection_id: Optional[int] = None, state_token: Optional[str] = None) -> dict:
-        if connection_id is None:
-            for row in self.db.all("SELECT id FROM connections WHERE type='enablebanking'"):
-                if self._state(row["id"]).get("auth_state") == state_token:
-                    connection_id = row["id"]
-                    break
-        if connection_id is None:
-            raise ValueError("Zu dieser Freigabe gibt es keine offene Verbindung.")
-        ctx = self._context(connection_id, Job("auth", interactive=True))
-        connector = self.connector_class(ctx.connection["type"])(ctx)
-        try:
-            result = connector.complete_authorization(code_or_url)
-        except (ValueError, NeedsUser):
-            raise
-        except Exception as exc:
-            raise ValueError(friendly_error(exc)) from exc
-        self._save_state(connection_id, ctx.state)
+    def _connector(self, ctx: SyncContext) -> Connector:
+        return self.connector_class(ctx.connection["type"])(ctx)
+
+    # -- PSD2 consent ----------------------------------------------------------------------------
+
+    def start_authorization(self, connection_id: int, redirect_url: str) -> str:
+        """URL of the bank's consent page. Only when there is no consent or it ends within 14 days."""
+        with self._vault_lock:
+            ctx = self._context(connection_id, Job("auth", interactive=True))
+            if not renewal_allowed(ctx.state):
+                raise RenewalNotAllowed()
+            url = self._connector(ctx).start_authorization(redirect_url)
+            self._save(connection_id, ctx.secrets, ctx.state)
+            return url
+
+    def _find_pending(self, token: str) -> Optional[tuple[int, dict, dict]]:
+        for row in self.db.all("SELECT * FROM connections WHERE type='enablebanking' ORDER BY id"):
+            try:
+                secrets, state = self._vault(row)
+            except VaultLocked:
+                continue  # a blob this vault key cannot open has no pending authorization of ours
+            expected = state.get("auth_state")
+            if isinstance(expected, str) and hmac.compare_digest(expected.encode(), token.encode()):
+                return row["id"], secrets, state
+        return None
+
+    def cancel_authorization(self, token: str) -> None:
+        """The bank reported an error: the state is used up all the same."""
+        if not isinstance(token, str) or not STATE_TOKEN.fullmatch(token) or not self.security.unlocked:
+            return
+        with self._vault_lock:
+            found = self._find_pending(token)
+            if found:
+                connection_id, secrets, state = found
+                state.pop("auth_state", None)
+                state.pop("auth_state_expires", None)
+                self._save(connection_id, secrets, state)
+
+    def complete_authorization(self, token: str, code: str) -> dict:
+        """Called only by the bank's redirect: a valid, unused, fresh `state` completes the consent."""
+        if not isinstance(token, str) or not STATE_TOKEN.fullmatch(token):
+            raise CallbackError("unknown_state")
+        if not self.security.unlocked:
+            raise CallbackError("locked")
+        with self._vault_lock:
+            found = self._find_pending(token)
+            if found is None:
+                raise CallbackError("unknown_state")
+            connection_id, secrets, state = found
+            expires = state.pop("auth_state_expires", 0)
+            state.pop("auth_state", None)
+            self._save(connection_id, secrets, state)  # single use, whatever happens next
+            try:
+                fresh = float(expires) > time.time()
+            except (TypeError, ValueError):
+                fresh = False
+            if not fresh:
+                raise CallbackError("expired_state")
+            ctx = self._context(connection_id, Job("auth", interactive=True))
+            result = self._connector(ctx).complete_authorization(code)
+            self._save(connection_id, ctx.secrets, ctx.state)
         self.db.execute("UPDATE connections SET status='authorized', last_error=NULL WHERE id=?", (connection_id,))
         result["connection_id"] = connection_id
+        return result
+
+    def revoke(self, connection_id: int) -> str:
+        """End the consent at Enable Banking ("Freigabe beenden"): 'revoked' or 'no_session'.
+
+        Raises VaultLocked when the key is not available and EBError/NetError when Enable Banking
+        could not be reached; nothing is wiped then, so the owner can try again.
+        """
+        row = self._row(connection_id)
+        if row["vault_blob"] is None:
+            return "no_session"
+        with self._vault_lock:
+            ctx = self._context(connection_id, Job("revoke", interactive=True))
+            if not ctx.state.get("session_id"):
+                result = "no_session"
+                for key in ("auth_state", "auth_state_expires", "session_invalid"):
+                    ctx.state.pop(key, None)
+            else:
+                result = self._connector(ctx).revoke()
+            self._save(connection_id, ctx.secrets, ctx.state)
+        self.db.execute("UPDATE connections SET status='new', last_error=NULL WHERE id=?", (connection_id,))
         return result
 
     # -- syncing -----------------------------------------------------------------------------
@@ -205,27 +329,35 @@ class SyncService:
     def _run(self, connection_id: int, job: Job) -> dict:
         started = utcnow()
         log_id = self.db.execute("INSERT INTO sync_log(connection_id, started_at, status) VALUES(?, ?, 'running')", (connection_id, started)).lastrowid
-        ctx = self._context(connection_id, job)
-        connector = self.connector_class(ctx.connection["type"])(ctx)
+        ctx: Optional[SyncContext] = None
         try:
             with self._run_lock:
-                stats = connector.sync()
-                self._save_state(connection_id, ctx.state)
+                ctx = self._context(connection_id, job)
+                stats = self._connector(ctx).sync()
+                self._merge_sync_state(connection_id, ctx)
                 job.say("Werte aus …")
                 stats["auswertung"] = refresh(self.db)
         except NeedsUser as exc:
-            self._save_state(connection_id, ctx.state)
-            self.db.execute("UPDATE connections SET status='needs_login', last_error=? WHERE id=?", (str(exc), connection_id))
-            self.db.execute("UPDATE sync_log SET finished_at=?, status='needs_user', message=? WHERE id=?", (utcnow(), str(exc), log_id))
+            if ctx is not None:
+                self._merge_sync_state(connection_id, ctx)
+            message = str(exc)
+            self.db.execute("UPDATE connections SET status='needs_login', last_error=? WHERE id=?", (message, connection_id))
+            self.db.execute("UPDATE sync_log SET finished_at=?, status='needs_user', message=? WHERE id=?", (utcnow(), message, log_id))
             raise
         except Exception as exc:
-            self._save_state(connection_id, ctx.state)
+            if ctx is not None:
+                try:
+                    self._merge_sync_state(connection_id, ctx)
+                except Exception:
+                    log.exception("Zustand der Verbindung %s nicht gespeichert", connection_id)
             message = friendly_error(exc)
+            if message == UNEXPECTED_SYNC:
+                log.exception("Abruf der Verbindung %s fehlgeschlagen", connection_id)
             self.db.execute("UPDATE connections SET status='error', last_error=? WHERE id=?", (message[:500], connection_id))
-            self.db.execute("UPDATE sync_log SET finished_at=?, status='error', message=? WHERE id=?", (utcnow(), str(exc)[:500], log_id))
-            if message != str(exc):
-                raise RuntimeError(message) from exc
-            raise
+            self.db.execute("UPDATE sync_log SET finished_at=?, status='error', message=? WHERE id=?", (utcnow(), message[:500], log_id))
+            if isinstance(exc, Cancelled):
+                raise
+            raise JobError(message) from exc
         self.db.execute("UPDATE connections SET status='ok', last_error=NULL, last_sync_at=? WHERE id=?", (utcnow(), connection_id))
         self.db.execute("UPDATE sync_log SET finished_at=?, status='ok', stats=? WHERE id=?", (utcnow(), json.dumps(stats, default=str), log_id))
         return stats
@@ -235,12 +367,15 @@ class SyncService:
     def due(self) -> list[int]:
         out = []
         now = datetime.now(timezone.utc)
-        hours_override = self.db.get_setting("sync_hours")
+        try:
+            override = float(self.db.get_setting("sync_hours") or 0)
+        except (TypeError, ValueError):
+            override = 0.0
         for row in self.db.all("SELECT id, type, status, last_sync_at, auto_sync FROM connections WHERE auto_sync=1"):
             cls = CONNECTORS.get(row["type"])
             if cls is None or cls.auto_hours is None or row["status"] in ("needs_login", "new"):
                 continue
-            hours = float(hours_override or cls.auto_hours)
+            hours = max(MIN_SYNC_HOURS, override or float(cls.auto_hours))
             if row["status"] == "error":
                 hours = max(hours, 12)
             last = row["last_sync_at"]
@@ -249,6 +384,8 @@ class SyncService:
         return out
 
     def tick(self) -> None:
+        if self.blocked():
+            return  # blocked mode: no sync, no push, nothing
         try:
             wallet.import_file(self.db, self.data_dir)
         except Exception:

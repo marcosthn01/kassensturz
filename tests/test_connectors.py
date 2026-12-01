@@ -7,11 +7,8 @@ import pytest
 from kassensturz.connectors import wallet
 from kassensturz.connectors.base import is_joint, split_iban_prefix
 from kassensturz.connectors.csv_import import parse_csv
-from kassensturz.connectors.dkb_web import map_dkb_transaction
-from kassensturz.connectors.email_imap import classify, extract_amounts, html_to_text, is_candidate
 from kassensturz.connectors.enablebanking import make_jwt, map_transaction, pick_balance
-from kassensturz.connectors.fints_dkb import map_mt940
-from kassensturz.connectors.traderepublic import map_event
+from kassensturz.engine.receipts import classify, extract_amounts, html_to_text, is_candidate
 
 # ---------------------------------------------------------------- DKB CSV
 
@@ -92,29 +89,6 @@ def test_generic_bank_csv():
     assert parsed.transactions[0]["counterparty"] == "Lidl sagt Danke"
 
 
-# ---------------------------------------------------------------- Trade Republic
-
-def test_trade_republic_events():
-    card = {"id": "e1", "timestamp": "2025-10-21T23:30:01.281+0000", "title": "Coop Pronto", "subtitle": None,
-            "amount": {"currency": "EUR", "value": -12.16, "fractionDigits": 2}, "status": "EXECUTED",
-            "eventType": "card_successful_transaction", "icon": "logos/merchant-fallback-groceries/v2"}
-    booking = map_event(card)
-    # 23:30 UTC is already the next day in Germany.
-    assert booking["booking_date"] == "2025-10-22"
-    assert booking["amount_cents"] == -1216 and booking["counterparty"] == "Coop Pronto"
-    plan = {"id": "e2", "timestamp": "2025-10-23T10:00:00.000+0000", "title": "DroneShield", "subtitle": "Sparplan ausgeführt",
-            "amount": {"value": -19.0}, "status": "EXECUTED", "eventType": "trading_savingsplan_executed"}
-    assert map_event(plan)["category_hint"] == "sparen"
-    interest = {"id": "e3", "timestamp": "2025-07-01T05:00:00.000+0000", "title": "Zinsen", "subtitle": "2 % p.a.",
-                "amount": {"value": 4.87}, "status": "EXECUTED", "eventType": "INTEREST_PAYOUT"}
-    assert map_event(interest)["category_hint"] == "kapitalertrag"
-    saveback = {"id": "e4", "timestamp": "2025-07-01T05:00:00.000+0000", "title": "S&P 500", "subtitle": "Saveback",
-                "amount": {"value": -15.0}, "status": "EXECUTED", "eventType": "benefits_saveback_execution"}
-    assert map_event(saveback) is None
-    cancelled = dict(card, id="e5", status="CANCELED")
-    assert map_event(cancelled) is None
-
-
 # ---------------------------------------------------------------- Enable Banking
 
 def test_enable_banking_mapping():
@@ -152,35 +126,249 @@ def test_enable_banking_jwt_is_valid_rs256():
                             padding.PKCS1v15(), hashes.SHA256())
 
 
-# ---------------------------------------------------------------- FinTS / MT940
+# ---------------------------------------------------------------- Enable Banking hardening (security-model §3.4)
 
-def test_fints_mt940_mapping():
-    import mt940
+from kassensturz.connectors import enablebanking as eb  # noqa: E402
+from kassensturz.jobs import NeedsUser  # noqa: E402
 
-    statement = (
-        ":20:STARTUMS\n:25:12030000/1234567890\n:28C:0\n:60F:C261125EUR1000,00\n"
-        ":61:2611281128DR13,99N005NONREF\n"
-        ":86:105?00FOLGELASTSCHRIFT?109248?20EREF+NFLX123?21MREF+M-123456?22CRED+LU12ZZZ0000000000000000001"
-        "?23SVWZ+Netflix Monthly?30COBADEFFXXX?31DE89370400440532013000?32Netflix International B.V.\n"
-        ":62F:C261128EUR986,01\n-"
-    )
-    tx = mt940.parse(statement)[0]
-    mapped = map_mt940(dict(tx.data))
-    assert mapped["amount_cents"] == -1399
-    assert mapped["counterparty_iban"] == "DE89370400440532013000"
-    assert mapped["counterparty"] == "Netflix International B.V."
-    assert mapped["mandate_ref"] == "M-123456" and mapped["booking_date"] == "2026-11-28"
+from .eb_fake import FakeEB, FakeResponse, in_days, signing_key  # noqa: E402
 
 
-# ---------------------------------------------------------------- DKB web (dkb-robo)
+def _client(routes=None):
+    fake = FakeEB(routes)
+    return eb.EBClient("app-123", signing_key(), http=fake), fake
 
-def test_dkb_web_mapping():
-    giro = {"amount": -42.5, "bdate": "2026-11-20", "vdate": "2026-11-20", "peer": "Stadtwerke", "reasonforpayment": "Abschlag",
-            "postingtext": "Lastschrift", "peeraccount": "DE89370400440532013000", "mandatereference": "M1", "peerid": "DE55ZZZ1"}
-    mapped = map_dkb_transaction(giro, card=False)
-    assert mapped["amount_cents"] == -4250 and mapped["mandate_ref"] == "M1" and mapped["counterparty"] == "Stadtwerke"
-    card = {"amount": "-12,30", "bdate": "21.11.2026", "text": "AMAZON.DE"}
-    assert map_dkb_transaction(card, card=True)["booking_date"] == "2026-11-21"
+
+@pytest.mark.parametrize("method, path", [
+    ("POST", "/payments"),
+    ("POST", "/payments/x/submit"),
+    ("GET", "/payments/x"),
+    ("GET", "/accounts/x%2F..%2F..%2Fpayments/balances"),
+    ("GET", "/accounts/x/../../payments/abc/balances"),
+    ("GET", "/accounts/x.y/balances"),
+    ("GET", "/accounts/" + "a" * 65 + "/balances"),
+    ("GET", "/accounts/x/balances/"),
+    ("GET", "/accounts//balances"),
+    ("GET", "/aspsps\n"),
+    ("GET", "/Aspsps"),
+    ("GET", "/aspsps?x=1"),
+    ("PUT", "/sessions/abc"),
+    ("POST", "/sessions/abc"),
+    ("DELETE", "/sessions"),
+    ("POST", "/aspsps"),
+    ("GET", "https://evil.example/aspsps"),
+    ("GET", "/accounts/ä/balances"),
+])
+def test_eb_client_sends_only_read_only_paths(method, path):
+    client, fake = _client()
+    with pytest.raises(eb.EBError) as caught:
+        client.call(method, path)
+    assert caught.value.code == "blocked"
+    assert fake.calls == []  # refused before any network I/O
+
+
+def test_a_stored_account_uid_cannot_reach_another_path():
+    client, fake = _client()
+    for uid in ("x/../../payments/abc", "x%2F..", "x?y", "x#y", "../sessions/s"):
+        with pytest.raises(eb.EBError):
+            client.balances(uid)
+        with pytest.raises(eb.EBError):
+            client.transactions(uid, datetime(2026, 1, 1).date())
+    with pytest.raises(eb.EBError):
+        client.delete_session("s/../../payments")
+    assert fake.calls == []
+
+
+def test_eb_allowed_calls_go_out():
+    client, fake = _client({
+        ("GET", "/aspsps"): FakeResponse(200, {"aspsps": [{"name": "DKB"}]}),
+        ("GET", "/application"): FakeResponse(200, {"environment": "PRODUCTION"}),
+        ("DELETE", "/sessions/sess-1"): FakeResponse(200, {}),
+        ("GET", "/accounts/acc-1/balances"): FakeResponse(200, {"balances": []}),
+    })
+    assert client.banks() == [{"name": "DKB"}]
+    assert client.application()["environment"] == "PRODUCTION"
+    client.delete_session("sess-1")
+    client.balances("acc-1")
+    assert fake.paths() == ["GET /aspsps", "GET /application", "DELETE /sessions/sess-1", "GET /accounts/acc-1/balances"]
+
+
+def test_auth_body_has_exactly_the_read_only_keys():
+    client, fake = _client({("POST", "/auth"): FakeResponse(200, {"url": "https://tilisy.enablebanking.com/welcome?x=1"})})
+    url = client.start_authorization("DKB", "DE", "https://mac.tail1234.ts.net/api/eb/callback", "s" * 22, 180)
+    assert url.startswith("https://tilisy.enablebanking.com/")
+    body = fake.calls[0]["body"]
+    assert set(body) == {"access", "aspsp", "state", "redirect_url", "psu_type"}
+    assert set(body["access"]) == {"valid_until"}
+    assert body["psu_type"] == "personal" and body["aspsp"] == {"name": "DKB", "country": "DE"}
+
+
+@pytest.mark.parametrize("url", [
+    "http://tilisy.enablebanking.com/x", "https://evil.example/x", "https://enablebanking.com.evil.example/x",
+    "https://evil-enablebanking.com/x", "https://user@tilisy.enablebanking.com/x", "https://tilisy.enablebanking.com:8443/x",
+    "javascript:alert(1)", "https://tilisy.enablebanking.com/x y", None, 42, "",
+])
+def test_authorization_url_must_be_https_on_enablebanking(url):
+    with pytest.raises(eb.EBError) as caught:
+        eb.check_auth_url(url)
+    assert caught.value.code == "auth_url"
+
+
+def test_a_foreign_authorization_url_is_not_passed_on():
+    client, _fake = _client({("POST", "/auth"): FakeResponse(200, {"url": "https://dkb-freigabe.example/login"})})
+    with pytest.raises(eb.EBError) as caught:
+        client.start_authorization("DKB", "DE", "https://x.ts.net/api/eb/callback", "s" * 22, 180)
+    assert caught.value.code == "auth_url"
+    assert eb.check_auth_url("https://enablebanking.com/a") and eb.check_auth_url("https://tilisy.enablebanking.com:443/a")
+
+
+@pytest.mark.parametrize("status, data, path, expected", [
+    (400, {"message": "Ruf uns an: +49 30 123456", "error": "WRONG_REQUEST"}, "/aspsps", "bad_request"),
+    (401, {"message": "Ruf uns an: +49 30 123456"}, "/aspsps", "unauthorized"),
+    (403, None, "/application", "unauthorized"),
+    (404, {"message": "Ruf uns an: +49 30 123456"}, "/aspsps", "not_found"),
+    (429, {"message": "Ruf uns an: +49 30 123456"}, "/accounts/a/balances", "rate_limit"),
+    (500, {"message": "Ruf uns an: +49 30 123456"}, "/aspsps", "unavailable"),
+    (503, {"error": "ASPSP_ERROR", "message": "Ruf uns an: +49 30 123456"}, "/accounts/a/balances", "bank_error"),
+    (200, None, "/aspsps", "bad_answer"),
+])
+def test_eb_errors_are_fixed_texts(status, data, path, expected):
+    response = FakeResponse(status, data, text="<html>Ruf uns an: +49 30 123456</html>" if data is None else None)
+    client, _fake = _client({("GET", path): response})
+    with pytest.raises(eb.EBError) as caught:
+        client.call("GET", path)
+    assert caught.value.code == expected
+    assert str(caught.value) == eb.MESSAGES[expected]
+    assert "+49" not in str(caught.value) and "Ruf" not in str(caught.value)
+
+
+@pytest.mark.parametrize("status, data, path", [
+    (401, {"message": "x"}, "/accounts/a/transactions"),
+    (403, {"message": "x"}, "/sessions/s"),
+    (422, {"error": "EXPIRED_SESSION", "message": "Ruf an"}, "/accounts/a/balances"),
+    (400, {"error": "REVOKED_SESSION"}, "/sessions/s"),
+])
+def test_a_gone_consent_asks_for_a_new_one(status, data, path):
+    client, _fake = _client({("GET", path): FakeResponse(status, data)})
+    with pytest.raises(NeedsUser) as caught:
+        client.call("GET", path)
+    assert str(caught.value) == eb.SESSION_GONE
+
+
+def test_pagination_stops_when_a_continuation_key_repeats():
+    pages = iter([
+        {"transactions": [{"entry_reference": "1"}], "continuation_key": "a"},
+        {"transactions": [{"entry_reference": "2"}], "continuation_key": "b"},
+        {"transactions": [{"entry_reference": "3"}], "continuation_key": "a"},
+        {"transactions": [{"entry_reference": "4"}], "continuation_key": "c"},
+    ])
+    client, fake = _client({("GET", "/accounts/acc/transactions"): lambda params, body: FakeResponse(200, next(pages))})
+    result = client.transactions("acc", datetime(2026, 1, 1).date())
+    assert [t["entry_reference"] for t in result] == ["1", "2", "3"]
+    assert len(fake.calls) == 3
+    assert [c["params"].get("continuation_key") for c in fake.calls] == [None, "a", "b"]
+
+
+def test_pagination_has_a_page_limit():
+    client, fake = _client({("GET", "/accounts/acc/transactions"):
+                            lambda params, body: FakeResponse(200, {"transactions": [], "continuation_key": f"k{len(fake.calls)}"})})
+    client.transactions("acc", datetime(2026, 1, 1).date())
+    assert len(fake.calls) == eb.MAX_PAGES
+
+
+def test_bookings_without_ids_are_deduplicated_across_pages_only():
+    coffee = {"transaction_amount": {"amount": "2.50"}, "booking_date": "2026-11-28", "credit_debit_indicator": "DBIT"}
+    salary = {"entry_reference": "ref-9", "transaction_amount": {"amount": "1000"}, "booking_date": "2026-11-27"}
+    result = eb.dedupe_pages([[coffee, dict(coffee), salary], [dict(coffee), dict(salary)], [dict(salary)]])
+    # Two identical coffees on one page are two coffees; the later page repeating them is not.
+    assert result == [coffee, coffee, salary]
+
+
+def test_consent_status_and_renewal_window():
+    base = {"session_id": "s", "accounts": [{"uid": "a"}]}
+    assert eb.consent_status({}) == "none" and eb.renewal_allowed({})
+    assert eb.consent_status({**base, "valid_until": in_days(60)}) == "valid"
+    assert not eb.renewal_allowed({**base, "valid_until": in_days(15)})
+    assert eb.consent_status({**base, "valid_until": in_days(13.9)}) == "expiring"
+    assert eb.renewal_allowed({**base, "valid_until": in_days(13.9)})
+    assert eb.consent_status({**base, "valid_until": in_days(-1)}) == "expired"
+    assert eb.renewal_allowed({**base, "valid_until": in_days(-1)})
+    assert eb.consent_status({**base, "valid_until": in_days(60), "session_invalid": True}) == "none"
+    assert eb.consent_status({**base, "valid_until": "kaputt"}) == "none"
+    assert eb.consent_status({**base, "valid_until": "2099-01-01T00:00:00"}) == "valid"  # naive = UTC
+
+
+def _connector(state=None, routes=None, secrets=None):
+    from kassensturz.connectors.base import SyncContext
+    from kassensturz.jobs import Job
+
+    fake = FakeEB(routes)
+    ctx = SyncContext(db=None, connection={"id": 1, "last_sync_at": None}, config={"app_id": "app-1", "bank": "DKB"},
+                      secrets={"private_key": signing_key()} if secrets is None else secrets, state=dict(state or {}),
+                      job=Job("t", interactive=False))
+    connector = eb.EnableBankingConnector(ctx)
+    connector.client = lambda: eb.EBClient("app-1", ctx.secrets.get("private_key", ""), http=fake)
+    return connector, fake
+
+
+def test_start_authorization_uses_the_banks_consent_length_and_a_fresh_state():
+    connector, fake = _connector(routes={
+        ("GET", "/aspsps"): FakeResponse(200, {"aspsps": [{"name": "DKB", "maximum_consent_validity": 90 * 86400}]}),
+        ("POST", "/auth"): FakeResponse(200, {"url": "https://tilisy.enablebanking.com/a"}),
+    })
+    connector.start_authorization("https://mac.tail1.ts.net/api/eb/callback")
+    body = fake.calls[1]["body"]
+    until = eb.parse_time(body["access"]["valid_until"])
+    assert 89 <= (until - datetime.now(until.tzinfo)).days <= 90
+    token = connector.state["auth_state"]
+    assert body["state"] == token and len(token) >= 22  # 128 bit, base64url
+    assert 0 < connector.state["auth_state_expires"] - __import__("time").time() <= eb.STATE_LIFETIME
+
+
+def test_revoke_ends_the_session_and_wipes_it():
+    state = {"session_id": "sess-1", "accounts": [{"uid": "a"}], "valid_until": in_days(50), "auth_state": "x" * 22}
+    connector, fake = _connector(state, {("DELETE", "/sessions/sess-1"): FakeResponse(200, {})})
+    assert connector.revoke() == "revoked"
+    assert fake.paths() == ["DELETE /sessions/sess-1"]
+    assert not any(connector.state.get(k) for k in ("session_id", "accounts", "valid_until", "auth_state"))
+
+
+def test_revoke_treats_an_unknown_session_as_ended_but_keeps_it_on_network_trouble():
+    connector, _fake = _connector({"session_id": "sess-1", "accounts": [{"uid": "a"}]},
+                                  {("DELETE", "/sessions/sess-1"): FakeResponse(404, {"message": "weg"})})
+    assert connector.revoke() == "revoked" and "session_id" not in connector.state
+    from kassensturz.net import NetError
+
+    connector, _fake = _connector({"session_id": "sess-1", "accounts": [{"uid": "a"}]},
+                                  {("DELETE", "/sessions/sess-1"): NetError("network")})
+    with pytest.raises(NetError):
+        connector.revoke()
+    assert connector.state["session_id"] == "sess-1"  # nothing wiped: the owner can try again
+
+
+def test_a_refused_sync_opens_the_renewal_window(db):
+    from kassensturz.engine.importer import ensure_account  # noqa: F401  (accounts are created by the connector)
+
+    state = {"session_id": "sess-1", "accounts": [{"uid": "acc-1"}], "valid_until": in_days(100), "history_loaded": True}
+    connector, _fake = _connector(state, {("GET", "/accounts/acc-1/transactions"): FakeResponse(401, {"message": "x"})})
+    connector.ctx.db = connector.db = db
+    db.execute("INSERT INTO connections(id, type, name, created_at) VALUES(1, 'enablebanking', 'DKB', '2026-01-01')")
+    assert not eb.renewal_allowed(connector.state)
+    with pytest.raises(NeedsUser):
+        connector.sync()
+    assert connector.state["session_invalid"] is True and eb.renewal_allowed(connector.state)
+
+
+def test_sync_stops_at_the_end_of_the_consent():
+    connector, fake = _connector({"session_id": "s", "accounts": [{"uid": "a"}], "valid_until": in_days(-0.1)})
+    with pytest.raises(NeedsUser) as caught:
+        connector.sync()
+    assert str(caught.value) == eb.CONSENT_EXPIRED and fake.calls == []
+
+
+def test_the_enable_banking_connector_has_no_form():
+    assert eb.EnableBankingConnector.fields == []
+    assert eb.EnableBankingConnector.describe()["fields"] == []
 
 
 # ---------------------------------------------------------------- Apple Pay
@@ -270,3 +458,23 @@ def test_wallet_event_time_is_kept(db):
     assert result is not None
     assert db.scalar("SELECT booking_date FROM transactions WHERE id=?", (result["transaction_id"],)) == "2026-11-29"
     assert datetime.fromisoformat(db.scalar("SELECT ts FROM wallet_events")).hour == 18
+
+
+def test_a_renewal_ends_the_previous_session():
+    state = {"session_id": "sess-old", "accounts": [{"uid": "a"}], "valid_until": in_days(5)}
+    connector, fake = _connector(state, {
+        ("POST", "/sessions"): FakeResponse(200, {"session_id": "sess-new", "accounts": [{"uid": "a"}],
+                                                  "access": {"valid_until": in_days(180)}}),
+        ("DELETE", "/sessions/sess-old"): FakeResponse(503, {"message": "später"}),
+    })
+    connector.complete_authorization("code-1")  # a failing DELETE does not undo the new consent
+    assert connector.state["session_id"] == "sess-new"
+    assert fake.paths() == ["POST /sessions", "DELETE /sessions/sess-old"]
+    assert fake.calls[0]["body"] == {"code": "code-1"}
+
+
+def test_a_session_id_from_enable_banking_must_look_like_one():
+    connector, _fake = _connector(routes={("POST", "/sessions"): FakeResponse(200, {"session_id": "../payments", "accounts": []})})
+    with pytest.raises(eb.EBError):
+        connector.complete_authorization("code-1")
+    assert "session_id" not in connector.state

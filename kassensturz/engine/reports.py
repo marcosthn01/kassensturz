@@ -1,0 +1,311 @@
+"""Reports per period ("Gehaltsmonat"): Ausgaben, Verlauf, Kategorie and Rückblick.
+
+Every report here uses the periods of `engine.forecast` (design-spec §7.2), so the Übersicht,
+Ausgaben, Budgets and Rückblick never show two different figures for "this month".
+
+"Üblich" (typical) is the average of up to six previous periods that lie completely inside the
+imported history. For the running period each of them is cut to the same number of days that
+have passed so far ("bis zum gleichen Tag"); for a past period whole periods are compared.
+"""
+
+from __future__ import annotations
+
+import json
+from collections import defaultdict
+from datetime import date, timedelta
+from typing import Optional
+
+from ..db import Database
+from . import recurring
+from .analysis import Classifier, first_booking, load_transactions, summarize
+from .budgets import budget_status
+from .forecast import Period, first_offset, period_for_month, period_list
+from .text import month_short_de, to_date
+
+HISTORY_PERIODS = 6
+
+
+def _end_for(period: Period, today: date, cut_days: Optional[int] = None) -> date:
+    end = min(period.end, today) if period.running(today) else period.end
+    if cut_days:
+        end = min(end, period.start + timedelta(days=cut_days - 1))
+    return end
+
+
+def _summary(db: Database, period: Period, today: date, classifier: Classifier, account_ids: Optional[list[int]],
+             cut_days: Optional[int] = None) -> dict:
+    return summarize(db, period.start, _end_for(period, today, cut_days), classifier, account_ids)
+
+
+def _history(db: Database, periods: list[Period], index: int) -> list[Period]:
+    """Up to six periods before periods[index] that lie completely inside the imported history."""
+    first = first_booking(db)
+    if first is None:
+        return []
+    return [p for p in periods[index + 1:index + 1 + HISTORY_PERIODS] if p.start >= first]
+
+
+def _avg(values: list[int]) -> Optional[int]:
+    return int(round(sum(values) / len(values))) if values else None
+
+
+def _index_of(periods: list[Period], period: Period) -> int:
+    for index, candidate in enumerate(periods):
+        if candidate.start == period.start:
+            return index
+    raise ValueError("Kein Zeitraum mit Daten.")
+
+
+def _top_merchants(classifier: Classifier, txs: list[dict], limit: int) -> list[dict]:
+    """The merchants with the most spending in these bookings: {name, key, total, count, group_key, icon}."""
+    cats = classifier.categories
+    merchants: dict[str, dict] = {}
+    for tx in txs:
+        if classifier.kind(tx) != "expense":
+            continue
+        name = tx["merchant"] or "Unbekannt"
+        key = tx["merchant_key"] or name
+        entry = merchants.setdefault(key, {"name": name, "key": tx["merchant_key"], "total": 0, "count": 0,
+                                           "groups": defaultdict(int)})
+        entry["total"] -= tx["amount_cents"]
+        entry["count"] += 1
+        group = cats.group(tx["category_id"])
+        entry["groups"][group["key"] if group else "ohne"] -= tx["amount_cents"]
+    out = []
+    for entry in sorted(merchants.values(), key=lambda m: m["total"], reverse=True)[:limit]:
+        group_key = max(entry["groups"].items(), key=lambda kv: kv[1])[0] if entry["groups"] else "ohne"
+        group = cats.by_key.get(group_key)
+        out.append({"name": entry["name"], "key": entry["key"], "total": entry["total"], "count": entry["count"],
+                    "group_key": group_key, "icon": group["icon"] if group else "dots"})
+    return out
+
+
+def period_report(db: Database, period: Period, account_ids: Optional[list[int]], today: date,
+                  periods: Optional[list[Period]] = None) -> dict:
+    """Everything `analysis.month_report` returns, for one period, plus the period fields of §7.2."""
+    periods = periods or period_list(db, today)
+    index = _index_of(periods, period)
+    classifier = Classifier(db)
+    running = period.running(today)
+    elapsed = period.days_elapsed(today)
+    summary = _summary(db, period, today, classifier, account_ids)
+    history = _history(db, periods, index)
+    cut = elapsed if running else None
+    cut_summaries = [_summary(db, p, today, classifier, account_ids, cut) for p in history]
+    full_summaries = cut_summaries if cut is None else [_summary(db, p, today, classifier, account_ids) for p in history]
+    # Periods without any booking in the chosen accounts are no fair comparison.
+    pairs = [(c, f) for c, f in zip(cut_summaries, full_summaries) if f["income"] or f["expenses"]]
+    cut_summaries = [c for c, _ in pairs]
+    full_summaries = [f for _, f in pairs]
+    enough = len(pairs) >= 2
+
+    budgets = {}
+    if running:
+        budgets = {b["category_id"]: b for b in budget_status(db, today, period)}
+    for group in summary["groups"]:
+        group["typical"] = _avg([next((g["total"] for g in s["groups"] if g["key"] == group["key"]), 0) for s in cut_summaries])
+        group["average"] = _avg([next((g["total"] for g in s["groups"] if g["key"] == group["key"]), 0) for s in full_summaries])
+        budget = budgets.get(group["id"])
+        group["budget"] = ({"available": budget["available"], "spent": budget["spent"], "left": budget["left"],
+                            "state": budget["state"]} if budget else None)
+
+    end = _end_for(period, today)
+    summary.update(period.as_dict(today))
+    summary.update({
+        "offset": -index,
+        "first_offset": first_offset(db, today, periods),
+        "end": period.end.isoformat(),
+        "counted_until": end.isoformat(),
+        "left": summary["income"] - summary["expenses"],
+        "typical_spent": _avg([s["expenses"] for s in cut_summaries]) if enough else None,
+        "typical_income": _avg([s["income"] for s in cut_summaries]) if enough else None,
+        "history_periods": len(pairs),
+        "merchants": _top_merchants(classifier, load_transactions(db, period.start, end, account_ids), 10),
+        # Compatibility with /api/analysis/month.
+        "month": period.label_month,
+        "history_months": len(pairs),
+        "avg_expenses": _avg([s["expenses"] for s in full_summaries]),
+        "avg_income": _avg([s["income"] for s in full_summaries]),
+        "previous": None,
+    })
+    if index + 1 < len(periods) and history and history[0] == periods[index + 1]:
+        previous = _summary(db, history[0], today, classifier, account_ids)
+        summary["previous"] = {"income": previous["income"], "expenses": previous["expenses"], "saved": previous["saved"]}
+    return summary
+
+
+def period_trend(db: Database, today: date, count: int, end_offset: int, account_ids: Optional[list[int]]) -> list[dict]:
+    """`count` periods ending at `end_offset`, oldest first. Periods before the first booking are left out."""
+    periods = period_list(db, today)
+    first = first_booking(db)
+    start = -end_offset
+    selected = [p for p in periods[start:start + count] if first is not None and p.end >= first]
+    classifier = Classifier(db)
+    out = []
+    for period in reversed(selected):
+        summary = _summary(db, period, today, classifier, account_ids)
+        out.append({
+            "start": period.start.isoformat(),
+            "end": period.end.isoformat(),
+            "label_month": period.label_month,
+            "label_short": month_short_de(period.label_month),
+            "offset": -periods.index(period),
+            "income": summary["income"],
+            "expenses": summary["expenses"],
+            "saved": summary["saved"],
+            "net": summary["net"],
+            "left": summary["income"] - summary["expenses"],
+            "fixed": summary["fixed"],
+            "running": period.running(today),
+        })
+    return out
+
+
+def category_period_report(db: Database, category_id: int, today: date, count: int, offset: int,
+                           account_ids: Optional[list[int]]) -> dict:
+    """One category (a group or a sub-category) per period, ending with the period at `offset`."""
+    classifier = Classifier(db)
+    cats = classifier.categories
+    category = cats.by_id.get(category_id)
+    if category is None:
+        raise LookupError("Kategorie nicht gefunden.")
+    children = [row for row in cats.rows if row["parent_id"] == category_id]
+    ids = {category_id} | {row["id"] for row in children}
+    periods = period_list(db, today)
+    index = -offset
+    if index >= len(periods):
+        raise LookupError("Kein Zeitraum mit Daten.")
+    selected = periods[index]
+    first = first_booking(db)
+    window = [p for p in periods[index:index + count] if first is not None and p.end >= first] or [selected]
+    history = _history(db, periods, index)
+    oldest = min([p.start for p in window + history])
+    txs = [tx for tx in load_transactions(db, oldest, _end_for(selected, today), account_ids) if tx["category_id"] in ids]
+
+    def value(tx: dict) -> int:
+        kind = classifier.kind(tx)
+        if kind == "expense":
+            return -tx["amount_cents"]
+        if kind == "income":
+            return tx["amount_cents"]
+        return 0
+
+    def total(period: Period, cut_days: Optional[int] = None) -> int:
+        start, end = period.start.isoformat(), _end_for(period, today, cut_days).isoformat()
+        return sum(value(tx) for tx in txs if start <= tx["booking_date"] <= end)
+
+    series = [{"start": p.start.isoformat(), "end": p.end.isoformat(), "label_month": p.label_month,
+               "label_short": month_short_de(p.label_month), "offset": -periods.index(p), "total": total(p),
+               "running": p.running(today)} for p in reversed(window)]
+    current = total(selected)
+    others = [total(p) for p in window if p is not selected and not p.running(today) and first is not None and p.start >= first]
+    cut = selected.days_elapsed(today) if selected.running(today) else None
+    typical_values = [total(p, cut) for p in history]
+
+    in_selected = [tx for tx in txs if selected.start.isoformat() <= tx["booking_date"] <= _end_for(selected, today).isoformat()]
+    subcategories = []
+    if children:
+        sums: dict[int, int] = defaultdict(int)
+        for tx in in_selected:
+            sums[tx["category_id"]] += value(tx)
+        subcategories = sorted(({"id": cid, "name": cats.name(cid), "total": amount} for cid, amount in sums.items() if amount),
+                               key=lambda row: row["total"], reverse=True)
+    merchants: dict[str, dict] = {}
+    for tx in in_selected:
+        name = tx["merchant"] or "Unbekannt"
+        entry = merchants.setdefault(tx["merchant_key"] or name, {"name": name, "key": tx["merchant_key"], "total": 0, "count": 0})
+        entry["total"] += value(tx)
+        entry["count"] += 1
+    bookings = sorted(in_selected, key=lambda tx: (tx["booking_date"], tx["id"]), reverse=True)[:5]
+    budget = None
+    if selected.running(today):
+        budget = next((b for b in budget_status(db, today, selected) if b["category_id"] == category_id), None)
+    return {
+        "category": {key: category[key] for key in ("id", "key", "parent_id", "name", "kind", "icon")},
+        "period": selected.as_dict(today),
+        "offset": offset,
+        "first_offset": first_offset(db, today, periods),
+        "series": series,
+        "current_total": current,
+        "average": _avg(others),
+        "typical": _avg(typical_values) if len(typical_values) >= 2 else None,
+        "subcategories": subcategories,
+        "merchants": sorted(merchants.values(), key=lambda m: m["total"], reverse=True)[:5],
+        "bookings": bookings,
+        "budget": budget,
+    }
+
+
+def review_report(db: Database, month: str, today: date) -> Optional[dict]:
+    """Rückblick for the period whose label month is `month` (YYYY-MM). None when it has no bookings."""
+    found = period_for_month(db, month, today)
+    if found is None:
+        return None
+    offset, period = found
+    end = _end_for(period, today)
+    if not db.scalar("SELECT 1 FROM transactions WHERE excluded=0 AND booking_date BETWEEN ? AND ? LIMIT 1",
+                     (period.start.isoformat(), end.isoformat())):
+        return None
+    periods = period_list(db, today)
+    index = -offset
+    classifier = Classifier(db)
+    summary = _summary(db, period, today, classifier, None)
+    cut = period.days_elapsed(today) if period.running(today) else None
+    previous = [s for s in (_summary(db, p, today, classifier, None, cut) for p in _history(db, periods, index))
+                if s["income"] or s["expenses"]]
+    left = summary["income"] - summary["expenses"]
+
+    typical_groups: dict[str, list[int]] = defaultdict(list)
+    for s in previous:
+        totals = {g["key"]: g["total"] for g in s["groups"]}
+        for group in summary["groups"][:3]:
+            typical_groups[group["key"]].append(totals.get(group["key"], 0))
+
+    contracts_new, price_increases = [], []
+    for row in db.all("SELECT * FROM contracts WHERE user_state<>'ignored' ORDER BY id"):
+        c = recurring.effective(row)
+        interval = recurring.BY_KEY.get(c["interval"])
+        if c["first_date"] and period.start.isoformat() <= c["first_date"] <= period.end.isoformat():
+            contracts_new.append({"id": c["id"], "name": c["name"], "amount": c["amount_cents"], "direction": c["direction"],
+                                  "interval": c["interval"], "interval_label": interval.label if interval else c["interval"]})
+        if c["direction"] != "out":
+            continue
+        try:
+            history = json.loads(c["price_history"] or "[]")
+        except ValueError:
+            history = []
+        for change in history:
+            try:
+                old, new, changed = abs(int(change["old"])), abs(int(change["new"])), to_date(str(change["date"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if new > old and period.start <= changed <= period.end:
+                per_year = (new - old) * (interval.per_year if interval else 12)
+                price_increases.append({"id": c["id"], "name": c["name"], "old": old, "new": new, "date": changed.isoformat(),
+                                        "per_month_diff": int(round(per_year / 12))})
+
+    budgets = [{"category_id": b["category_id"], "name": b["name"], "group_key": b["group_key"], "icon": b["icon"],
+                "available": b["available"], "spent": b["spent"], "left": b["left"], "state": b["state"]}
+               for b in budget_status(db, min(today, period.end), period)]
+    return {
+        "period": period.as_dict(today),
+        "offset": offset,
+        "income": summary["income"],
+        "expenses": summary["expenses"],
+        "saved": summary["saved"],
+        "net": summary["net"],
+        "left": left,
+        "savings_rate": summary["savings_rate"],
+        "typical": ({"income": _avg([s["income"] for s in previous]), "expenses": _avg([s["expenses"] for s in previous]),
+                     "net": _avg([s["net"] for s in previous]), "left": _avg([s["income"] - s["expenses"] for s in previous]),
+                     "periods": len(previous)} if previous else None),
+        "net_rank": {"better_than": sum(1 for s in previous if s["income"] - s["expenses"] < left), "of": len(previous)},
+        "groups_top": [{"id": g["id"], "key": g["key"], "name": g["name"], "icon": g["icon"], "total": g["total"],
+                        "typical": _avg(typical_groups[g["key"]])} for g in summary["groups"][:3]],
+        "contracts_new": contracts_new,
+        "price_increases": price_increases,
+        "budgets": budgets,
+    }
+
+
+__all__ = ["period_report", "period_trend", "category_period_report", "review_report"]

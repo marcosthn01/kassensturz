@@ -253,7 +253,76 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE contracts ADD COLUMN due_day INTEGER;
     """,
+    # 4: read-only installation (security-model §3.2). Connector secrets and state move into one
+    # encrypted `vault_blob`; the `secrets` column is dropped, so an old program version can never
+    # store a PIN or password in this database again (its INSERT fails). `consent_until` is the
+    # plain expiry date of the bank consent, for status lines and reminders without the vault.
+    # Applied here only on databases with nothing to wipe; otherwise `kassensturz setup` runs it
+    # (kassensturz/security_migration.py), after listing what the owner has to change.
+    """
+    ALTER TABLE connections ADD COLUMN vault_blob BLOB;
+    ALTER TABLE connections ADD COLUMN consent_until TEXT;
+    ALTER TABLE connections DROP COLUMN secrets;
+    ALTER TABLE connections DROP COLUMN state;
+    """,
+    # 5: redesign (design-spec §7.1; it calls this "migration 4", which the read-only switch took).
+    # Notice presets, the provider's address for the cancellation letter, the owner's answer to
+    # "Ist das dein Gehalt?", the Kontowecker per account, Sparziele, and the `subject` of a Hinweis
+    # (security-model §3.23: titles are fixed wording, a third-party name only appears in `subject`).
+    # There is deliberately no `owner_address` (security-model §3.21).
+    """
+    ALTER TABLE contracts ADD COLUMN notice_kind TEXT;
+    ALTER TABLE contracts ADD COLUMN provider_email TEXT;
+    ALTER TABLE contracts ADD COLUMN provider_address TEXT;
+    ALTER TABLE contracts ADD COLUMN user_salary INTEGER;
+    ALTER TABLE accounts ADD COLUMN low_balance_cents INTEGER;
+    ALTER TABLE goals ADD COLUMN icon TEXT NOT NULL DEFAULT 'target';
+    ALTER TABLE goals ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE goals ADD COLUMN sort INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE insights ADD COLUMN subject TEXT NOT NULL DEFAULT '';
+    UPDATE insights SET title = CASE
+        WHEN key LIKE 'mailprice:%' THEN 'Preisänderung angekündigt'
+        WHEN type = 'salary' THEN 'Dein Gehalt ist da'
+        WHEN type = 'price' THEN 'Teurer geworden'
+        WHEN type = 'contract' THEN 'Neuer Vertrag erkannt'
+        WHEN type = 'overdue' AND title = 'Gehalt noch nicht da' THEN title
+        WHEN type = 'overdue' AND title LIKE 'Noch nicht eingegangen%' THEN 'Noch nicht eingegangen'
+        WHEN type = 'overdue' THEN 'Nicht abgebucht'
+        WHEN type = 'notice' THEN 'Kündigungsfrist läuft ab'
+        WHEN type = 'duplicate' THEN 'Doppelt abgebucht?'
+        WHEN type = 'unusual' THEN 'Größere Ausgabe'
+        WHEN type = 'refund' THEN 'Geld zurück'
+        WHEN type = 'budget' AND title LIKE '%überschritten' THEN 'Budget überschritten'
+        WHEN type = 'budget' AND title LIKE '%wird knapp' THEN 'Budget wird knapp'
+        WHEN type = 'budget' THEN 'Budget fast aufgebraucht'
+        WHEN type = 'overdrawn' THEN 'Konto im Minus'
+        ELSE title END;
+    UPDATE insights SET body = '' WHERE type = 'salary' OR key LIKE 'mailprice:%';
+    """,
 ]
+
+# user_version once the read-only migration has run. Below it the database may still hold the
+# credentials of removed connectors, and the server serves no data (blocked mode `migration`).
+SECURITY_VERSION = 4
+# Connection types that survive the switch to read-only.
+KEPT_CONNECTION_TYPES = ("enablebanking", "demo")
+
+
+def security_migration_is_trivial(con: sqlite3.Connection) -> bool:
+    """True when migration 4 can run unattended: no stored secret or state, no removed connector.
+
+    Otherwise the old credentials must first be listed for the owner (with his password) and
+    wiped, which only `kassensturz setup` does.
+    """
+    columns = {row[1] for row in con.execute("PRAGMA table_info(connections)").fetchall()}
+    if "secrets" not in columns:
+        return True
+    for type_, has_blob in con.execute(
+        "SELECT type, (secrets IS NOT NULL OR state IS NOT NULL) FROM connections"
+    ).fetchall():
+        if has_blob or type_ not in KEPT_CONNECTION_TYPES:
+            return False
+    return True
 
 
 def _private(path: Path, mode: int) -> None:
@@ -267,6 +336,17 @@ def _private(path: Path, mode: int) -> None:
 
 def utcnow() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def split_tags(text: Optional[str]) -> list[str]:
+    """The Stichwörter of a booking: comma-separated, trimmed, without empty entries."""
+    return [part.strip() for part in str(text or "").split(",") if part.strip()]
+
+
+def has_tag(tags: Optional[str], tag: Optional[str]) -> int:
+    """SQL function ks_has_tag(tags, tag): exact, case-insensitive match against one element."""
+    wanted = str(tag or "").strip().casefold()
+    return int(bool(wanted) and any(part.casefold() == wanted for part in split_tags(tags)))
 
 
 class Database:
@@ -304,6 +384,9 @@ class Database:
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA foreign_keys=ON")
             con.execute("PRAGMA busy_timeout=30000")
+            # Deleted content is overwritten with zeros instead of lingering in free pages.
+            con.execute("PRAGMA secure_delete=ON")
+            con.create_function("ks_has_tag", 2, has_tag, deterministic=True)
             self._local.con = con
         return con
 
@@ -320,7 +403,31 @@ class Database:
         con = self.conn()
         version = con.execute("PRAGMA user_version").fetchone()[0]
         for index in range(version, len(MIGRATIONS)):
+            if index + 1 == SECURITY_VERSION and not security_migration_is_trivial(con):
+                break  # old credentials present: waits for `kassensturz setup`
             con.executescript("BEGIN;\n" + MIGRATIONS[index] + f"\nPRAGMA user_version={index + 1};\nCOMMIT;")
+
+    @property
+    def version(self) -> int:
+        return int(self.conn().execute("PRAGMA user_version").fetchone()[0])
+
+    @property
+    def security_migration_pending(self) -> bool:
+        """The read-only migration has not run: removed connectors' credentials may still be here."""
+        return self.version < SECURITY_VERSION or "secrets" in self.columns("connections")
+
+    def columns(self, table: str) -> set[str]:
+        return {row[1] for row in self.conn().execute(f"PRAGMA table_info({table})").fetchall()}
+
+    def vacuum(self) -> None:
+        """Rebuild the file so deleted data is gone from it, then empty the write-ahead log."""
+        con = self.conn()
+        if getattr(self._local, "in_tx", False):
+            raise RuntimeError("VACUUM inside a transaction")
+        con.commit()
+        con.execute("VACUUM")
+        if not self._memory_uri:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
     # -- queries -----------------------------------------------------------------------------
 

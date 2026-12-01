@@ -17,40 +17,177 @@ from . import recurring
 from .analysis import Classifier, load_transactions, variable_daily_spending
 from .analysis import first_booking as analysis_first_booking
 from .taxonomy import Categories
-from .text import add_months, days_in_month, month_bounds, to_date
+from .text import add_months, days_in_month, month_bounds, month_name_de, month_short_de, to_date
+
+# How far back the period stepper, trends and searches by label month go.
+MAX_PERIODS_BACK = 36
+# Two salary bookings closer than this belong to the same period (a correction, a split payment).
+MIN_SALARY_GAP_DAYS = 10
 
 
-@dataclass
+@dataclass(frozen=True)
 class Period:
+    """One "Gehaltsmonat" (salary mode), calendar month, or month from a fixed Stichtag.
+
+    The same periods are used everywhere: Übersicht, Ausgaben, Kategorie, Budgets and Rückblick.
+    """
+
     start: date
     end: date
     mode: str  # salary, calendar, day
 
     @property
     def label(self) -> str:
+        """Until when "Noch frei" counts (kept for the forecast's `period.label`)."""
         return {"salary": "bis zum nächsten Gehalt", "calendar": "bis Monatsende", "day": "bis zum Stichtag"}[self.mode]
+
+    @property
+    def label_month(self) -> str:
+        """YYYY-MM of the period's middle day: 27 Okt. – 26 Nov. is "2026-11" ("Dein November")."""
+        return (self.start + timedelta(days=(self.end - self.start).days // 2)).strftime("%Y-%m")
+
+    @property
+    def salary_date(self) -> Optional[date]:
+        """Salary mode only: the day the next salary is expected (the day after the period)."""
+        return self.end + timedelta(days=1) if self.mode == "salary" else None
+
+    @property
+    def days_total(self) -> int:
+        return (self.end - self.start).days + 1
+
+    def running(self, today: date) -> bool:
+        return self.start <= today <= self.end
+
+    def days_elapsed(self, today: date) -> int:
+        if today < self.start:
+            return 0
+        return min(self.days_total, (today - self.start).days + 1)
+
+    def as_dict(self, today: date) -> dict:
+        return {
+            "start": self.start.isoformat(),
+            "end": self.end.isoformat(),
+            "mode": self.mode,
+            "label_month": self.label_month,
+            "label": month_name_de(self.label_month),
+            "label_short": month_short_de(self.label_month),
+            "salary_date": self.salary_date.isoformat() if self.salary_date else None,
+            "days_total": self.days_total,
+            "days_elapsed": self.days_elapsed(today),
+            "running": self.running(today),
+        }
+
+
+def salary_contract(db: Database) -> Optional[dict]:
+    """The contract that sets the Gehaltsmonat: the owner's confirmed salary, else the detected one."""
+    return db.one(
+        f"""SELECT * FROM contracts WHERE {recurring.EFFECTIVE_SALARY_SQL} AND direction='in' AND user_state<>'ignored'
+            AND status<>'ended' AND interval='monthly' ORDER BY amount_cents DESC, id LIMIT 1"""
+    )
 
 
 def current_period(db: Database, today: date) -> Period:
     mode = db.get_setting("period_mode", "salary")
     if mode == "salary":
-        salary = db.one(
-            """SELECT * FROM contracts WHERE is_salary=1 AND direction='in' AND user_state<>'ignored'
-               AND status<>'ended' AND interval='monthly' ORDER BY amount_cents DESC LIMIT 1"""
-        )
+        salary = salary_contract(db)
         if salary and salary["last_date"] and salary["next_date"]:
             last, upcoming = to_date(salary["last_date"]), to_date(salary["next_date"])
             if (today - last).days <= 45:
                 return Period(last, max(upcoming - timedelta(days=1), today), "salary")
         mode = "calendar"
-    if mode.startswith("day:"):
-        day = max(1, min(28, int(mode.split(":", 1)[1] or 1)))
+    if isinstance(mode, str) and mode.startswith("day:"):
+        try:
+            day = max(1, min(28, int(mode.split(":", 1)[1] or 1)))
+        except ValueError:
+            day = 1
         start = date(today.year, today.month, day)
         if today.day < day:
             start = add_months(start, -1)
         return Period(start, add_months(start, 1) - timedelta(days=1), "day")
     start, end = month_bounds(today.strftime("%Y-%m"))
     return Period(start, end, "calendar")
+
+
+def _salary_boundaries(db: Database, current: Period) -> list[date]:
+    """Start days of the salary periods up to the current one, oldest first."""
+    salary = salary_contract(db)
+    if salary is None:
+        return [current.start]
+    days = sorted({to_date(r["booking_date"]) for r in db.all(
+        "SELECT booking_date FROM transactions WHERE contract_id=? AND amount_cents>0 AND status='booked' AND excluded=0",
+        (salary["id"],))})
+    bounds: list[date] = []
+    for day in days:
+        if (current.start - day).days < MIN_SALARY_GAP_DAYS:
+            continue  # the current period's own salary, or one too close before it
+        if bounds and (day - bounds[-1]).days < MIN_SALARY_GAP_DAYS:
+            continue
+        bounds.append(day)
+    bounds.append(current.start)
+    return bounds
+
+
+def period_list(db: Database, today: date, back: int = MAX_PERIODS_BACK) -> list[Period]:
+    """The current period and up to `back` periods before it; index i is offset -i.
+
+    Salary mode: the boundaries are the booking days of the salary, so period k is
+    [d_k, d_(k+1) - 1 day]; the list ends at the oldest salary booking. Calendar and Stichtag
+    mode shift by whole months.
+    """
+    current = current_period(db, today)
+    periods = [current]
+    if current.mode == "salary":
+        bounds = _salary_boundaries(db, current)
+        for index in range(len(bounds) - 1, 0, -1):
+            if len(periods) > back:
+                break
+            periods.append(Period(bounds[index - 1], bounds[index] - timedelta(days=1), "salary"))
+        return periods
+    for offset in range(1, back + 1):
+        start = add_months(current.start, -offset)
+        periods.append(Period(start, add_months(current.start, -offset + 1) - timedelta(days=1), current.mode))
+    return periods
+
+
+def period_at(db: Database, offset: int, today: date) -> Optional[Period]:
+    """offset 0 is current_period(), -1 the period before, and so on. None beyond the history."""
+    if offset > 0 or offset < -MAX_PERIODS_BACK:
+        return None
+    periods = period_list(db, today, -offset)
+    return periods[-offset] if len(periods) > -offset else None
+
+
+def period_for_month(db: Database, month: str, today: date) -> Optional[tuple[int, Period]]:
+    """(offset, period) of the period whose label month is `month` (YYYY-MM), searching 0 … −36."""
+    for index, period in enumerate(period_list(db, today)):
+        if period.label_month == month:
+            return -index, period
+    return None
+
+
+def periods_before(db: Database, period: Period, count: int, today: date) -> list[Period]:
+    """Up to `count` periods before `period`, newest first (for rollover budgets and "üblich")."""
+    periods = period_list(db, today)
+    for index, candidate in enumerate(periods):
+        if candidate.start == period.start:
+            return periods[index + 1:index + 1 + count]
+    # A period from somewhere else (should not happen): fall back to whole months.
+    return [Period(add_months(period.start, -k), add_months(period.start, -k + 1) - timedelta(days=1), period.mode)
+            for k in range(1, count + 1)]
+
+
+def first_offset(db: Database, today: date, periods: Optional[list[Period]] = None) -> int:
+    """The oldest offset whose period has bookings (0 when there are none)."""
+    first = analysis_first_booking(db)
+    periods = periods or period_list(db, today)
+    if first is None:
+        return 0
+    oldest = 0
+    for index, period in enumerate(periods):
+        if period.end < first:
+            break
+        oldest = -index
+    return oldest
 
 
 def _liquid_accounts(db: Database) -> list[dict]:
@@ -67,6 +204,7 @@ def expected_events(db: Database, start: date, end: date, today: date) -> list[d
         account = accounts.get(contract["account_id"]) if contract["account_id"] else None
         if account is not None and (not account["include_liquid"] or account["hidden"]):
             continue
+        group = categories.group(contract["category_id"])
         for day in recurring.occurrences(contract, start, end, today):
             events.append(
                 {
@@ -76,6 +214,8 @@ def expected_events(db: Database, start: date, end: date, today: date) -> list[d
                     "contract_id": contract["id"],
                     "category_id": contract["category_id"],
                     "category": categories.name(contract["category_id"]),
+                    "group_key": group["key"] if group else "ohne",
+                    "icon": group["icon"] if group else "dots",
                     "is_salary": bool(contract["is_salary"]),
                     "variable": bool(contract["variable"]),
                     "overdue": contract["status"] == "overdue" or to_date(contract["next_date"]) <= today,
@@ -99,12 +239,16 @@ def build_forecast(db: Database, today: Optional[date] = None, horizon_days: int
         )
     start_balance = balance + pending
     buffer = int(db.get_setting("buffer_cents", 0) or 0)
+    # Rücklage für Jahresverträge: subtracted once per period when the owner switched it on.
+    reserve_monthly = recurring.reserve(db)["monthly"]
+    reserve_on = db.get_setting("reserve_in_free", False) is True
+    reserve = reserve_monthly if reserve_on else 0
 
     events = expected_events(db, today, today + timedelta(days=horizon_days), today)
     in_period = [e for e in events if e["date"] <= period.end.isoformat()]
     fixed_out = -sum(e["amount"] for e in in_period if e["amount"] < 0)
     income_in = sum(e["amount"] for e in in_period if e["amount"] > 0)
-    free = start_balance + income_in - fixed_out - buffer
+    free = start_balance + income_in - fixed_out - buffer - reserve
 
     days_left = (period.end - today).days + 1
     pace = variable_daily_spending(db, today)
@@ -119,8 +263,10 @@ def build_forecast(db: Database, today: Optional[date] = None, horizon_days: int
 
     # Day-by-day projection: usual spending every day, contract bookings on their dates.
     by_day: dict[str, int] = {}
+    day_events: dict[str, list[dict]] = {}
     for event in events:
         by_day[event["date"]] = by_day.get(event["date"], 0) + event["amount"]
+        day_events.setdefault(event["date"], []).append({"name": event["name"], "amount": event["amount"]})
     curve = [{"date": today.isoformat(), "balance": start_balance}]
     running = start_balance
     runway_date = None
@@ -130,7 +276,10 @@ def build_forecast(db: Database, today: Optional[date] = None, horizon_days: int
         day = today + timedelta(days=offset)
         running += by_day.get(day.isoformat(), 0) - pace
         if offset <= 120:
-            curve.append({"date": day.isoformat(), "balance": running})
+            point = {"date": day.isoformat(), "balance": running}
+            if day.isoformat() in day_events:
+                point["events"] = day_events[day.isoformat()]
+            curve.append(point)
         if running < lowest[0]:
             lowest = (running, day)
         if day <= period.end and running < period_lowest[0]:
@@ -158,12 +307,18 @@ def build_forecast(db: Database, today: Optional[date] = None, horizon_days: int
             "end": period.end.isoformat(),
             "mode": period.mode,
             "label": period.label,
-            "days_total": (period.end - period.start).days + 1,
+            "label_month": period.label_month,
+            "salary_date": period.salary_date.isoformat() if period.salary_date else None,
+            "days_total": period.days_total,
             "days_left": days_left,
+            "days_elapsed": period.days_elapsed(today),
         },
         "balance": balance,
         "pending": pending,
         "buffer": buffer,
+        "reserve": reserve,
+        "reserve_monthly": reserve_monthly,
+        "reserve_in_free": reserve_on,
         "fixed_out": fixed_out,
         "income_in": income_in,
         "free": free,
@@ -219,4 +374,5 @@ def emergency_fund(db: Database, today: Optional[date] = None) -> dict:
     }
 
 
-__all__ = ["Period", "current_period", "build_forecast", "expected_events", "emergency_fund", "days_in_month"]
+__all__ = ["Period", "current_period", "period_list", "period_at", "period_for_month", "periods_before", "first_offset",
+           "salary_contract", "build_forecast", "expected_events", "emergency_fund", "days_in_month"]

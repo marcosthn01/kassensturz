@@ -1,0 +1,136 @@
+;; Kassensturz – macOS sandbox for the server (docs/security-model.md §3.22).
+;;
+;; The LaunchAgent (macos/de.kassensturz.server.plist, filled in by kassensturz/setup_mac.py) starts
+;; the server as
+;;   /usr/bin/sandbox-exec -D PROGRAM=… -D DATA=… … -f <PROGRAM>/macos/kassensturz.sb
+;;       <PROGRAM>/.venv/bin/python -E -s -m kassensturz serve
+;; Every parameter is an absolute, resolved path. A missing parameter makes this profile invalid, so
+;; the server does not start at all (fail closed). setup_mac.py refuses parameters that would contain
+;; the whole home folder.
+;;
+;; Deny by default. Allowed are only:
+;;   read          the program folder, the Python runtime, system libraries, ~/.config/kassensturz,
+;;                 the Tailscale CLI and its local API files
+;;   read + write  ~/Kassensturz-Daten, ~/Kassensturz-Sicherungen, ~/Library/Keychains (for
+;;                 /usr/bin/security: reading and, for the emergency lock, deleting the vault key)
+;;   execute       Python itself and the tools listed in §3.22 (plus /bin/ps for the process list)
+;;   network       listening on our Unix socket or on localhost:48484; outbound TCP to port 443,
+;;                 name resolution and Tailscale's local API on localhost
+;; Everything else in the home folder (browser cookies, SSH keys, Downloads, the canary file
+;; ~/.kassensturz-canary) stays unreadable.
+;;
+;; To verify on a real Mac (§6 V18): this profile compiles; Python, uvicorn on the socket, the named
+;; CLIs (securityd and the Tailscale local API included) work inside; the canary, ~/.ssh and browser
+;; profiles are denied. `kassensturz setup` runs exactly this test before it installs the LaunchAgent
+;; and falls back (with the owner's consent, build plan §1.3) when it fails.
+
+(version 1)
+(deny default)
+(import "system.sb")
+
+;; Path lookups need stat() on parent folders. This reveals names and sizes, never file contents.
+(allow file-read-metadata)
+
+;; Read only: program, runtime, configuration, system files.
+(allow file-read*
+    (subpath (param "PROGRAM"))
+    (subpath (param "PYTHON_PREFIX"))
+    (subpath (param "CONFIG"))
+    (subpath (param "TAILSCALE_ROOT"))
+    (literal (param "TAILSCALE"))
+    (subpath "/Library/Tailscale")
+    (subpath "/System/Library")
+    (subpath "/System/Cryptexes")
+    (subpath "/System/Volumes/Preboot/Cryptexes")
+    (subpath "/usr/lib")
+    (subpath "/usr/share")
+    (subpath "/private/etc")
+    (subpath "/private/var/db/timezone")
+    (subpath "/private/var/db/mds")
+    (subpath "/Library/Keychains")
+    (subpath "/Library/Preferences")
+    (literal "/usr/bin/security")
+    (literal "/usr/bin/fdesetup")
+    (literal "/usr/sbin/lsof")
+    (literal "/usr/bin/tmutil")
+    (literal "/usr/libexec/ApplicationFirewall/socketfilterfw")
+    (literal "/usr/bin/csrutil")
+    (literal "/usr/bin/defaults")
+    (literal "/usr/sbin/sysadminctl")
+    (literal "/usr/bin/dscl")
+    (literal "/bin/ps")
+    (literal "/dev/null")
+    (literal "/dev/random")
+    (literal "/dev/urandom")
+    (literal "/dev/zero"))
+
+;; Python loads native modules from its runtime and from .venv.
+(allow file-map-executable
+    (subpath (param "PROGRAM"))
+    (subpath (param "PYTHON_PREFIX"))
+    (subpath "/System/Library")
+    (subpath "/usr/lib"))
+
+;; Read and write: data, encrypted backups, the login keychain files used by /usr/bin/security.
+(allow file-read* file-write*
+    (subpath (param "DATA"))
+    (subpath (param "BACKUPS"))
+    (subpath (param "KEYCHAINS")))
+(allow file-write-data
+    (literal "/dev/null"))
+
+;; Programs the server may start (security model §3.22). Nothing else, no shell.
+(allow process-fork)
+(allow process-exec
+    (literal (param "PYTHON"))
+    (literal (param "VENV_PYTHON"))
+    (literal (param "TAILSCALE"))
+    (literal "/usr/bin/security")
+    (literal "/usr/bin/fdesetup")
+    (literal "/usr/sbin/lsof")
+    (literal "/usr/bin/tmutil")
+    (literal "/usr/libexec/ApplicationFirewall/socketfilterfw")
+    (literal "/usr/bin/csrutil")
+    (literal "/usr/bin/defaults")
+    (literal "/usr/sbin/sysadminctl")
+    (literal "/usr/bin/dscl")
+    (literal "/bin/ps"))
+(allow process-info*)
+(allow signal (target self))
+(allow sysctl-read)
+(allow system-socket)
+(allow user-preference-read)
+
+;; Network: listen only on our socket or loopback port; outbound only HTTPS, DNS and the local
+;; Tailscale API (the CLI talks to tailscaled on localhost).
+(allow network-bind network-inbound
+    (local unix-socket (path-literal (param "SOCKET")))
+    (local ip "localhost:48484"))
+(allow network-outbound
+    (remote tcp "*:443")
+    (remote ip "localhost:*")
+    (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
+
+;; System services the allowed tools need (exact list to confirm in V18).
+(allow mach-lookup
+    (global-name "com.apple.SecurityServer")
+    (global-name "com.apple.securityd.xpc")
+    (global-name "com.apple.security.keychainsyncingoveridsproxy")
+    (global-name "com.apple.system.opendirectoryd.libinfo")
+    (global-name "com.apple.system.opendirectoryd.membership")
+    (global-name "com.apple.system.opendirectoryd.api")
+    (global-name "com.apple.dnssd.service")
+    (global-name "com.apple.trustd")
+    (global-name "com.apple.trustd.agent")
+    (global-name "com.apple.ocspd")
+    (global-name "com.apple.system.notification_center")
+    (global-name "com.apple.logd")
+    (global-name "com.apple.system.logger")
+    (global-name "com.apple.cfprefsd.daemon")
+    (global-name "com.apple.cfprefsd.agent")
+    (global-name "com.apple.SystemConfiguration.configd")
+    (global-name "com.apple.backupd.sandbox.xpc")
+    (global-name "com.apple.diskmanagementd")
+    (global-name "com.apple.CoreServices.coreservicesd"))
+(allow ipc-posix-shm-read-data
+    (ipc-posix-name "apple.shm.notification_center"))

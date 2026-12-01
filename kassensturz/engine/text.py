@@ -139,9 +139,49 @@ def format_eur(cents: Optional[int], *, sign: bool = False) -> str:
     return f"{prefix}{grouped},{frac:02d} €"
 
 
+def format_eur_whole(cents: Optional[int]) -> str:
+    """Whole euros for sentences and titles: 1.991 € (rounded half away from zero)."""
+    if cents is None:
+        return "–"
+    whole = (abs(int(cents)) + 50) // 100
+    return f"{'-' if cents < 0 and whole else ''}{whole:,} €".replace(",", ".")
+
+
 def format_date_de(value: str) -> str:
     d = to_date(value)
     return d.strftime("%d.%m.%Y")
+
+
+MONTHS_DE = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober",
+             "November", "Dezember"]
+# The short month names of Intl.DateTimeFormat("de-DE", {month: "short"}).
+MONTHS_SHORT_DE = ["Jan.", "Feb.", "März", "Apr.", "Mai", "Juni", "Juli", "Aug.", "Sept.", "Okt.", "Nov.", "Dez."]
+
+
+def month_name_de(month: str) -> str:
+    """'2026-11' -> 'November'."""
+    return MONTHS_DE[int(month[5:7]) - 1]
+
+
+def month_short_de(month: str) -> str:
+    """'2026-11' -> 'Nov.'."""
+    return MONTHS_SHORT_DE[int(month[5:7]) - 1]
+
+
+def mask_iban(iban: Optional[str]) -> Optional[str]:
+    """An IBAN as the app may show it (security-model §3.23): country code and last four, 'DE…1234'."""
+    text = normalize_iban(iban)
+    if not text:
+        return None
+    if len(text) < 8:
+        return "…" + text[-2:]
+    return f"{text[:2]}…{text[-4:]}"
+
+
+def subject_text(text: Optional[str], limit: int = 40) -> str:
+    """A third-party name as the separate `subject` of a Hinweis: one line, at most `limit` characters."""
+    clean = squash("".join(ch if ch.isprintable() else " " for ch in str(text or "")))
+    return clean if len(clean) <= limit else clean[: limit - 1].rstrip() + "…"
 
 
 def month_key(value: str) -> str:

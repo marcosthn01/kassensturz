@@ -16,7 +16,7 @@ from typing import Optional
 
 from ..db import Database, utcnow
 from .taxonomy import HABIT_CATEGORIES, Categories
-from .text import days_in_month, next_business_day, previous_business_day, to_date
+from .text import add_months, days_in_month, next_business_day, previous_business_day, to_date
 
 
 @dataclass(frozen=True)
@@ -41,6 +41,15 @@ INTERVALS = [
 ]
 BY_KEY = {interval.key: interval for interval in INTERVALS}
 SKIP_CATEGORIES = {"abhebung", "umbuchung", "kreditkartenabrechnung", "kapitalertrag"}
+# Contracts that do not come every month: the "Rücklage für Jahresverträge" saves for them monthly.
+RESERVE_INTERVALS = ("bimonthly", "quarterly", "fourmonthly", "halfyearly", "yearly")
+# Kündigungsfrist presets (design-spec §7.11): 'monthly', 'term_end' (1 or 3 months before the end of
+# the term) and 'custom' (own number of days, optional term end).
+NOTICE_KINDS = ("monthly", "term_end", "custom")
+TERM_END_NOTICE_DAYS = (30, 90)
+MONTHLY_NOTICE_DAYS = 30
+MONTHLY_NOTICE_TEXT = "jederzeit, mit 1 Monat Frist"
+MAX_NOTICE_DAYS = 730
 
 
 @dataclass
@@ -297,6 +306,7 @@ def detect_contracts(db: Database, today: Optional[date] = None) -> dict:
     seen_ids: set[int] = set()
     new_count = 0
     links: list[tuple[int, int]] = []
+    categories = Categories.load(db)
     with db.transaction():
         for d in detected:
             candidates = [c for c in by_identity.get((d.direction, d.merchant_key, d.interval.key), []) if c["id"] not in seen_ids]
@@ -327,6 +337,10 @@ def detect_contracts(db: Database, today: Optional[date] = None) -> dict:
                 db.execute(f"UPDATE contracts SET {assignments} WHERE id=?", (*values.values(), contract_id))
             else:
                 key = f"{d.direction}:{d.merchant_key}:{d.interval.key}:{d.dates[0].isoformat()}:{abs(d.amount)}"
+                if d.direction == "out" and categories.key(d.category_id) == "abos":
+                    # Streaming and other subscriptions can almost always be cancelled monthly.
+                    values["notice_kind"] = "monthly"
+                    values["cancel_notice_days"] = MONTHLY_NOTICE_DAYS
                 columns = ", ".join(values)
                 contract_id = db.execute(
                     f"INSERT INTO contracts(key, {columns}, created_at) VALUES(?, {', '.join('?' for _ in values)}, ?)",
@@ -363,13 +377,111 @@ def monthly_cost(contract: dict) -> int:
 
 
 def effective(contract: dict) -> dict:
-    """Contract values with the user's overrides applied."""
+    """Contract values with the user's overrides applied.
+
+    `is_salary` is the owner's answer to "Ist das dein Gehalt?" when there is one (`user_salary`),
+    else what the detection found. Every salary question in the engine uses this value.
+    """
     out = dict(contract)
     if contract.get("user_name"):
         out["name"] = contract["user_name"]
     if contract.get("user_category_id"):
         out["category_id"] = contract["user_category_id"]
+    if contract.get("user_salary") is not None:
+        out["is_salary"] = int(bool(contract["user_salary"]))
+    out["is_salary"] = int(bool(out.get("is_salary")))
     return out
+
+
+# SQL for the same rule, for queries that pick the salary contract directly.
+EFFECTIVE_SALARY_SQL = "COALESCE(user_salary, is_salary)=1"
+
+
+def notice(contract: dict, today: date) -> dict:
+    """The Kündigungsfrist of a contract: preset, the last day to cancel and the effective term end.
+
+    With a term end, the term rolls forward in 12-month steps while it lies in the past, and once
+    more when the last day to cancel has passed (the contract then usually renews for 12 months).
+    'monthly' has no deadline, only the sentence "jederzeit, mit 1 Monat Frist".
+    """
+    kind = contract.get("notice_kind")
+    days = contract.get("cancel_notice_days")
+    term_end = contract.get("term_end")
+    out = {"notice_kind": kind, "cancel_by": None, "cancel_text": None, "effective_term_end": None}
+    if kind == "monthly":
+        out["cancel_text"] = MONTHLY_NOTICE_TEXT
+        return out
+    if not term_end or days is None:
+        return out
+    try:
+        end = to_date(str(term_end))
+        days = int(days)
+    except (TypeError, ValueError):
+        return out
+    for _ in range(200):
+        if end >= today and end - timedelta(days=days) >= today:
+            break
+        end = add_months(end, 12)
+    out["effective_term_end"] = end.isoformat()
+    out["cancel_by"] = (end - timedelta(days=days)).isoformat()
+    return out
+
+
+def price_increase(contract: dict, today: date) -> Optional[dict]:
+    """The latest price change of an outgoing contract, when it was an increase within 365 days."""
+    if contract.get("direction") != "out":
+        return None
+    try:
+        history = json.loads(contract.get("price_history") or "[]")
+    except ValueError:
+        return None
+    if not history or not isinstance(history[-1], dict):
+        return None
+    change = history[-1]
+    try:
+        old, new, changed = abs(int(change["old"])), abs(int(change["new"])), to_date(str(change["date"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if new <= old or (today - changed).days > 365 or changed > today:
+        return None
+    interval = BY_KEY.get(contract.get("interval") or "")
+    per_year = int(round((new - old) * (interval.per_year if interval else 12)))
+    return {"old": old, "new": new, "date": changed.isoformat(), "diff": new - old,
+            "per_month": int(round(per_year / 12)), "per_year": per_year}
+
+
+def is_active(contract: dict) -> bool:
+    return contract.get("user_state") not in ("ignored", "cancelled") and contract.get("status") != "ended"
+
+
+def reserve(db: Database, categories: Optional[Categories] = None) -> dict:
+    """Rücklage für Jahresverträge: what to put aside each month for contracts that are not monthly.
+
+    Active outgoing contracts (not ignored, cancelled or ended), not savings (category kind
+    'neutral'), with a rhythm of two months or more. `monthly_share = round(yearly / 12)`.
+    """
+    categories = categories or Categories.load(db)
+    items = []
+    for row in db.all("SELECT * FROM contracts WHERE direction='out' ORDER BY next_date, id"):
+        c = effective(row)
+        if not is_active(c) or c["interval"] not in RESERVE_INTERVALS or categories.kind(c["category_id"]) == "neutral":
+            continue
+        yearly = yearly_cost(c)
+        group = categories.group(c["category_id"])
+        items.append({
+            "id": c["id"],
+            "name": c["name"],
+            "interval": c["interval"],
+            "interval_label": BY_KEY[c["interval"]].label,
+            "amount": abs(int(c["amount_cents"])),
+            "yearly": yearly,
+            "monthly_share": int(round(yearly / 12)),
+            "next_date": c["next_date"],
+            "category_id": c["category_id"],
+            "group_key": group["key"] if group else "ohne",
+            "icon": group["icon"] if group else "dots",
+        })
+    return {"monthly": sum(i["monthly_share"] for i in items), "items": items}
 
 
 def occurrences(contract: dict, start: date, end: date, today: date) -> list[date]:

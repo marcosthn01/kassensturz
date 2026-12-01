@@ -1,4 +1,4 @@
-"""Monthly spending limits per category, with optional carry-over of what was left."""
+"""Spending limits per category and period (Gehaltsmonat), with optional carry-over of what was left."""
 
 from __future__ import annotations
 
@@ -7,9 +7,9 @@ from datetime import date, timedelta
 from typing import Optional
 
 from ..db import Database
-from .analysis import Classifier, load_transactions, trend
-from .forecast import Period, current_period
-from .text import add_months, to_date
+from .analysis import Classifier, first_booking, load_transactions, summarize
+from .forecast import Period, current_period, period_list, periods_before
+from .text import to_date
 
 
 def _subtree(classifier: Classifier, category_id: int) -> set[int]:
@@ -25,6 +25,7 @@ def _spent(classifier: Classifier, txs: list[dict], ids: set[int]) -> int:
 
 
 def budget_status(db: Database, today: Optional[date] = None, period: Optional[Period] = None) -> list[dict]:
+    """Every budget for one period. For a past period pass `today = min(today, period.end)`."""
     today = today or date.today()
     period = period or current_period(db, today)
     classifier = Classifier(db)
@@ -34,6 +35,7 @@ def budget_status(db: Database, today: Optional[date] = None, period: Optional[P
     txs = load_transactions(db, period.start, period.end)
     history = load_transactions(db, period.start - timedelta(days=90), period.start - timedelta(days=1))
     days_left = max(0, (period.end - min(today, period.end)).days)
+    previous = periods_before(db, period, 12, today) if any(b["rollover"] for b in budgets) else []
     out = []
     for budget in budgets:
         category = classifier.categories.by_id.get(budget["category_id"])
@@ -44,22 +46,24 @@ def budget_status(db: Database, today: Optional[date] = None, period: Optional[P
         carry = 0
         if budget["rollover"]:
             created = to_date(budget["created_at"])
-            for back in range(1, 13):
-                start = add_months(period.start, -back)
-                end = add_months(period.start, -back + 1) - timedelta(days=1)
-                if start < created:
+            for before in previous:  # the periods before this one, newest first
+                if before.start < created:
                     break
-                carry += budget["amount_cents"] - _spent(classifier, load_transactions(db, start, end), ids)
+                carry += budget["amount_cents"] - _spent(classifier, load_transactions(db, before.start, before.end), ids)
         available = budget["amount_cents"] + carry
         # Spent so far plus the usual daily spending of the last three months for the days left.
         usual_per_day = _spent(classifier, history, ids) / 90
         projected = int(spent + usual_per_day * days_left)
         ratio = spent / available if available > 0 else (1.0 if spent > 0 else 0.0)
+        group = classifier.categories.group(budget["category_id"])
+        remaining_days = days_left + 1 if today <= period.end else 0
         out.append(
             {
                 "category_id": budget["category_id"],
+                "key": category["key"],
                 "name": category["name"],
                 "icon": category["icon"],
+                "group_key": group["key"] if group else category["key"],
                 "amount": budget["amount_cents"],
                 "rollover": bool(budget["rollover"]),
                 "carry": carry,
@@ -67,6 +71,8 @@ def budget_status(db: Database, today: Optional[date] = None, period: Optional[P
                 "spent": spent,
                 "left": available - spent,
                 "projected": projected,
+                # What may still be spent per remaining day of the period (0 when nothing is left).
+                "per_day": int((available - spent) / remaining_days) if remaining_days and available > spent else 0,
                 "ratio": round(ratio, 3),
                 "state": "over" if spent > available else ("warn" if ratio >= 0.8 or projected > available else "ok"),
             }
@@ -76,18 +82,26 @@ def budget_status(db: Database, today: Optional[date] = None, period: Optional[P
 
 
 def suggestions(db: Database, today: Optional[date] = None) -> list[dict]:
-    """Budget proposals for the largest spending groups without a budget: their recent average."""
+    """Budget proposals for the largest spending groups without a budget: their average over the
+    last three complete periods (Gehaltsmonate) inside the imported history."""
     today = today or date.today()
-    last_full = (today.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
-    months = trend(db, last_full, 3)
-    months = [m for m in months if m["expenses"] > 0]
+    first = first_booking(db)
+    if first is None:
+        return []
+    classifier = Classifier(db)
+    months = []
+    for period in period_list(db, today, 3)[1:4]:
+        if period.start < first:
+            break
+        summary = summarize(db, period.start, period.end, classifier)
+        if summary["expenses"] > 0:
+            months.append({g["key"]: g["total"] for g in summary["groups"]})
     if not months:
         return []
     existing = {row["category_id"] for row in db.all("SELECT category_id FROM budgets")}
-    classifier = Classifier(db)
     totals: dict[str, int] = {}
     for month in months:
-        for key, value in month["groups"].items():
+        for key, value in month.items():
             totals[key] = totals.get(key, 0) + value
     out = []
     for key, total in sorted(totals.items(), key=lambda kv: kv[1], reverse=True):
@@ -100,8 +114,10 @@ def suggestions(db: Database, today: Optional[date] = None) -> list[dict]:
         out.append(
             {
                 "category_id": category["id"],
+                "key": category["key"],
                 "name": category["name"],
                 "icon": category["icon"],
+                "group_key": category["key"],
                 "average": int(average),
                 "suggested": int(math.ceil(average / 1000.0) * 1000),
             }

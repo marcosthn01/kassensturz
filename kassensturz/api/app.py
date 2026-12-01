@@ -6,6 +6,7 @@ import csv
 import hmac
 import io
 import ipaddress
+import logging
 import os
 import shutil
 import json
@@ -25,9 +26,11 @@ import anyio
 from starlette.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
 
+from .. import security_migration
 from ..config import WEB_DIR, Config
 from ..connectors import wallet
 from ..connectors.csv_import import parse_csv
+from ..connectors.enablebanking import EBError
 from ..db import Database, utcnow
 from ..demo import load_demo, remove_demo
 from ..engine import analysis, budgets, categorize, recurring, wealth
@@ -37,14 +40,104 @@ from ..engine.insights import list_insights, refresh_insights
 from ..engine.pipeline import refresh
 from ..engine.taxonomy import Categories, seed_categories
 from ..engine.text import format_date_de, normalize_iban, parse_amount, parse_date
-from ..jobs import JobManager
+from ..jobs import JobManager, NeedsUser
+from ..net import NetError
 from ..security import AuthError, Security, VaultLocked
-from ..sync import CONNECTORS, SyncService
+from ..sync import CONNECTORS, CallbackError, RenewalNotAllowed, SyncService, eb_redirect_url
+
+log = logging.getLogger("kassensturz.api")
 
 COOKIE = "ks_session"
 PUBLIC_PREFIXES = ("/api/auth/", "/api/hooks/", "/api/eb/callback", "/api/health")
 HOSTNAME_SUFFIXES = (".local", ".lan", ".home", ".fritz.box", ".ts.net", ".internal", ".home.arpa")
+# Request bodies are capped before they are read (security-model §3.16).
 MAX_AUTH_BODY = 4096
+MAX_JSON_BODY = 256 * 1024
+MAX_WALLET_BODY = 20 * 1024
+MAX_CSV_BODY = 20 * 1024 * 1024 + 64 * 1024  # the file plus its multipart envelope
+# Answered even in blocked mode: the CLI's liveness check and the reason for the phone's screen.
+UNBLOCKED_PATHS = ("/api/health", "/api/auth/state")
+BLOCKED_TEXTS = {
+    "migration": "Kassensturz wird gerade auf die Nur-Lesen-Version umgestellt. Am Mac im Terminal: kassensturz setup",
+}
+CALLBACK_REFUSED = {
+    "access_denied": "Du hast die Freigabe bei der Bank abgelehnt oder abgebrochen. Es wurde nichts verändert.",
+}
+CALLBACK_REFUSED_DEFAULT = "Die Bank hat die Freigabe nicht erteilt. Es wurde nichts verändert."
+REVOKE_LOCKED = ("Zum Beenden der Freigabe braucht Kassensturz dein Passwort. Melde dich an, oder lösch die Application "
+                 "im Enable-Banking-Kontrollzentrum.")
+REVOKE_FAILED = " Du kannst die Freigabe auch beenden, indem du die Application im Enable-Banking-Kontrollzentrum löschst."
+ONLY_NAME_AND_AUTO_SYNC = ("Hier lassen sich nur der Name und „Automatisch abrufen“ ändern. Den Bankzugang richtest du "
+                           "am Mac ein: kassensturz bank")
+
+
+def body_limit(path: str) -> int:
+    if path.startswith("/api/auth/"):
+        return MAX_AUTH_BODY
+    if path.startswith("/api/hooks/"):
+        return MAX_WALLET_BODY
+    if path == "/api/import/csv":
+        return MAX_CSV_BODY
+    return MAX_JSON_BODY
+
+
+class BodyLimit:
+    """Refuses a request body over its cap before the app reads it (Content-Length first, then the stream)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        limit = body_limit(scope.get("path", ""))
+        for name, value in scope.get("headers") or []:
+            if name == b"content-length":
+                try:
+                    declared = int(value)
+                except ValueError:
+                    declared = -1
+                if declared < 0 or declared > limit:
+                    await self._refuse(scope, receive, send)
+                    return
+        chunks, total = [], 0
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            body = message.get("body", b"")
+            total += len(body)
+            if total > limit:
+                await self._refuse(scope, receive, send)
+                return
+            chunks.append(body)
+            if not message.get("more_body", False):
+                break
+        data, replayed = b"".join(chunks), False
+
+        async def replay():
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": data, "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay, send)
+
+    @staticmethod
+    async def _refuse(scope, receive, send):
+        await JSONResponse({"detail": "Die Anfrage ist zu groß."}, status_code=413)(scope, receive, send)
+
+
+class WebFiles(StaticFiles):
+    """The web app's files. Unknown /api/ paths get a JSON 404 instead of a static-file answer."""
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope.get("path", "").startswith("/api/"):
+            await JSONResponse({"detail": "Nicht gefunden."}, status_code=404)(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
 
 
 def host_allowed(host_header: str, extra: set[str]) -> bool:
@@ -73,9 +166,20 @@ class AppState:
     def __init__(self, config: Config, db: Database):
         self.config = config
         self.db = db
-        self.security = Security(db, keyfile=config.data_dir / ".vaultkey")
+        self.mac_mode = getattr(config, "mode", None) == "mac"
+        self.migrated = False
+        # No key file (security-model §3.10): `.vaultkey` is never read or written; the migration deletes it.
+        self.security = Security(db)
         self.jobs = JobManager()
-        self.sync = SyncService(db, self.security, self.jobs, config.data_dir)
+        self.sync = SyncService(db, self.security, self.jobs, config.data_dir, blocked=self.blocked_reason)
+
+    def blocked_reason(self) -> Optional[str]:
+        """Why the server serves no data right now, or None. (Blocked mode, security-model §4.7.)"""
+        if not self.migrated:
+            if security_migration.pending(self.db, mac_mode=self.mac_mode):
+                return "migration"
+            self.migrated = True  # the switch cannot be undone while the server runs
+        return None
 
 
 def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool = True) -> FastAPI:
@@ -105,6 +209,21 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     async def auth_error(_request: Request, exc: AuthError):
         return JSONResponse({"detail": str(exc)}, status_code=401)
 
+    @app.exception_handler(NetError)
+    async def net_error(_request: Request, exc: NetError):
+        return JSONResponse({"detail": str(exc)}, status_code=502)
+
+    @app.exception_handler(RenewalNotAllowed)
+    async def renewal_not_allowed(_request: Request, exc: RenewalNotAllowed):
+        return JSONResponse({"detail": str(exc), "renewal_allowed": False}, status_code=409)
+
+    @app.exception_handler(NeedsUser)
+    async def needs_user(_request: Request, exc: NeedsUser):
+        return JSONResponse({"detail": str(exc)}, status_code=409)
+
+    # Added before the guard, so it runs inside it: the guard's checks and headers come first.
+    app.add_middleware(BodyLimit)
+
     @app.middleware("http")
     async def guard(request: Request, call_next):
         path = request.url.path
@@ -114,6 +233,11 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             # Every changing request needs the custom header, which other websites cannot send.
             if request.method not in ("GET", "HEAD") and not path.startswith("/api/hooks/") and request.headers.get("x-kassensturz") != "1":
                 return JSONResponse({"detail": "Ungültige Anfrage."}, status_code=403)
+            if path not in UNBLOCKED_PATHS:
+                reason = state.blocked_reason()
+                if reason:
+                    return JSONResponse({"blocked": reason, "detail": BLOCKED_TEXTS.get(reason, "")}, status_code=503,
+                                        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
             if not path.startswith(PUBLIC_PREFIXES) and not state.security.check_session(request.cookies.get(COOKIE)):
                 return JSONResponse({"detail": "Bitte anmelden.", "login": True}, status_code=401)
         response = await call_next(request)
@@ -132,6 +256,16 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     def body_of(data: Any) -> dict:
         return data if isinstance(data, dict) else {}
+
+    async def json_object(request: Request) -> dict:
+        """The request's JSON object; anything else is a 400 with a fixed text."""
+        try:
+            data = json.loads(await request.body() or b"{}")
+        except ValueError:
+            raise HTTPException(400, "Ungültige Daten.") from None
+        if not isinstance(data, dict):
+            raise HTTPException(400, "Ungültige Daten.")
+        return data
 
     def client_of(request: Request) -> str:
         return request.client.host if request.client else "unknown"
@@ -170,10 +304,12 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.get("/api/auth/state")
     def auth_state(request: Request):
+        blocked = state.blocked_reason()
         return {
             "setup": state.security.is_set_up(),
-            "logged_in": state.security.check_session(request.cookies.get(COOKIE)),
+            "logged_in": False if blocked else state.security.check_session(request.cookies.get(COOKIE)),
             "unlocked": state.security.unlocked,
+            "blocked": blocked,
             "test_instance": state.config.test_instance,
         }
 
@@ -740,10 +876,12 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.get("/api/connectors")
     def get_connectors():
+        # Connections are created only in the Mac's Terminal (`kassensturz bank`); no form, no secret field.
+        items = [{**cls.describe(), "setup": "terminal", "setup_command": "kassensturz bank"} for cls in CONNECTORS.values()]
         if state.config.test_instance:
-            off = "In der Testversion im Internet aus. Verbinde deine Konten in Kassensturz auf deinem Rechner."
-            return [{**cls.describe(), "available": off} for cls in CONNECTORS.values()]
-        return [cls.describe() for cls in CONNECTORS.values()]
+            off = "In der Testversion im Internet aus. Verbinde deine Konten in Kassensturz auf deinem Mac."
+            return [{**item, "available": off} for item in items]
+        return items
 
     @app.get("/api/connections")
     def get_connections():
@@ -751,27 +889,32 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     def refuse_on_test_instance() -> None:
         if state.config.test_instance:
-            raise HTTPException(403, "In der Testversion im Internet sind Bank- und E-Mail-Verbindungen aus Sicherheitsgründen aus. "
-                                     "Starte Kassensturz auf deinem Rechner (start.command), um DKB, Trade Republic und E-Mail zu verbinden.")
-
-    @app.post("/api/connections")
-    async def create_connection(request: Request):
-        refuse_on_test_instance()
-        data = body_of(await request.json())
-        connection_id = state.sync.create(str(data.get("type") or ""), str(data.get("name") or ""), body_of(data.get("values")))
-        return {"id": connection_id}
+            raise HTTPException(403, "In der Testversion im Internet ist der Bankzugang aus Sicherheitsgründen aus. "
+                                     "Deine echten Konten verbindest du in Kassensturz auf deinem Mac.")
 
     @app.patch("/api/connections/{connection_id}")
     async def update_connection(connection_id: int, request: Request):
-        data = body_of(await request.json())
-        state.sync.update(connection_id, data.get("name"), body_of(data.get("values")),
-                          data.get("auto_sync") if "auto_sync" in data else None)
+        # Only the name and automatic syncing; a credential is never accepted over the network.
+        data = await json_object(request)
+        if set(data) - {"name", "auto_sync"}:
+            raise HTTPException(400, ONLY_NAME_AND_AUTO_SYNC)
+        state.sync.update(connection_id, data.get("name"), data.get("auto_sync"))
         return {"ok": True}
 
     @app.delete("/api/connections/{connection_id}")
     def delete_connection(connection_id: int, delete_data: bool = False):
-        state.sync.delete(connection_id, delete_data)
-        return {"ok": True}
+        result = state.sync.delete(connection_id, delete_data)
+        return {"ok": True, "bank": result["bank"]}
+
+    @app.post("/api/connections/{connection_id}/revoke")
+    def revoke_connection(connection_id: int):
+        """„Freigabe beenden“: ends the consent at Enable Banking. No step-up: it only protects."""
+        try:
+            return {"result": state.sync.revoke(connection_id)}
+        except VaultLocked:
+            return JSONResponse({"result": "not_revoked", "detail": REVOKE_LOCKED}, status_code=423)
+        except (EBError, NetError) as exc:
+            return JSONResponse({"result": "not_revoked", "detail": str(exc) + REVOKE_FAILED}, status_code=502)
 
     @app.post("/api/connections/{connection_id}/sync")
     def sync_connection(connection_id: int):
@@ -788,29 +931,40 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.post("/api/connections/{connection_id}/authorize")
     def authorize_connection(connection_id: int):
-        return {"url": state.sync.start_authorization(connection_id)}
-
-    @app.post("/api/connections/{connection_id}/authorize/complete")
-    async def complete_authorization(connection_id: int, request: Request):
-        data = body_of(await request.json())
-        result = state.sync.complete_authorization(str(data.get("url") or ""), connection_id=connection_id)
-        job = state.sync.start_sync(connection_id)
-        result["job"] = job.as_dict()
-        return result
+        """Start the consent at the bank. 409 unless there is none or it ends within 14 days."""
+        refuse_on_test_instance()
+        redirect = eb_redirect_url(db, mac_mode=state.mac_mode, port=state.config.port)
+        return {"url": state.sync.start_authorization(connection_id, redirect)}
 
     @app.get("/api/eb/callback")
-    def eb_callback(request: Request, code: str = "", state_: str = "", error: str = ""):
-        token = request.query_params.get("state", state_)
-        if error or not code:
-            message = request.query_params.get("error_description") or error or "Keine Freigabe erhalten."
-            return HTMLResponse(_page("Freigabe abgebrochen", f"Die Bank meldet: {_esc(message)}"), status_code=400)
+    def eb_callback(request: Request):
+        # Only this redirect, with a valid, unused and fresh `state`, completes a consent.
+        # Every text on the page is fixed; the bank's own words are never shown.
+        params = request.query_params
+        token, code, error = params.get("state", ""), params.get("code", ""), params.get("error", "")
+        if error:
+            state.sync.cancel_authorization(token)
+            return HTMLResponse(_page("Freigabe abgebrochen", _esc(CALLBACK_REFUSED.get(error, CALLBACK_REFUSED_DEFAULT))),
+                                status_code=400)
+        if not code or not token:
+            return HTMLResponse(_page("Freigabe abgebrochen", _esc("Es kam keine Freigabe von der Bank zurück. Starte sie in "
+                                                                    "Kassensturz neu.")), status_code=400)
         try:
-            result = state.sync.complete_authorization(str(request.url), state_token=token)
-            state.sync.start_sync(result["connection_id"], interactive=False)
-        except Exception as exc:  # shown on the page the bank redirected to
+            result = state.sync.complete_authorization(token, code)
+        except (CallbackError, EBError, NetError, NeedsUser) as exc:
             return HTMLResponse(_page("Das hat nicht geklappt", _esc(str(exc))), status_code=400)
-        return HTMLResponse(_page("Freigabe erteilt", f"{result['accounts']} Konto/Konten verbunden. Die Umsätze werden jetzt geladen. "
-                                  "Du kannst dieses Fenster schließen.<br><br><a href='/#/mehr/verbindungen'>Zurück zu Kassensturz</a>"))
+        except VaultLocked:
+            return HTMLResponse(_page("Das hat nicht geklappt", _esc(str(CallbackError("locked")))), status_code=400)
+        except Exception:
+            log.exception("Freigabe konnte nicht abgeschlossen werden")
+            return HTMLResponse(_page("Das hat nicht geklappt", _esc(str(CallbackError("failed")))), status_code=400)
+        try:
+            state.sync.start_sync(result["connection_id"], interactive=False)
+        except Exception:
+            log.exception("Abruf nach der Freigabe nicht gestartet")
+        return HTMLResponse(_page("Freigabe erteilt", f"{int(result['accounts'])} Konto/Konten verbunden. Die Umsätze werden "
+                                  "jetzt geladen. Du kannst dieses Fenster schließen.<br><br>"
+                                  "<a href='/#/konten/verbindungen'>Zurück zu Kassensturz</a>"))
 
     @app.get("/api/jobs")
     def list_jobs():
@@ -822,14 +976,6 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         if job is None:
             raise HTTPException(404, "Vorgang nicht gefunden.")
         return job.as_dict()
-
-    @app.post("/api/jobs/{job_id}/answer")
-    async def answer_job(job_id: str, request: Request):
-        job = state.jobs.get(job_id)
-        if job is None:
-            raise HTTPException(404, "Vorgang nicht gefunden.")
-        job.answer(str(body_of(await request.json()).get("value") or ""))
-        return {"ok": True}
 
     @app.post("/api/jobs/{job_id}/cancel")
     def cancel_job(job_id: str):
@@ -1068,7 +1214,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     def service_worker():
         return FileResponse(WEB_DIR / "sw.js", media_type="text/javascript", headers={"Cache-Control": "no-cache"})
 
-    app.mount("/", StaticFiles(directory=WEB_DIR), name="web")
+    app.mount("/", WebFiles(directory=WEB_DIR), name="web")
     return app
 
 
