@@ -29,8 +29,9 @@ Where this file says something different from either spec, **this file wins**.
    honouring `KASSENSTURZ_INITIAL_PASSWORD` (the owner's running Render copy depends on it) and
    loads the demo household; without it the login screen shows the public demo password
    `kassensturz-demo`. Test mode never holds real accounts. Self-update stays test-mode-only.
-5. **No phone snapshot, no e-mail connector** (security-model §3.12 / §3.1). The design spec's
-   "Belege aus dem Postfach" is hidden.
+5. **No phone snapshot** (security-model §3.12). **E-mail receipts come back, but only as the
+   isolated Yahoo receipts fetcher of §4** (the owner insists the Yahoo mailbox is part of it). The
+   web server itself never holds a mail credential and never imports `imaplib`/`smtplib`.
 6. **Exports**: only in the Terminal (`kassensturz export`), design-spec §7.15 becomes a CLI option
    (`--jahr 2026`).
 7. **Bank access**: DKB (giro, joint account, Visa if the bank returns it) only via Enable Banking
@@ -64,3 +65,35 @@ response field, error code and push kind that the web lane may use.
 - Web agents: design-spec §8.3 gates (screenshots light/dark mobile + desktop, no console errors,
   no NaN/undefined/null, no horizontal scroll at 390 px, 44 px targets, tokens only).
 - Report: what was done, files changed, open points, anything another lane must know.
+
+## 4. Yahoo receipts: isolated, read-only fetcher (package M1, after the backend lane)
+
+The owner requires his Yahoo mailbox to be connected. It is built as a separate, privilege-separated
+helper so that the guarantees of the security model still hold for the web server.
+
+1. **Separate process and package.** New top-level package `kassensturz_mail/` (not imported by
+   `kassensturz/`), started by its own LaunchAgent (e.g. every 30 minutes) with its own sandbox
+   profile `macos/kassensturz-mail.sb`: outbound only TCP 993 plus DNS, write access only to the
+   spool folder `~/Kassensturz-Daten/mail-spool/`, read access only to its own program files. No
+   listening socket, no access to the Kassensturz database or vault.
+2. **Credential.** A Yahoo *app password* (revocable in Yahoo's account security), entered only in the
+   Terminal with `kassensturz yahoo einrichten` and stored in the login keychain (service name
+   `kassensturz-yahoo`, via `kassensturz/macos.py`, password on stdin, never argv). Only the fetcher
+   reads it. `kassensturz yahoo entfernen` deletes it. The web app shows only the status and the
+   Terminal command; there is no form for it.
+3. **Read-only by construction.** TLS with certificate and hostname verification against
+   `imap.mail.yahoo.com:993`; `EXAMINE` (never `SELECT`), `BODY.PEEK[]`, `UID SEARCH` with `FROM`
+   restricted to an allowlist of receipt senders (Amazon, PayPal, Apple, Lieferando, Zalando, DB,
+   Uber, Spotify, Netflix, … configurable in `kassensturz_mail/senders.txt`) and `SINCE` the last run.
+   Guard-rail tests fail on `smtplib`, `STORE`, `APPEND`, `COPY`, `MOVE`, `EXPUNGE`, `DELETE`,
+   `SELECT`, `.select(`, `uid('store'`, and on any `imaplib` import outside `kassensturz_mail/`.
+4. **Data minimisation.** The fetcher parses each receipt (merchant, total amount, date, order number,
+   sender domain, at most the subject) with pure parsing code and writes one JSON file per receipt
+   (0600) to the spool. Raw mails are never stored. The server imports and deletes spool files, then
+   runs the existing receipt matching.
+5. **Status and limits.** The fetcher writes `status.json` (last run, count, fixed error codes, never
+   mail text). Caps: at most 200 mails per run, 2 MB per mail, 60 s per run.
+6. **Docs.** Security model: new section for the fetcher with its residual risk (whoever controls the
+   unlocked Mac can read the keychain item, like any mail app on the Mac; the app password can only
+   read and send mail, the fetcher itself can only read; revoke it at Yahoo). `docs/mac-einrichtung.md`:
+   how to create the app password at Yahoo and run `kassensturz yahoo einrichten`.
