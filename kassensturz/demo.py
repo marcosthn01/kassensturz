@@ -66,6 +66,10 @@ class Builder:
         else:
             self.add("tr", day, -amount, merchant, "Kartenzahlung", uid=str(uuid.UUID(int=self.rng.getrandbits(128))), booking_text="Kartenzahlung")
 
+    def ago(self, months: int, day: int = 1) -> date:
+        """Day `day` of the month `months` months before this one (so the household works on any date)."""
+        return add_months(self.today.replace(day=1), -months) + timedelta(days=day - 1)
+
     def build(self) -> None:
         r = self.rng
         today = self.today
@@ -73,7 +77,7 @@ class Builder:
         # --- income
         for month in self._months():
             payday = _prev_business_day(date(month.year, month.month, 27))
-            amount = 2950.00 if payday < date(2026, 3, 1) else 3038.50
+            amount = 2950.00 if payday < self.ago(8) else 3038.50
             self.add("giro", payday, amount, "Muster Technologies GmbH", f"Lohn/Gehalt {payday.month:02d}/{payday.year}",
                      counterparty_iban="DE75512108001245126199", booking_text="Gehalt")
 
@@ -89,7 +93,7 @@ class Builder:
             self.add("joint", day, -1650.00, "Hausverwaltung Schmid GmbH", "Miete Wohnung 3. OG links inkl. NK",
                      counterparty_iban="DE60700202700012345678", booking_text="Dauerauftrag")
         for day in self.monthly(15):
-            amount = 89.00 if day < date(2026, 5, 1) else 96.00
+            amount = 89.00 if day < self.ago(6) else 96.00
             self.add("joint", day, -amount, "Stadtwerke München GmbH", "Abschlag Strom Vertragskonto 4711",
                      creditor_id="DE55ZZZ00000012345", mandate_ref="SWM-4711-01", booking_text="Lastschrift")
         for day in self.monthly(5):
@@ -99,14 +103,14 @@ class Builder:
             self.add("giro", day, -15.00, "congstar", "congstar Allnet Flat S Rechnung",
                      creditor_id="DE11ZZZ00000077777", mandate_ref="CS-99812", booking_text="Lastschrift")
         for day in self.monthly(1):
-            amount = 79.00 if day < date(2026, 9, 1) else 84.00
+            amount = 79.00 if day < self.ago(2) else 84.00
             self.add("giro", day, -amount, "Urban Sports GmbH", "Mitgliedschaft M USC-123456",
                      creditor_id="DE31ZZZ00001234567", mandate_ref="USC-123456", booking_text="Lastschrift")
         for day in self.monthly(1):
-            self.add("giro", day, -63.00 if day.year >= 2026 else -58.00, "MVG Muenchner Verkehrsgesellschaft", "Deutschlandticket Abo",
+            self.add("giro", day, -63.00 if day >= self.ago(10) else -58.00, "MVG Muenchner Verkehrsgesellschaft", "Deutschlandticket Abo",
                      creditor_id="DE21ZZZ00000099999", mandate_ref="MVG-DT-5521", booking_text="Lastschrift")
         for day in self.monthly(10):
-            amount = 13.99 if day < date(2026, 10, 1) else 15.99
+            amount = 13.99 if day < self.ago(1) else 15.99
             self.add("giro", day, -amount, "Netflix International B.V.", "Netflix Monthly Subscription",
                      creditor_id="NL44ZZZ123456780000", mandate_ref="NFLX-332211", booking_text="Lastschrift")
         for day in self.monthly(12):
@@ -127,6 +131,11 @@ class Builder:
             if month.month == 3:
                 self.add("giro", next_business_day(date(month.year, 3, 1)), -62.40, "HUK-COBURG", "Privathaftpflicht Vers.-Nr. 811/222",
                          creditor_id="DE11ZZZ00000001111", mandate_ref="HUK-811222", booking_text="Lastschrift")
+        # A yearly contract (for the "Rücklage für Jahresverträge"): car insurance, paid once a year.
+        first_kfz = self.start + timedelta(days=20)
+        for day in (next_business_day(first_kfz), next_business_day(add_months(first_kfz, 12))):
+            self.add("giro", day, -412.00, "Allianz Versicherungs-AG", "Kfz-Versicherung M-KS 2024 Vers.-Nr. AS-4471123",
+                     creditor_id="DE09ZZZ00000004711", mandate_ref="AZ-4471123", booking_text="Lastschrift")
 
         # Urban Sports booked twice this month (shows up as a doubled debit).
         last_usc = max((t for t in self.books["giro"] if t["counterparty"] == "Urban Sports GmbH"), key=lambda t: t["booking_date"])
@@ -146,7 +155,7 @@ class Builder:
             plan_day = next_business_day(day + timedelta(days=2))
             self.add("tr", plan_day, -250.00, "iShares Core MSCI World", "Sparplan ausgeführt",
                      uid=str(uuid.UUID(int=r.getrandbits(128))), category_hint="sparen", booking_text="Sparplan")
-        self.add("tr", date(2026, 3, 17), -1012.40, "Apple", "Kauforder", uid="demo-apple-buy", category_hint="sparen", booking_text="Kauf")
+        self.add("tr", self.ago(8, 17), -1012.40, "Apple", "Kauforder", uid="demo-apple-buy", category_hint="sparen", booking_text="Kauf")
         for month in self._months():
             first = next_business_day(month)
             if month > self.start:
@@ -204,11 +213,12 @@ class Builder:
                 self.card("visa", day, round(r.uniform(19, 95), 2), r.choice(["Thalia Buecher", "Galeria Muenchen", "AMZN Mktp DE*XMAS", "Ludwig Beck"]))
             day += timedelta(days=1)
 
-        self.card("visa", date(2026, 2, 14), 89.90, "Amazon Prime*R72KD", "LUXEMBOURG")
-        self.card("visa", date(2025, 2, 14), 89.90, "Amazon Prime*K11AB", "LUXEMBOURG")
-        self.card("visa", date(2026, 5, 6), 143.98, "RYANAIR DAC", "DUBLIN")
-        self.card("visa", date(2026, 8, 2), 486.00, "Booking.com Hotel at Booking", "AMSTERDAM")
-        self.card("visa", date(2026, 8, 9), 61.40, "Taverna Agios Nikolaos", "KRETA")
+        self.card("visa", self.ago(9, 14), 89.90, "Amazon Prime*R72KD", "LUXEMBOURG")
+        self.card("visa", self.ago(21, 14), 89.90, "Amazon Prime*K11AB", "LUXEMBOURG")
+        # Last summer's trip to Crete: tagged "Urlaub Kreta" below (Stichwörter als Sammlung).
+        self.card("visa", self.ago(6, 6), 143.98, "RYANAIR DAC", "DUBLIN")
+        self.card("visa", self.ago(3, 2), 486.00, "Booking.com Hotel at Booking", "AMSTERDAM")
+        self.card("visa", self.ago(3, 9), 61.40, "Taverna Agios Nikolaos", "KRETA")
         self.card("giro", self.today - timedelta(days=10), 649.00, "MediaMarkt Muenchen-Pasing")
         self.add("visa", self.today - timedelta(days=4), 59.95, "Zalando SE", "Erstattung Retoure", booking_text="Gutschrift")
         self.add("giro", self.today - timedelta(days=17), -89.00, "PayPal Europe S.a.r.l. et Cie S.C.A", "1044409918899 PP.8812.PP . PayPal Zahlung",
@@ -343,10 +353,28 @@ def load_demo(db: Database, today: Optional[date] = None) -> dict:
     db.set_setting("demo_budgets", demo_budgets)
     db.set_setting("owner_name", db.get_setting("owner_name") or OWNER)
 
+    # Stichwörter: the bookings of last summer's holiday form a collection.
+    for counterparty in ("RYANAIR DAC", "Booking.com Hotel at Booking", "Taverna Agios Nikolaos"):
+        db.execute("UPDATE transactions SET tags='Urlaub Kreta' WHERE account_id=? AND counterparty=?", (accounts["visa"], counterparty))
+    # Kontowecker on the joint account: warn below 3.500 € (the balance is a little under it).
+    db.execute("UPDATE accounts SET low_balance_cents=? WHERE id=?", (350000, accounts["joint"]))
+    # A Sparziel: the next holiday, saved by hand.
+    goal_id = db.execute(
+        "INSERT INTO goals(name, target_cents, saved_cents, account_id, deadline, created_at, icon, archived, sort) "
+        "VALUES('Urlaub Kreta', 200000, 124000, NULL, ?, ?, 'plane', 0, 1)",
+        (date(today.year + 1, 6, 30).isoformat(), (today - timedelta(days=150)).isoformat()),
+    ).lastrowid
+    db.set_setting("demo_goals", [goal_id])
+
     stats = refresh(db, today, full=True)
+    db.execute("UPDATE contracts SET user_name='Kfz-Versicherung' WHERE name LIKE 'Allianz%' AND interval='yearly'")
     o2 = db.one("SELECT id FROM contracts WHERE merchant_key='o2' LIMIT 1")
     if o2:
-        db.execute("UPDATE contracts SET cancel_notice_days=30, term_end=? WHERE id=?", ((today + timedelta(days=41)).isoformat(), o2["id"]))
+        # "1 Monat zum Laufzeitende", the deadline in 11 days: shows "Jetzt wichtig" and a Hinweis.
+        db.execute("UPDATE contracts SET notice_kind='term_end', cancel_notice_days=30, term_end=?, "
+                   "provider_address=? WHERE id=?",
+                   ((today + timedelta(days=41)).isoformat(), "Telefónica Germany GmbH & Co. OHG\nKundenbetreuung\n90345 Nürnberg",
+                    o2["id"]))
         refresh(db, today)
     return {"transactions": counts, "pipeline": stats}
 
@@ -357,11 +385,13 @@ def remove_demo(db: Database) -> None:
         for category_id in demo_budgets:
             db.execute("DELETE FROM budgets WHERE category_id=?", (category_id,))
         db.execute("DELETE FROM wallet_events WHERE raw LIKE '%\"demo\": true%'")
+        for goal_id in db.get_setting("demo_goals", []) or []:
+            db.execute("DELETE FROM goals WHERE id=?", (goal_id,))
         db.execute("DELETE FROM accounts WHERE demo=1")
         db.execute("DELETE FROM connections WHERE type='demo'")
         db.execute("DELETE FROM contracts WHERE manual=0 AND id NOT IN (SELECT DISTINCT contract_id FROM transactions WHERE contract_id IS NOT NULL)")
         db.execute("DELETE FROM insights")
-        db.execute("DELETE FROM settings WHERE key IN ('demo_budgets', 'wallet_cards')")
+        db.execute("DELETE FROM settings WHERE key IN ('demo_budgets', 'demo_goals', 'wallet_cards', 'low_balance_since')")
         if db.get_setting("owner_name") == OWNER:
             db.execute("DELETE FROM settings WHERE key='owner_name'")
     refresh(db, full=True)

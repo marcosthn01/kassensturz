@@ -15,9 +15,10 @@ import secrets
 import sqlite3
 import tempfile
 from contextlib import asynccontextmanager
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import quote
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -26,24 +27,27 @@ import anyio
 from starlette.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
 
-from .. import security_migration
+from .. import push, security_migration
 from ..config import WEB_DIR, Config
+from ..connectors import enablebanking as eb
 from ..connectors import wallet
+from ..connectors.banks import bank_list
 from ..connectors.csv_import import parse_csv
 from ..connectors.enablebanking import EBError
-from ..db import Database, utcnow
+from ..db import Database, split_tags, utcnow
 from ..demo import load_demo, remove_demo
-from ..engine import analysis, budgets, categorize, recurring, wealth
-from ..engine.forecast import build_forecast, current_period, emergency_fund
+from ..engine import analysis, budgets, categorize, goals, recurring, reports, wealth
+from ..engine.forecast import (build_forecast, current_period, emergency_fund, first_offset, period_at, period_for_month,
+                               period_list)
 from ..engine.importer import ensure_account, set_balance, upsert_transactions
-from ..engine.insights import list_insights, refresh_insights
+from ..engine.insights import count_insights, list_insights, public_insight, refresh_insights
 from ..engine.pipeline import refresh
 from ..engine.taxonomy import Categories, seed_categories
-from ..engine.text import format_date_de, normalize_iban, parse_amount, parse_date
-from ..jobs import JobManager, NeedsUser
+from ..engine.text import format_date_de, mask_iban, normalize_iban, parse_amount, parse_date
+from ..jobs import Job, JobManager, NeedsUser
 from ..net import NetError
 from ..security import AuthError, Security, VaultLocked
-from ..sync import CONNECTORS, CallbackError, RenewalNotAllowed, SyncService, eb_redirect_url
+from ..sync import CONNECTORS, LOCKED, CallbackError, RenewalNotAllowed, SyncService, eb_redirect_url
 
 log = logging.getLogger("kassensturz.api")
 
@@ -69,6 +73,73 @@ REVOKE_LOCKED = ("Zum Beenden der Freigabe braucht Kassensturz dein Passwort. Me
 REVOKE_FAILED = " Du kannst die Freigabe auch beenden, indem du die Application im Enable-Banking-Kontrollzentrum löschst."
 ONLY_NAME_AND_AUTO_SYNC = ("Hier lassen sich nur der Name und „Automatisch abrufen“ ändern. Den Bankzugang richtest du "
                            "am Mac ein: kassensturz bank")
+NO_PERIOD = "Kein Zeitraum mit Daten."
+MONTH = re.compile(r"\d{4}-(0[1-9]|1[0-2])")
+EMAIL = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63})*\.[A-Za-z]{2,24}")
+ACCOUNT_TYPES = ("giro", "credit", "cash", "savings", "depot", "other")
+MAX_CENTS = 100_000_000_00
+MAILTO_MAX_BODY = 1800
+PRICE_SENTENCE = ("Wegen der Preiserhöhung mache ich von meinem Sonderkündigungsrecht Gebrauch und kündige zum "
+                  "frühestmöglichen Zeitpunkt, spätestens zum Inkrafttreten der neuen Preise.")
+
+# What a failed job means for the owner (`job.error_kind`). The job's `error` is always one of these fixed
+# sentences (or another fixed one), so the kind is looked up by the exact text, never parsed from it.
+ERROR_KINDS: dict[str, str] = {}
+for _code, _kind in (("missing_credentials", "setup"), ("bad_app_id", "setup"), ("bad_key", "setup"), ("unauthorized", "setup"),
+                     ("bank_error", "bank_down"), ("unavailable", "bank_down"), ("rate_limit", "rate_limit"),
+                     ("not_found", "consent")):
+    ERROR_KINDS[eb.MESSAGES[_code]] = _kind
+for _text in (eb.SESSION_GONE, eb.NO_CONSENT, eb.CONSENT_EXPIRED):
+    ERROR_KINDS[_text] = "consent"
+for _net_kind in ("network", "timeout", "tls"):
+    ERROR_KINDS[NetError.MESSAGES[_net_kind]] = "network"
+ERROR_KINDS[LOCKED] = "locked"
+
+# Explicit fields of every serializer (security-model §3.23): nothing goes out by `SELECT *`.
+ACCOUNT_FIELDS = ("id", "name", "institution", "type", "currency", "balance_cents", "balance_date", "include_liquid",
+                  "include_networth", "hidden", "shared", "holders", "demo", "sort", "connection_id", "low_balance_cents",
+                  "created_at")
+TX_LIST_FIELDS = ("id", "account_id", "booking_date", "amount_cents", "currency", "counterparty", "merchant", "merchant_key",
+                  "category_id", "category_src", "is_transfer", "excluded", "status", "note", "tags", "contract_id", "source")
+CONTRACT_FIELDS = ("id", "name", "merchant_key", "category_id", "account_id", "direction", "interval", "amount_cents",
+                   "variable", "first_date", "last_date", "next_date", "due_day", "occurrences", "status", "is_salary",
+                   "user_salary", "user_state", "user_name", "user_category_id", "cancel_notice_days", "term_end",
+                   "notice_kind", "provider_email", "provider_address", "note", "manual", "created_at", "updated_at")
+
+
+def error_kind(job: Job) -> Optional[str]:
+    if job.status == "cancelled":
+        return "cancelled"
+    if job.status not in ("error", "needs_user"):
+        return None
+    return ERROR_KINDS.get(job.error or "", "unknown")
+
+
+def job_payload(job: Job) -> dict:
+    out = job.as_dict()
+    out["error_kind"] = error_kind(job)
+    out["attempts_left"] = None  # no read-only connector reports login attempts
+    return out
+
+
+def mailto_link(to: str, subject: str, body: str) -> str:
+    """RFC 6068: UTF-8 percent-encoding, line breaks as %0D%0A."""
+    crlf = body.replace("\r\n", "\n").replace("\n", "\r\n")
+    return f"mailto:{quote(to, safe='@')}?subject={quote(subject, safe='')}&body={quote(crlf, safe='')}"
+
+
+def _bool(value: Any, label: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{label}: bitte an oder aus.")
+    return value
+
+
+def _cents_or_none(value: Any, label: str) -> Optional[int]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > MAX_CENTS:
+        raise ValueError(f"{label}: bitte einen Betrag in Cent (0 oder mehr) angeben.")
+    return value
 
 
 def body_limit(path: str) -> int:
@@ -359,17 +430,45 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             ids = [int(x) for x in raw.split(",") if x.strip().isdigit()]
         return ids or [-1]
 
-    def accounts_payload() -> list[dict]:
+    def account_payload(row: dict, pending: int = 0) -> dict:
+        """One account with explicit fields; the IBAN only masked (security-model §3.23)."""
+        out = {key: row.get(key) for key in ACCOUNT_FIELDS}
+        for key in ("include_liquid", "include_networth", "hidden", "shared", "demo"):
+            out[key] = int(bool(out[key]))
+        out["iban"] = mask_iban(row.get("iban"))
+        out["connection_type"] = row.get("connection_type")
+        out["connection_name"] = row.get("connection_name")
+        out["connection_status"] = row.get("connection_status")
+        out["connection_last_sync_at"] = row.get("connection_last_sync_at")
+        out["pending"] = pending
+        out["manual"] = row.get("connection_id") is None
+        return out
+
+    def accounts_payload(where: str = "", params: tuple = ()) -> list[dict]:
         rows = db.all(
-            """SELECT a.*, c.type AS connection_type, c.name AS connection_name, c.status AS connection_status
-               FROM accounts a LEFT JOIN connections c ON c.id = a.connection_id ORDER BY a.sort, a.id"""
+            f"""SELECT a.*, c.type AS connection_type, c.name AS connection_name, c.status AS connection_status,
+                       c.last_sync_at AS connection_last_sync_at
+                FROM accounts a LEFT JOIN connections c ON c.id = a.connection_id {where} ORDER BY a.sort, a.id""", params
         )
         pending = {r["account_id"]: r["total"] for r in db.all(
             "SELECT account_id, SUM(amount_cents) AS total FROM transactions WHERE status='pending' GROUP BY account_id")}
-        for row in rows:
-            row["pending"] = pending.get(row["id"], 0)
-            row["manual"] = row["connection_id"] is None
-        return rows
+        return [account_payload(row, pending.get(row["id"], 0) or 0) for row in rows]
+
+    def tx_payload(row: dict, cats: Categories, accounts: Optional[dict] = None) -> dict:
+        """A booking in a list. The purpose text is third-party text: it is `sender_text` ("Text des Absenders")."""
+        out = {key: row.get(key) for key in TX_LIST_FIELDS}
+        out["sender_text"] = row.get("purpose") or ""
+        out["tag_list"] = split_tags(row.get("tags"))
+        if "account_name" in row:
+            out["account_name"] = row["account_name"]
+            out["account_shared"] = int(bool(row.get("account_shared")))
+        elif accounts is not None:
+            account = accounts.get(row.get("account_id")) or {}
+            out["account_name"] = account.get("name")
+            out["account_shared"] = int(bool(account.get("shared")))
+        out["emails"] = int(row.get("emails") or 0)
+        out.update(category_info(cats, row.get("category_id")))
+        return out
 
     def category_info(cats: Categories, category_id: Optional[int]) -> dict:
         row = cats.by_id.get(category_id) if category_id else None
@@ -383,16 +482,84 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             "icon": group["icon"] if group else "dots",
         }
 
+    def status_kind(item: dict, now: datetime) -> str:
+        """One word for the connection's state: running, setup, auth_needed, error, new or ok."""
+        if item.get("job") and item["job"].get("finished_at") is None:
+            return "running"
+        if item["type"] == "enablebanking" and not item.get("setup_complete"):
+            return "setup"
+        if item["status"] == "needs_login":
+            return "auth_needed"
+        if item.get("needs_authorization"):
+            until = eb.parse_time(item.get("valid_until"))
+            if until is None or until <= now:
+                return "auth_needed"
+        if item["status"] == "error":
+            return "error"
+        if not item.get("last_sync_at"):
+            return "new"
+        return "ok"
+
+    STATUS_TEXTS = {
+        "setup": "Am Mac einrichten: kassensturz bank",
+        "auth_needed": "Bitte bei der Bank freigeben.",
+        "error": "Der letzte Abruf ist fehlgeschlagen.",
+    }
+
+    def connection_list() -> list[dict]:
+        """GET /api/connections: B1's status list plus `status_kind`, `error_text` and account flags."""
+        now = datetime.now(timezone.utc)
+        items = state.sync.list()
+        flags = {a["id"]: a for a in db.all(
+            "SELECT id, shared, holders, include_liquid, include_networth, hidden FROM accounts WHERE connection_id IS NOT NULL")}
+        for item in items:
+            if item.get("job"):
+                job = state.jobs.get(item["job"]["id"])
+                if job is not None:
+                    item["job"] = job_payload(job)
+            item["status_kind"] = status_kind(item, now)
+            item["error_text"] = item.get("last_error") or STATUS_TEXTS.get(item["status_kind"])
+            for account in item["accounts"]:
+                extra = flags.get(account["id"]) or {}
+                account["shared"] = int(bool(extra.get("shared")))
+                account["holders"] = extra.get("holders") or ""
+                account["include_liquid"] = int(bool(extra.get("include_liquid")))
+                account["include_networth"] = int(bool(extra.get("include_networth")))
+                account["hidden"] = int(bool(extra.get("hidden")))
+        return items
+
     # -- overview ----------------------------------------------------------------------------
+
+    UPCOMING_FIELDS = ("date", "name", "amount", "contract_id", "category_id", "category", "group_key", "icon", "is_salary")
+    UPCOMING_CAP = 5
+    HINTS_CAP = 2
+    BUDGETS_AT_RISK_CAP = 2
 
     @app.get("/api/overview")
     def overview():
+        """Übersicht in one call. The caps of design-spec §1.2 are enforced here, not in the page."""
         today = date.today()
         has_data = bool(db.scalar("SELECT 1 FROM accounts LIMIT 1"))
         forecast = build_forecast(db, today) if has_data else None
         period = current_period(db, today)
         summary = analysis.summarize(db, period.start, min(today, period.end)) if has_data else None
-        attention = [c for c in state.sync.list() if c["status"] in ("needs_login", "error")]
+        connections = connection_list()
+        attention = [c for c in connections if c["status_kind"] in ("auth_needed", "error", "setup")]
+
+        week_end = (today + timedelta(days=6)).isoformat()
+        week = [e for e in (forecast or {}).get("upcoming", []) if today.isoformat() <= e["date"] <= week_end]
+        budget_items = budgets.budget_status(db, today, period) if has_data else []
+        at_risk = sorted((b for b in budget_items if b["state"] in ("over", "warn")),
+                         key=lambda b: (0 if b["state"] == "over" else 1, -b["ratio"]))
+
+        liquid = accounts_payload("WHERE a.include_liquid=1 AND a.hidden=0")
+        salary = None
+        for row in db.all(f"""SELECT * FROM contracts WHERE {recurring.EFFECTIVE_SALARY_SQL} AND direction='in'
+                              AND user_state<>'ignored' AND status<>'ended' ORDER BY amount_cents DESC, id LIMIT 1"""):
+            c = recurring.effective(row)
+            day = c["due_day"] or (to_day(c["next_date"]) if c["next_date"] else None)
+            salary = {"contract_id": c["id"], "name": c["name"], "amount": c["amount_cents"], "day": day}
+        real = [c for c in connections]
         return {
             "today": today.isoformat(),
             "has_data": has_data,
@@ -402,11 +569,34 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             "summary": summary,
             "accounts": accounts_payload(),
             "insights": list_insights(db, 8),
-            "budgets": budgets.budget_status(db, today, period) if has_data else [],
+            "budgets": budget_items,
             "emergency": emergency_fund(db, today) if has_data else None,
-            "attention": [{"id": c["id"], "name": c["name"], "status": c["status"], "error": c["last_error"]} for c in attention],
+            "attention": [{"id": c["id"], "name": c["name"], "bank": c["bank"], "status": c["status"],
+                           "status_kind": c["status_kind"], "error": c["error_text"]} for c in attention],
             "unlocked": state.security.unlocked,
-            "jobs": [j.as_dict() for j in state.jobs.active()],
+            "jobs": [job_payload(j) for j in state.jobs.active()],
+            "upcoming_week": [{key: e[key] for key in UPCOMING_FIELDS} for e in week[:UPCOMING_CAP]],
+            "upcoming_week_count": len(week),
+            "upcoming_week_sum": sum(e["amount"] for e in week),
+            "hints": list_insights(db, HINTS_CAP),
+            "hints_count": count_insights(db),
+            "budgets_at_risk": at_risk[:BUDGETS_AT_RISK_CAP],
+            "budgets_count": len(budget_items),
+            "budgets_ok_count": sum(1 for b in budget_items if b["state"] == "ok"),
+            "budgets_left": sum(b["left"] for b in budget_items),
+            "liquid": {"total": sum(a["balance_cents"] or 0 for a in liquid),
+                       "accounts": [{"id": a["id"], "name": a["name"], "type": a["type"], "balance": a["balance_cents"],
+                                     "shared": a["shared"], "connection_status": a["connection_status"],
+                                     "connection_last_sync_at": a["connection_last_sync_at"]} for a in liquid]},
+            "goal_top": goals.top_goal(db, today),
+            "setup": {
+                "has_real_account": bool(db.scalar("SELECT 1 FROM accounts WHERE demo=0 AND hidden=0 LIMIT 1")),
+                "salary_confirmed": db.get_setting("salary_confirmed", False) is True,
+                "salary_candidate": salary,
+                "dismissed": db.get_setting("setup_dismissed", False) is True,
+            },
+            "last_sync_at": max((c["last_sync_at"] for c in real if c["last_sync_at"]), default=None),
+            "connections_count": len(real),
         }
 
     # -- accounts ----------------------------------------------------------------------------
@@ -421,8 +611,13 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         name = str(data.get("name") or "").strip()
         if not name:
             raise ValueError("Bitte einen Namen angeben.")
+        if len(name) > 60:
+            raise ValueError("Der Name darf höchstens 60 Zeichen lang sein.")
+        kind = str(data.get("type") or "cash")
+        if kind not in ACCOUNT_TYPES:
+            raise ValueError("Unbekannte Kontoart.")
         account_id = ensure_account(db, connection_id=None, external_id=f"manual:{secrets.token_hex(4)}", name=name,
-                                    institution=str(data.get("institution") or "Manuell"), type=str(data.get("type") or "cash"),
+                                    institution=str(data.get("institution") or "Manuell")[:60], type=kind,
                                     iban=data.get("iban"), shared=bool(data.get("shared")), holders=str(data.get("holders") or ""))
         if data.get("shared"):
             db.execute("UPDATE accounts SET shared=1, holders=? WHERE id=?", (str(data.get("holders") or ""), account_id))
@@ -433,19 +628,33 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     @app.patch("/api/accounts/{account_id}")
     async def update_account(account_id: int, request: Request):
         data = body_of(await request.json())
+        if not db.scalar("SELECT 1 FROM accounts WHERE id=?", (account_id,)):
+            raise HTTPException(404, "Konto nicht gefunden.")
         allowed = {"name": str, "type": str, "include_liquid": int, "include_networth": int, "hidden": int, "shared": int, "holders": str, "sort": int}
         sets, values = [], []
         for key, cast in allowed.items():
             if key in data:
+                value = cast(data[key])
+                if key == "name" and not (0 < len(value.strip()) <= 60):
+                    raise ValueError("Bitte einen Namen mit höchstens 60 Zeichen angeben.")
+                if key == "type" and value not in ACCOUNT_TYPES:
+                    raise ValueError("Unbekannte Kontoart.")
                 sets.append(f"{key}=?")
-                values.append(cast(data[key]))
+                values.append(value.strip() if isinstance(value, str) else value)
+        if "low_balance_cents" in data:
+            # Kontowecker for this account: null = the global setting, 0 = off.
+            sets.append("low_balance_cents=?")
+            values.append(_cents_or_none(data["low_balance_cents"], "Kontowecker"))
         if sets:
             db.execute(f"UPDATE accounts SET {', '.join(sets)} WHERE id=?", (*values, account_id))
         if "balance" in data:
             account = db.one("SELECT connection_id FROM accounts WHERE id=?", (account_id,))
             if account and account["connection_id"] is None:
                 set_balance(db, account_id, parse_amount(str(data["balance"])) or 0, date.today().isoformat())
-        refresh(db, full=True)
+        if set(data) <= {"low_balance_cents"}:
+            refresh_insights(db)
+        else:
+            refresh(db, full=True)
         return {"ok": True}
 
     @app.delete("/api/accounts/{account_id}")
@@ -458,7 +667,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.get("/api/transactions")
     def list_transactions(q: str = "", account: str = "", category: Optional[int] = None, start: str = "", end: str = "",
-                          kind: str = "", contract: Optional[int] = None, merchant: str = "", limit: int = 100, offset: int = 0):
+                          kind: str = "", contract: Optional[int] = None, merchant: str = "", tag: str = "",
+                          limit: int = 100, offset: int = 0):
         cats = Categories.load(db)
         where, params = ["1=1"], []
         ids = account_ids(account)
@@ -481,6 +691,10 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         if merchant:
             where.append("t.merchant_key=?")
             params.append(merchant)
+        if tag.strip():
+            # Stichwort: exact, case-insensitive match against one comma-separated element.
+            where.append("ks_has_tag(t.tags, ?)=1")
+            params.append(tag.strip()[:100])
         if kind == "income":
             where.append("t.amount_cents>0 AND t.is_transfer=0")
         elif kind == "expense":
@@ -516,19 +730,26 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
                 WHERE {sql_where} ORDER BY t.booking_date DESC, t.id DESC LIMIT ? OFFSET ?""",
             (*params, max(1, min(limit, 500)), max(0, offset)),
         )
-        for row in rows:
-            row.update(category_info(cats, row["category_id"]))
-        return {"items": rows, "total": total["n"], "sum": total["s"]}
+        return {"items": [tx_payload(row, cats) for row in rows], "total": total["n"], "sum": total["s"]}
 
     @app.get("/api/transactions/{tx_id}")
     def get_transaction(tx_id: int):
         cats = Categories.load(db)
-        tx = db.one("SELECT t.*, a.name AS account_name, a.shared AS account_shared FROM transactions t JOIN accounts a ON a.id=t.account_id WHERE t.id=?", (tx_id,))
-        if tx is None:
+        row = db.one("SELECT t.*, a.name AS account_name, a.shared AS account_shared FROM transactions t JOIN accounts a ON a.id=t.account_id WHERE t.id=?", (tx_id,))
+        if row is None:
             raise HTTPException(404, "Buchung nicht gefunden.")
-        tx.pop("raw", None)
-        tx.update(category_info(cats, tx["category_id"]))
-        tx["emails"] = db.all("SELECT id, date, sender_name, sender_addr, subject, snippet, amounts, kind FROM emails WHERE tx_id=?", (tx_id,))
+        tx = tx_payload(row, cats)
+        tx.update({
+            "value_date": row["value_date"],
+            "counterparty_iban": mask_iban(row["counterparty_iban"]),
+            "booking_text": row["booking_text"],
+            "creditor_id": row["creditor_id"],
+            "mandate_ref": row["mandate_ref"],
+            "merchant_override": row["merchant_override"],
+            "transfer_peer_id": row["transfer_peer_id"],
+            "transfer_account_id": row["transfer_account_id"],
+        })
+        tx["emails"] = db.all("SELECT id, date, sender_name, sender_addr, subject, amounts, kind FROM emails WHERE tx_id=?", (tx_id,))
         tx["wallet"] = db.one("SELECT ts, merchant, card FROM wallet_events WHERE tx_id=? OR pending_tx_id=?", (tx_id, tx_id))
         tx["contract"] = db.one("SELECT id, name, user_name, interval FROM contracts WHERE id=?", (tx["contract_id"],)) if tx["contract_id"] else None
         tx["peer"] = db.one("SELECT t.id, a.name AS account_name FROM transactions t JOIN accounts a ON a.id=t.account_id WHERE t.id=?", (tx["transfer_peer_id"],)) if tx["transfer_peer_id"] else None
@@ -548,10 +769,21 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         changed_others = 0
         now = utcnow()
         if "note" in data or "tags" in data or "excluded" in data:
+            tags = tx["tags"]
+            if "tags" in data:
+                # Stichwörter: a list or a comma-separated text; trimmed, duplicates (any case) once.
+                raw = data["tags"] if isinstance(data["tags"], list) else split_tags(str(data["tags"] or ""))
+                unique: list[str] = []
+                for item in raw:
+                    text = " ".join(str(item).replace(",", " ").split())[:40]
+                    if text and text.casefold() not in {u.casefold() for u in unique}:
+                        unique.append(text)
+                tags = ", ".join(unique)
+                if len(tags) > 200:
+                    raise ValueError("Zu viele Stichwörter.")
             db.execute(
                 "UPDATE transactions SET note=?, tags=?, excluded=?, updated_at=? WHERE id=?",
-                (str(data.get("note", tx["note"]))[:500], str(data.get("tags", tx["tags"]))[:200],
-                 int(bool(data.get("excluded", tx["excluded"]))), now, tx_id),
+                (str(data.get("note", tx["note"]))[:500], tags, int(bool(data.get("excluded", tx["excluded"]))), now, tx_id),
             )
         if "merchant" in data:
             db.execute("UPDATE transactions SET merchant_override=?, merchant_key=NULL, updated_at=? WHERE id=?",
@@ -618,34 +850,101 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.get("/api/analysis/month")
     def analysis_month(month: str = "", accounts: str = ""):
+        if month and not MONTH.fullmatch(month):
+            raise HTTPException(400, "Bitte den Monat als JJJJ-MM angeben.")
         month = month or date.today().strftime("%Y-%m")
         report = analysis.month_report(db, month, account_ids(accounts))
         first = analysis.first_booking(db)
         report["first_month"] = first.strftime("%Y-%m") if first else month
         return report
 
+    def selected_period(offset: int, month: str, today: date):
+        """(offset, period, periods) for ?offset= or ?month= (month wins). 404 when there is no such period."""
+        periods = period_list(db, today)
+        if month:
+            if not MONTH.fullmatch(month):
+                raise HTTPException(400, "Bitte den Monat als JJJJ-MM angeben.")
+            found = period_for_month(db, month, today)
+            if found is None:
+                raise HTTPException(404, NO_PERIOD)
+            offset = found[0]
+        if offset > 0 or -offset >= len(periods) or (offset < 0 and offset < first_offset(db, today, periods)):
+            raise HTTPException(404, NO_PERIOD)
+        return offset, periods[-offset], periods
+
+    @app.get("/api/analysis/period")
+    def analysis_period(offset: int = 0, month: str = "", accounts: str = ""):
+        today = date.today()
+        _offset, period, periods = selected_period(offset, month, today)
+        return reports.period_report(db, period, account_ids(accounts), today, periods)
+
     @app.get("/api/analysis/trend")
-    def analysis_trend(months: int = 12, accounts: str = "", end: str = ""):
+    def analysis_trend(months: int = 12, accounts: str = "", end: str = "", by: str = "", end_offset: int = 0):
+        if by == "period":
+            if end_offset > 0:
+                raise HTTPException(404, NO_PERIOD)
+            return reports.period_trend(db, date.today(), max(1, min(months, 36)), max(-36, end_offset), account_ids(accounts))
+        if by not in ("", "month"):
+            raise HTTPException(400, "Unbekannte Einteilung.")
+        if end and not MONTH.fullmatch(end):
+            raise HTTPException(400, "Bitte den Monat als JJJJ-MM angeben.")
         return analysis.trend(db, end or date.today().strftime("%Y-%m"), max(1, min(months, 36)), account_ids(accounts))
 
     @app.get("/api/analysis/category/{category_id}")
-    def analysis_category(category_id: int, months: int = 12, accounts: str = "", end: str = ""):
-        report = analysis.category_report(db, category_id, end or date.today().strftime("%Y-%m"), max(1, min(months, 36)), account_ids(accounts))
+    def analysis_category(category_id: int, months: int = 12, accounts: str = "", end: str = "", by: str = "",
+                          offset: int = 0):
         cats = Categories.load(db)
-        for row in report["bookings"]:
-            row.update(category_info(cats, row["category_id"]))
+        if category_id not in cats.by_id:
+            raise HTTPException(404, "Kategorie nicht gefunden.")
+        names = {a["id"]: a for a in db.all("SELECT id, name, shared FROM accounts")}
+        if by == "period":
+            if offset > 0 or offset < -36:
+                raise HTTPException(404, NO_PERIOD)
+            try:
+                report = reports.category_period_report(db, category_id, date.today(), max(1, min(months, 36)), offset,
+                                                        account_ids(accounts))
+            except LookupError:
+                raise HTTPException(404, NO_PERIOD) from None
+            report["bookings"] = [tx_payload(row, cats, names) for row in report["bookings"]]
+            return report
+        if by not in ("", "month"):
+            raise HTTPException(400, "Unbekannte Einteilung.")
+        if end and not MONTH.fullmatch(end):
+            raise HTTPException(400, "Bitte den Monat als JJJJ-MM angeben.")
+        report = analysis.category_report(db, category_id, end or date.today().strftime("%Y-%m"), max(1, min(months, 36)), account_ids(accounts))
+        report["bookings"] = [tx_payload(row, cats, names) for row in report["bookings"]]
         return report
+
+    @app.get("/api/review")
+    def review(month: str = ""):
+        if not MONTH.fullmatch(month or ""):
+            raise HTTPException(400, "Bitte den Monat als JJJJ-MM angeben.")
+        result = reports.review_report(db, month, date.today())
+        if result is None:
+            raise HTTPException(404, "Für diesen Monat gibt es noch keine Daten.")
+        return result
 
     # -- contracts ---------------------------------------------------------------------------
 
-    def contract_payload(row: dict, cats: Categories, accounts: dict) -> dict:
-        c = recurring.effective(row)
+    def contract_payload(row: dict, cats: Categories, accounts: dict, today: Optional[date] = None) -> dict:
+        today = today or date.today()
+        effective = recurring.effective(row)
+        c = {key: effective.get(key) for key in CONTRACT_FIELDS}
         interval = recurring.BY_KEY.get(c["interval"])
         c.update(category_info(cats, c["category_id"]))
         c["interval_label"] = interval.label if interval else c["interval"]
         c["yearly"] = recurring.yearly_cost(c)
         c["monthly"] = recurring.monthly_cost(c)
-        c["price_history"] = json.loads(c["price_history"] or "[]")
+        try:
+            c["price_history"] = json.loads(effective.get("price_history") or "[]")
+        except ValueError:
+            c["price_history"] = []
+        c["price_increase"] = recurring.price_increase(effective, today)
+        notice = recurring.notice(effective, today)
+        c.update(notice_kind=notice["notice_kind"], cancel_by=notice["cancel_by"], cancel_text=notice["cancel_text"],
+                 effective_term_end=notice["effective_term_end"])
+        c["is_salary"] = bool(c["is_salary"])
+        c["reserve"] = c["interval"] in recurring.RESERVE_INTERVALS and recurring.is_active(c) and c["direction"] == "out"
         account = accounts.get(c["account_id"])
         c["account_name"] = account["name"] if account else None
         c["account_shared"] = bool(account and account["shared"])
@@ -659,6 +958,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         active = [c for c in items if c["user_state"] not in ("ignored", "cancelled") and c["status"] != "ended"]
         return {
             "items": items,
+            "reserve": recurring.reserve(db, cats),
             # Savings plans and standing transfers to savings are not costs: they are listed separately.
             "monthly_out": sum(c["monthly"] for c in active if c["direction"] == "out" and c["category_kind"] != "neutral"),
             "yearly_out": sum(c["yearly"] for c in active if c["direction"] == "out" and c["category_kind"] != "neutral"),
@@ -675,28 +975,112 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         cats = Categories.load(db)
         accounts = {a["id"]: a for a in db.all("SELECT id, name, shared FROM accounts")}
         c = contract_payload(row, cats, accounts)
-        c["bookings"] = db.all("SELECT id, booking_date, amount_cents, purpose FROM transactions WHERE contract_id=? ORDER BY booking_date DESC", (contract_id,))
+        c["bookings"] = [{"id": b["id"], "booking_date": b["booking_date"], "amount_cents": b["amount_cents"],
+                          "sender_text": b["purpose"] or ""}
+                         for b in db.all("SELECT id, booking_date, amount_cents, purpose FROM transactions WHERE contract_id=? "
+                                         "ORDER BY booking_date DESC", (contract_id,))]
         c["upcoming"] = [d.isoformat() for d in recurring.occurrences(row, date.today(), date.today() + timedelta(days=370), date.today())][:6]
         return c
+
+    def notice_days(value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, (int, str)) or not str(value).strip().isdigit():
+            raise ValueError("Bitte die Kündigungsfrist in Tagen angeben.")
+        days = int(str(value).strip())
+        if not 1 <= days <= recurring.MAX_NOTICE_DAYS:
+            raise ValueError("Die Kündigungsfrist muss zwischen 1 und 730 Tagen liegen.")
+        return days
+
+    def term_end_date(value: Any, required: bool) -> Optional[str]:
+        if value in (None, ""):
+            if required:
+                raise ValueError("Bitte angeben, bis wann der Vertrag läuft.")
+            return None
+        day = parse_date(value) if isinstance(value, str) else None
+        if day is None:
+            raise ValueError("Bitte ein gültiges Datum für die Laufzeit angeben.")
+        return day
 
     @app.patch("/api/contracts/{contract_id}")
     async def update_contract(contract_id: int, request: Request):
         data = body_of(await request.json())
-        fields = {"user_state": str, "user_name": str, "user_category_id": int, "cancel_notice_days": int, "term_end": str, "note": str}
-        sets, values = [], []
-        for key, cast in fields.items():
-            if key in data:
-                value = data[key]
-                sets.append(f"{key}=?")
-                if value in (None, ""):
-                    # Text columns that must not be NULL keep an empty string; the others become NULL.
-                    values.append("" if key in ("user_state", "note") else None)
-                else:
-                    values.append(cast(value))
-        if "user_state" in data and data["user_state"] not in ("", "confirmed", "ignored", "cancelled"):
-            raise ValueError("Unbekannter Status.")
-        if sets:
-            db.execute(f"UPDATE contracts SET {', '.join(sets)}, updated_at=? WHERE id=?", (*values, utcnow(), contract_id))
+        row = db.one("SELECT * FROM contracts WHERE id=?", (contract_id,))
+        if row is None:
+            raise HTTPException(404, "Vertrag nicht gefunden.")
+        sets: dict[str, Any] = {}
+        if "user_state" in data:
+            if data["user_state"] not in (None, "", "confirmed", "ignored", "cancelled"):
+                raise ValueError("Unbekannter Status.")
+            sets["user_state"] = data["user_state"] or ""
+        if "user_name" in data:
+            name = " ".join(str(data["user_name"] or "").split())
+            if len(name) > 80:
+                raise ValueError("Der Name darf höchstens 80 Zeichen lang sein.")
+            sets["user_name"] = name or None
+        if "user_category_id" in data:
+            value = data["user_category_id"]
+            if value in (None, ""):
+                sets["user_category_id"] = None
+            elif isinstance(value, bool) or not str(value).isdigit() or int(value) not in Categories.load(db).by_id:
+                raise ValueError("Unbekannte Kategorie.")
+            else:
+                sets["user_category_id"] = int(value)
+        if "note" in data:
+            sets["note"] = str(data["note"] or "")[:500]
+        # Kündigungsfrist: a preset (design-spec §7.11), or the two raw values as before.
+        if "notice_kind" in data:
+            kind = data["notice_kind"]
+            if kind in (None, ""):
+                sets.update(notice_kind=None, cancel_notice_days=None, term_end=None)
+            elif kind == "monthly":
+                sets.update(notice_kind="monthly", cancel_notice_days=recurring.MONTHLY_NOTICE_DAYS, term_end=None)
+            elif kind == "term_end":
+                days = notice_days(data.get("cancel_notice_days"))
+                if days not in recurring.TERM_END_NOTICE_DAYS:
+                    raise ValueError("Zum Laufzeitende gibt es 1 Monat (30 Tage) oder 3 Monate (90 Tage) Frist.")
+                sets.update(notice_kind="term_end", cancel_notice_days=days, term_end=term_end_date(data.get("term_end"), True))
+            elif kind == "custom":
+                sets.update(notice_kind="custom", cancel_notice_days=notice_days(data.get("cancel_notice_days")),
+                            term_end=term_end_date(data.get("term_end"), False))
+            else:
+                raise ValueError("Unbekannte Kündigungsfrist.")
+        else:
+            if "cancel_notice_days" in data:
+                sets["cancel_notice_days"] = None if data["cancel_notice_days"] in (None, "") else notice_days(data["cancel_notice_days"])
+            if "term_end" in data:
+                sets["term_end"] = term_end_date(data["term_end"], False)
+        # Anbieter-E-Mail and -Adresse, for the cancellation letter.
+        if "provider_email" in data:
+            email = str(data["provider_email"] or "").strip()
+            if email and (len(email) > 254 or not EMAIL.fullmatch(email)):
+                raise ValueError("Bitte eine gültige E-Mail-Adresse angeben.")
+            sets["provider_email"] = email or None
+        if "provider_address" in data:
+            address = "\n".join(" ".join(line.split()) for line in str(data["provider_address"] or "").strip().splitlines())
+            if len(address) > 300:
+                raise ValueError("Die Adresse darf höchstens 300 Zeichen lang sein.")
+            sets["provider_address"] = address.strip() or None
+        salary = None
+        if "is_salary" in data:
+            salary = _bool(data["is_salary"], "Gehalt")
+            if salary and row["direction"] != "in":
+                raise ValueError("Nur eine Einnahme kann dein Gehalt sein.")
+        with db.transaction():
+            if sets:
+                db.execute(f"UPDATE contracts SET {', '.join(f'{k}=?' for k in sets)}, updated_at=? WHERE id=?",
+                           (*sets.values(), utcnow(), contract_id))
+            if salary is True:
+                # "Ja, das ist mein Gehalt": this one sets the Gehaltsmonat, no other detected salary does.
+                db.execute(f"UPDATE contracts SET user_salary=0 WHERE id<>? AND direction='in' AND {recurring.EFFECTIVE_SALARY_SQL}",
+                           (contract_id,))
+                db.execute("UPDATE contracts SET user_salary=1 WHERE id=?", (contract_id,))
+                db.set_setting("salary_confirmed", True)
+                db.set_setting("salary_contract_id", contract_id)
+                db.set_setting("period_mode", "salary")
+            elif salary is False:
+                db.execute("UPDATE contracts SET user_salary=0 WHERE id=?", (contract_id,))
+                if db.get_setting("salary_contract_id") == contract_id:
+                    db.set_setting("salary_confirmed", False)
+                    db.execute("DELETE FROM settings WHERE key='salary_contract_id'")
         refresh_insights(db)
         return {"ok": True}
 
@@ -726,49 +1110,69 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         return {"ok": True}
 
     @app.get("/api/contracts/{contract_id}/letter")
-    def cancellation_letter(contract_id: int):
+    def cancellation_letter(contract_id: int, reason: str = ""):
+        if reason not in ("", "price"):
+            raise HTTPException(400, "Unbekannter Kündigungsgrund.")
         row = db.one("SELECT * FROM contracts WHERE id=?", (contract_id,))
         if row is None:
             raise HTTPException(404, "Vertrag nicht gefunden.")
         c = recurring.effective(row)
+        notice = recurring.notice(c, date.today())
         last = db.one("SELECT purpose, counterparty, mandate_ref, creditor_id FROM transactions WHERE contract_id=? ORDER BY booking_date DESC LIMIT 1", (contract_id,)) or {}
         number = None
         match = re.search(r"(?i)(kunden-?nr\.?|kundennummer|vertrags?-?nr\.?|vertragsnummer|vertrag|police|mitglieds-?nr\.?|mitgliedschaft|beitragsnr\.?|vers\.-?nr\.?|usc)\s*[:.]?\s*([A-Z0-9][A-Z0-9\-/]{3,})", last.get("purpose") or "")
         if match:
             number = match.group(2)
         owner = db.get_setting("owner_name", "") or "[Dein Name]"
-        until = f" zum {format_date_de(c['term_end'])}" if c.get("term_end") else " zum nächstmöglichen Zeitpunkt"
+        term_end = notice["effective_term_end"] or c.get("term_end")
+        until = f" zum {format_date_de(term_end)}" if term_end else " zum nächstmöglichen Zeitpunkt"
+        # No owner address is stored (security-model §3.21): the owner fills in his own lines.
+        provider_lines = (c.get("provider_address") or "").splitlines() or ["[Anschrift des Anbieters]"]
+        if reason == "price":
+            body = ["hiermit kündige ich meinen Vertrag.", PRICE_SENTENCE]
+        else:
+            body = [f"hiermit kündige ich meinen Vertrag fristgerecht{until}."]
         lines = [
             owner, "[Straße Hausnummer]", "[PLZ Ort]", "",
-            last.get("counterparty") or c["name"], "[Anschrift des Anbieters]", "", f"{date.today().day}.{date.today().month}.{date.today().year}", "",
+            last.get("counterparty") or c["name"], *provider_lines, "", f"{date.today().day}.{date.today().month}.{date.today().year}", "",
             f"Kündigung {c['name']}" + (f", Kunden-/Vertragsnummer {number}" if number else ""), "",
             "Sehr geehrte Damen und Herren,", "",
-            f"hiermit kündige ich meinen Vertrag fristgerecht{until}.",
+            *body,
             "Bitte bestätigen Sie mir die Kündigung und das Vertragsende schriftlich.",
         ]
         if last.get("mandate_ref"):
             lines.append(f"Das SEPA-Lastschriftmandat (Mandatsreferenz {last['mandate_ref']}) widerrufe ich zum Vertragsende.")
         lines += ["Einer Nutzung meiner Daten für Werbung oder Rückgewinnung widerspreche ich.", "", "Mit freundlichen Grüßen", "", owner]
-        return {"subject": f"Kündigung {c['name']}" + (f" ({number})" if number else ""), "text": "\n".join(lines)}
+        subject = f"Kündigung {c['name']}" + (f" ({number})" if number else "")
+        text = "\n".join(lines)
+        to = c.get("provider_email") or None
+        return {"subject": subject, "text": text, "to": to, "reason": reason or None,
+                "mailto": mailto_link(to, subject, text) if to and len(text) <= MAILTO_MAX_BODY else None}
 
     # -- budgets -----------------------------------------------------------------------------
 
     @app.get("/api/budgets")
-    def list_budgets():
+    def list_budgets(offset: int = 0):
         today = date.today()
-        period = current_period(db, today)
+        period = period_at(db, offset, today)
+        if period is None:
+            raise HTTPException(404, NO_PERIOD)
         return {
-            "period": {"start": period.start.isoformat(), "end": period.end.isoformat(), "mode": period.mode},
-            "items": budgets.budget_status(db, today, period),
+            "period": period.as_dict(today),
+            "offset": offset,
+            "items": budgets.budget_status(db, min(today, period.end), period),
             "suggestions": budgets.suggestions(db, today),
         }
 
     @app.put("/api/budgets/{category_id}")
     async def put_budget(category_id: int, request: Request):
         data = body_of(await request.json())
-        cents = parse_amount(str(data.get("amount") or ""))
-        if not cents or cents <= 0:
+        cents = data["amount_cents"] if isinstance(data.get("amount_cents"), int) and not isinstance(data.get("amount_cents"), bool) \
+            else parse_amount(str(data.get("amount") or ""))
+        if not cents or cents <= 0 or cents > MAX_CENTS:
             raise ValueError("Bitte einen Betrag angeben.")
+        if category_id not in Categories.load(db).by_id:
+            raise HTTPException(404, "Kategorie nicht gefunden.")
         db.execute(
             """INSERT INTO budgets(category_id, amount_cents, rollover, created_at) VALUES(?, ?, ?, ?)
                ON CONFLICT(category_id) DO UPDATE SET amount_cents=excluded.amount_cents, rollover=excluded.rollover""",
@@ -787,8 +1191,23 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.get("/api/wealth")
     def get_wealth():
-        result = wealth.networth(db)
-        result["emergency"] = emergency_fund(db)
+        today = date.today()
+        result = wealth.networth(db, today)
+        visible = {a["id"]: a for a in accounts_payload("WHERE a.hidden=0")}
+        for group in result["groups"]:
+            group["accounts"] = [visible[a["id"]] for a in group["accounts"] if a["id"] in visible]
+        result["positions"] = [{key: p[key] for key in ("id", "account_id", "account_name", "isin", "name", "quantity", "price",
+                                                         "value_cents", "cost_cents", "currency", "updated_at")}
+                               for p in result["positions"]]
+        result["emergency"] = emergency_fund(db, today)
+        # Kapitalerträge vs. Sparer-Pauschbetrag (design-spec §7.14).
+        cats = Categories.load(db)
+        result["capital_income_ytd"] = int(db.scalar(
+            """SELECT COALESCE(SUM(t.amount_cents), 0) FROM transactions t JOIN accounts a ON a.id=t.account_id
+               WHERE t.category_id=? AND t.excluded=0 AND t.is_transfer=0 AND a.hidden=0 AND t.booking_date BETWEEN ? AND ?""",
+            (cats.id("kapitalertrag"), f"{today.year}-01-01", today.isoformat())) or 0)
+        result["capital_income_year"] = today.year
+        result["saver_allowance"] = setting("saver_allowance_cents")
         return result
 
     @app.get("/api/insights")
@@ -797,8 +1216,87 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.post("/api/insights/{insight_id}/dismiss")
     def dismiss_insight(insight_id: int):
-        db.execute("UPDATE insights SET dismissed=1 WHERE id=?", (insight_id,))
+        if db.execute("UPDATE insights SET dismissed=1 WHERE id=?", (insight_id,)).rowcount == 0:
+            raise HTTPException(404, "Hinweis nicht gefunden.")
         return {"ok": True}
+
+    @app.post("/api/insights/{insight_id}/restore")
+    def restore_insight(insight_id: int):
+        """„Rückgängig“ after dismissing: the Hinweis comes back (it is not pushed again)."""
+        if db.execute("UPDATE insights SET dismissed=0 WHERE id=?", (insight_id,)).rowcount == 0:
+            raise HTTPException(404, "Hinweis nicht gefunden.")
+        row = db.one("SELECT * FROM insights WHERE id=?", (insight_id,))
+        return public_insight(row)
+
+    # -- Sparziele, Stichwörter, banks, onboarding ------------------------------------------
+
+    @app.get("/api/goals")
+    def get_goals(archived: str = "0"):
+        if archived not in ("0", "1", "all"):
+            raise HTTPException(400, "Ungültiger Filter.")
+        return goals.list_goals(db, date.today(), None if archived == "all" else archived == "1")
+
+    @app.get("/api/goals/{goal_id}")
+    def get_goal(goal_id: int):
+        goal = goals.get_goal(db, goal_id, date.today())
+        if goal is None:
+            raise HTTPException(404, "Sparziel nicht gefunden.")
+        return goal
+
+    @app.post("/api/goals")
+    async def create_goal(request: Request):
+        data = await json_object(request)
+        goal_id = goals.create_goal(db, data, date.today())
+        refresh_insights(db)
+        return goals.get_goal(db, goal_id, date.today())
+
+    @app.patch("/api/goals/{goal_id}")
+    async def update_goal(goal_id: int, request: Request):
+        data = await json_object(request)
+        try:
+            goals.update_goal(db, goal_id, data, date.today())
+        except LookupError:
+            raise HTTPException(404, "Sparziel nicht gefunden.") from None
+        refresh_insights(db)
+        return goals.get_goal(db, goal_id, date.today())
+
+    @app.delete("/api/goals/{goal_id}")
+    def delete_goal(goal_id: int):
+        if not goals.delete_goal(db, goal_id):
+            raise HTTPException(404, "Sparziel nicht gefunden.")
+        db.execute("DELETE FROM insights WHERE key LIKE ?", (f"goal:{goal_id}:%",))
+        return {"ok": True}
+
+    @app.get("/api/tags")
+    def get_tags():
+        """Stichwörter as collections: [{tag, count, sum}], most used first."""
+        found: dict[str, dict] = {}
+        for row in db.all("SELECT tags, amount_cents, excluded, is_transfer FROM transactions WHERE tags<>''"):
+            for tag in split_tags(row["tags"]):
+                entry = found.setdefault(tag.casefold(), {"spellings": {}, "count": 0, "sum": 0})
+                entry["spellings"][tag] = entry["spellings"].get(tag, 0) + 1
+                entry["count"] += 1
+                if not row["excluded"] and not row["is_transfer"]:
+                    entry["sum"] += row["amount_cents"]
+        items = [{"tag": max(e["spellings"].items(), key=lambda kv: (kv[1], kv[0]))[0], "count": e["count"], "sum": e["sum"]}
+                 for e in found.values()]
+        return sorted(items, key=lambda i: (-i["count"], i["tag"].casefold()))
+
+    @app.get("/api/banks")
+    def get_banks(q: str = ""):
+        return bank_list(q[:60], test_instance=state.config.test_instance, connections=state.sync.list())
+
+    @app.get("/api/onboarding")
+    def onboarding():
+        """First-run state (design-spec §7.16). Not part of /api/auth/state, which security-model §3.6 keeps minimal."""
+        return {
+            "intro_seen": setting("intro_seen"),
+            "setup_dismissed": setting("setup_dismissed"),
+            "salary_confirmed": setting("salary_confirmed"),
+            "demo": bool(db.scalar("SELECT 1 FROM accounts WHERE demo=1 LIMIT 1")),
+            "has_data": bool(db.scalar("SELECT 1 FROM accounts LIMIT 1")),
+            "test_instance": state.config.test_instance,
+        }
 
     @app.get("/api/categories")
     def get_categories():
@@ -885,7 +1383,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.get("/api/connections")
     def get_connections():
-        return state.sync.list()
+        return connection_list()
 
     def refuse_on_test_instance() -> None:
         if state.config.test_instance:
@@ -920,13 +1418,13 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     def sync_connection(connection_id: int):
         if not state.security.unlocked:
             raise VaultLocked("Bitte einmal mit deinem Passwort anmelden, damit Kassensturz die Zugangsdaten entschlüsseln kann.")
-        return state.sync.start_sync(connection_id).as_dict()
+        return job_payload(state.sync.start_sync(connection_id))
 
     @app.post("/api/sync-all")
     def sync_all():
         if not state.security.unlocked:
             raise VaultLocked("Bitte einmal mit deinem Passwort anmelden.")
-        jobs = [state.sync.start_sync(r["id"]).as_dict() for r in db.all("SELECT id FROM connections WHERE type<>'demo' ORDER BY id")]
+        jobs = [job_payload(state.sync.start_sync(r["id"])) for r in db.all("SELECT id FROM connections WHERE type<>'demo' ORDER BY id")]
         return {"jobs": jobs}
 
     @app.post("/api/connections/{connection_id}/authorize")
@@ -968,14 +1466,14 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.get("/api/jobs")
     def list_jobs():
-        return [j.as_dict() for j in state.jobs.active()]
+        return [job_payload(j) for j in state.jobs.active()]
 
     @app.get("/api/jobs/{job_id}")
     def get_job(job_id: str):
         job = state.jobs.get(job_id)
         if job is None:
             raise HTTPException(404, "Vorgang nicht gefunden.")
-        return job.as_dict()
+        return job_payload(job)
 
     @app.post("/api/jobs/{job_id}/cancel")
     def cancel_job(job_id: str):
@@ -1063,12 +1561,67 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     # -- settings ----------------------------------------------------------------------------
 
+    # Owner settings with their defaults (design-spec §7.1). There is no `owner_address` (security-model §3.21).
     SETTINGS = {"period_mode": "salary", "buffer_cents": 0, "owner_name": "", "partner_name": "", "emergency_months": 3,
-                "sync_hours": None}
+                "sync_hours": None, "reserve_in_free": False, "low_balance_cents": None, "push_types": {},
+                "saver_allowance_cents": 100000, "intro_seen": False, "setup_dismissed": False, "salary_confirmed": False}
+
+    def setting(key: str) -> Any:
+        """A setting as the API reports it: the stored value when it is valid, else the default."""
+        default = SETTINGS[key]
+        if key == "push_types":
+            return push.push_types(db)
+        value = db.get_setting(key, default)
+        try:
+            return validate_setting(key, value)
+        except (ValueError, TypeError):
+            return default
+
+    def validate_setting(key: str, value: Any) -> Any:
+        if key == "period_mode":
+            match = re.fullmatch(r"day:(\d{1,2})", value) if isinstance(value, str) else None
+            if not (value in ("salary", "calendar") or (match and 1 <= int(match.group(1)) <= 28)):
+                raise ValueError("Unbekannter Zeitraum.")
+            return value
+        if key in ("buffer_cents", "saver_allowance_cents"):
+            if value in (None, ""):
+                value = 0
+            if isinstance(value, bool) or not isinstance(value, (int, float, str)) or not str(value).strip().lstrip("-").isdigit():
+                raise ValueError("Bitte einen Betrag in Cent angeben.")
+            value = int(str(value).strip())
+            if not 0 <= value <= MAX_CENTS:
+                raise ValueError("Der Betrag ist nicht möglich.")
+            return value
+        if key == "emergency_months":
+            if isinstance(value, bool) or not str(value or 0).strip().isdigit() or not 0 <= int(str(value or 0)) <= 24:
+                raise ValueError("Bitte 0 bis 24 Monate angeben.")
+            return int(str(value or 0))
+        if key == "sync_hours":
+            if value in (None, ""):
+                return None
+            try:
+                hours = float(value)
+            except (TypeError, ValueError):
+                raise ValueError("Bitte eine Stundenzahl angeben.") from None
+            if isinstance(value, bool) or not 0 <= hours <= 24 * 7:
+                raise ValueError("Bitte eine Stundenzahl angeben.")
+            return hours
+        if key in ("owner_name", "partner_name"):
+            text = " ".join(str(value or "").split())
+            if len(text) > 80:
+                raise ValueError("Der Name darf höchstens 80 Zeichen lang sein.")
+            return text
+        if key in ("reserve_in_free", "intro_seen", "setup_dismissed", "salary_confirmed"):
+            return _bool(value, "Einstellung")
+        if key == "low_balance_cents":
+            return _cents_or_none(value, "Kontowecker")
+        if key == "push_types":
+            return push.validate_push_types(value)
+        raise ValueError("Unbekannte Einstellung.")
 
     @app.get("/api/settings")
     def get_settings():
-        values = {key: db.get_setting(key, default) for key, default in SETTINGS.items()}
+        values = {key: setting(key) for key in SETTINGS}
         values["auto_unlock"] = state.security.auto_unlock
         values["wallet_file"] = db.get_setting("wallet_file") or str(wallet.default_icloud_path())
         values["data_dir"] = str(state.config.data_dir)
@@ -1077,16 +1630,12 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     @app.patch("/api/settings")
     async def patch_settings(request: Request):
         data = body_of(await request.json())
-        for key in SETTINGS:
-            if key in data:
-                value = data[key]
-                if key == "period_mode" and not (value in ("salary", "calendar") or re.fullmatch(r"day:\d{1,2}", str(value))):
-                    raise ValueError("Unbekannter Zeitraum.")
-                if key in ("buffer_cents", "emergency_months"):
-                    value = int(value or 0)
-                if key == "sync_hours":
-                    value = float(value) if value not in (None, "") else None
-                db.set_setting(key, value)
+        changes = {key: validate_setting(key, data[key]) for key in SETTINGS if key in data}
+        for key, value in changes.items():
+            if key == "push_types":
+                stored = db.get_setting("push_types", {}) or {}
+                value = {**(stored if isinstance(stored, dict) else {}), **value}  # one switch at a time
+            db.set_setting(key, value)
         if "wallet_file" in data:
             value = str(data["wallet_file"] or "").strip()
             db.set_setting("wallet_file", str(wallet.check_wallet_path(value, state.config.data_dir)) if value else None)
@@ -1105,31 +1654,23 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.get("/api/push")
     def push_state():
-        from .. import push
-
         return {"available": push.available(), "public_key": push.keys(db)["public"] if push.available() else None,
                 "devices": [{"label": s.get("label", ""), "created": s.get("created"), "endpoint": s["subscription"]["endpoint"]}
                             for s in push.subscriptions(db)]}
 
     @app.post("/api/push/subscribe")
     async def push_subscribe(request: Request):
-        from .. import push
-
         data = body_of(await request.json())
         return {"devices": push.subscribe(db, body_of(data.get("subscription")), str(data.get("label") or ""))}
 
     @app.post("/api/push/unsubscribe")
     async def push_unsubscribe(request: Request):
-        from .. import push
-
         push.unsubscribe(db, str(body_of(await request.json()).get("endpoint") or ""))
         return {"ok": True}
 
     @app.post("/api/push/test")
     def push_test():
-        from .. import push
-
-        sent = push.send(db, "Kassensturz", "So sehen Mitteilungen aus. Du bekommst sie bei wichtigen Hinweisen.", "/#/start", tag="test")
+        sent = push.send(db, "test", "/#/start")
         if not sent:
             raise ValueError("Die Mitteilung kam nicht an. Ist das Gerät noch angemeldet?")
         return {"sent": sent}
@@ -1216,6 +1757,10 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     app.mount("/", WebFiles(directory=WEB_DIR), name="web")
     return app
+
+
+def to_day(value: str) -> int:
+    return int(str(value)[8:10])
 
 
 def _esc(text: str) -> str:

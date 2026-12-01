@@ -1,3 +1,4 @@
+import json
 from datetime import datetime
 
 import pywebpush
@@ -7,7 +8,7 @@ from kassensturz.engine.importer import ensure_account, set_balance
 
 
 def _subscribe(db):
-    return push.subscribe(db, {"endpoint": "https://push.example/abc", "keys": {"p256dh": "x", "auth": "y"}}, "iPhone")
+    return push.subscribe(db, {"endpoint": "https://web.push.apple.com/abc", "keys": {"p256dh": "x", "auth": "y"}}, "iPhone")
 
 
 def test_vapid_keys_are_created_once(db):
@@ -25,8 +26,10 @@ def test_new_hints_are_pushed_once(db, monkeypatch):
                (datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),))
     db.execute("INSERT INTO insights(key, type, severity, title, body, date, created_at) VALUES('info:1', 'review', 'info', 'Rückblick', 'b', '2026-11-30', ?)",
                (datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),))
-    assert push.notify_insights(db) == 1
-    assert "Dein Gehalt ist da" in sent[0]
+    # The salary and the Monatsrückblick are pushed (both on by default); each payload is a kind, never a text.
+    assert push.notify_insights(db) == 2
+    assert sorted(json.loads(item)["kind"] for item in sent) == ["review", "salary"]
+    assert all(set(json.loads(item)) == {"kind", "url"} for item in sent)
     assert push.notify_insights(db) == 0
 
 
@@ -54,4 +57,4 @@ def test_weekend_note_on_fridays_only(db, monkeypatch):
     assert not push.weekend_note(db, datetime(2026, 11, 26, 18, 0))  # Thursday
     assert push.weekend_note(db, datetime(2026, 11, 27, 9, 30))  # Friday
     assert not push.weekend_note(db, datetime(2026, 11, 27, 20, 0))  # only once per week
-    assert "Fürs Wochenende" in sent[0]
+    assert json.loads(sent[0]) == {"kind": "weekend", "url": "/#/start"}

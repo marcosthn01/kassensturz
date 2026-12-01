@@ -9,6 +9,7 @@ import json
 import os
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -431,30 +432,45 @@ class Database:
 
     # -- queries -----------------------------------------------------------------------------
 
+    def _retry(self, fn):
+        """Shared-cache in-memory databases (tests) report a table lock at once instead of waiting
+        like busy_timeout does for files; wait a little there. File databases are unaffected."""
+        if not self._memory_uri:
+            return fn()
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                return fn()
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) or time.monotonic() > deadline:
+                    raise
+                time.sleep(0.005)
+
     def all(self, sql: str, params: Iterable[Any] = ()) -> list[dict]:
-        return [dict(row) for row in self.conn().execute(sql, tuple(params)).fetchall()]
+        return self._retry(lambda: [dict(row) for row in self.conn().execute(sql, tuple(params)).fetchall()])
 
     def one(self, sql: str, params: Iterable[Any] = ()) -> Optional[dict]:
-        row = self.conn().execute(sql, tuple(params)).fetchone()
+        row = self._retry(lambda: self.conn().execute(sql, tuple(params)).fetchone())
         return dict(row) if row is not None else None
 
     def scalar(self, sql: str, params: Iterable[Any] = ()) -> Any:
-        row = self.conn().execute(sql, tuple(params)).fetchone()
+        row = self._retry(lambda: self.conn().execute(sql, tuple(params)).fetchone())
         return row[0] if row is not None else None
 
     def execute(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
         """Run a single statement and commit, unless inside a `transaction()` block."""
         con = self.conn()
-        cur = con.execute(sql, tuple(params))
+        cur = self._retry(lambda: con.execute(sql, tuple(params)))
         if not getattr(self._local, "in_tx", False):
-            con.commit()
+            self._retry(con.commit)
         return cur
 
     def executemany(self, sql: str, rows: Iterable[Iterable[Any]]) -> None:
         con = self.conn()
-        con.executemany(sql, rows)
+        rows = [tuple(row) for row in rows]
+        self._retry(lambda: con.executemany(sql, rows))
         if not getattr(self._local, "in_tx", False):
-            con.commit()
+            self._retry(con.commit)
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:

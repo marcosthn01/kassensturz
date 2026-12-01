@@ -160,10 +160,11 @@ def test_demo_household_forecast_and_feed(demo_db):
     assert forecast["period"]["end"] == "2026-12-23"
     assert forecast["pending"] == -780
     assert forecast["free"] == forecast["balance"] + forecast["pending"] + forecast["income_in"] - forecast["fixed_out"]
-    titles = [i["title"] for i in list_insights(demo_db)]
-    assert "Netflix ist teurer geworden" in titles
-    assert any(t.startswith("Doppelt abgebucht?") for t in titles)
-    assert any(t.startswith("Kündigungsfrist") for t in titles)
+    # Titles are fixed wording; the name is the separate `subject` (security-model §3.23).
+    feed = {(i["title"], i["subject"]) for i in list_insights(demo_db)}
+    assert ("Teurer geworden", "Netflix") in feed
+    assert ("Doppelt abgebucht?", "Urban Sports") in feed
+    assert ("Kündigungsfrist läuft ab", "O2") in feed
 
 
 def test_receipt_mail_names_the_shop_behind_paypal(demo_db):

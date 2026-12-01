@@ -69,7 +69,9 @@ def test_csv_upload_creates_the_account(client):
     result = client.post("/api/import/csv", files={"file": ("dkb.csv", DKB_GIRO.encode(), "text/csv")}, headers=H).json()
     assert result["inserted"] == 3
     account = client.get("/api/accounts").json()[0]
-    assert account["iban"] == "DE02120300000012345678" and account["balance_cents"] == 500001
+    # The API shows the IBAN masked (security-model §3.23); the database keeps it for matching.
+    assert account["iban"] == "DE…5678" and account["balance_cents"] == 500001
+    assert client.app.state.ks.db.scalar("SELECT iban FROM accounts WHERE id=?", (account["id"],)) == "DE02120300000012345678"
     again = client.post("/api/import/csv", files={"file": ("dkb.csv", DKB_GIRO.encode(), "text/csv")}, headers=H).json()
     assert again["inserted"] == 0
 
@@ -304,7 +306,7 @@ def test_the_connection_list_has_no_secret_and_no_raw_config(owner):
     item = owner.get("/api/connections").json()[0]
     assert set(item) == {"id", "type", "name", "label", "bank", "status", "last_sync_at", "last_error", "auto_sync",
                          "created_at", "needs_authorization", "auto_hours", "setup_complete", "valid_until",
-                         "renewal_allowed", "accounts", "job"}
+                         "renewal_allowed", "accounts", "job", "status_kind", "error_text"}
     text = json.dumps(item)
     assert "PRIVATE" not in text and "app-1" not in text and "sess-1" not in text
     assert item["setup_complete"] is True and item["auto_hours"] >= 6

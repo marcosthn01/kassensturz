@@ -1,83 +1,212 @@
-"""The notification feed: salary arrived, a contract got more expensive, a debit looks doubled...
+"""The notification feed ("Hinweise"): salary arrived, a contract got more expensive, a debit looks doubled...
 
 Every insight has a stable key. Regenerating never brings back one the user dismissed, and
 conditions that no longer hold (a budget back in range) disappear on their own.
+
+Titles are fixed wording (security-model §3.23). A counterparty, merchant, contract or account
+name never appears in a title or body; it goes into the separate `subject` (at most 40
+characters), which the app shows as data ("Betrifft: …"). So a 1-cent transfer with a "hotline"
+in its text cannot make Kassensturz itself appear to say something.
+
+Each insight maps to a push kind (`insight_kind`, design-spec §7.5) and a deep link into the app
+(`insight_url`).
 """
 
 from __future__ import annotations
 
 import json
+import re
 import statistics
-from datetime import date, timedelta
-from typing import Optional
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Optional
 
 from ..db import Database, utcnow
 from . import recurring
-from .analysis import Classifier, load_transactions, summarize
+from .analysis import Classifier, first_booking, load_transactions, summarize
 from .budgets import budget_status
-from .forecast import build_forecast
+from .forecast import build_forecast, current_period, periods_before
+from .goals import list_goals
 from .taxonomy import HABIT_CATEGORIES
-from .text import add_months, format_date_de, format_eur, month_bounds, to_date
+from .text import add_months, alnum_key, format_date_de, format_eur, format_eur_whole, month_name_de, subject_text, to_date
 
 MONTHS_DE = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"]
-VOLATILE = {"forecast", "budget", "overdue", "overdrawn", "notice"}
+# Conditions that disappear as soon as they no longer hold.
+VOLATILE = {"forecast", "budget", "overdue", "overdrawn", "notice", "low_balance", "consent_expiry"}
+
+# Push kinds of insights (design-spec §7.5); the owner can switch each one on or off.
+INSIGHT_KINDS = ("salary", "salary_missing", "forecast", "overdrawn", "low_balance", "unusual", "duplicate", "refund",
+                 "contract_new", "price", "overdue", "notice", "review", "budget", "goal")
+# Security warnings (security-model §3.4, §3.23): always pushed, no switch.
+SECURITY_KINDS = ("consent_expiry", "new_creditor", "mini_transfer")
+TYPE_TO_KIND = {"contract": "contract_new"}
+CONSENT_WARN_DAYS = 14
+NEW_CREDITOR_DAYS = 14
+NEW_CREDITOR_HISTORY_DAYS = 45
+MINI_TRANSFER_CENTS = 100
+MONTH = re.compile(r"\d{4}-\d{2}")
 
 
 def _pct(new: int, old: int) -> str:
     if not old:
         return ""
-    return f"{(abs(new) - abs(old)) / abs(old) * 100:+.0f} %".replace("+", "+").replace(".", ",")
+    return f"{(abs(new) - abs(old)) / abs(old) * 100:+.0f} %".replace(".", ",")
+
+
+def _parse_moment(value: Any) -> Optional[datetime]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        moment = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def _low_balance(db: Database, today: date, add) -> None:
+    """Kontowecker: an everyday account fell below its threshold (one Hinweis per crossing)."""
+    since: dict = db.get_setting("low_balance_since", {}) or {}
+    if not isinstance(since, dict):
+        since = {}
+    default = db.get_setting("low_balance_cents")
+    kept: dict = {}
+    for account in db.all("SELECT * FROM accounts WHERE hidden=0 AND include_liquid=1 AND type IN ('giro', 'cash') ORDER BY id"):
+        threshold = account["low_balance_cents"] if account["low_balance_cents"] is not None else default
+        if not isinstance(threshold, int) or isinstance(threshold, bool) or threshold <= 0 or account["balance_cents"] is None:
+            continue
+        if account["balance_cents"] >= threshold:
+            continue
+        key = str(account["id"])
+        first = since.get(key) if isinstance(since.get(key), str) else today.isoformat()
+        kept[key] = first
+        add(f"low_balance:{account['id']}:{first}", "low_balance", "warn", f"Kontostand unter {format_eur_whole(threshold)}",
+            f"Kontostand {format_eur(account['balance_cents'])}.", to_date(first), subject=account["name"],
+            account_id=account["id"], amount_cents=account["balance_cents"])
+    if kept != since:
+        db.set_setting("low_balance_since", kept)
+
+
+def _consents(db: Database, today: date, add) -> None:
+    """The bank consent ends within 14 days (or ended): renew it in the app (security-model §3.4)."""
+    now = datetime.combine(today, datetime.now(timezone.utc).time(), tzinfo=timezone.utc)
+    for row in db.all("SELECT id, name, consent_until FROM connections WHERE type='enablebanking' AND consent_until IS NOT NULL"):
+        until = _parse_moment(row["consent_until"])
+        if until is None or until - now > timedelta(days=CONSENT_WARN_DAYS):
+            continue
+        day = until.date().isoformat()
+        if until <= now:
+            add(f"consent:{row['id']}:{day}", "consent_expiry", "alert", "Bankfreigabe abgelaufen",
+                "Kassensturz kann diese Konten erst wieder abrufen, wenn du die Freigabe erneuerst: Konten › Bankverbindungen.",
+                today, subject=row["name"], connection_id=row["id"])
+        else:
+            add(f"consent:{row['id']}:{day}", "consent_expiry", "warn", "Bankfreigabe bald erneuern",
+                f"Die Lese-Freigabe endet am {format_date_de(day)}. Erneuern kannst du sie unter Konten › Bankverbindungen. "
+                "Die DKB-App zeigt dabei nur einen Zugriff auf Kontoinformationen, nie einen Betrag.",
+                today, subject=row["name"], connection_id=row["id"])
+
+
+def _fraud_warnings(db: Database, today: date, add) -> None:
+    """New SEPA creditor and tiny incoming transfers with a text (security-model §3.23)."""
+    recent_start = (today - timedelta(days=NEW_CREDITOR_DAYS)).isoformat()
+    account_start = {r["account_id"]: r["first"] for r in db.all(
+        "SELECT account_id, MIN(booking_date) AS first FROM transactions GROUP BY account_id")}
+    first_seen = {r["creditor_id"]: r["first"] for r in db.all(
+        "SELECT creditor_id, MIN(booking_date) AS first FROM transactions WHERE creditor_id IS NOT NULL AND creditor_id<>'' "
+        "GROUP BY creditor_id")}
+    for tx in db.all(
+        """SELECT t.id, t.account_id, t.booking_date, t.amount_cents, t.creditor_id, t.merchant, t.counterparty
+           FROM transactions t JOIN accounts a ON a.id=t.account_id
+           WHERE a.hidden=0 AND t.amount_cents<0 AND t.status='booked' AND t.creditor_id IS NOT NULL AND t.creditor_id<>''
+             AND t.booking_date>=? AND t.booking_date<=? ORDER BY t.booking_date, t.id""", (recent_start, today.isoformat())):
+        if first_seen.get(tx["creditor_id"]) != tx["booking_date"]:
+            continue
+        begin = account_start.get(tx["account_id"])
+        if not begin or (to_date(tx["booking_date"]) - to_date(begin)).days < NEW_CREDITOR_HISTORY_DAYS:
+            continue  # the account's history is too short to call anything "new"
+        first_seen[tx["creditor_id"]] = "done"  # one Hinweis per creditor
+        add(f"newcreditor:{tx['id']}", "new_creditor", "warn", "Neue Lastschrift von einem unbekannten Gläubiger",
+            "Prüf, ob du sie kennst. Falls nicht: bei deiner Bank zurückholen (8 Wochen lang, ohne Mandat 13 Monate) und "
+            "dort melden.", to_date(tx["booking_date"]), subject=tx["merchant"] or tx["counterparty"],
+            transaction_ids=[tx["id"]], amount_cents=tx["amount_cents"])
+
+    for tx in db.all(
+        """SELECT t.id, t.booking_date, t.amount_cents, t.counterparty, t.counterparty_iban, t.purpose
+           FROM transactions t JOIN accounts a ON a.id=t.account_id
+           WHERE a.hidden=0 AND t.amount_cents>0 AND t.amount_cents<? AND t.status='booked' AND t.is_transfer=0
+             AND t.booking_date>=? AND t.booking_date<=? AND TRIM(t.purpose)<>'' ORDER BY t.booking_date, t.id""",
+            (MINI_TRANSFER_CENTS, recent_start, today.isoformat())):
+        if tx["counterparty_iban"]:
+            known = db.scalar("SELECT 1 FROM transactions WHERE counterparty_iban=? AND id<>? AND booking_date<=? LIMIT 1",
+                              (tx["counterparty_iban"], tx["id"], tx["booking_date"]))
+        else:
+            name = alnum_key(tx["counterparty"])
+            known = bool(name) and any(alnum_key(r["counterparty"]) == name for r in db.all(
+                "SELECT counterparty FROM transactions WHERE id<>? AND booking_date<=? AND counterparty<>''",
+                (tx["id"], tx["booking_date"])))
+        if known:
+            continue
+        add(f"mini:{tx['id']}", "mini_transfer", "warn", "Mini-Überweisung mit Text",
+            "Ein typischer Betrugstrick. Ruf keine Nummer daraus an und öffne keinen Link daraus.",
+            to_date(tx["booking_date"]), subject=tx["counterparty"], transaction_ids=[tx["id"]], amount_cents=tx["amount_cents"])
 
 
 def generate(db: Database, today: Optional[date] = None) -> list[dict]:
     today = today or date.today()
     out: list[dict] = []
 
-    def add(key: str, type_: str, severity: str, title: str, body: str, on: date, **data) -> None:
-        out.append({"key": key, "type": type_, "severity": severity, "title": title, "body": body, "date": on.isoformat(), "data": data})
+    def add(key: str, type_: str, severity: str, title: str, body: str, on: date, *, subject: Any = None, **data) -> None:
+        out.append({"key": key, "type": type_, "severity": severity, "title": title, "body": body, "date": on.isoformat(),
+                    "subject": subject_text(subject), "data": data})
 
     contracts = [recurring.effective(c) for c in db.all("SELECT * FROM contracts WHERE user_state<>'ignored'")]
     classifier = Classifier(db)
 
     # Salary arrived.
     for c in contracts:
-        if c["is_salary"] and c["last_date"] and (today - to_date(c["last_date"])).days <= 4:
+        if c["is_salary"] and c["direction"] == "in" and c["last_date"] and 0 <= (today - to_date(c["last_date"])).days <= 4:
             add(f"salary:{c['id']}:{c['last_date']}", "salary", "good", "Dein Gehalt ist da",
-                f"{format_eur(c['amount_cents'])} von {c['name']} sind eingegangen.", to_date(c["last_date"]), contract_id=c["id"])
+                f"{format_eur(c['amount_cents'])} sind eingegangen.", to_date(c["last_date"]), subject=c["name"],
+                contract_id=c["id"], amount_cents=c["amount_cents"])
 
     # Price changes, new and overdue contracts, notice periods.
     for c in contracts:
-        history = json.loads(c["price_history"] or "[]")
+        try:
+            history = json.loads(c["price_history"] or "[]")
+        except ValueError:
+            history = []
         if history:
             change = history[-1]
             changed_on = to_date(change["date"])
-            if (today - changed_on).days <= 60 and abs(change["new"]) > abs(change["old"]) and c["direction"] == "out":
+            if 0 <= (today - changed_on).days <= 60 and abs(change["new"]) > abs(change["old"]) and c["direction"] == "out":
                 interval = recurring.BY_KEY.get(c["interval"])
                 per_year = (abs(change["new"]) - abs(change["old"])) * (interval.per_year if interval else 12)
-                add(f"price:{c['id']}:{change['date']}", "price", "warn", f"{c['name']} ist teurer geworden",
+                add(f"price:{c['id']}:{change['date']}", "price", "warn", "Teurer geworden",
                     f"Statt {format_eur(abs(change['old']))} jetzt {format_eur(abs(change['new']))} ({_pct(change['new'], change['old'])}). "
-                    f"Das sind {format_eur(int(per_year))} mehr im Jahr.", changed_on, contract_id=c["id"])
+                    f"Das sind {format_eur(int(per_year))} mehr im Jahr.", changed_on, subject=c["name"], contract_id=c["id"],
+                    amount_cents=abs(change["new"]) - abs(change["old"]))
         if c["first_date"] and (today - to_date(c["first_date"])).days <= 75 and c["direction"] == "out" and not c["user_state"] and c["status"] == "active":
             interval = recurring.BY_KEY.get(c["interval"])
-            add(f"newcontract:{c['id']}", "contract", "info", f"Neuer Vertrag erkannt: {c['name']}",
-                f"{format_eur(abs(c['amount_cents']))} {interval.label if interval else ''}. Passt das so?", to_date(c["last_date"]), contract_id=c["id"])
+            add(f"newcontract:{c['id']}", "contract", "info", "Neuer Vertrag erkannt",
+                f"{format_eur(abs(c['amount_cents']))} {interval.label if interval else ''}. Passt das so?".replace(" .", "."),
+                to_date(c["last_date"]), subject=c["name"], contract_id=c["id"], amount_cents=c["amount_cents"])
         if c["status"] == "overdue" and c["direction"] == "out" and c["user_state"] != "cancelled":
-            add(f"overdue:{c['id']}:{c['next_date']}", "overdue", "info", f"{c['name']} wurde nicht abgebucht",
+            add(f"overdue:{c['id']}:{c['next_date']}", "overdue", "info", "Nicht abgebucht",
                 f"Erwartet war {format_eur(abs(c['amount_cents']))} um den {format_date_de(c['next_date'])}. Gekündigt oder nur verspätet?",
-                to_date(c["next_date"]), contract_id=c["id"])
-        if c["status"] == "overdue" and c["is_salary"]:
+                to_date(c["next_date"]), subject=c["name"], contract_id=c["id"], amount_cents=c["amount_cents"])
+        if c["status"] == "overdue" and c["is_salary"] and c["direction"] == "in":
             add(f"overdue:{c['id']}:{c['next_date']}", "overdue", "warn", "Gehalt noch nicht da",
-                f"Erwartet war es um den {format_date_de(c['next_date'])}.", to_date(c["next_date"]), contract_id=c["id"])
+                f"Erwartet war es um den {format_date_de(c['next_date'])}.", to_date(c["next_date"]), subject=c["name"],
+                contract_id=c["id"], salary=True)
         elif c["status"] == "overdue" and c["direction"] == "in":
-            add(f"overdue:{c['id']}:{c['next_date']}", "overdue", "info", f"Noch nicht eingegangen: {c['name']}",
+            add(f"overdue:{c['id']}:{c['next_date']}", "overdue", "info", "Noch nicht eingegangen",
                 f"Erwartet waren {format_eur(c['amount_cents'])} um den {format_date_de(c['next_date'])}.",
-                to_date(c["next_date"]), contract_id=c["id"])
-        if c.get("cancel_notice_days") and c.get("term_end") and c["user_state"] != "cancelled":
-            deadline = to_date(c["term_end"]) - timedelta(days=int(c["cancel_notice_days"]))
+                to_date(c["next_date"]), subject=c["name"], contract_id=c["id"], amount_cents=c["amount_cents"])
+        notice = recurring.notice(c, today)
+        if notice["cancel_by"] and c["user_state"] != "cancelled" and c["status"] != "ended":
+            deadline = to_date(notice["cancel_by"])
             if 0 <= (deadline - today).days <= 30:
-                add(f"notice:{c['id']}:{deadline.isoformat()}", "notice", "warn", f"Kündigungsfrist für {c['name']} läuft ab",
+                add(f"notice:{c['id']}:{deadline.isoformat()}", "notice", "warn", "Kündigungsfrist läuft ab",
                     f"Wer kündigen will, muss das bis {format_date_de(deadline.isoformat())} tun. Sonst verlängert sich der Vertrag.",
-                    today, contract_id=c["id"])
+                    today, subject=c["name"], contract_id=c["id"])
 
     recent = load_transactions(db, today - timedelta(days=35), today)
     # Doubled debits: same merchant, same amount, within three days.
@@ -92,9 +221,10 @@ def generate(db: Database, today: Optional[date] = None) -> list[dict]:
             if key in HABIT_CATEGORIES and not a["contract_id"]:
                 continue
             if a["contract_id"] or abs(a["amount_cents"]) >= 2000:
-                add(f"dup:{a['id']}:{b['id']}", "duplicate", "warn", f"Doppelt abgebucht? {a['merchant']}",
+                add(f"dup:{a['id']}:{b['id']}", "duplicate", "warn", "Doppelt abgebucht?",
                     f"Zweimal {format_eur(abs(a['amount_cents']))} am {format_date_de(a['booking_date'])} und {format_date_de(b['booking_date'])}.",
-                    to_date(b["booking_date"]), transaction_ids=[a["id"], b["id"]])
+                    to_date(b["booking_date"]), subject=a["merchant"], transaction_ids=[a["id"], b["id"]],
+                    amount_cents=a["amount_cents"])
 
     # Unusually large spending: far above what this category usually costs.
     history = load_transactions(db, today - timedelta(days=365), today - timedelta(days=15))
@@ -116,32 +246,32 @@ def generate(db: Database, today: Optional[date] = None) -> list[dict]:
             # Hardly any history in this category: compare with spending overall.
             unusual.append((t, statistics.median(everything)))
     for t, typical in sorted(unusual, key=lambda x: x[0]["amount_cents"])[:3]:
-        add(f"unusual:{t['id']}", "unusual", "info", f"Größere Ausgabe bei {t['merchant']}",
+        add(f"unusual:{t['id']}", "unusual", "info", "Größere Ausgabe",
             f"{format_eur(-t['amount_cents'])} für {classifier.categories.name(t['category_id'])}. Eine Ausgabe ist sonst meist um {format_eur(int(typical))}.",
-            to_date(t["booking_date"]), transaction_ids=[t["id"]])
+            to_date(t["booking_date"]), subject=t["merchant"], transaction_ids=[t["id"]], amount_cents=t["amount_cents"])
 
     # Refunds.
     for t in recent:
         if t["amount_cents"] >= 1000 and classifier.kind(t) == "expense" and (today - to_date(t["booking_date"])).days <= 10:
-            add(f"refund:{t['id']}", "refund", "good", f"Geld zurück von {t['merchant']}",
-                f"{format_eur(t['amount_cents'])} wurden erstattet.", to_date(t["booking_date"]), transaction_ids=[t["id"]])
+            add(f"refund:{t['id']}", "refund", "good", "Geld zurück", f"{format_eur(t['amount_cents'])} wurden erstattet.",
+                to_date(t["booking_date"]), subject=t["merchant"], transaction_ids=[t["id"]], amount_cents=t["amount_cents"])
 
     # Budgets.
     for b in budget_status(db, today):
         if b["state"] == "over":
             body = (f"{format_eur(b['spent'])} von {format_eur(b['available'])} ausgegeben." if b["available"] > 0 else
                     f"Durch Überziehungen der Vormonate liegt das Budget schon {format_eur(-b['available'])} im Minus.")
-            add(f"budget:{b['category_id']}:over", "budget", "warn", f"Budget {b['name']} überschritten", body, today,
+            add(f"budget:{b['category_id']}:over", "budget", "warn", "Budget überschritten", body, today, subject=b["name"],
                 category_id=b["category_id"])
         elif b["state"] == "warn":
             if b["projected"] > b["available"] and b["ratio"] < 0.8:
-                title = f"Budget {b['name']} wird knapp"
+                title = "Budget wird knapp"
                 body = (f"Bei deinem Tempo gibst du bis zum Ende des Zeitraums {format_eur(b['projected'])} aus, "
                         f"{format_eur(b['projected'] - b['available'])} mehr als geplant. Noch {format_eur(b['left'])} übrig.")
             else:
-                title = f"Budget {b['name']} fast aufgebraucht"
+                title = "Budget fast aufgebraucht"
                 body = f"{format_eur(b['spent'])} von {format_eur(b['available'])} ausgegeben, noch {format_eur(b['left'])} übrig."
-            add(f"budget:{b['category_id']}:warn", "budget", "info", title, body, today, category_id=b["category_id"])
+            add(f"budget:{b['category_id']}:warn", "budget", "info", title, body, today, subject=b["name"], category_id=b["category_id"])
 
     # Forecast.
     if db.scalar("SELECT 1 FROM accounts WHERE include_liquid=1 AND hidden=0 AND balance_cents IS NOT NULL"):
@@ -149,35 +279,98 @@ def generate(db: Database, today: Optional[date] = None) -> list[dict]:
         end = format_date_de(forecast["period"]["end"])
         if forecast["status"] == "short":
             add(f"forecast:{forecast['period']['start']}:short", "forecast", "alert", "Es wird knapp",
-                f"Wenn du so weitermachst, fehlen bis {end} etwa {format_eur(forecast['shortfall'])}.", today)
+                f"Wenn du so weitermachst, fehlen bis {end} etwa {format_eur(forecast['shortfall'])}.", today,
+                amount_cents=-forecast["shortfall"])
         elif forecast["status"] == "tight":
             add(f"forecast:{forecast['period']['start']}:tight", "forecast", "warn", "Wenig Spielraum",
-                f"Bis {end} bleiben voraussichtlich nur {format_eur(forecast['projected_end'])} übrig.", today)
+                f"Bis {end} bleiben voraussichtlich nur {format_eur(forecast['projected_end'])} übrig.", today,
+                amount_cents=forecast["projected_end"])
 
-    # Overdrawn accounts.
+    # Overdrawn accounts and the Kontowecker.
     for account in db.all("SELECT * FROM accounts WHERE hidden=0 AND type='giro' AND balance_cents<0"):
-        add(f"overdrawn:{account['id']}", "overdrawn", "alert", f"{account['name']} im Minus",
-            f"Kontostand {format_eur(account['balance_cents'])}. Dispozinsen sind teuer.", today, account_id=account["id"])
+        add(f"overdrawn:{account['id']}", "overdrawn", "alert", "Konto im Minus",
+            f"Kontostand {format_eur(account['balance_cents'])}. Dispozinsen sind teuer.", today, subject=account["name"],
+            account_id=account["id"], amount_cents=account["balance_cents"])
+    _low_balance(db, today, add)
 
-    # Monthly review in the first week of a month.
-    if today.day <= 7:
-        last_month_end = today.replace(day=1) - timedelta(days=1)
-        start, end = month_bounds(last_month_end.strftime("%Y-%m"))
-        if db.scalar("SELECT MIN(booking_date) FROM transactions") and db.scalar("SELECT MIN(booking_date) FROM transactions") <= start.isoformat():
-            s = summarize(db, start, end, classifier)
+    # Rückblick: in the first 7 days of a period, for the period before (design-spec §7.5).
+    period = current_period(db, today)
+    begin = first_booking(db)
+    if period.days_elapsed(today) <= 7 and begin is not None:
+        before = periods_before(db, period, 1, today)
+        if before and before[0].start >= begin:
+            previous = before[0]
+            s = summarize(db, previous.start, previous.end, classifier)
             if s["income"] or s["expenses"]:
                 top = s["groups"][0]["name"] if s["groups"] else None
                 body = f"{format_eur(s['income'])} rein, {format_eur(s['expenses'])} ausgegeben, {format_eur(s['saved'])} gespart."
                 if top:
                     body += f" Am meisten ging für {top} drauf."
-                add(f"review:{start.strftime('%Y-%m')}", "review", "info", f"Dein {MONTHS_DE[start.month - 1]} im Rückblick", body, today, month=start.strftime("%Y-%m"))
+                add(f"review:{previous.label_month}", "review", "info", f"Dein {month_name_de(previous.label_month)} im Rückblick",
+                    body, today, month=previous.label_month)
 
-    # Price change announcements found in e-mails.
+    # Price change announcements found in e-mails (the sender's own words are never shown).
     for email in db.all("SELECT * FROM emails WHERE kind='price_change' AND date>=?", ((today - timedelta(days=45)).isoformat(),)):
-        add(f"mailprice:{email['id']}", "price", "warn", f"Preisänderung angekündigt: {email['sender_name'] or email['sender_addr']}",
-            email["subject"], to_date(email["date"]), email_id=email["id"])
+        add(f"mailprice:{email['id']}", "price", "warn", "Preisänderung angekündigt",
+            "Ein Anbieter hat per E-Mail eine Preisänderung angekündigt. Danach darfst du meist sofort kündigen.",
+            to_date(email["date"]), subject=email["sender_name"] or email["sender_addr"], email_id=email["id"])
 
+    # Sparziele reached.
+    for goal in list_goals(db, today):
+        if goal["status"] == "done":
+            add(f"goal:{goal['id']}:done", "goal", "good", "Sparziel erreicht",
+                f"{format_eur_whole(goal['target'])} sind zusammen – geschafft.", today, subject=goal["name"],
+                goal_id=goal["id"], amount_cents=goal["target"])
+
+    _consents(db, today, add)
+    _fraud_warnings(db, today, add)
     return out
+
+
+def insight_kind(row: dict) -> str:
+    """The push kind of a stored insight (design-spec §7.5)."""
+    type_ = row.get("type") or ""
+    data = row.get("data") if isinstance(row.get("data"), dict) else _data(row)
+    if type_ == "overdue" and (data.get("salary") or row.get("title") == "Gehalt noch nicht da"):
+        return "salary_missing"
+    kind = TYPE_TO_KIND.get(type_, type_)
+    return kind if kind in INSIGHT_KINDS or kind in SECURITY_KINDS else "insight"
+
+
+def _int(value: Any) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def insight_url(row: dict) -> str:
+    """The app route a Hinweis opens (design-spec §7.5); the first match wins."""
+    data = row.get("data") if isinstance(row.get("data"), dict) else _data(row)
+    type_ = row.get("type")
+    if _int(data.get("contract_id")):
+        return f"#/vertraege/{data['contract_id']}" + ("?focus=preis" if type_ == "price" else "")
+    ids = data.get("transaction_ids")
+    if isinstance(ids, list) and ids and _int(ids[0]):
+        return f"#/buchungen?tx={ids[0]}"
+    if type_ == "budget":
+        return "#/ausgaben/budgets"
+    if isinstance(data.get("month"), str) and MONTH.fullmatch(data["month"]):
+        return f"#/ausgaben/rueckblick/{data['month']}"
+    if _int(data.get("account_id")):
+        return f"#/konten/{data['account_id']}"
+    if _int(data.get("goal_id")):
+        return f"#/konten/ziel/{data['goal_id']}"
+    if _int(data.get("connection_id")):
+        return f"#/konten/verbindungen?edit={data['connection_id']}"
+    if type_ == "forecast":
+        return "#/start/prognose"
+    return "#/start/hinweise"
+
+
+def _data(row: dict) -> dict:
+    try:
+        data = json.loads(row.get("data") or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def refresh_insights(db: Database, today: Optional[date] = None) -> int:
@@ -188,10 +381,12 @@ def refresh_insights(db: Database, today: Optional[date] = None) -> int:
     with db.transaction():
         for item in items:
             db.execute(
-                """INSERT INTO insights(key, type, severity, title, body, data, date, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(key) DO UPDATE SET title=excluded.title, body=excluded.body, severity=excluded.severity,
-                   data=excluded.data""",
-                (item["key"], item["type"], item["severity"], item["title"], item["body"], json.dumps(item["data"]), item["date"], now),
+                """INSERT INTO insights(key, type, severity, title, subject, body, data, date, created_at)
+                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET title=excluded.title, subject=excluded.subject, body=excluded.body,
+                   severity=excluded.severity, data=excluded.data""",
+                (item["key"], item["type"], item["severity"], item["title"], item["subject"], item["body"],
+                 json.dumps(item["data"]), item["date"], now),
             )
         for row in db.all("SELECT id, key, type, date FROM insights"):
             if row["key"] in keys:
@@ -201,12 +396,29 @@ def refresh_insights(db: Database, today: Optional[date] = None) -> int:
     return len(items)
 
 
+INSIGHT_FIELDS = ("id", "type", "severity", "title", "subject", "body", "date", "dismissed")
+
+
+def public_insight(row: dict) -> dict:
+    """The fields of a Hinweis the app gets: explicit, with `kind`, `url` and the parsed `data`."""
+    data = _data(row)
+    out = {key: row[key] for key in INSIGHT_FIELDS}
+    out["dismissed"] = bool(out["dismissed"])
+    out["data"] = data
+    out["kind"] = insight_kind({**row, "data": data})
+    out["url"] = insight_url({**row, "data": data})
+    return out
+
+
 def list_insights(db: Database, limit: int = 50) -> list[dict]:
     order = "CASE severity WHEN 'alert' THEN 0 WHEN 'warn' THEN 1 WHEN 'good' THEN 2 ELSE 3 END"
     rows = db.all(f"SELECT * FROM insights WHERE dismissed=0 ORDER BY date DESC, {order}, id DESC LIMIT ?", (limit,))
-    for row in rows:
-        row["data"] = json.loads(row["data"] or "{}")
-    return rows
+    return [public_insight(row) for row in rows]
 
 
-__all__ = ["generate", "refresh_insights", "list_insights", "add_months"]
+def count_insights(db: Database) -> int:
+    return int(db.scalar("SELECT COUNT(*) FROM insights WHERE dismissed=0") or 0)
+
+
+__all__ = ["generate", "refresh_insights", "list_insights", "count_insights", "public_insight", "insight_kind",
+           "insight_url", "INSIGHT_KINDS", "SECURITY_KINDS", "add_months"]
