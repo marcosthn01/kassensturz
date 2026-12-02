@@ -196,10 +196,27 @@ def disable(db: Database, *, keychain: Optional[Keychain], password: Optional[st
     return 0
 
 
+AUTO_QUESTION = "Automatisch weiter abrufen?"
+
+
+def _yes_default(ask_line: Callable[[str], str], say: Callable[[str], Any]) -> bool:
+    """Like setup_mac.TerminalUI.confirm with Enter = ja: asks again on an unclear answer (e.g. „jaa“)."""
+    for _ in range(5):
+        answer = (ask_line("Automatisch weiter abrufen? (ja/nein, Enter = ja) ") or "").strip().lower()
+        if answer in ("", "ja", "j"):
+            return True
+        if answer in ("nein", "n"):
+            return False
+        say("Bitte „ja“ oder „nein“ eingeben.")
+    return False
+
+
 def setup_interactive(db: Database, data_dir: Any = None, *, password: Optional[str] = None,
                       ask: Optional[Callable[[str], str]] = None, ask_line: Optional[Callable[[str], str]] = None,
-                      say: Callable[[str], Any] = print, keychain: Optional[Keychain] = None) -> int:
-    """The question in `kassensturz setup` (called by setup_mac.ACCOUNT_STEPS after the new password)."""
+                      say: Callable[[str], Any] = print, keychain: Optional[Keychain] = None,
+                      confirm: Optional[Callable[..., bool]] = None) -> int:
+    """The question in `kassensturz setup` (called by setup_mac.ACCOUNT_STEPS after the new password). ``confirm`` is
+    the setup's own yes/no question (TerminalUI.confirm); without it the same question is asked through ``ask_line``."""
     ask_line = ask_line or input
     keychain = keychain if keychain is not None else Keychain()
     if not keychain.available():
@@ -209,7 +226,7 @@ def setup_interactive(db: Database, data_dir: Any = None, *, password: Optional[
     say("Soll Kassensturz nach einem Neustart des Macs von selbst weiter abrufen? Dafür liegt der Tresor-Schlüssel "
         "im Schlüsselbund deines Macs. Jedes Programm, das unter deinem Benutzer läuft, könnte ihn dort lesen; er "
         "öffnet aber nur den Lesezugang zur Bank und die Mitteilungen, nie deine Sicherungen.")
-    answer = (ask_line("Automatisch weiter abrufen? (ja/nein) [ja] ") or "").strip().lower()
-    if answer in ("", "ja", "j"):
+    wanted = confirm(AUTO_QUESTION, default=True) if confirm is not None else _yes_default(ask_line, say)
+    if wanted:
         return enable(db, keychain=keychain, password=password, ask=ask, say=say)
     return disable(db, keychain=keychain, password=password, ask=ask, say=say)

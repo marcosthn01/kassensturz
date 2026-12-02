@@ -5,6 +5,7 @@ Every command and every help text is German. `python -m kassensturz --help` list
 
 from __future__ import annotations
 
+import gc
 import logging
 import os
 import socket
@@ -279,6 +280,21 @@ def notify_start_failure(config) -> None:
         log.exception("Mitteilung „Kassensturz konnte nicht starten“ nicht gesendet")
 
 
+# While a worker thread evaluates (an import, a refresh), a waiting thread — the event loop answering another request —
+# gets the interpreter after at most 1 ms instead of Python's 5 ms. A request needs several such turns, so a parallel
+# GET /api/auth/state then waits well under 50 ms instead of about 100 ms. Without contention it changes nothing.
+SWITCH_INTERVAL = 0.001
+
+
+def responsive_threads() -> None:
+    """Before the server starts: short interpreter turns, and the objects of the start (modules, the app) moved out of
+    the garbage collector's way, so a full collection during an import stops every thread for a few milliseconds
+    instead of about 40."""
+    sys.setswitchinterval(SWITCH_INTERVAL)
+    gc.collect()
+    gc.freeze()
+
+
 def serve(config, *, host: Optional[str] = None, port: Optional[int] = None, open_browser: bool = False) -> int:
     import uvicorn
 
@@ -335,6 +351,7 @@ def serve(config, *, host: Optional[str] = None, port: Optional[int] = None, ope
         # proxy_headers=False: netgate.py reads the headers of `tailscale serve` itself (§3.5).
         server = uvicorn.Server(uvicorn.Config(create_app(config), log_level="warning", proxy_headers=False,
                                                log_config=None, access_log=False))
+        responsive_threads()
         try:
             server.run(sockets=[sock])
         finally:
@@ -355,6 +372,7 @@ def serve(config, *, host: Optional[str] = None, port: Optional[int] = None, ope
         webbrowser.open(url)
     # A test copy sits behind its hosting service's proxy (HTTPS ends there); a dev copy trusts no header.
     behind_proxy = config.mode == "test-instance"
+    responsive_threads()
     # log_config=None: uvicorn's loggers propagate into the redacting handlers; no access log.
     uvicorn.run(create_app(config), host=host, port=config.port, log_level="warning", proxy_headers=behind_proxy,
                 forwarded_allow_ips=config.trusted_proxies if behind_proxy else None, log_config=None, access_log=False)

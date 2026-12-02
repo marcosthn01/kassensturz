@@ -5,7 +5,7 @@ im Hintergrund. Rechne mit etwa einer Stunde, vieles davon ist Warten.
 
 **Du brauchst:**
 
-- deinen Mac (macOS 12 oder neuer) und dein iPhone,
+- deinen Mac (macOS 12 oder neuer, mit Apple-Chip oder Intel) und dein iPhone,
 - deinen DKB-Zugang und die DKB-App,
 - ein **neues Kassensturz-Passwort**: mindestens 12 Zeichen, nirgends sonst benutzt, auch nicht in der Testversion.
   Schreib es vorerst auf Papier; am iPhone speicherst du es später im Schlüsselbund,
@@ -26,13 +26,15 @@ Passwörter erscheinen beim Tippen nicht, auch keine Punkte; das ist richtig so.
 
 - **Tun:** Systemeinstellungen → Datenschutz & Sicherheit → FileVault → „Einschalten“. Den Wiederherstellungsschlüssel
   gut aufbewahren, nicht als Datei auf dem Mac.
-- ✓ Dort steht, dass FileVault aktiviert ist. Die Verschlüsselung darf im Hintergrund weiterlaufen.
+- ✓ Dort steht, dass FileVault aktiviert ist.
 - ✗ Ohne FileVault bricht die Installation ab. Kassensturz zeigt ohne FileVault nie Daten.
+- ✗ „FileVault wird beim nächsten Neustart eingeschaltet“: den Mac neu starten. „FileVault verschlüsselt gerade“: warten,
+  bis es fertig ist (Systemeinstellungen → FileVault zeigt den Fortschritt).
 
 ### 2. Tailscale am Mac
 
-- **Tun:** tailscale.com/download → macOS → die **Standalone-Version** laden (nicht zusätzlich die aus dem App Store),
-  installieren, öffnen, anmelden. Nimm ein Konto mit Zwei-Faktor-Schutz.
+- **Tun:** tailscale.com/download → macOS → die **Standalone-Version** laden (nicht die aus dem App Store; die erkennt die
+  Installation und bricht ab), installieren, öffnen, anmelden. Nimm ein Konto mit Zwei-Faktor-Schutz.
 - ✓ Das Tailscale-Symbol in der Menüleiste zeigt „Connected“.
 - ✗ macOS fragt nach einer Erlaubnis (VPN oder Systemerweiterung): erlauben.
 
@@ -44,8 +46,18 @@ Passwörter erscheinen beim Tippen nicht, auch keine Punkte; das ist richtig so.
    „kassensturz“, z. B. `mbp-7f3a`. Der Name wird Teil der Kassensturz-Adresse und steht in öffentlichen
    Zertifikatslisten. Später nicht mehr ändern.
 2. **DNS** → MagicDNS an (meist schon) → bei **HTTPS Certificates** „Enable HTTPS“.
-3. Empfohlen: **Settings → Device management → Device approval** an. Die Zugriffsregeln aus dem
-   [Sicherheitsmodell, Abschnitt 4.2](security-model.md) unter **Access controls** einfügen.
+3. Empfohlen: **Settings → Device management → Device approval** an.
+4. **Access controls** → den ganzen Inhalt im Editor löschen und durch diesen ersetzen, dann **Save**:
+   ```json
+   {
+     "grants": [
+       { "src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["tcp:443"] }
+     ],
+     "nodeAttrs": [],
+     "ssh": []
+   }
+   ```
+   (Dieselben Regeln stehen im [Sicherheitsmodell, Abschnitt 4.2](security-model.md).)
 
 - ✓ Unter DNS stehen dein Tailnet-Name (z. B. `tail1234.ts.net`), MagicDNS an und HTTPS an.
 
@@ -87,9 +99,10 @@ weiterzumachen (Schritt 7).
 ### 7. Installation starten (Mac, Terminal)
 
 - **Tun:** Terminal öffnen, `bash ` tippen (mit einem Leerzeichen dahinter), die Datei `install-mac.command` aus dem
-  Downloads-Fenster ins Terminal ziehen, Enter.
+  Downloads-Fenster ins Terminal ziehen, Enter. Fragt macOS, ob Terminal auf Downloads (später auch Dokumente oder
+  Schreibtisch) zugreifen darf: Erlauben.
 - ✓ Es erscheint „Kassensturz einrichten“, dann „FileVault ist an.“ und „Tailscale ist installiert.“ Danach lädt es
-  ein paar Minuten lang (uv, Python, Kassensturz, Pakete) und stellt dir Fragen:
+  ein paar Minuten lang (uv, Python, Kassensturz, Programmteile) und stellt dir Fragen:
 
 | Frage oder Meldung | Deine Antwort |
 |---|---|
@@ -97,26 +110,33 @@ weiterzumachen (Schritt 7).
 | Liste „Einstellungen deines Macs“ | Nichts. Was dort mit `[ändern]` markiert ist, stellst du später um (Tabelle unten). |
 | „Ein altes Kassensturz läuft noch“, „Alter Hintergrunddienst gefunden“, „Alte Kopie gefunden“ | Enter (= ja). Alte Versionen kommen in den Papierkorb. |
 | macOS: „Terminal möchte auf Dateien in Dokumente / Schreibtisch / Downloads zugreifen“ | Erlauben. Das ist nur für die Suche nach alten Kopien. |
+| macOS: „Terminal möchte System Events steuern“ | Erlauben – nur um alte Anmeldeobjekte zu finden. |
 | „Welche Geräte dürfen Kassensturz öffnen?“ | Enter. Vorgeschlagen ist dein iPhone. Den Mac nicht dazunehmen. |
 | „Dein bisheriges Kassensturz-Passwort“ (nur bei alten Daten) | das alte Passwort. Danach zeigt es deine persönliche Umstiegs-Liste (Schritt 17). |
-| „Neues Kassensturz-Passwort“, „Noch einmal“ | dein neues Passwort, zweimal |
-| „Automatisch weiter abrufen? (ja/nein) [ja]“ | Enter (= ja). Dann ruft Kassensturz auch nach einem Neustart des Macs weiter ab. |
+| „Lege jetzt dein Kassensturz-Passwort fest“, dann „Neues Kassensturz-Passwort“ und „Noch einmal“ | dein neues Passwort, zweimal |
+| „Dein Kassensturz-Passwort“ (bei einer Wiederholung) | dein Kassensturz-Passwort. Es wird nur einmal gefragt. |
+| „Automatisch weiter abrufen? (ja/nein, Enter = ja)“ | Enter (= ja). Dann ruft Kassensturz auch nach einem Neustart des Macs weiter ab. |
 | „Lokale Schnappschüsse jetzt löschen?“ (nur bei alten Daten) | Enter (= ja), dann dein **Mac-Passwort** (das zum Anmelden am Mac). |
-| „Ohne Sandbox weitermachen?“ (nur wenn die Sandbox nicht klappt) | Im Zweifel `nein`, siehe „Wenn etwas nicht klappt“. |
+| „Ohne Sandbox weitermachen?“ (nur wenn die Sandbox nicht klappt) | `nein` = du wartest auf eine korrigierte Version (Update) und versuchst es danach; `ja` = sofort nutzbar, gelb in der Selbstprüfung, später mit `kassensturz setup` wieder an. Siehe „Wenn etwas nicht klappt“. |
 | „Ohne Tailnet Lock weitermachen?“ (nur wenn Tailnet Lock aus ist) | Am besten `nein` und Tailnet Lock einschalten (Schritt 5). Die Einrichtung läuft trotzdem zu Ende; Daten zeigt Kassensturz, sobald Tailnet Lock an ist. Geht Tailnet Lock bei dir nicht: `ja`. Kassensturz merkt sich das, und die Selbstprüfung zeigt es gelb an. Schaltest du Tailnet Lock später doch ein, löscht `kassensturz check` diese Entscheidung von selbst. |
 | „Alle Tailscale-Freigaben auf diesem Mac zurücksetzen?“ (nur wenn dort schon etwas freigegeben ist) | `ja`, wenn du auf diesem Mac sonst nichts über Tailscale teilst. |
 
+- ✓ macOS meldet „Hintergrundobjekt hinzugefügt“: das ist Kassensturz; in Anmeldeobjekte eingeschaltet lassen.
 - ✓ Kurz vor Schluss steht „Kassensturz prüft sich jetzt selbst (bis zu einer Minute) …“. Am Ende steht „== Fertig ==“
   mit der Adresse fürs iPhone, etwa `https://mbp-7f3a.tail1234.ts.net`, und „Fertig. Kassensturz läuft im
-  Hintergrund, auch nach einem Neustart.“ **Schreib dir die Adresse auf.**
+  Hintergrund, auch nach einem Neustart, sobald du am Mac angemeldet bist.“ **Schreib dir die Adresse auf.**
+- „== Fast fertig ==“ heißt: Kassensturz ist eingerichtet, aber ein Schritt fehlt noch; der Satz darunter sagt welcher
+  (zum Beispiel „… zeigt Daten, sobald Tailnet Lock an ist (Schritt 5).“).
 - ✗ Siehe „Wenn etwas nicht klappt“ unten. Du kannst Schritt 7 jederzeit wiederholen; was schon erledigt ist, wird
-  übersprungen.
+  übersprungen. Bricht die Einrichtung ab, läuft ein schon eingerichtetes Kassensturz weiter („Kassensturz läuft
+  weiter wie bisher.“).
 
 ### 8. Prüfen (Mac, Terminal)
 
 - **Tun:** ein **neues** Terminal-Fenster öffnen (⌘ + N) und `kassensturz check` eingeben.
-- ✓ Jede Zeile beginnt mit ✓ und am Ende steht „Alles in Ordnung.“ Zeilen mit `!` sind Hinweise; Kassensturz läuft
-  trotzdem. `–` heißt: freiwillig und nicht eingerichtet (zum Beispiel die Yahoo-Belege).
+- ✓ Am Ende steht „Alles in Ordnung.“ oder „Kassensturz läuft; die Hinweise oben solltest du dir ansehen.“ (dann sind
+  nur !-Hinweise offen). Zeilen mit `!` sind Hinweise; Kassensturz läuft trotzdem. `–` heißt: freiwillig und nicht
+  eingerichtet (zum Beispiel die Yahoo-Belege).
 - ✗ Eine Zeile mit ✗ oder `?`: Darunter steht nach dem Pfeil (→), was du tun musst.
 - Eine Zeile mit `…` („Wird noch geprüft“) ist kein Fehler: Kassensturz ist gerade erst gestartet. Ein paar Minuten
   warten und `kassensturz check` noch einmal.
@@ -130,7 +150,8 @@ weiterzumachen (Schritt 7).
 - **Tun:** In Safari die Adresse aus Schritt 7 öffnen → Teilen → „Zum Home-Bildschirm“ → Hinzufügen. Kassensturz ab jetzt
   **immer vom Home-Bildschirm** öffnen. Mit dem neuen Passwort anmelden; fragt das iPhone „Passwort sichern?“: Sichern.
 - ✓ Du siehst die Übersicht. Ab jetzt setzt Face ID dein Passwort ein.
-- ✗ Die Seite lädt nicht: Ist Tailscale am iPhone an? Ist der Mac wach und angemeldet? Am Mac `kassensturz check`.
+- ✗ Die Seite lädt nicht: Ist Tailscale am iPhone an? Ist der Mac wach und angemeldet? Am Mac `kassensturz check`. Ist
+  dort alles grün und die Seite lädt trotzdem nicht: am Mac `kassensturz setup --tcp`.
 - ✗ Ein Bildschirm erklärt, warum Kassensturz gesperrt ist: Dort steht, was zu tun ist.
 
 ### 10. Mitteilungen und iPhone-Schutz
@@ -296,13 +317,20 @@ kannst du Schritt 7 einfach wiederholen.
 | Ein Doppelklick auf eine `.command`-Datei öffnet ein Textprogramm oder meldet fehlende Rechte | Im Terminal `bash ` tippen, die Datei hineinziehen, Enter. |
 | `zsh: command not found: kassensturz` | Ein neues Terminal-Fenster öffnen. Klappt es dann immer noch nicht: `~/.local/bin/kassensturz` statt `kassensturz`. |
 | „FileVault ist aus“ | Schritt 1, danach Schritt 7 wiederholen. |
+| `bash: …: Operation not permitted` | Systemeinstellungen → Datenschutz & Sicherheit → Dateien und Ordner → Terminal → Downloads an. Danach Schritt 7 wiederholen. |
 | „Tailscale fehlt“ oder ein Hinweis zu MagicDNS oder HTTPS | Schritte 2 und 3, danach Schritt 7 wiederholen. |
-| „Es gibt noch keine freigegebene Version von Kassensturz“ | Auf GitHub ist noch keine Version freigegeben. Erst danach geht es weiter. |
+| „Tailscale läuft nicht“ | Die App Tailscale öffnen (Programme → Tailscale), die Systemerweiterung erlauben, falls macOS fragt, und anmelden. Danach Schritt 7 wiederholen. |
+| „Du hast die App-Store-Version von Tailscale“ | Die App-Store-Version löschen, die von tailscale.com/download installieren, anmelden, Schritt 7 wiederholen. |
+| „Es gibt noch keine freigegebene Version von Kassensturz“ | Auf GitHub ist noch keine Version freigegeben. Das macht einmal, wem das Projekt auf GitHub gehört: github.com/marcosthn01/kassensturz/releases/new?tag=v1.0.0&target=main öffnen und „Publish release“ klicken. Danach Schritt 7 wiederholen. |
+| „Ein Programmteil ließ sich auf diesem Mac nicht installieren“ | Schritt 7 noch einmal. Klappt es wieder nicht: Die Einzelheiten stehen in `~/.config/kassensturz/installation.log`; schick sie dem, der dir bei Kassensturz hilft (darin stehen keine Passwörter). |
 | Git fragt nach „Username“ und „Password“ für github.com | Das Projekt ist auf GitHub privat. Benutzername: dein GitHub-Name. Passwort: **nicht** dein GitHub-Passwort, sondern ein Zugangs-Token: github.com → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token → nur das Repository `kassensturz`, Berechtigung Contents: Read-only. Den Token einfügen (er bleibt unsichtbar), Enter. |
-| „Ohne Sandbox weitermachen?“ | Die Sandbox ist eine Schutzhülle: Kassensturz kommt dann nicht an deine übrigen Dateien (Browser-Anmeldungen, SSH-Schlüssel). Sie hat auf deinem Mac nicht geklappt; den Grund nennt die Zeile darüber. Mit `nein` bricht die Einrichtung ab, nichts ist kaputt. Mit `ja` läuft Kassensturz ohne, die Selbstprüfung zeigt das gelb an; bleib dann auf diesem Mac nicht dauerhaft im Browser bei Broker oder PayPal angemeldet. |
+| „Ohne Sandbox weitermachen?“ | Die Sandbox ist eine Schutzhülle: Kassensturz kommt dann nicht an deine übrigen Dateien (Browser-Anmeldungen, SSH-Schlüssel). Sie hat auf deinem Mac nicht geklappt; den Grund nennt die Zeile darüber. `nein` = du wartest auf eine korrigierte Version (Update) und versuchst es danach; ein schon laufendes Kassensturz läuft so lange weiter wie bisher. `ja` = sofort nutzbar, gelb in der Selbstprüfung, später mit `kassensturz setup` wieder an (sobald die Sandbox klappt); bleib bis dahin auf diesem Mac nicht dauerhaft im Browser bei Broker oder PayPal angemeldet. |
 | ✗ oder `!` bei Tailnet Lock in `kassensturz check` | Tailnet Lock einschalten (Schritt 5); danach wird es von selbst grün. Hattest du „ohne Tailnet Lock“ gewählt, löscht `kassensturz check` diese Entscheidung, sobald Tailnet Lock an ist, und sagt dir das. Geht Tailnet Lock bei dir nicht: `kassensturz setup` und bei „Ohne Tailnet Lock weitermachen?“ `ja`. |
 | „Kassensturz antwortet noch nicht“ | Ein paar Minuten warten, dann `kassensturz check`. Hilft das nicht: Schritt 7 wiederholen. Was schiefging, steht in `~/Kassensturz-Daten/logs/launchd.log` (ohne Passwörter und IBANs). |
 | Das iPhone erreicht Kassensturz unterwegs nicht | Tailscale am iPhone an? Der Mac muss wach und angemeldet sein (Tabelle unten: Ruhezustand). |
+| Die Seite lädt am iPhone nicht, obwohl `kassensturz check` grün ist | Am Mac `kassensturz setup --tcp`. |
+| Kassensturz läuft nach einem Neustart des Macs nicht | Am Mac anmelden (Kassensturz startet erst mit deiner Anmeldung). Systemeinstellungen → Allgemein → Anmeldeobjekte → bei „Im Hintergrund erlauben“ Kassensturz bzw. „python“ einschalten. Dann `kassensturz check`. |
+| „Im Programmordner wurde etwas verändert“ (beim Update) | Schritt 7 wiederholen und bei „Programm neu laden (deine Daten bleiben)?“ Enter (= ja). Danach das Update noch einmal. |
 | Die Selbstprüfung meldet „Neues Gerät in deinem Tailscale“ | Ist es deins und soll es Kassensturz öffnen: `kassensturz geraete hinzufuegen`. Sonst in login.tailscale.com entfernen. |
 | „Belege aus dem Yahoo-Postfach“ ist gelb | `kassensturz yahoo status` zeigt den Grund. Hat Yahoo das App-Passwort abgelehnt (z. B. weil du es dort gelöscht hast) oder fehlt es nach einem Update: neues App-Passwort generieren und `kassensturz yahoo einrichten` (Schritt 18). „Seit über 2 Stunden kein Abruf“ heißt meist: Der Mac hat geschlafen oder du warst abgemeldet. |
 
@@ -324,7 +352,7 @@ kannst du Schritt 7 einfach wiederholen.
   nach `~/Kassensturz-Sicherungen`, solange der Mac läuft. Seltener oder gar nicht von selbst abrufen: Konten →
   Bankverbindungen → „Abrufen“.
 - **Alle 180 Tage:** die Bankfreigabe erneuern. Kassensturz erinnert dich 14 Tage vorher; dann Konten →
-  Bankverbindungen → DKB → „Erneuern“. **Nur dann.** Eine Aufforderung zu einem anderen Zeitpunkt kommt nicht von
+  Bankverbindungen → DKB → „Lesezugriff erneuern“. **Nur dann.** Eine Aufforderung zu einem anderen Zeitpunkt kommt nicht von
   Kassensturz.
 - **Tailscale** meldet sich am Mac nach einiger Zeit ab (Key expiry). Kassensturz warnt 14 Tage vorher; dann in der
   Tailscale-App am Mac neu anmelden.
@@ -341,4 +369,5 @@ kannst du Schritt 7 einfach wiederholen.
   neues App-Passwort (z. B. nach dem Löschen bei Yahoo): `kassensturz yahoo einrichten`.
 - **Entfernen:** `uninstall-mac.command` im Programmordner. Deine Daten bleiben, außer du tippst `löschen`. Das
   Belege-Programm für Yahoo und die Datei mit seinem App-Passwort gehen mit; das App-Passwort löschst du dann noch bei
-  Yahoo.
+  Yahoo. Zum Schluss fragt es „Auch das Hilfsprogramm uv und seinen Zwischenspeicher entfernen?“ – Enter (= ja), wenn du
+  uv sonst nicht benutzt.

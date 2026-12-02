@@ -859,8 +859,9 @@ function assistantBank(b, ctx) {
         <p class="section-foot">In der App lässt sich bewusst kein Bankzugang anlegen. Kassensturz fragt nie nach deinem Bank-Passwort oder deiner PIN.</p>`;
   }
   const csvTitle = csvOnly ? "So kommen deine Umsätze herein" : b.key === "dkb" ? "Kreditkarte und ältere Umsätze" : "Ältere Umsätze";
+  // W04b: the bank is the source, Kassensturz the reader; Trade Republic exports from its app.
   const csvLead = csvOnly
-    ? html`<p class="vb-lead">${b.name} liest Kassensturz nur aus der CSV-Datei. So gibst du nirgends deine Zugangsdaten ein.</p>`
+    ? html`<p class="vb-lead">Die Umsätze von ${b.name} holt Kassensturz aus einer CSV-Datei, die du ${b.key === "traderepublic" ? "in der App" : "im Online-Banking"} exportierst. So gibst du nirgends deine Zugangsdaten ein.</p>`
     : b.key === "dkb" ? html`<p class="vb-lead">Die Visa-Karte und Umsätze, die älter als 90 Tage sind, holst du als CSV-Datei aus dem Online-Banking.</p>` : "";
   const csvBlock = csv
     ? html`${groupHead(csvTitle)}${csvLead}${csvSteps(b)}

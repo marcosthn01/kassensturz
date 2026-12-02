@@ -9,7 +9,10 @@ dependencies = [
     "fastapi>=0.115",
     "uvicorn>=0.30",
     "python-multipart>=0.0.9",
-    "cryptography>=42",
+    # cryptography 49 and newer ship no macOS wheel for Intel Macs; those keep 48.0.1, the last release with one
+    # (docs/security-model.md §4.5). Every other platform gets the newest locked version.
+    "cryptography>=50.0.2; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    "cryptography>=48.0.1,<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
     "requests>=2.31",
     "certifi>=2024.2",
     "tzdata>=2024.1",

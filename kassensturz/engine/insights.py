@@ -24,7 +24,7 @@ from ..db import Database, utcnow
 from . import recurring
 from .analysis import Classifier, first_booking, load_transactions, summarize
 from .budgets import budget_status
-from .forecast import build_forecast, current_period, periods_before
+from .forecast import build_forecast, current_period, periods_before, salary_contract, salary_late
 from .goals import list_goals
 from .taxonomy import HABIT_CATEGORIES, Categories
 from .text import (add_months, alnum_key, format_day_de, format_eur, format_eur_whole, mask_ibans_in_text, month_name_de,
@@ -273,7 +273,8 @@ def generate(db: Database, today: Optional[date] = None, now: Optional[datetime]
         out.append({"key": key, "type": type_, "severity": severity, "title": title, "body": body, "date": on.isoformat(),
                     "subject": subject_text(subject), "data": data})
 
-    contracts = [recurring.effective(c) for c in db.all("SELECT * FROM contracts WHERE user_state<>'ignored'")]
+    contracts = [recurring.effective(c) for c in db.all(
+        f"SELECT * FROM contracts WHERE user_state<>'ignored' AND {recurring.SHOWN_CONTRACT_SQL}")]
     classifier = Classifier(db)
 
     # Salary arrived.
@@ -285,6 +286,10 @@ def generate(db: Database, today: Optional[date] = None, now: Optional[datetime]
             add(f"salary:{c['id']}:{c['last_date']}", "salary", "good", "Dein Gehalt ist da",
                 f"{format_eur(booked)} sind eingegangen.", to_date(c["last_date"]), subject=c["name"],
                 contract_id=c["id"], amount_cents=booked)
+
+    # „Gehalt noch nicht da": the salary contract and the rule of the forecast (`salary_late`), nothing else.
+    salary = salary_contract(db)
+    late = salary_late(db, today) if salary else None
 
     # Price changes, new and overdue contracts, notice periods.
     for c in contracts:
@@ -312,10 +317,11 @@ def generate(db: Database, today: Optional[date] = None, now: Optional[datetime]
                 f"Erwartet war {format_eur(abs(c['amount_cents']))} um den {_dot(format_day_de(c['next_date'], today))} "
                 "Gekündigt oder nur verspätet?",
                 to_date(c["next_date"]), subject=c["name"], contract_id=c["id"], amount_cents=c["amount_cents"])
-        if c["status"] == "overdue" and c["is_salary"] and c["direction"] == "in":
-            add(f"overdue:{c['id']}:{c['next_date']}", "overdue", "warn", "Gehalt noch nicht da",
-                f"Erwartet war es um den {_dot(format_day_de(c['next_date'], today))}", to_date(c["next_date"]), subject=c["name"],
-                contract_id=c["id"], salary=True)
+        if salary is not None and c["id"] == salary["id"]:
+            if late:
+                add(f"overdue:{c['id']}:{late['expected']}", "overdue", "warn", "Gehalt noch nicht da",
+                    f"Erwartet war es um den {_dot(format_day_de(late['expected'], today))}", to_date(late["expected"]),
+                    subject=c["name"], contract_id=c["id"], salary=True)
         elif c["status"] == "overdue" and c["direction"] == "in":
             add(f"overdue:{c['id']}:{c['next_date']}", "overdue", "info", "Noch nicht eingegangen",
                 f"Erwartet waren {format_eur(c['amount_cents'])} um den {_dot(format_day_de(c['next_date'], today))}",

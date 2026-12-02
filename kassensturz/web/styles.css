@@ -1249,7 +1249,8 @@ table.data tr:last-child td { border-bottom: 0; }
   position: fixed; display: flex; flex-direction: column; background: var(--surface-sheet); box-shadow: var(--shadow-sheet);
   max-width: var(--sheet-max); margin: 0 auto; overflow: hidden; outline: none;
   transform: translateY(calc(100% + 48px));
-  transition: transform var(--dur-sheet) var(--ease-spring), top var(--dur-base) var(--ease-spring), max-height var(--dur-base) var(--ease-spring);
+  transition: transform var(--dur-sheet) var(--ease-spring), top var(--dur-base) var(--ease-spring), bottom var(--dur-base) var(--ease-spring),
+    max-height var(--dur-base) var(--ease-spring);
 }
 .overlay.is-open .sheet { transform: none; }
 .overlay.is-closing .sheet { transform: translateY(calc(100% + 48px)); transition: transform var(--dur-dismiss) var(--ease-in); }
@@ -1906,8 +1907,14 @@ ol.steps li { margin-bottom: 8px; }
 :root.large-text .item:not(.no-lead):not(.date-lead) > .end { padding-left: 48px; }
 :root.large-text .item > .value { order: 5; flex: 1 0 100%; max-width: none; text-align: left; white-space: normal; }
 :root.large-text .item:not(.no-lead) > .value { padding-left: 48px; }
-:root.large-text .item > .btn.small, :root.large-text .item.is-next > .btn { order: 6; margin-left: 40px; }
-:root.large-text .item .title, :root.large-text .item .meta { white-space: normal; overflow-wrap: break-word; }
+:root.large-text .item > .btn.small, :root.large-text .item.is-next > .btn { order: 6; }
+/* the button lines up under the text: past the lead icon, or flush in a row without one (W13b) */
+:root.large-text .item:not(.no-lead) > .btn.small, :root.large-text .item.is-next:not(.no-lead) > .btn { margin-left: 40px; }
+:root.large-text .item .title, :root.large-text .item .meta {
+  white-space: normal; overflow-wrap: break-word; hyphens: auto; -webkit-hyphens: auto; hyphenate-limit-chars: 10 4 4;
+}
+/* nothing is cut at large text: subtitles and Hinweis texts show every line („Alle 8" stays the way to the list) */
+:root.large-text .subtitle, :root.large-text .hint .text { display: block; -webkit-line-clamp: unset; line-clamp: none; overflow: visible; }
 :root.large-text .item.date-lead { grid-template-columns: max-content minmax(0, 1fr); grid-template-areas: "lead title" "lead meta" "lead end"; }
 :root.large-text .item.date-lead:has(> svg.chev) { grid-template-columns: max-content minmax(0, 1fr) max-content; grid-template-areas: "lead title chev" "lead meta chev" "lead end chev"; }
 :root.large-text .item.date-lead > .end { justify-self: start; align-items: flex-start; }
@@ -1925,3 +1932,8 @@ ol.steps li { margin-bottom: 8px; }
 :root.large-text .ws-name { flex: 1 1 0; min-width: 60%; -webkit-line-clamp: unset; line-clamp: none; display: block; }
 :root.large-text .ws-balance { flex: 1 0 100%; margin-left: 28px; }
 :root.large-text .chart-captions > .cap { white-space: normal; }
+/* a Mac command chip: the command on its own full-width line (it still scrolls sideways), „Kopieren" under it,
+   so the button never covers the command (W13b) */
+:root.large-text .cmd-row { flex-wrap: wrap; row-gap: 6px; padding: 8px 12px 10px; }
+:root.large-text .cmd-text { flex: 1 0 100%; }
+:root.large-text .cmd-copy { align-self: flex-start; }

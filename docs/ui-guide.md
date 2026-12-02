@@ -108,6 +108,11 @@ export async function render(view, route, app) {
 - **Raw HTML**: every `raw(…)` with a non-constant argument and every `innerHTML`/`insertAdjacentHTML`
   line is pinned by hash in `tests/test_web_shell.py`. A page should need none: use `` html`…` `` and
   `mount()`. If you really need one, report it; the lead reviews and pins it.
+- **Names only where a role allows one** (round 2, W11; axe `aria-prohibited-attr`): never `aria-label` or
+  `aria-labelledby` on a `<p>`, `<div>`, `<span>`, `<code>`, `<strong>` … without a role – VoiceOver reads it
+  unreliably. A spoken amount goes into `<span class="sr-only">11,99 Euro im Monat</span>` with the digits in
+  `<span aria-hidden="true">` (as `hero()` does; „≈" is spoken „etwa"); a named box gets a role (`status`,
+  `group`, `img`, `radiogroup` …). A test scans every template (`tests/test_web_shell.py`).
 - German copy exactly as in the design spec; no English UI words.
 
 ## 4. Helpers (`lib/dom.js`)
@@ -137,7 +142,7 @@ Unchanged: `html`, `raw`, `esc`, `mount`, `on(root, type, selector, fn)`, `$`, `
 | `tag(tone, text, iconName)` | `good`\|`warning`\|`critical`\|`neutral`\|`shared`, glyph + word |
 | `disclosure({title, lead, meta, amount, body, open, id})` | disclosure row + collapsible body |
 | `segmented({name, options: [{value, label}], value, label, fit, panel})` | emits bubbling `change` CustomEvent (`event.detail.value`) on `[data-seg=name]`; ←/→ work. A pure choice is a radio group (`role=radio`, `aria-checked`); only a control that switches a panel passes `panel` (the panel's id): then it is a tab list with `aria-controls`, and the page gives the panel `role="tabpanel"` (Verträge). `fit: true`: the labels shrink (to 11 px at most, like iOS) so the longest one fits its segment instead of ending in „…" (settings cells; the desktop sidebar uses a menu row „Darstellung  Automatisch ⌄" instead); the control must take its width from its container (block, grid cell, stretched flex item). `--seg-fs` caps the size (default 15 px) |
-| `chips(items, {name, radio, label, wrap})` | items `{label, value, active, menu, removable}`; radio chips emit `change` on `[data-chips=name]`. A chip's `<span>` label is inline-flex with a 6 px gap (glyph + word). Removable chips (active filters) are calm: fill background, ink text, ✕ in `--ink-2`; the label is `button.chip-main[data-value]` (≥ 44 px wide), the ✕ `button.chip-x[data-remove=value]` (44 × 44) |
+| `chips(items, {name, radio, label, wrap})` | items `{label, value, active, menu, removable}`; radio chips emit `change` on `[data-chips=name]`. With `label` the row is named: `role="radiogroup"` with `radio`, else `role="group"` („Aktive Filter"). A chip's `<span>` label is inline-flex with a 6 px gap (glyph + word). Removable chips (active filters) are calm: fill background, ink text, ✕ in `--ink-2`; the label is `button.chip-main[data-value]` (≥ 44 px wide), the ✕ `button.chip-x[data-remove=value]` (44 × 44) |
 | `menu(anchorEl, [{value, label, checked, danger, separatorBefore}], {label})` | popover → Promise<value \| undefined>. Inside a sheet it lies above the topmost sheet (and below toasts), so it can be used in sheets |
 | `switchRow({name, label, help, checked, disabled})`, `amountInput(name, cents, {label})`, `searchField({name, placeholder, value, cancel})` | form pieces (§4.19); the search field has clear + phone „Abbrechen" built in. The field sits in a `label.search-hit` that is a 44 px target (no band needed around it), the ✕ is 44 × 44 |
 | `sheet(title, content, {detent = "auto", lead, trail, foot, onClose, wide, dismissible, className, ariaLabel, opener})` | → `{element, body, foot, close(value), done, setTitle, setDetent, markClean, markDirty}`. `"auto"` is medium when the content fits, else as tall as the content needs up to the large size (no empty band above the foot). `opener`: where the focus returns (default: what had the focus, or what had it when `busy()` started). Tab stays inside the sheet (only visible, not inert controls count). When even the title's longest word does not fit between lead and trail (large text), the title takes its own row under them. With the keyboard open the sheet sits on top of it (`--kb`). `lead`/`trail` = `{label, action(sheetApi) \| "close", strong, disabled}`; no trail = close circle. With a `lead`, edits make an overlay tap, Escape and a lead without its own action („Abbrechen") ask „Änderungen verwerfen?". Old content keeps working: `[data-close]` closes, `.sheet-actions` is styled. The grabber is a 44 × 44 target (sheet edge into the middle of the title row; lead/trail buttons stay on top); lead and trail keep their width and a long title wraps between words onto a second, balanced line (never „…", also at 130 % text) – pages need no head or grabber rules |
@@ -148,7 +153,7 @@ Unchanged: `html`, `raw`, `esc`, `mount`, `on(root, type, selector, fn)`, `$`, `
 | `busy(button, asyncFn)` | spinner replaces the leading glyph, width locked, `aria-busy`; the button keeps the focus (`aria-disabled`, taps ignored) instead of becoming `disabled` |
 | `copyText(text, {message = "Kopiert.", error = COPY_FAILED})` | clipboard (fallback: `execCommand`) → Promise<boolean>: `true` only when it was copied, never a success toast when it was not. Toasts `message` on success and `error` (an error toast) on failure; `null` leaves the toast to you. Call it from a tap |
 | `emptyState({icon, title, text, action, level})` | `action` = markup or `{label, href \| action, primary}`; the title is an `h2` (`level: 3` inside a section); every button of it has the same width; compat positional form |
-| `skeleton("list" \| "hero" \| "start" \| n)` | whole-page shapes; a number = only n rows (inside a page) |
+| `skeleton("list" \| "hero" \| "start" \| n)` | whole-page shapes; a number = only n rows (inside a page). The box is `role="status"` with a `.sr-only` „Wird geladen" (no `aria-label` on the `<div>`) |
 
 Class rules that pages no longer repeat: `.section-link` is ≥ 44 px wide (short „Alle"); `.item.date-lead`
 rows are 60 px (8 px padding); in `.item.setting` the title keeps its width and a long `.value` gives way
@@ -163,7 +168,11 @@ parts stay on one line each; `button.section-link` is a section head link that o
 first line and the meta across the full width below (two lines rather than „…"). Wrap a „›" that is part
 of a link's text in `<span aria-hidden="true">`. Fields never go below 16 px (iOS would zoom in). At large
 text (1rem ≥ 28 px, `html.large-text`) rows stack (amount on its own line), form rows put the label above
-the field and section heads wrap – pages need no rules of their own for it.
+the field, section heads wrap, row titles hyphenate long words („Kündigungs-frist", never inside a short
+word) and subtitles and Hinweis texts show every line instead of „…"; a row's `.btn.small` takes its own line
+under the text (40 px in past the lead icon, flush in a `.no-lead` row), and a Mac command chip puts the
+command on its own full-width line (it still scrolls sideways) with „Kopieren" under it (W13b) – pages need no
+rules of their own for it.
 
 ## 4a. API client, security helpers, jobs and push (F2)
 
@@ -423,7 +432,8 @@ Unchanged: `eur(cents, {sign, round})`, `eurParts`, `dateDE`, `dateShort`, `dayL
   It reports console and page errors, CSP violations (the server's real CSP), visible or labelled
   „NaN"/„undefined"/„null"/„[object", `scrollWidth > 390` and elements sticking out on the right,
   hit areas below 44 × 44 (own box, its `<label>`, or the `::before`/`::after` extension of the shared
-  classes; links inside running text are exempt), and content hidden under the tab bar at the end of
+  classes; links inside running text are exempt), an `aria-label` on an element without a fitting role
+  (§3 „Names only where a role allows one"), and content hidden under the tab bar at the end of
   the page. Exit code 0 = clean, 1 = findings (listed in German), 2 = the gate could not run. **Look at
   every image yourself** – the gate cannot judge design. It presses Shift once per page, because the
   server locks a session after 5 minutes without real input.
@@ -436,6 +446,9 @@ Unchanged: `eur(cents, {sign, round})`, `eurParts`, `dateDE`, `dateShort`, `dayL
 - Shared pieces have their own Chromium test, `tests/web/browser_shared.cjs` (run by
   `tests/test_web_shell.py`): page lifetime under view transitions, menus in sheets, sheet heads,
   search field, chips, copy, „Als Tabelle", attention rows, booking rows and receipts.
+- The second review round's page items (W01–W23) have theirs, `tests/web/browser_round.cjs` (also run by
+  `tests/test_web_shell.py`): late salary, Mindestlaufzeit, connect and CSV texts, push re-enable, 16 px
+  fields, focus and names, large text, charts, dates, budgets, Konten, Hilfe, Buchungen and the welcome.
 
 ## 10. Open decisions (for the lead)
 

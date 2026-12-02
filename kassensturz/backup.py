@@ -518,12 +518,16 @@ def setup_interactive(db: Database, data_dir: Any = None, *, password: Optional[
             say("Die bisherigen Sicherungen bleiben mit dem damaligen Passwort verschlüsselt.")
         db.set_setting(SETTING, new_key_pair(password))
     try:
+        earlier = folder.is_dir() and any(folder.glob("*.kbak"))
+    except OSError:
+        earlier = False
+    try:
         path = write_backup(db, folder)
     except (BackupError, OSError) as exc:
         say(str(exc) if isinstance(exc, BackupError) else "Die erste Sicherung ließ sich nicht schreiben.")
         return 1
-    say(f"Verschlüsselte Sicherungen: jeden Tag in {folder} (erste: {path.name}). Öffnen kann sie nur dein "
-        "Kassensturz-Passwort.")
+    first = "" if earlier else f" (erste: {path.name})"  # a re-run of the setup adds one more; it is not the first
+    say(f"Verschlüsselte Sicherungen: jeden Tag in {folder}{first}. Öffnen kann sie nur dein Kassensturz-Passwort.")
     return 0
 
 

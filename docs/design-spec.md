@@ -306,7 +306,7 @@ Unknown routes show the empty state „Seite nicht gefunden" with the button „
 
 | Page | Grid | Left column | Right column |
 |---|---|---|---|
-| Übersicht | `7fr 5fr`, gap 24 | hero, Prognose, Nächste 7 Tage, Konten (moved here at ≥ 1000 px, so both columns end at about the same height, W16) | Hinweise, Einrichten, Budgets, trust line |
+| Übersicht | `7fr 5fr`, gap 24 | hero, Prognose, Nächste 7 Tage, and Konten when that lets both columns end closer to the same height (measured after the chart is drawn, W16) | Hinweise, Einrichten, Budgets, Konten otherwise, trust line |
 | Ausgaben (≥ 1200 px) | `1fr 380px` | hero, tiles, Nach Kategorien | Budgets, Verlauf (12 periods), Feste Kosten, Einnahmen, Händler |
 | Konten (≥ 1200 px) | `1fr 380px` | hero, chart, Wallet | Sparziele, Rücklagen, Verbindungen |
 
@@ -1537,6 +1537,8 @@ a.item:active, button.item:active { background: var(--fill-pressed); }
   - rows: a 36 px squircle plus lines at 60 % and 40 %.
 - `.skeleton { background: var(--fill); border-radius: 6px; }`
 - Opacity pulses 1 → .55 → 1 over 1.4 s, only under `prefers-reduced-motion: no-preference`. No shimmer gradient.
+- For VoiceOver the skeleton box is `role="status"` with a visually hidden „Wird geladen" (round 2, W11); never an
+  `aria-label` on the `<div>` itself.
 
 **Spinner.** `.spinner` 20 px (16 in buttons), border 2.5 px `--separator-strong`, top border `--tint`, 0.8 s linear rotation. Under reduced motion it rotates at 1.6 s.
 
@@ -1794,7 +1796,8 @@ Signatures are the contract between packages. Keep the old exports working (mark
 - `dateTile(iso)`, `iconTile(name, {tint = false})`, `tag(tone, text, iconName)`
 - `segmented({name, options: [{value, label}], value})`
   - Emits a bubbling `change` CustomEvent with `detail.value` on the container `[data-seg=name]`.
-- `chips(items: [{label, value, active, menu, removable}], {name, radio})`
+- `chips(items: [{label, value, active, menu, removable}], {name, radio, label})`
+  - With `label` the row is named: `role="radiogroup"` with `radio`, else `role="group"` (active filters).
 - `menu(anchorEl, items: [{value, label, checked, danger, separatorBefore}])` → Promise<value | undefined>
 - `switchRow({name, label, help, checked})`, `amountInput(name, cents, {label})`, `searchField({name, placeholder, value})`
 - `sheet(title, content, {detent = "auto", lead, trail, foot, onClose, wide, dismissible = true})` → `{element, body, close(value), done, setTitle(text), setDetent(d)}`
@@ -1872,7 +1875,9 @@ app can never run them. Every place shows them the same way, from `lib/shared.js
   Sicherheitsgründen geht das nur dort."; `lead: ""` when the sentence stands right above), then one row with the
   command in monospace on `--fill` and „Kopieren" (`.btn.small`, aria-label „Befehl {cmd} kopieren") in the same row,
   then the plain button „So geht das am Mac". Only plain `kassensturz …` words (`macCommand()`); anything else renders
-  nothing. Words never break inside („--jahr").
+  nothing. Words never break inside („--jahr"). At large text (`html.large-text`, 1rem ≥ 28 px) the chip wraps: the
+  command on its own full-width line (a long one still scrolls sideways), „Kopieren" under it, so the button never
+  covers the command (W13b).
 - „So geht das am Mac" (`macHelpSheet()`, `macHelpButton()`): one shared sheet with the three Terminal steps of
   docs/mac-einrichtung.md: „⌘ + Leertaste drücken, „Terminal“ tippen, Enter.", „Den Befehl einfügen (⌘ + V), Enter.",
   „Fertig, wenn Kassensturz es meldet."
@@ -2136,18 +2141,28 @@ y  59 ┌───────────────────────�
   | „Puffer" | `−buffer` | `buffer > 0` |
   | „Rücklage für Jahresverträge" | `−reserve` | `reserve > 0` |
   | „Noch frei" | `free` | always; `--t-headline`, with a 1 px `--separator-strong` rule above |
+  | „Übliche Ausgaben bis zum Gehalt (etwa {eurWhole(pace)} pro Tag)" | `−usual_rest` | `usual_rest` given (W16) |
+  | „Voraussichtlich übrig am {period.end}" | `free − usual_rest` | `usual_rest` given; `--t-headline` like „Noch frei" |
 
+- Sentence under the group (`pace > 0`): „Bis zum Gehalt rechnet Kassensturz mit Ausgaben so wie bisher: etwa {eurWhole(pace)} pro Tag.
+  Dann bleiben am {period.end} etwa {eurWhole(free − usual_rest)}." (W16; „Bis Monatsende …" in calendar mode)
 - Footer: „Puffer und Rücklage stellst du unter Einstellungen › Berechnung ein. Welche Konten mitzählen, unter Einstellungen › Konten."
-- Foot: plain „Prognose ansehen" → `#/start/prognose`.
+- Foot: plain „Prognose ansehen" → `#/start/prognose`. The sheet opens with detent `auto`, so the foot sits right under
+  the content (no empty band).
 
 **Prognose page** `#/start/prognose`.
 - **Question:** „Wie entwickelt sich mein Kontostand bis zum Gehalt und danach?"
 - **Header:** back „‹ Übersicht", large title „Prognose". Subtitle: explain „So entwickeln sich deine Alltagskonten, wenn du so weitermachst wie bisher.", context „Alltagskonten · {n} Konten".
-- **Hero md:**
-  - label „Tiefster Stand bis zum Gehalt"
-  - value `period_lowest.balance`
+- **Hero md** (W16: hero and table end in the same number):
+  - label „Voraussichtlich übrig bis zum Gehalt" („Voraussichtlich übrig am {end}" / „… am Monatsende" in the other modes)
+  - value `free − usual_rest`, the last line of „So rechnet Kassensturz"
   - status exactly as on the Übersicht
-  - explain „Am {date} – danach kommt dein Gehalt." (salary mode) or „Am {date}." (otherwise)
+  - explain „Noch frei {eurWhole(free)}, abzüglich deiner üblichen Ausgaben bis dahin."
+  - the lowest point stays in the chart (marker „Tiefster Stand" and the chart's name)
+  - without `usual_rest` from the server: label „Tiefster Stand bis zum Gehalt", value `period_lowest.balance`, explain
+    „Am {date} – danach kommt dein Gehalt." (salary mode) or „Am {date}." (otherwise)
+  - salary late (W01): label „Voraussichtlich übrig – dein Gehalt ist noch nicht da", the explain starts with „Erwartet war
+    es am {date}. Kassensturz rechnet bis dahin mit der nächsten Woche."; no salary marker, no „Gehalt am …"
 - **Range control:** segmented [30 Tage | 60 Tage | 120 Tage], default 60. It is client-side slicing of `curve`.
 - **Chart card:**
   - caption „Kontostand Alltagskonten", sub „ab heute, Tag für Tag"
@@ -2823,7 +2838,8 @@ Every row → `#/vertraege/{id}` (price rows with `?focus=preis`).
 8. **Manual accounts:** row „Kontostand ändern" → sheet with `amountInput` (`PATCH {balance}`).
 9. **Depot accounts:** section „Positionen", rows (no avatar):
    - title = name; meta „{qty} Stück × {price}"; a smaller third line with the ISIN in mono; then the gain line with
-     arrow „↑ +1.338,06 € seit Kauf · +15,6 %" (`--good-text` / `--critical-text` for a loss)
+     arrow „↑ +1.338,06 € seit Kauf · +15,6 %" (`--good-text` / `--critical-text` for a loss); when it wraps, the
+     „·" stays at the end of the first line and the second starts with the percent (W20)
    - end = value
    - footer: a depot from a CSV export „Kurse aus deinem letzten {institution}-Export, Stand {date}. Neuer Stand mit
      dem nächsten Export." (`updated_at` = the date of the price, B16); a connected depot „Kurse von {institution},
@@ -2928,7 +2944,10 @@ Every row → `#/vertraege/{id}` (price rows with `?focus=preis`).
 > shows „Einmal am Mac einrichten" – step 1 the command `kassensturz bank` in the Mac command block (§4.29a), step 2
 > „Kassensturz richtet dort einen Lesezugang bei der DKB ein (über den Dienst Enable Banking). Nach deinem
 > Bank-Passwort fragt es nie.", step 3 „Lesezugriff bei der Bank erlauben" in Bankverbindungen – and the CSV way for
-> the card and older bookings. „In der App lässt sich bewusst kein Bankzugang anlegen." E-Mail-Belege: outside the
+> the card and older bookings. „In der App lässt sich bewusst kein Bankzugang anlegen." Every other bank gets the CSV
+> way only („So kommen deine Umsätze herein"), lead „Die Umsätze von {Bank} holt Kassensturz aus einer CSV-Datei, die
+> du im Online-Banking exportierst. So gibst du nirgends deine Zugangsdaten ein." – for Trade Republic „in der App"
+> instead of „im Online-Banking" (W04b). E-Mail-Belege: outside the
 > Mac install one sentence where it is set up, one line on what it does, the command `kassensturz yahoo einrichten`
 > and „Fertig" (W24). The rest of this section is kept as the original design record.
 

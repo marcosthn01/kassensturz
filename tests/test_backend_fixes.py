@@ -623,3 +623,112 @@ def test_the_daily_checkpoint_runs_once_a_day(api):
     db.checkpoint = lambda: calls.append(1) or original()
     sync.daily_checkpoint()
     assert calls == []
+
+
+# -- round 2: hiding an account keeps its contracts (NEW-01) ------------------------------------------------------
+
+
+def _contract_settings(client) -> dict:
+    return {c["id"]: (c["name"], c["user_name"], c["note"], c["notice_kind"], c["term_end"], c["user_state"])
+            for c in client.get("/api/contracts").json()["items"]}
+
+
+def test_hiding_an_account_and_showing_it_again_keeps_every_contract(demo):
+    items = demo.get("/api/contracts").json()["items"]
+    netflix = next(c["id"] for c in items if c["name"] == "Netflix")
+    assert demo.patch(f"/api/contracts/{netflix}", json={"note": "Familienabo"}, headers=H).status_code == 200
+    ignored = next(c["id"] for c in items if c["name"] == "MVG")
+    assert demo.patch(f"/api/contracts/{ignored}", json={"user_state": "ignored"}, headers=H).status_code == 200
+    before = _contract_settings(demo)
+    assert before[netflix][2] == "Familienabo" and "Kfz-Versicherung" in {v[0] for v in before.values()}
+    on_first = {c["id"] for c in demo.get("/api/contracts").json()["items"] if c["account_id"] == 1}
+    assert netflix in on_first
+    assert demo.patch("/api/accounts/1", json={"hidden": True}, headers=H).status_code == 200
+    hidden = demo.get("/api/contracts").json()
+    assert not {c["id"] for c in hidden["items"]} & on_first       # counts nowhere while hidden …
+    assert not {i["id"] for i in hidden["reserve"]["items"]} & on_first
+    assert demo.get(f"/api/contracts/{netflix}").json()["note"] == "Familienabo"   # … but is kept
+    assert demo.patch("/api/accounts/1", json={"hidden": False}, headers=H).status_code == 200
+    assert _contract_settings(demo) == before                      # same ids, names, notes, still ignored
+
+
+# -- round 2: the server stays responsive during an import (B15) --------------------------------------------------
+
+
+def test_the_import_form_is_read_in_the_worker_not_on_the_event_loop(api, monkeypatch):
+    import asyncio
+
+    from kassensturz.api import app as app_module
+
+    seen = []
+    real = app_module.read_import_form
+
+    def spy(body, content_type):
+        try:
+            asyncio.get_running_loop()
+            seen.append("event loop")
+        except RuntimeError:
+            seen.append("worker")
+        return real(body, content_type)
+
+    monkeypatch.setattr(app_module, "read_import_form", spy)
+    result = _import(api, DKB_A, "dkb.csv")
+    assert seen == ["worker"] and result["inserted"] > 0
+
+
+@pytest.mark.parametrize("form, files, status", [
+    ({"account_id": "abc"}, True, 400),
+    ({"account_id": "1.5"}, True, 400),
+    ({}, False, 400),                                  # no file
+    ({"account_id": ""}, True, 200),                   # empty: automatic recognition
+])
+def test_the_import_form_is_checked_as_before(api, form, files, status):
+    kwargs = {"files": {"file": ("dkb.csv", DKB_A.encode(), "text/csv")}} if files else {"files": {"x": ("", b"", "text/plain")}}
+    response = api.post("/api/import/csv", data=form, headers=H, **kwargs)
+    assert response.status_code == status
+    if status == 400:
+        assert response.json() == {"detail": "Ungültige Anfrage."}
+
+
+def test_the_import_form_refuses_what_is_no_form(api):
+    plain = api.post("/api/import/csv", content=DKB_A.encode(), headers={**H, "Content-Type": "text/csv"})
+    assert plain.status_code == 400 and plain.json() == {"detail": "Ungültige Anfrage."}
+    boundary = "xyz"
+    many = "".join(f'--{boundary}\r\nContent-Disposition: form-data; name="f{i}"\r\n\r\nx\r\n' for i in range(20))
+    many += f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="a.csv"\r\n\r\n{DKB_A}\r\n--{boundary}--\r\n'
+    response = api.post("/api/import/csv", content=many.encode(),
+                        headers={**H, "Content-Type": f"multipart/form-data; boundary={boundary}"})
+    assert response.status_code == 400 and response.json() == {"detail": "Ungültige Anfrage."}
+
+
+def test_read_import_form_takes_the_file_and_the_account():
+    from kassensturz.api.app import read_import_form
+
+    body = ('--b\r\nContent-Disposition: form-data; name="account_id"\r\n\r\n 7 \r\n'
+            '--b\r\nContent-Disposition: form-data; name="file"; filename="u.csv"\r\nContent-Type: text/csv\r\n\r\n'
+            'a;b\r\n1;2\r\n--b--\r\n').encode()
+    assert read_import_form(body, "multipart/form-data; boundary=b") == (b"a;b\r\n1;2", 7)
+    assert read_import_form(body.replace(b" 7 ", b""), 'multipart/form-data; boundary="b"') == (b"a;b\r\n1;2", None)
+
+
+def test_the_server_starts_with_short_interpreter_turns(tmp_path, monkeypatch):
+    """Before uvicorn runs: 1 ms switch interval and the start's objects frozen out of the garbage collector."""
+    import gc
+    import sys
+
+    import uvicorn
+
+    from kassensturz import __main__ as cli
+
+    monkeypatch.setattr("kassensturz.logsetup.setup", lambda *_a, **_k: None)
+    monkeypatch.setenv("KASSENSTURZ_INITIAL_PASSWORD", "lang-genug-1")
+    seen = {}
+    monkeypatch.setattr(uvicorn, "run", lambda *_a, **_k: seen.update(interval=sys.getswitchinterval(),
+                                                                       frozen=gc.get_freeze_count()))
+    old = sys.getswitchinterval()
+    try:
+        assert cli.serve(Config(data_dir=tmp_path, mode="dev", port=18999)) == 0
+    finally:
+        sys.setswitchinterval(old)
+        gc.unfreeze()
+    assert seen["interval"] == cli.SWITCH_INTERVAL == 0.001 and seen["frozen"] > 0

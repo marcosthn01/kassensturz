@@ -208,7 +208,7 @@ capped at 1–36.
 | `balance_date` | date\|null | |
 | `include_liquid` | 0\|1 | Alltagskonto: counts for „Noch frei" and the Prognose |
 | `include_networth` | 0\|1 | Counts for Vermögen |
-| `hidden` | 0\|1 | Ausgeblendet: counts nowhere |
+| `hidden` | 0\|1 | Ausgeblendet: counts nowhere. Its detected contracts keep their `id` and every setting of the owner, but while it is hidden they are left out of `GET /api/contracts` (items, sums, `reserve`), the forecast, budgets, Hinweise and the Rückblick (§2.9) |
 | `shared` | 0\|1 | Gemeinschaftskonto |
 | `holders` | string | Account holders as the bank reports them („Max Mustermann und Lena Schneider") |
 | `demo` | 0\|1 | Sample data |
@@ -320,7 +320,7 @@ detail, contract bookings, category report, CSV import answer).
 | `projected_end` | int | What is expected to be left at the period end: `free − usual_rest` (so the Puffer and the reserve are subtracted, like in `free`) |
 | `shortfall` | int | `−projected_end` when negative, else 0 |
 | `status` | `ok`\|`tight`\|`short` | Hero status: Reicht / Wenig Spielraum / Es fehlen {shortfall}. `short` when `projected_end < 0`; else `tight` when `projected_end < max(7 × pace, 50 €)`, when `free < 0` (the Puffer is attacked) or while `salary_late` is set; else `ok` |
-| `salary_late` | `{expected: date}`\|null | The salary has not come by the 2nd business day after its expected date (`expected`). From that day the Hinweis „Gehalt noch nicht da" appears. While it is late the period runs on (§2.1): the late salary is not counted in `income_in`; it is expected on `period.salary_date` |
+| `salary_late` | `{expected: date}`\|null | The salary has not come by the 2nd business day after its expected date (`expected`). From that day the Hinweis „Gehalt noch nicht da" appears — exactly then and only for this contract (the salary contract of §2.1: the owner's confirmed salary, else the detected one); another income that is overdue gets „Noch nicht eingegangen". While it is late the period runs on (§2.1): the late salary is not counted in `income_in`; it is expected on `period.salary_date` |
 | `period_lowest` | `{balance, date}` | Lowest point until the period end |
 | `lowest` | `{balance, date}` | Lowest point over the whole horizon |
 | `runway` | `{date, days, horizon_days}` | First day below 0 (`date`/`days` null if never within the horizon) |
@@ -418,6 +418,26 @@ creditor id and mandate reference), within ±20 % of the amount and inside the c
 no date after its `effective_term_end`, and none at all when it has no term end (e.g. „Monatlich kündbar") or once that
 end has passed; the forecast (§2.6, `overview.upcoming_week`) leaves out the same payments. A contract that is not
 cancelled renews, so its dates go on past `effective_term_end`.
+
+**Detection keeps the owner's settings.** A detected contract that is not found again (its bookings were excluded,
+its account was deleted) is deleted only when it carries nothing the owner set. With any of `user_state`, `user_name`, `note`,
+`user_category_id`, `user_salary`, `cancelled_at`, `provider_email`, `provider_address`, `term_end`, or a
+`notice_kind`/`cancel_notice_days` other than the automatic „monthly, 30 days" start of a subscription
+(„Streaming & Abos"), its `status` becomes `ended` instead; a later detection of the same direction, merchant and
+rhythm takes the same row (same `id`, name, note, notice settings) up again. The detected contracts of a **hidden
+account** are not touched at all while it is hidden (detection does not see its bookings, their links stay):
+`GET /api/contracts` (items and sums), `reserve`, the forecast, budgets, Hinweise and the Rückblick leave them out
+until the account is shown again, and then they carry on with the same `id`. `GET /api/contracts/{id}` still answers
+for them. Contracts added by hand (`manual: 1`) are listed as before.
+
+**The salary is followed month by month** (detection, before any grouping by amount). From one salary booking the
+next is expected one month later: of the payer's bookings within ±7 days of that day the one whose amount is closest
+to the previous salary is the salary, whatever its amount (Weihnachtsgeld in it); a month without one takes a
+booking up to 14 days away whose amount is within ±25 % (a salary that came late); a month without either is
+skipped. The payer's other bookings (an extra payment at an older salary amount, a booking on a second account, a
+separate Weihnachtsgeld, a second part) never join or start the salary contract: they become a contract of their own
+(`is_salary` false) only when they recur at least 3 times on their own rhythm. A payer whose booking days lie 20
+days apart or less (weekly wages) keeps the grouping by amount.
 
 ### 2.10 Insight (Hinweis)
 
@@ -1275,7 +1295,11 @@ nicht gelesen werden.").
 depot_account_id: int|null}` (`created`: a new account was made for the file). 400 with a German reason when nothing
 could be read („Die Datei ist keine lesbare CSV-Datei. Bitte die Originaldatei aus dem Online-Banking wählen, nicht
 eine in Excel oder Numbers gespeicherte.", „Die Datei hat mehr als 50.000 Buchungen. Exportiere einen kürzeren
-Zeitraum.", …); **403** on the test instance („In der Testversion lassen sich keine Kontoauszüge einlesen …").
+Zeitraum.", …); **403** on the test instance („In der Testversion lassen sich keine Kontoauszüge einlesen …",
+before the file is read). A malformed form (not `multipart/form-data`, no `file` part with a file name, an
+`account_id` that is not a whole number, more than 8 parts) → 400 „Ungültige Anfrage.". The form is read in the
+worker thread together with the import, never on the event loop, so other requests keep answering (< 50 ms) while a
+big file is imported.
 **Target account** without `account_id`: the account with the file's own IBAN (preamble or own-account column, never
 a counterparty's); a credit card by type `credit` and the card's last four digits (`external_id` `csv:card:{last4}`);
 Trade Republic its one account; a file without IBAN the one account remembered for its bank (`csv:bank:{bank}`), never

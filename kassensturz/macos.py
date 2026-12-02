@@ -48,11 +48,18 @@ GIT = "/usr/bin/git"
 XCODE_SELECT = "/usr/bin/xcode-select"
 OSASCRIPT = "/usr/bin/osascript"
 
+# Only the app from tailscale.com/download (docs/mac-einrichtung.md step 2): its CLI is the app binary. A command-line
+# install (Homebrew's tailscaled) talks over a Unix socket the sandbox profile does not allow (security model §3.22).
+TAILSCALE_APP = "/Applications/Tailscale.app"
 TAILSCALE_CANDIDATES = (
-    "/Applications/Tailscale.app/Contents/MacOS/Tailscale",  # standalone and App Store app
-    "/usr/local/bin/tailscale",
-    "/opt/homebrew/bin/tailscale",
+    TAILSCALE_APP + "/Contents/MacOS/Tailscale",
 )
+TAILSCALE_NOT_RUNNING = ("Tailscale läuft nicht. Öffne die App Tailscale (Programme → Tailscale), erlaube die "
+                         "Systemerweiterung, falls macOS fragt, und melde dich an.")
+# What the CLI says when it cannot reach the Tailscale app or daemon on this Mac.
+TAILSCALE_UNREACHABLE = re.compile(
+    r"failed to connect|is Tailscale running|connection refused|no such file or directory|dial unix|"
+    r"cannot connect|not running", re.I)
 DOCKER_CANDIDATES = (
     "/usr/local/bin/docker",
     "/opt/homebrew/bin/docker",
@@ -863,7 +870,8 @@ class Tools:
                 self._tailscale = candidate
                 return candidate
         found = self.which("tailscale")
-        if found and os.path.isabs(found):
+        # A `tailscale` on the PATH counts only as the app's own CLI (a link into the app bundle).
+        if found and os.path.isabs(found) and os.path.realpath(found).startswith(TAILSCALE_APP + "/"):
             self._tailscale = found
         return self._tailscale
 
@@ -880,6 +888,8 @@ class Tools:
         result = self._tailscale_run(["status", "--json"], "Tailscale")
         if isinstance(result, Probe):
             return result
+        if not result.error and not result.stdout.strip() and TAILSCALE_UNREACHABLE.search(result.stderr or ""):
+            return Probe("stopped", TAILSCALE_NOT_RUNNING, "NotRunning")
         if result.error or not result.stdout.strip():
             return unknown_from(result, "Tailscale")
         return parse_tailscale_status(result.stdout)
@@ -972,8 +982,11 @@ class Tools:
         """Interactive: sudo asks for the Mac password in the Terminal (V21)."""
         return self.run([SUDO, TMUTIL, "deletelocalsnapshots", "/"], interactive=True, timeout=600)
 
-    def tm_encryption(self) -> Probe:
-        """Are all Time Machine destinations encrypted? encrypted / unencrypted / none / unknown (V21)."""
+    def tm_encryption(self, allow_diskutil: bool = True) -> Probe:
+        """Are all Time Machine destinations encrypted? encrypted / unencrypted / none / unknown (V21).
+
+        ``allow_diskutil=False`` (the sandboxed server, whose profile does not allow diskutil): a local destination
+        then stays unknown instead of starting diskutil."""
         result = self.run([TMUTIL, "destinationinfo", "-X"])
         if result.error:
             return unknown_from(result, "Time Machine")
@@ -988,6 +1001,9 @@ class Tools:
                     f"Ob die Time-Machine-Sicherung „{dest.get('Name', '?')}“ verschlüsselt ist, lässt sich hier nicht "
                     "sehen. Prüfe es in den Time-Machine-Einstellungen („Verschlüsselt“)."
                 )))
+                continue
+            if not allow_diskutil:
+                states.append(Probe("unknown", "Ob die Backup-Platte verschlüsselt ist, wird am Mac im Terminal geprüft."))
                 continue
             info = self.run([DISKUTIL, "info", "-plist", mount])
             states.append(parse_diskutil_encryption(info.stdout) if info.ok else unknown_from(info, "Backup-Platte"))
@@ -1119,6 +1135,9 @@ class Tools:
         if not docker:
             return Probe("none", "Docker ist nicht installiert.", [])
         result = self.run([docker, "ps", "-a", "--format", "{{json .}}"], timeout=20)
+        if not result.ok and not result.error and re.search(r"Cannot connect to the Docker daemon|daemon running",
+                                                           result.stderr or "", re.I):
+            return Probe("not_running", "Docker ist installiert, läuft aber gerade nicht.", [])
         if not result.ok:
             return unknown_from(result, "Docker-Container")
         found = []

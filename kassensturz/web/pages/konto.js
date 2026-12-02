@@ -93,8 +93,9 @@ function positionsSection(a, positions) {
     const tone = gain > 0 ? "up" : gain < 0 ? "down" : "";
     const arrow = gain ? icon(gain > 0 ? "arrow-up" : "arrow-down", { size: 13 }) : "";
     // „↑ +1.338,06 € seit Kauf · +15,6 %" (W30): the gain says what it is measured against; the percent
-    // never breaks away from its sign, and the arrow sits on the first line (W20).
-    const gainText = gain !== null ? html`${eur(gain, { sign: true })} seit Kauf${gainPct !== null ? html` <span class="nowrap">· ${signedPct(gainPct)}</span>` : ""}` : "";
+    // never breaks away from its sign, and the arrow sits on the first line (W20). The „·" is glued to
+    // the end of the first part, so a wrap leaves it there and line 2 starts with the percent (W20, round 2).
+    const gainText = gain !== null ? html`${eur(gain, { sign: true })} seit Kauf${gainPct !== null ? html`&nbsp;· <span class="nowrap">${signedPct(gainPct)}</span>` : ""}` : "";
     return html`<div class="item no-lead kt-position">
       <span class="body"><span class="title">${p.name || p.isin || "Position"}</span>
         <span class="meta">${qty} Stück${price !== null ? ` × ${eur(price)}` : ""}</span>

@@ -48,6 +48,10 @@ NET_MODULE = "kassensturz/net.py"
 # Terminal-only modules that may use http.client for one thing: asking the local server for
 # /api/health (setup). Only HTTPConnection to a loopback literal, never HTTPS, never another host.
 LOCAL_HTTP_ONLY = {"kassensturz/setup_mac.py": {"http.client"}}
+# Narrow exceptions outside the server package: the read-only Yahoo fetcher talks IMAP (its own rules are in
+# tests/test_mail_guard.py), and the Docker test copy's start script fetches the public program from GitHub (it never
+# runs on the Mac, and its file name cannot be imported).
+MODULE_EXCEPTIONS = {"kassensturz_mail/": {"imaplib"}, "docker-entrypoint.py": {"urllib.request"}}
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 # Packages that must never be in the lockfile (security-model §3.2).
 FORBIDDEN_PACKAGES = {"fints", "sepaxml", "mt-940", "dkb-robo", "seleniumbase", "selenium", "curl-cffi"}
@@ -85,8 +89,15 @@ def _rel(path: Path, root: Path) -> str:
 
 
 def python_files(root: Path = ROOT) -> list[Path]:
-    package = root / "kassensturz"
-    return sorted(p for p in package.rglob("*.py") if "__pycache__" not in p.parts)
+    """Every Python file of the tree except the tests. The server runs with the program folder on its import path,
+    so code in any folder (also a new one next to kassensturz/) or a new top-level file is importable."""
+    out = []
+    for path in root.rglob("*.py"):
+        parts = path.relative_to(root).parts
+        if parts[0] == "tests" or any(part in ("__pycache__", ".venv", ".git") for part in parts):
+            continue
+        out.append(path)
+    return sorted(out)
 
 
 def web_files(root: Path = ROOT) -> list[Path]:
@@ -190,7 +201,11 @@ def money_violations(root: Path = ROOT) -> list[str]:
         rel, text = _rel(path, root), _source(path)
         tree = _tree(path)
         local_only = LOCAL_HTTP_ONLY.get(rel, set())
+        allowed = set().union(*(names for prefix, names in MODULE_EXCEPTIONS.items()
+                                if rel == prefix or (prefix.endswith("/") and rel.startswith(prefix))))
         for module in sorted(_imported_modules(tree)):
+            if _matches(module, allowed):
+                continue
             if _matches(module, FORBIDDEN_MODULES):
                 out.append(f"{rel}: imports {module}")
             if _matches(module, HTTP_MODULES) and rel != NET_MODULE and not _matches(module, local_only):

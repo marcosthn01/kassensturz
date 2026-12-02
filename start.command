@@ -1,7 +1,11 @@
 #!/bin/bash
+# shellcheck disable=SC1111,SC2317
+# (SC1111: „…“ sind deutsche Anführungszeichen im Text. SC2317: das „exit“ nach main ist Absicht, siehe unten.)
 # Kassensturz starten.
 #
-# Mac: Doppelklick. Ist Kassensturz eingerichtet, startet es den Hintergrunddienst neu und zeigt
+# Mac: im Finder ⌘ + ⇧ + G → ~/Kassensturz-Programm → Doppelklick auf diese Datei. Klappt das nicht:
+# Terminal öffnen, „bash “ tippen (mit einem Leerzeichen dahinter), diese Datei ins Fenster ziehen, Enter.
+# Ist Kassensturz eingerichtet, startet es den Hintergrunddienst neu, wartet, bis er antwortet, und zeigt
 # dir die Adresse fürs iPhone. Sonst startet es die Einrichtung (install-mac.command).
 # Kassensturz ist dann nur über Tailscale erreichbar, nie direkt im WLAN.
 #
@@ -15,7 +19,7 @@ say() { printf '%s\n' "$*"; }
 finish() {
   if [ -t 0 ] && [ -t 1 ]; then
     printf '\n'
-    read -r -p "Enter drücken, um das Fenster zu schließen. " _ || true
+    read -r -p "Enter drücken zum Beenden. " _ || true
   fi
 }
 
@@ -23,6 +27,25 @@ fail() {
   printf '\nAbgebrochen: %s\n' "$*" >&2
   finish
   exit 1
+}
+
+answers_mac() {
+  # Antwortet der neu gestartete Dienst? Höchstens 30 Sekunden lang, direkt über seine Datei-Verbindung
+  # (oder, bei der Einrichtung mit --tcp, über den Anschluss nur auf diesem Mac).
+  local tries=0 url="http://localhost/api/health" args
+  args=(--unix-socket "$HOME/Kassensturz-Daten/run/ks.sock")
+  if grep -q '"transport": "tcp"' "$HOME/.config/kassensturz/setup.json" 2>/dev/null; then
+    args=()
+    url="http://127.0.0.1:48484/api/health"
+  fi
+  while [ "$tries" -lt 30 ]; do
+    if /usr/bin/curl -fs --max-time 2 ${args[@]+"${args[@]}"} "$url" 2>/dev/null | grep -Eq '"ok": *true'; then
+      return 0
+    fi
+    sleep 1
+    tries=$((tries + 1))
+  done
+  return 1
 }
 
 start_mac() {
@@ -34,7 +57,12 @@ start_mac() {
     /bin/launchctl kickstart -k "gui/$(id -u)/$label" >/dev/null 2>&1 \
       || /bin/launchctl bootstrap "gui/$(id -u)" "$plist" >/dev/null 2>&1 \
       || fail "Kassensturz ließ sich nicht starten. Im Terminal: kassensturz check"
-    say "Kassensturz läuft (neu gestartet)."
+    say "Kassensturz startet neu …"
+    if answers_mac; then
+      say "Kassensturz läuft (neu gestartet)."
+    else
+      say "Kassensturz antwortet noch nicht. Prüfe es mit kassensturz check."
+    fi
     url="$(/usr/bin/plutil -extract url raw -o - "$HOME/.config/kassensturz/setup.json" 2>/dev/null || true)"
     if [ -n "$url" ]; then
       say "Auf dem iPhone: $url"

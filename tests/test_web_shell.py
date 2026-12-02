@@ -7,8 +7,9 @@ table and safeTarget, lib/api.js activity header, step-up retry and wipe), and o
 header, step-up sheet, blocked screens, privacy cover, logout wipe, zero CSP violations), plus one of
 ``tests/web/browser_shared.cjs`` for the shared pieces (each page's cleanup runs exactly once when its
 view leaves, also under view transitions; menus in sheets; sheet heads; dom.js, charts.js and
-shared.js helpers). Guards for third-party text (Hinweis and receipt subjects). The Node and browser
-parts skip when node or Playwright is missing.
+shared.js helpers), and one of ``tests/web/browser_round.cjs`` for the second review round's page items
+(W01–W23). Guards for third-party text (Hinweis and receipt subjects). The Node and browser parts skip
+when node or Playwright is missing.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ WEB = ROOT / "kassensturz" / "web"
 NODE_TESTS = sorted((ROOT / "tests" / "web").glob("*.test.mjs"))
 BROWSER_TEST = ROOT / "tests" / "web" / "browser_shell.cjs"
 SHARED_TEST = ROOT / "tests" / "web" / "browser_shared.cjs"
+ROUND_TEST = ROOT / "tests" / "web" / "browser_round.cjs"
 TEXT_SUFFIXES = {".js", ".mjs", ".css", ".html", ".webmanifest", ".json", ".svg"}
 
 
@@ -169,7 +171,6 @@ PINNED_SINKS = {
         "14f6898e3154": (1, "section id through esc()"),
         "de4bce4ea29c": (1, "group tag name from a fixed list, esc(cls)"),
         "8694f4e2ff61": (1, "row aria-label through esc()"),
-        "e44b1c4d737c": (1, "chips aria-label through esc()"),
         "37a792d55c73": (1, "menu popover: html`` result"),
         "a23c1e8a694f": (1, "toast icon"),
         "198c0d34ae95": (1, "sheet head button: fixed slot name"),
@@ -233,6 +234,32 @@ def test_the_shell_itself_writes_no_raw_html():
     shell = {"kassensturz/web/app.js", "kassensturz/web/lib/api.js", "kassensturz/web/lib/jobs.js", "kassensturz/web/lib/push.js",
              "kassensturz/web/sw.js"}
     assert [entry for entry in _sink_lines() if entry[0] in shell] == []
+
+
+# -- names only where a role allows one (round 2, W11; axe aria-prohibited-attr) ------------------------------
+#
+# A <p>, <div>, <span> … without a role is "generic"/"paragraph": aria-label is not allowed there and VoiceOver
+# reads it unreliably. A spoken amount goes into a .sr-only span with the digits aria-hidden (hero() in dom.js);
+# a named box gets a role (status, group, img …).
+
+PLAIN_TAG = re.compile(r"<(p|div|span|code|strong|em|b|i|small|del|ins|sub|sup|pre)\b([^<>]*)>", re.S)
+
+
+def _plain_names(text: str) -> list[str]:
+    return [match.group(0)[:120] for match in PLAIN_TAG.finditer(text)
+            if re.search(r"(?<![\w-])aria-label(?:ledby)?=", match.group(2)) and not re.search(r"(?<![\w-])role=", match.group(2))]
+
+
+def test_no_name_on_an_element_without_a_role():
+    found = [f"{rel(path)}: {tag}" for path in web_files(".js", ".html") for tag in _plain_names(path.read_text(encoding="utf-8"))]
+    assert found == []
+
+
+def test_the_name_guard_sees_a_label_on_a_paragraph():
+    assert _plain_names('<p class="hero-value" aria-label="${spoken}">') != []
+    assert _plain_names('<div class="skeleton-rows" aria-busy="true" aria-label="Wird geladen">') != []
+    assert _plain_names('<div class="skeleton-page" role="status"><span class="sr-only">Wird geladen</span>') == []
+    assert _plain_names('<span class="spinner" role="img" aria-label="Wird geladen">') == []
 
 
 # -- third-party text (security-model §3.23, item third-party-text-ui) ------------------------------------
@@ -367,6 +394,26 @@ def test_sw_cache_allowlist_is_real_shell_files():
         assert f"/{imported}" in shell, imported
 
 
+def test_index_preloads_the_start_modules_and_carries_the_build_id():
+    """W05: one build id in index.html and sw.js (the server writes it in), and modulepreload for app.js's imports."""
+    index = (WEB / "index.html").read_text(encoding="utf-8")
+    assert re.search(r'<meta name="ks-build" content="__KS_BUILD__">', index)
+    assert "const CACHE = \"kassensturz-shell-__KS_BUILD__\";" in (WEB / "sw.js").read_text(encoding="utf-8")
+    preloads = set(re.findall(r'<link rel="modulepreload" href="([^"]+)">', index))
+    imported = set(re.findall(r'from "\./(lib/[a-z]+\.js)"', (WEB / "app.js").read_text(encoding="utf-8")))
+    assert imported and imported <= preloads, imported - preloads
+    assert "maximum-scale" not in index and "user-scalable" not in index  # W07: pinch zoom stays possible
+
+
+def test_manifest_has_a_maskable_icon():
+    """W08: icon-512.png once for „any" and once as a maskable icon (Android and the iOS splash)."""
+    manifest = json.loads((WEB / "manifest.webmanifest").read_text(encoding="utf-8"))
+    big = [(icon["src"], icon.get("purpose")) for icon in manifest["icons"] if icon.get("sizes") == "512x512"]
+    assert ("icon-512.png", "any") in big and ("icon-512.png", "maskable") in big
+    for icon in manifest["icons"]:
+        assert (WEB / icon["src"]).is_file(), icon["src"]
+
+
 # -- Chromium against a real server ----------------------------------------------------------------------
 
 
@@ -464,3 +511,37 @@ def test_the_shell_in_chromium(live_server):
     assert report["csp"] == []
     assert report["errors"] == []
     assert len(report["checks"]) >= 25
+
+
+def test_review_round_in_chromium(live_server):
+    """The second review round on the pages (W01–W23): late salary, Mindestlaufzeit, connect texts, push re-enable,
+    16 px inputs, focus and names (busy, failed submits, radiogroups, list items), large text, charts, dates, budgets,
+    Konten, Hilfe, Mitteilungen, Buchungen controls and the welcome example."""
+    report = _run_browser(ROUND_TEST, live_server, timeout=300)
+    failed = {name: value for name, value in report["checks"].items() if value is not True}
+    assert report["errors"] == []
+    assert failed == {}
+    assert report["csp"] == []
+    expected = {
+        "login_in_main_with_error_described", "login_eye_keeps_its_name", "toast_host_ready_at_start", "busy_keeps_the_focus",
+        "error_toast_is_an_alert", "salary_late_start", "salary_late_prognose", "salary_on_time_unchanged", "start_hero_per_day",
+        "start_hero_names_the_shared_account", "compact_line_without_area", "compact_line_caption_has_the_amount",
+        "compact_line_without_tap_hint", "setup_salary_question", "week_link_is_specific", "row_meters_are_pictures",
+        "calc_sheet_pace_and_rest", "prognose_hero_equals_table_end", "prognose_chart_svg_hidden", "segmented_choice_is_a_radiogroup",
+        "segmented_arrow_moves_the_choice", "detail_bar_material_when_scrolled", "sentence_strips_a_trailing_period",
+        "dates_keep_together", "budget_refund_capped", "budget_used_up_by_carry", "budget_words_one_layout",
+        "push_reenable_notice_on_start", "push_reenable_notice_on_mitteilungen", "mitteilungen_groups", "inputs_at_least_16px",
+        "buchungen_segmented_and_filter_button", "buchungen_cancel_hidden_while_collapsed", "buchungen_day_groups_lazy",
+        "date_row_in_german", "large_text_class_follows_the_size", "ausgaben_groesste_haendler", "budgets_names_start_with_visible_words",
+        "wallet_strips_are_list_items_and_links", "notgroschen_foot", "new_goal_name_starts_visible",
+        "failed_submit_focuses_the_first_invalid_field", "konto_shared_switch_in_art", "konto_balance_spoken_by_text",
+        "minterm_preset_offered", "minterm_future_shows_the_date", "minterm_past_is_monthly", "letter_preview_without_inner_scroll",
+        "letter_sheet_returns_the_focus", "reserve_names_quarterly_payments", "other_banks_by_csv",
+        "assistant_sentence_only_with_the_bank_interface", "trade_republic_export_path", "csv_guide_names_the_tested_banks", "hilfe_rules", "welcome_example_is_a_picture",
+        "push_denied_names_the_iphone_settings",
+        # round 2: W11 names only where a role allows one, W20 depot gain wrap, W13b large text, W04b CSV lead
+        "no_name_on_plain_elements", "contract_amount_spoken_by_text", "contract_variable_amount_spoken_as_etwa",
+        "skeleton_is_a_status_with_text", "depot_gain_dot_ends_the_first_line", "large_text_button_flush_without_lead",
+        "large_text_command_on_its_own_line", "csv_lead_names_the_bank_as_the_source",
+    }
+    assert expected <= set(report["checks"]), expected - set(report["checks"])

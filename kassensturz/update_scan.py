@@ -642,7 +642,7 @@ def python_imports(tree: ast.AST) -> tuple:
             name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
             if name in RISKY_CALLS:
                 calls.add(name)
-            if name in ("__import__", "import_module", "resolve_name", "locate", "run_module", "find_spec") and node.args:
+            if name in ("__import__", "import_module", "resolve_name", "locate", "run_module") and node.args:
                 arg = node.args[0]
                 if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.strip():
                     module = arg.value.split(":", 1)[0].strip()  # resolve_name("pkg.mod:attr")
@@ -683,10 +683,10 @@ def check_python(entries: dict, report: ScanReport, installed: Optional[dict],
         if in_mail:
             for text in mail_rule_findings(source, tree, rel):
                 report.add(VERBOTEN, "mail_write", text, rel)
-        if rel.startswith("kassensturz/") and "tests" in tops:
+        if "tests" in tops:
             report.add(VERBOTEN, "imports_tests", "Programmcode lädt Testcode, der nicht geprüft wird.", rel)
         if stdlib is not None and allowed_tops is not None:
-            for module in sorted(tops - stdlib - OWN_PACKAGES - allowed_tops - FORBIDDEN_MODULES):
+            for module in sorted(tops - stdlib - OWN_PACKAGES - allowed_tops - FORBIDDEN_MODULES - {"tests"}):
                 report.add(VERBOTEN, "unknown_import", (
                     f"Lädt „{module}“ – weder Python selbst noch ein geprüftes Paket aus uv.lock. So käme ungeprüfter "
                     "Code ins Programm."), rel)

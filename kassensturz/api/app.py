@@ -20,11 +20,17 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import quote
 
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.datastructures import MutableHeaders
 import anyio
+try:
+    import python_multipart as multipart
+    from python_multipart.multipart import parse_options_header
+except ModuleNotFoundError:  # python-multipart before 0.0.13
+    import multipart  # type: ignore[no-redef]
+    from multipart.multipart import parse_options_header  # type: ignore[no-redef]
 
 from .. import __version__ as PROGRAM_VERSION
 from .static import WebBundle, WebFiles
@@ -103,7 +109,11 @@ MAX_JSON_BODY = 256 * 1024
 MAX_WALLET_BODY = 20 * 1024
 MAX_CSV_BODY = 20 * 1024 * 1024 + 64 * 1024  # the file plus its multipart envelope
 MAX_CSV_ROWS = 50_000
+MAX_CSV_FILE = 20 * 1024 * 1024
 CSV_TOO_MANY_ROWS = "Die Datei hat mehr als 50.000 Buchungen. Exportiere einen kürzeren Zeitraum."
+# The import form has `file` and `account_id`; a few more parts are ignored, many are refused.
+MAX_IMPORT_PARTS = 8
+MAX_IMPORT_FIELD = 64
 TR_WHOLE_PERIOD = ("Exportiere den ganzen Zeitraum: Diese Datei reicht nicht bis zur ältesten Buchung zurück, der Kontostand "
                    "wird aus allen Buchungen berechnet.")
 # Answered even in blocked mode: the CLI's liveness check and the reason for the phone's screen.
@@ -338,6 +348,59 @@ async def run_blocking(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any
     """Database, CSV and pipeline work of an `async` handler runs in a worker thread, so the event loop keeps
     answering other requests (a parallel GET /api/auth/state stays fast during an import)."""
     return await anyio.to_thread.run_sync(partial(fn, *args, **kwargs))
+
+
+def read_import_form(body: bytes, content_type: str) -> tuple[bytes, Optional[int]]:
+    """`file` and the optional `account_id` of the import form (api-contract §3.15) from the raw multipart body.
+
+    Runs in the worker thread together with the import. Anything malformed (no multipart body, no `file` part with a
+    file name, an `account_id` that is not a whole number, too many parts) answers 400 „Ungültige Anfrage.", as the
+    form validation did before."""
+    kind, params = parse_options_header(content_type or "")
+    boundary = params.get(b"boundary")
+    if kind != b"multipart/form-data" or not boundary:
+        raise RequestValidationError([])
+    parts: list[dict] = []
+    header = [b"", b""]
+
+    def part_begin() -> None:
+        if len(parts) >= MAX_IMPORT_PARTS:
+            raise RequestValidationError([])
+        parts.append({"headers": {}, "data": bytearray()})
+
+    def header_end() -> None:
+        parts[-1]["headers"][header[0].strip().lower()] = header[1]
+        header[0] = header[1] = b""
+
+    def header_field(data: bytes, start: int, end: int) -> None:
+        header[0] += data[start:end]
+
+    def header_value(data: bytes, start: int, end: int) -> None:
+        header[1] += data[start:end]
+
+    def part_data(data: bytes, start: int, end: int) -> None:
+        parts[-1]["data"] += memoryview(data)[start:end]
+
+    callbacks = {"on_part_begin": part_begin, "on_part_data": part_data, "on_header_field": header_field,
+                 "on_header_value": header_value, "on_header_end": header_end}
+    try:
+        parser = multipart.MultipartParser(boundary, callbacks)
+        parser.write(body)
+        parser.finalize()
+    except ValueError:  # python-multipart's parse errors (English texts) never reach the owner
+        raise RequestValidationError([]) from None
+    data: Optional[bytes] = None
+    account_text = ""
+    for part in parts:
+        _, options = parse_options_header(part["headers"].get(b"content-disposition", b""))
+        name = options.get(b"name")
+        if name == b"file" and b"filename" in options:
+            data = bytes(part["data"])
+        elif name == b"account_id" and b"filename" not in options:
+            account_text = part["data"].decode("utf-8", "replace").strip()
+    if data is None or len(account_text) > MAX_IMPORT_FIELD or (account_text and not re.fullmatch(r"[+-]?\d+", account_text)):
+        raise RequestValidationError([])
+    return data, int(account_text) if account_text else None
 
 
 def host_allowed(host_header: str, extra: set[str]) -> bool:
@@ -1071,7 +1134,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         liquid = accounts_payload("WHERE a.include_liquid=1 AND a.hidden=0")
         salary = None
         for row in db.all(f"""SELECT * FROM contracts WHERE {recurring.EFFECTIVE_SALARY_SQL} AND direction='in'
-                              AND user_state<>'ignored' AND status<>'ended' ORDER BY amount_cents DESC, id LIMIT 1"""):
+                              AND user_state<>'ignored' AND status<>'ended' AND {recurring.SHOWN_CONTRACT_SQL}
+                              ORDER BY amount_cents DESC, id LIMIT 1"""):
             c = recurring.effective(row)
             day = c["due_day"] or (to_day(c["next_date"]) if c["next_date"] else None)
             salary = {"contract_id": c["id"], "name": c["name"], "amount": c["amount_cents"], "day": day}
@@ -1659,7 +1723,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
                        ((today - timedelta(days=PRICE_NOTICE_DAYS)).isoformat(),))
         if not mails:
             return {}
-        contracts = [recurring.effective(c) for c in db.all("SELECT * FROM contracts WHERE user_state<>'ignored'")]
+        contracts = [recurring.effective(c) for c in db.all(
+            f"SELECT * FROM contracts WHERE user_state<>'ignored' AND {recurring.SHOWN_CONTRACT_SQL}")]
         found: dict[int, dict] = {}
         for mail in mails:
             contract = mail_contract(mail, contracts)
@@ -1700,8 +1765,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         cats = Categories.load(db)
         accounts = {a["id"]: a for a in db.all("SELECT id, name, shared FROM accounts")}
         notices = price_notices(date.today())
-        items = [contract_payload(r, cats, accounts, notices=notices)
-                 for r in db.all("SELECT * FROM contracts ORDER BY direction, ABS(amount_cents) DESC")]
+        # The detected contracts of a hidden account are kept, but listed again only once it is shown (§2.9).
+        items = [contract_payload(r, cats, accounts, notices=notices) for r in db.all(
+            f"SELECT * FROM contracts WHERE {recurring.SHOWN_CONTRACT_SQL} ORDER BY direction, ABS(amount_cents) DESC")]
         active = [c for c in items if c["user_state"] not in ("ignored", "cancelled") and c["status"] != "ended"]
         return {
             "items": items,
@@ -2383,15 +2449,21 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     # -- import and export -------------------------------------------------------------------
 
     @app.post("/api/import/csv")
-    async def import_csv(file: UploadFile = File(...), account_id: Optional[int] = Form(None)):
+    async def import_csv(request: Request):
         if state.config.test_instance:
             # Real bank data never lands in a public test copy by mistake (security-model §3.20).
             raise HTTPException(403, "In der Testversion lassen sich keine Kontoauszüge einlesen. Deine echten Umsätze "
                                      "liest Kassensturz auf deinem Mac ein.")
-        data = await file.read()
-        if len(data) > 20 * 1024 * 1024:
+        # The raw body (BodyLimit capped it); the form is parsed in the worker with the file, so the event loop never
+        # parses an upload and keeps answering other requests.
+        body = await request.body()
+        return await run_blocking(import_csv_upload, body, request.headers.get("content-type", ""))
+
+    def import_csv_upload(body: bytes, content_type: str) -> dict:
+        data, account_id = read_import_form(body, content_type)
+        if len(data) > MAX_CSV_FILE:
             raise ValueError("Die Datei ist zu groß.")
-        return await run_blocking(import_csv_file, data, account_id)
+        return import_csv_file(data, account_id)
 
     def import_csv_file(data: bytes, account_id: Optional[int]) -> dict:
         parsed = parse_csv(data)

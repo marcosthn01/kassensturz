@@ -82,7 +82,8 @@ def _contracts_left(db: Database, period: Period, today: date) -> list[tuple[Opt
     if today > period.end:
         return []
     out = []
-    for row in db.all("SELECT * FROM contracts WHERE direction='out' AND user_state<>'ignored' AND status<>'ended'"):
+    for row in db.all("SELECT * FROM contracts WHERE direction='out' AND user_state<>'ignored' AND status<>'ended' "
+                      f"AND {recurring.SHOWN_CONTRACT_SQL}"):
         contract = recurring.effective(row)
         for _ in recurring.occurrences(contract, max(today, period.start), period.end, today):
             out.append((contract["category_id"], abs(int(contract["amount_cents"]))))

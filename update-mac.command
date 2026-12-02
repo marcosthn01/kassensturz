@@ -1,7 +1,11 @@
 #!/bin/bash
+# shellcheck disable=SC1111,SC2317
+# (SC1111: „…“ sind deutsche Anführungszeichen im Text. SC2317: das „exit“ nach main ist Absicht, siehe unten.)
 # Kassensturz aktualisieren.
 #
-# Öffnen: Doppelklick. Oder im Terminal: bash update-mac.command
+# Öffnen: im Finder ⌘ + ⇧ + G → ~/Kassensturz-Programm → Doppelklick auf diese Datei. Klappt das nicht:
+# Terminal öffnen, „bash “ tippen (mit einem Leerzeichen dahinter), diese Datei ins Fenster ziehen, Enter.
+# Oder im Terminal: kassensturz update
 #
 # Was passiert (docs/build-plan.md §1.1, docs/security-model.md §3.17): Die neueste Version wird
 # über HTTPS von github.com/marcosthn01/kassensturz geholt. Deine INSTALLIERTE Version prüft sie,
@@ -18,7 +22,7 @@ say() { printf '%s\n' "$*"; }
 finish() {
   if [ -t 0 ] && [ -t 1 ]; then
     printf '\n'
-    read -r -p "Enter drücken, um das Fenster zu schließen. " _ || true
+    read -r -p "Enter drücken zum Beenden. " _ || true
   fi
 }
 
@@ -26,15 +30,6 @@ fail() {
   printf '\nAbgebrochen: %s\n' "$*" >&2
   finish
   exit 1
-}
-
-confirm() {
-  local answer=""
-  read -r -p "$1 (ja/nein) " answer || return 1
-  case "$answer" in
-    ja|Ja|JA|j|J) return 0 ;;
-    *) return 1 ;;
-  esac
 }
 
 installed_ok() {
@@ -45,11 +40,11 @@ installed_ok() {
 
 rollback_with_previous() {
   # Die installierte Version startet nicht mehr: die aufbewahrte vorherige Version übernimmt den
-  # Rückweg selbst (ihr eigener, früher geprüfter Code).
+  # Rückweg selbst (ihr eigener, früher geprüfter Code). Sie fragt selbst, einmal („Tippe ja …“).
   if ! installed_ok "$PREVIOUS"; then
     fail "Es gibt keine aufbewahrte Version, die startet. Öffne uninstall-mac.command (deine Daten bleiben, wenn du nicht „löschen“ tippst) und danach install-mac.command."
   fi
-  confirm "Zur aufbewahrten vorherigen Version zurück?" || fail "Nichts verändert."
+  say "Die aufbewahrte vorherige Version kann übernehmen."
   local rc=0
   (cd "$PREVIOUS" && "$PREVIOUS/.venv/bin/python" -E -s -m kassensturz.cli_setup update --zurueck) || rc=$?
   finish

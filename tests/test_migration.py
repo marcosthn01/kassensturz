@@ -340,3 +340,31 @@ def test_reset_works_on_the_migrated_schema(old):
     fresh.set_password("noch-ein-neues-passwort-3")
     fresh.unlock("noch-ein-neues-passwort-3")
     assert fresh.unlocked
+
+
+def test_a_brand_new_installation_hears_no_switch_wording(tmp_path):
+    """A first installation never had an old version: no „alte Zugangsdaten“, no „anders als das bisherige“."""
+    db = Database(":memory:")
+    lines: list = []
+    answers = iter([NEW_PASSWORD, NEW_PASSWORD])
+    assert sm.run_interactive(db, tmp_path, ask=lambda _p: next(answers), say=lines.append, tempdir=tmp_path) == 0
+    text = "\n".join(lines)
+    assert "Lege jetzt dein Kassensturz-Passwort fest: mindestens 12 Zeichen, nirgends sonst benutzt." in text
+    assert lines[-1] == "Gespeichert."
+    for words in ("alte Zugangsdaten", "anders als das bisherige", "alle Geräte müssen sich neu anmelden", "Umstellung"):
+        assert words not in text
+    assert db.get_setting(sm.SETTING)["old_install"] is False and sm.completed(db)
+    lines.clear()
+    assert sm.run_interactive(db, tmp_path, ask=lambda _p: pytest.fail("no question"), say=lines.append) == 0
+    assert lines == []  # a re-run says nothing about a switch that never was
+    db.close()
+
+
+def test_an_upgrade_keeps_the_switch_wording(old):
+    db, data_dir, path, temp, *_ = old
+    answers = iter([OLD_PASSWORD, NEW_PASSWORD, NEW_PASSWORD])
+    lines: list = []
+    assert sm.run_interactive(db, data_dir, ask=lambda _p: next(answers), say=lines.append, tempdir=temp) == 0
+    text = "\n".join(lines)
+    assert "alte Zugangsdaten" in text and "anders als das bisherige" in text and "alle Geräte müssen sich neu anmelden" in text
+    assert db.get_setting(sm.SETTING)["old_install"] is True

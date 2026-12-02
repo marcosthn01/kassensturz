@@ -65,10 +65,13 @@
     (literal "/dev/urandom")
     (literal "/dev/zero"))
 
-;; Python loads native modules from its runtime and from .venv.
+;; Python loads native modules from its runtime and from .venv; the Tailscale CLI (the app binary) loads
+;; the frameworks embedded in its app bundle. To confirm on a real Mac (§6 V18): `tailscale status --json`
+;; runs inside this profile.
 (allow file-map-executable
     (subpath (param "PROGRAM"))
     (subpath (param "PYTHON_PREFIX"))
+    (subpath (param "TAILSCALE_ROOT"))
     (subpath "/System/Library")
     (subpath "/usr/lib"))
 

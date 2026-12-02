@@ -867,11 +867,13 @@ function topBlock(c, back) {
   else if (isCancelled(c) && validISO(c.cancelled_at)) when = `Als ${c.direction === "in" || isSaving(c) ? "beendet" : "gekündigt"} markiert am ${dateShortDE(c.cancelled_at)}`;
   else if (c.last_date) when = `Zuletzt am ${dateShortDE(c.last_date)}`;
   const meta = [when, text(c.account_name)].filter(Boolean).join(" · ");
-  const spoken = `${c.direction === "in" ? "plus " : ""}${eurSpoken(pay)} ${per}`;
+  // A <p> may not carry an aria-label (axe aria-prohibited-attr, W11): the spoken amount sits in a
+  // visually hidden span and the visible digits are hidden from VoiceOver, as in hero() in dom.js.
+  const spoken = `${c.variable ? "etwa " : ""}${c.direction === "in" ? "plus " : ""}${eurSpoken(pay)} ${per}`;
   return html`<div class="vt-top" data-vt-top>
     <span class="vt-avatar" data-vt-avatar>${avatar(c.group_key, c.icon, { size: 56 })}</span>
     ${pageHeader({ title: c.name, back, inline: true })}
-    <p class="hero-value vt-amount ${c.direction === "in" ? "is-in" : ""} ${isInactive(c) ? "is-off" : ""}" aria-label="${spoken}">${c.variable ? "≈ " : ""}${c.direction === "in" ? "+" : ""}${euros}<span class="cents">${rest}</span></p>
+    <p class="hero-value vt-amount ${c.direction === "in" ? "is-in" : ""} ${isInactive(c) ? "is-off" : ""}"><span class="sr-only">${spoken}</span><span aria-hidden="true">${c.variable ? "≈ " : ""}${c.direction === "in" ? "+" : ""}${euros}<span class="cents">${rest}</span></span></p>
     <p class="vt-per" aria-hidden="true">${per}</p>
     ${!monthly && c.monthly ? html`<p class="vt-per2">≈ ${eur(c.monthly)} im Monat</p>` : ""}
     ${c.variable ? html`<p class="vt-per2">Der Betrag schwankt, das ist der übliche.</p>` : ""}

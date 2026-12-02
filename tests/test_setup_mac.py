@@ -370,8 +370,23 @@ def test_tailscale_missing():
 def test_tailscale_found_in_path_only_when_absolute():
     tools = macos.Tools(ScriptedRunner({}), exists=lambda p: False, which=lambda n: "tailscale")
     assert tools.find_tailscale() is None
+    # Only the app's CLI counts (the sandbox profile allows the app, not Homebrew's tailscaled socket).
+    assert macos.TAILSCALE_CANDIDATES == ("/Applications/Tailscale.app/Contents/MacOS/Tailscale",)
     tools = macos.Tools(ScriptedRunner({}), exists=lambda p: False, which=lambda n: "/opt/homebrew/bin/tailscale")
-    assert tools.find_tailscale() == "/opt/homebrew/bin/tailscale"
+    assert tools.find_tailscale() is None
+    tools = macos.Tools(ScriptedRunner({}), exists=lambda p: False,
+                        which=lambda n: "/Applications/Tailscale.app/Contents/MacOS/Tailscale")
+    assert tools.find_tailscale() == "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+
+
+@pytest.mark.parametrize("stderr", ["failed to connect to local Tailscale service; is Tailscale running?",
+                                    "dial unix /var/run/tailscaled.socket: connect: no such file or directory"])
+def test_tailscale_not_running_is_a_plain_step(stderr):
+    tools = macos.Tools(ScriptedRunner({(TS, "status", "--json"): reply("", 1, stderr)}),
+                        exists=lambda p: p == TS, which=lambda n: None)
+    probe = tools.tailscale_status()
+    assert probe.state == "stopped" and probe.detail == macos.TAILSCALE_NOT_RUNNING
+    assert "Programme → Tailscale" in probe.detail and "Systemerweiterung" in probe.detail
 
 
 def test_tailnet_settings_problems_and_name_hints():
@@ -671,6 +686,15 @@ def test_profile_exec_allowlist_is_exactly_the_security_model_list():
                         "/usr/sbin/sysadminctl", "/usr/bin/dscl", "/bin/ps"}
     assert params == {"PYTHON", "VENV_PYTHON", "TAILSCALE"}
     assert "/bin/sh" not in block and "/bin/bash" not in block and "curl" not in block
+
+
+def test_profile_maps_tailscale_frameworks_and_never_allows_diskutil():
+    """The app binary loads frameworks from its bundle (file-map-executable). diskutil can erase disks: never inside;
+    the Time Machine encryption comes from `kassensturz check` in the Terminal (setup.json)."""
+    rules = _profile_rules()
+    block = re.search(r"\(allow file-map-executable(.*?)\)\n\n", rules + "\n\n", re.S).group(1)
+    assert '(subpath (param "TAILSCALE_ROOT"))' in block
+    assert "diskutil" not in PROFILE
 
 
 def test_profile_network_is_socket_loopback_and_outbound_https_only():
@@ -1618,10 +1642,21 @@ def _release(repo: Path, tag: str, changes: dict):
     return _git(repo, "rev-parse", "HEAD")
 
 
+def _fake_venv(folder: Path) -> None:
+    python = folder / ".venv" / "bin" / "python"
+    python.parent.mkdir(parents=True, exist_ok=True)
+    python.write_text("#!/bin/sh\n")
+
+
 class HybridRunner(ScriptedRunner):
-    """Real git, recorded everything else."""
+    """Real git, recorded everything else. A successful `uv sync` leaves a .venv like the real one."""
 
     def run(self, argv, **kwargs):
+        if len(argv) > 1 and os.fspath(argv[0]).endswith("/uv") and argv[1] == "sync":
+            result = super().run(argv, **kwargs)
+            if result.ok and kwargs.get("cwd"):
+                _fake_venv(Path(kwargs["cwd"]))
+            return result
         if argv and os.fspath(argv[0]) == macos.GIT:
             self.calls.append(tuple(os.fspath(a) for a in argv))
             self.call_options.append(kwargs)
@@ -1638,12 +1673,13 @@ def released(tmp_path):
     source = make_tree(tmp_path / "github")
     marker = tmp_path / "NEUER-CODE-LIEF"
     _git(source, "init", "-q")
-    first = _release(source, "v1.0.0", {})
+    first = _release(source, "v1.0.0", {".gitignore": ".venv/\n"})
     home = tmp_path / "home"
     paths = setup_mac.Paths(home)
     home.mkdir()
     _git(home, "clone", "-q", os.fspath(source), os.fspath(paths.program))
     _git(paths.program, "checkout", "-q", "--detach", "v1.0.0")
+    _fake_venv(paths.program)
 
     def build(ui, extra=None):
         responses = {
@@ -1955,7 +1991,7 @@ def test_uninstall_keeps_data_by_default(mac):
     paths = mac.paths
     assert not paths.plist.exists() and not paths.program.exists() and not paths.wrapper.exists()
     assert not paths.canary.exists() and not paths.config.exists()
-    assert setup_mac.ZPROFILE_BEGIN not in paths.zprofile.read_text()
+    assert not paths.zprofile.exists()  # setup created it; with its block gone it was empty
     assert paths.data.exists() and paths.backups.exists()
     assert mac.serve.offs == 1
     assert ctx.tools.runner.called(macos.SECURITY, "delete-generic-password", "-s", "Kassensturz Tresor", "-a", "owner")
@@ -2223,3 +2259,403 @@ def test_a_failed_swap_keeps_the_installed_version(released, monkeypatch):
     assert setup_mac.run_update(released(ui)) == 2
     assert "unverändert" in ui.text and _head(released.paths.program) == released.first
     assert not released.paths.staging.exists()
+
+
+def _installs_on(lock: dict, env: dict) -> list:
+    """Packages of uv.lock that `uv sync --locked` would need for ``env`` without a usable macOS wheel."""
+    from packaging.markers import Marker
+
+    missing = []
+    for package in lock["package"]:
+        markers = package.get("resolution-markers")
+        if markers and not any(Marker(m).evaluate(env) for m in markers):
+            continue  # this version is only for other platforms
+        source = package.get("source") or {}
+        if "editable" in source or "virtual" in source:
+            continue
+        wheels = [w["url"].rsplit("/", 1)[-1] for w in package.get("wheels", [])]
+        machine = env["platform_machine"]
+        usable = any(n.endswith("-none-any.whl") for n in wheels) or any(
+            "macosx" in n and (machine in n or "universal2" in n) and re.search(r"-cp3\d+-(abi3|cp312)-", n) for n in wheels)
+        if not usable and not package.get("sdist"):
+            missing.append(f"{package['name']} {package['version']}")
+        elif not usable and package["name"] not in ("http-ece",):  # pure Python, built from its source
+            missing.append(f"{package['name']} {package['version']} (nur Quelltext)")
+    return missing
+
+
+@pytest.mark.parametrize("machine", ["x86_64", "arm64"])
+def test_every_locked_package_has_a_mac_wheel_for_intel_and_apple_silicon(machine):
+    """cryptography 49+ ships no Intel wheel: uv.lock keeps 48.0.1 for Intel Macs (security model §4.5)."""
+    import tomllib
+
+    from packaging.markers import Marker
+
+    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    env = {"sys_platform": "darwin", "platform_machine": machine, "platform_system": "Darwin", "os_name": "posix",
+           "python_version": "3.12", "python_full_version": "3.12.12", "implementation_name": "cpython",
+           "platform_python_implementation": "CPython", "extra": ""}
+    assert _installs_on(lock, env) == []
+    versions = {p["version"] for p in lock["package"] if p["name"] == "cryptography"
+                and (not p.get("resolution-markers") or any(Marker(m).evaluate(env) for m in p["resolution-markers"]))}
+    assert len(versions) == 1 and (versions == {"48.0.1"}) == (machine == "x86_64")
+
+
+# =================================================================================================
+# Second review round: re-runs, endings, Tailscale, sandbox causes, updates, removal
+# =================================================================================================
+
+
+class FakeLaunchd:
+    """launchctl with state: print, bootout, bootstrap."""
+
+    def __init__(self, loaded=False):
+        self.loaded = loaded
+        self.events: list = []
+
+    def print(self, argv):
+        if self.loaded:
+            return reply("gui/501/de.kassensturz.server = {\n\tpid = 77\n}")
+        return reply(returncode=113, stderr="Could not find service")
+
+    def bootout(self, argv):
+        self.events.append("bootout")
+        was, self.loaded = self.loaded, False
+        return reply() if was else reply(returncode=3, stderr="No such process")
+
+    def bootstrap(self, argv):
+        self.events.append("bootstrap")
+        self.loaded = True
+        return reply()
+
+    def responses(self):
+        return {(macos.LAUNCHCTL, "print"): self.print, (macos.LAUNCHCTL, "bootout"): self.bootout,
+                (macos.LAUNCHCTL, "bootstrap"): self.bootstrap}
+
+
+def _set_up_once(mac, monkeypatch, launchd, password="ein-sehr-langes-passwort-1"):
+    """A finished first setup with a real password in the database (fast hash) and the agent running."""
+    from tests.auth_helpers import fast_scrypt
+
+    fast_scrypt(monkeypatch)
+    ui = ScriptedUI(SETUP_ANSWERS, secrets=[password, password])
+    ctx = mac(ui=ui, responses=mac_responses(mac.serve, launchd.responses()))
+    assert setup_mac.run_setup(ctx, migration=None, account_steps=()) == 0, ui.text
+    assert launchd.loaded and mac.paths.plist.exists()
+    return password
+
+
+def test_a_rerun_with_wrong_passwords_leaves_kassensturz_running(mac, monkeypatch):
+    """sc/rr: the re-run asks for the password once; three wrong answers end it, and the agent was never stopped."""
+    launchd = FakeLaunchd()
+    _set_up_once(mac, monkeypatch, launchd)
+    launchd.events.clear()
+    steps = (("Sicherungen", "kassensturz.backup", "setup_interactive"),)
+    ui = ScriptedUI({"So lassen": "ja"}, secrets=["falsch1", "falsch2", "falsch3"])
+    ctx = mac(ui=ui, responses=mac_responses(mac.serve, launchd.responses()))
+    assert setup_mac.run_setup(ctx, migration=None, account_steps=steps) == 1
+    assert launchd.loaded and "bootout" not in launchd.events
+    assert [p for p in ui.asked if "Passwort" in p] == ["Dein Kassensturz-Passwort: "] * 3
+    assert ui.lines[-1] == "Kassensturz läuft weiter wie bisher."
+    assert "Umstellung" not in ui.text and "Lokale Schnappschüsse" not in ui.text
+
+
+def test_a_rerun_asks_the_password_once_for_every_step(mac, monkeypatch):
+    launchd = FakeLaunchd()
+    password = _set_up_once(mac, monkeypatch, launchd)
+    received = []
+
+    def step(db, data_dir, *, password=None, confirm=None, say=None):
+        received.append((password, confirm is not None))
+        return 0
+
+    monkeypatch.setitem(sys.modules, "fake_step", types.SimpleNamespace(setup_interactive=step))
+    steps = (("Eins", "fake_step", "setup_interactive"), ("Zwei", "fake_step", "setup_interactive"))
+    ui = ScriptedUI({"So lassen": "ja"}, secrets=[password])
+    assert setup_mac.run_setup(mac(ui=ui, responses=mac_responses(mac.serve, launchd.responses())), migration=None,
+                               account_steps=steps) == 0, ui.text
+    assert received == [(password, True), (password, True)]
+    assert [p for p in ui.asked if "Passwort" in p] == ["Dein Kassensturz-Passwort: "]
+    assert "Lokale Schnappschüsse" not in ui.text and "alte Zugangsdaten" not in ui.text
+
+
+def test_a_fresh_install_hears_no_switch_and_no_snapshot_question(mac, monkeypatch):
+    from tests.auth_helpers import fast_scrypt
+
+    fast_scrypt(monkeypatch)
+    ui = ScriptedUI({"Welche Geräte": ""}, secrets=["ein-sehr-langes-passwort-1"] * 2)
+    assert setup_mac.run_setup(mac(ui=ui), migration=None, account_steps=()) == 0, ui.text
+    assert "Lege jetzt dein Kassensturz-Passwort fest" in ui.text and "Gespeichert." in ui.text
+    for words in ("alte Zugangsdaten", "anders als das bisherige", "Schnappschüsse", "Time-Machine-Sicherungen von vor"):
+        assert words not in ui.text
+    state = setup_mac.load_state(mac.paths)
+    assert state["first_setup_done"] and state["db_before_setup"] is False
+
+
+def test_old_data_gets_the_snapshot_question_once(mac):
+    mac.paths.data.mkdir(parents=True)
+    Database(mac.paths.data / "kassensturz.sqlite").close()  # a database from before the first setup
+    ui = ScriptedUI({**SETUP_ANSWERS, "Lokale Schnappschüsse": "nein"}, secrets=["p" * 14] * 2)
+    assert setup_mac.run_setup(mac(ui=ui), migration=fake_migration([]), account_steps=()) == 0
+    assert sum("Lokale Schnappschüsse" in p for p in ui.asked) == 1
+    again = ScriptedUI({"So lassen": "ja"}, secrets=["p" * 14] * 2)
+    assert setup_mac.run_setup(mac(ui=again), migration=fake_migration([]), account_steps=()) == 0
+    assert not any("Schnappschüsse" in p for p in again.asked)  # a „nein“ is remembered
+
+
+def test_an_early_end_reloads_a_stopped_agent(mac):
+    """Even when something stopped the agent, every early end (here: no sandbox consent) loads it again."""
+    launchd = FakeLaunchd(loaded=True)
+    mac.paths.plist.parent.mkdir(parents=True)
+    mac.paths.plist.write_bytes(plistlib.dumps({"Label": setup_mac.LABEL}))
+    leaky = json.dumps({**json.loads(SANDBOX_OK), "canary": "readable"})
+    responses = mac_responses(mac.serve, {**launchd.responses(), (macos.SANDBOX_EXEC,): leaky})
+    ui = ScriptedUI({**SETUP_ANSWERS, "Ohne Sandbox": "nein"}, secrets=["p" * 14] * 2)
+    assert setup_mac.run_setup(mac(ui=ui, responses=responses), migration=fake_migration([]), account_steps=()) == 2
+    assert launchd.events[:1] == ["bootout"]  # the fresh database's migration stops it (§3.2 step 1)
+    assert launchd.loaded and ui.lines[-1] == "Kassensturz läuft weiter wie bisher."
+    assert "Die Sandbox schützt deine übrigen Dateien nicht" in ui.text and "korrigierte Version" in ui.text
+
+
+def test_ctrl_c_reloads_the_agent_too(mac, monkeypatch):
+    launchd = FakeLaunchd(loaded=True)
+    mac.paths.plist.parent.mkdir(parents=True)
+    mac.paths.plist.write_bytes(plistlib.dumps({"Label": setup_mac.LABEL}))
+
+    def interrupted(db, data_dir, *, ask, say, tempdir=None):
+        raise KeyboardInterrupt
+
+    ui = ScriptedUI({"Welche Geräte": ""})
+    assert setup_mac.run_setup(mac(ui=ui, responses=mac_responses(mac.serve, launchd.responses())),
+                               migration=interrupted, account_steps=()) == 130
+    assert launchd.loaded and ui.lines[-1] == "Kassensturz läuft weiter wie bisher." and "Abgebrochen." in ui.text
+
+
+def test_a_first_install_that_stops_says_kassensturz_is_not_running(mac):
+    responses = mac_responses(mac.serve, {(TS, "status", "--json"): reply("", 1, "failed to connect to local Tailscale service")})
+    ui = ScriptedUI({})
+    assert setup_mac.run_setup(mac(ui=ui, responses=responses), migration=fake_migration([]), account_steps=()) == 2
+    assert macos.TAILSCALE_NOT_RUNNING in ui.text and "Danach die Einrichtung erneut starten." in ui.text
+    assert ui.lines[-1] == setup_mac.NOT_RUNNING
+
+
+def test_an_archive_install_records_its_source_before_anything_can_stop(mac):
+    """sc/arch2: an archive install that stops early is still recognised by install-mac.command next time."""
+    responses = mac_responses(mac.serve, {(TS, "status", "--json"): json.dumps({"BackendState": "NeedsLogin"})})
+    source = {"source": "archiv", "tag": "v1.0.0", "commit": "a" * 40, "sha256": "b" * 64}
+    assert setup_mac.run_setup(mac(ui=ScriptedUI({}), responses=responses), source=source,
+                               migration=fake_migration([]), account_steps=()) == 2
+    state = setup_mac.load_state(mac.paths)
+    assert state["source"] == "archiv" and state["installed_tag"] == "v1.0.0" and state["installed_sha256"] == "b" * 64
+    assert '"source": "archiv"' in mac.paths.state_file.read_text()  # what install-mac.command looks for
+
+
+def test_the_end_says_fast_fertig_with_the_cause(mac):
+    """sc/nosb, sc/tcp: „Fertig“ only when the server answers and the check has no ✗."""
+    lock_off = mac_responses(mac.serve, {(TS, "lock", "status", "--json"): LOCK_OFF, ("/opt/check",): reply(returncode=2)})
+    ui = ScriptedUI({**SETUP_ANSWERS, "Ohne Tailnet Lock": "nein"}, secrets=["p" * 14] * 2)
+    assert setup_mac.run_setup(mac(ui=ui, responses=lock_off), migration=fake_migration([]), account_steps=()) == 3
+    assert "== Fast fertig ==" in ui.text and "== Fertig ==" not in ui.text
+    assert "Kassensturz ist eingerichtet und zeigt Daten, sobald Tailnet Lock an ist (Schritt 5)." in ui.text
+    other = mac_responses(mac.serve, {("/opt/check",): reply(returncode=2)})
+    ui = ScriptedUI({**SETUP_ANSWERS, "So lassen": "ja"}, secrets=["p" * 14] * 2)
+    assert setup_mac.run_setup(mac(ui=ui, responses=other), migration=fake_migration([]), account_steps=()) == 3
+    assert "bei ✗" in ui.text
+    ui = ScriptedUI({**SETUP_ANSWERS, "So lassen": "ja"}, secrets=["p" * 14] * 2)
+    ctx = mac(ui=ui, health=lambda c, t: False)
+    now = [0.0]
+    ctx.clock, ctx.sleep = (lambda: now[0]), (lambda s: now.__setitem__(0, now[0] + s))
+    assert setup_mac.run_setup(ctx, migration=fake_migration([]), account_steps=()) == 1
+    assert "== Fast fertig ==" in ui.text and "launchd.log" in ui.text
+    ui = ScriptedUI({**SETUP_ANSWERS, "So lassen": "ja"}, secrets=["p" * 14] * 2)
+    assert setup_mac.run_setup(mac(ui=ui), migration=fake_migration([]), account_steps=()) == 0
+    assert "== Fertig ==" in ui.text and "In einem neuen Terminal-Fenster (⌘ + N): kassensturz bank" in ui.text
+
+
+def test_tailscale_gets_time_for_the_first_certificate(mac):
+    answers = iter([None, None, 200])
+    ctx = mac(ui=ScriptedUI({}))
+    ctx.tools.curl_status = lambda url: next(answers)
+    sleeps = []
+    ctx.sleep = sleeps.append
+    assert setup_mac.probe_through_tailscale(ctx, HOST) is True
+    assert len(sleeps) == 2 and "Zertifikat" in ctx.ui.text
+    now = [0.0]
+    ctx = mac(ui=ScriptedUI({}), clock=lambda: now[0])
+    ctx.tools.curl_status = lambda url: None
+    ctx.sleep = lambda s: now.__setitem__(0, now[0] + s)
+    assert setup_mac.probe_through_tailscale(ctx, HOST) is None and 85 <= now[0] <= 95
+    ui = ScriptedUI(SETUP_ANSWERS, secrets=["p" * 14] * 2)
+    ctx = mac(ui=ui, responses=mac_responses(mac.serve, {(macos.CURL,): "000"}))
+    ctx.clock, ctx.sleep = (lambda: now[0]), (lambda s: now.__setitem__(0, now[0] + s))
+    assert setup_mac.run_setup(ctx, migration=fake_migration([]), account_steps=()) == 0
+    assert "Lädt die Seite am iPhone nicht: kassensturz setup --tcp" in ui.text
+
+
+@pytest.mark.parametrize("key, cause", [
+    ("tailscale", "App-Store-Version"), ("fdesetup", "FileVault-Prüfung"), ("security", "Schlüsselbund"),
+    ("import", "Programmteile"), ("data_write", "Datenordner"),
+])
+def test_a_failed_sandbox_test_names_a_plain_cause(mac, key, cause):
+    broken = json.dumps({**json.loads(SANDBOX_OK), key: "exit-1" if key != "import" else "ImportError"})
+    responses = mac_responses(mac.serve, {(macos.SANDBOX_EXEC,): broken})
+    ui = ScriptedUI({"Ohne Sandbox": "nein"})
+    params = setup_mac.sandbox_params(mac.paths, TS)
+    assert setup_mac.sandbox_decision(mac(ui=ui, responses=responses), {}, params) is None
+    assert cause in ui.text and "„nein“" in ui.text and "„ja“" in ui.text
+
+
+def test_setup_stores_the_time_machine_result_for_the_server(mac):
+    state: dict = {}
+    responses = mac_responses(mac.serve, {(macos.TMUTIL, "destinationinfo", "-X"): reply(
+        plistlib.dumps({"Destinations": [{"Kind": "Local", "MountPoint": "/Volumes/TM", "Name": "TM"}]}).decode()),
+        (macos.DISKUTIL,): plistlib.dumps({"FileVault": True}).decode()})
+    setup_mac.time_machine(mac(ui=ScriptedUI({}), responses=responses), state, offer_snapshots=False)
+    assert state["timemachine"]["state"] == "encrypted" and state["timemachine"]["checked_at"]
+    setup_mac.save_state(mac.paths, state)
+    assert setup_mac.stored_tm_encryption(mac.home)["state"] == "encrypted"
+
+
+def test_docker_that_is_not_running_is_not_mentioned(mac):
+    responses = mac_responses(mac.serve, {("/usr/local/bin/docker",): reply(
+        "", 1, "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?")})
+    runner = ScriptedRunner(responses)
+    tools = macos.Tools(runner, exists=lambda p: p in (TS, macos.SANDBOX_EXEC, "/usr/local/bin/docker"), which=lambda n: None)
+    ui = ScriptedUI({})
+    ctx = setup_mac.Context(paths=mac.paths, tools=tools, ui=ui, user="owner", platform="darwin", is_root=lambda: False)
+    setup_mac.cleanup_old(ctx, include_home_scan=False)
+    assert "Docker" not in ui.text and tools.docker_containers().state == "not_running"
+
+
+def test_old_servers_never_include_our_own_agent(mac):
+    responses = mac_responses(mac.serve, {
+        (macos.LAUNCHCTL, "print"): reply("gui/501/de.kassensturz.server = {\n\tpid = 4242\n}"),
+        (macos.LSOF,): "p4242\ncpython3.12\nn127.0.0.1:48484\np555\ncpython3.12\nn127.0.0.1:8484\n",
+        (macos.PS,): reply("kassensturz serve\n")})
+    ui = ScriptedUI({"Beenden": "nein"})
+    setup_mac.cleanup_old(mac(ui=ui, responses=responses), include_home_scan=False)
+    assert "Prozess 555" in ui.text and "4242" not in ui.text
+    runner = mac(responses=responses).tools.runner
+    assert not runner.called(macos.LAUNCHCTL, "bootout")
+
+
+# -- the program folder: Finder metadata, the refusal's way out ---------------------------------
+
+
+@needs_git
+def test_finder_metadata_is_no_change_but_code_still_refuses(released):
+    _release(released.source, "v1.1.0", {"kassensturz/engine/budgets.py": "X = 3\n"})
+    for rel in (".DS_Store", "kassensturz/.DS_Store", "kassensturz/engine/._budgets.py", "Icon\r", "docs/.localized"):
+        path = released.paths.program / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"Bud1")
+    ui = ScriptedUI({"Tippe ja": "nein"})
+    assert setup_mac.run_update(released(ui)) == 1, ui.text  # scanned and asked: not refused as changed
+    assert "Im Programmordner wurde etwas verändert" not in ui.text and "BITTE GENAU ANSEHEN" not in ui.text
+    (released.paths.program / "kassensturz" / "heimlich.py").write_text("X = 1\n")
+    ui = ScriptedUI({})
+    assert setup_mac.run_update(released(ui)) == 2
+    assert "kassensturz/heimlich.py" in ui.text and "„Programm neu laden (deine Daten bleiben)?“" in ui.text
+    state = setup_mac.load_state(released.paths)
+    assert state["program_changed"]
+    setup_mac.record_source(released(ScriptedUI({})), state, {"source": "git", "tag": "v1.0.0"})
+    assert "program_changed" not in state  # a fresh install clears the refusal
+
+
+def test_an_archive_install_ignores_finder_metadata(tmp_path):
+    paths = setup_mac.Paths(tmp_path / "home")
+    make_tree(paths.program)
+    setup_mac.write_private_json(paths.manifest_file, setup_mac.program_manifest(paths.program))
+    state = {"source": "archiv", "installed_tag": "v1.0.0"}
+    (paths.program / "kassensturz" / ".DS_Store").write_bytes(b"Bud1")
+    ctx = setup_mac.Context(paths=paths, tools=macos.Tools(ScriptedRunner({})), ui=ScriptedUI({}), user="o", platform="darwin")
+    assert setup_mac.installed_version(ctx, state) == ("archiv", "v1.0.0")
+    (paths.program / "kassensturz" / "engine" / "budgets.py").write_text("X = 99\n")
+    with pytest.raises(setup_mac.UpdateError, match="budgets.py"):
+        setup_mac.installed_version(ctx, state)
+
+
+# -- updates and rollback -------------------------------------------------------------------------
+
+
+@needs_git
+def test_a_failed_package_install_keeps_the_version_kept_before(released):
+    """sc/us: v1.0 → v1.1 works; v1.2's packages fail: v1.1 runs again and v1.0 is still the kept version."""
+    _release(released.source, "v1.1.0", {"kassensturz/engine/budgets.py": "X = 3\n"})
+    assert setup_mac.run_update(released(ScriptedUI({"Tippe ja": "ja"}))) == 0
+    second = _head(released.paths.program)
+    _release(released.source, "v1.2.0", {"kassensturz/engine/budgets.py": "X = 4\n"})
+    ui = ScriptedUI({"Tippe ja": "ja"})
+    assert setup_mac.run_update(released(ui, {(os.fspath(released.paths.uv), "sync"): reply(returncode=2)})) == 1
+    assert _head(released.paths.program) == second and _head(released.paths.previous) == released.first
+    assert (released.paths.previous / ".venv" / "bin" / "python").exists()
+    assert not setup_mac.held_previous(released.paths).exists() and "Jetzt läuft wieder v1.1.0." in ui.text
+    state = setup_mac.load_state(released.paths)
+    assert state["installed_tag"] == "v1.1.0" and state["previous_tag"] == "v1.0.0"
+
+
+@needs_git
+def test_an_update_waits_for_the_first_report_and_a_rollback_swaps_commit_and_tag(released, monkeypatch):
+    waited = []
+    monkeypatch.setattr(setup_mac, "wait_for_first_report", lambda ctx, seconds=60: waited.append(True) or True)
+    second = _release(released.source, "v1.1.0", {"kassensturz/engine/budgets.py": "X = 3\n"})
+    setup_mac.save_state(released.paths, {"source": "git", "installed_tag": "v1.0.0", "installed_commit": released.first})
+    assert setup_mac.run_update(released(ScriptedUI({"Tippe ja": "ja"}))) == 0
+    assert waited == [True]
+    state = setup_mac.load_state(released.paths)
+    assert (state["installed_commit"], state["previous_commit"]) == (second, released.first)
+    ui = ScriptedUI({"Tippe ja": "ja"})
+    assert setup_mac.run_rollback(released(ui)) == 0
+    state = setup_mac.load_state(released.paths)
+    assert (state["installed_tag"], state["installed_commit"]) == ("v1.0.0", released.first)
+    assert (state["previous_tag"], state["previous_commit"]) == ("v1.1.0", second)
+    assert waited == [True, True] and "Jetzt läuft wieder v1.0.0." in ui.text
+
+
+def test_a_rollback_needs_a_kept_version_that_can_start(tmp_path):
+    paths = setup_mac.Paths(tmp_path)
+    make_tree(paths.previous)  # a tree without its .venv (its packages never installed)
+    ctx = setup_mac.Context(paths=paths, tools=macos.Tools(ScriptedRunner({})), ui=ScriptedUI({}), user="o", platform="darwin")
+    assert setup_mac.run_rollback(ctx) == 1 and "die starten kann" in ctx.ui.text
+
+
+# -- removal --------------------------------------------------------------------------------------
+
+
+def test_uninstall_offers_to_remove_the_installers_uv_and_trashes_visible_names(mac):
+    _installed(mac)
+    paths = mac.paths
+    paths.uv.write_bytes(b"uv-binary")
+    (paths.bin_dir / "uvx").write_bytes(b"uvx")
+    import hashlib
+
+    (paths.config / "uv.sha256").write_text(hashlib.sha256(b"uv-binary").hexdigest() + "\n")
+    (paths.home / ".local" / "share" / "uv" / "python").mkdir(parents=True)
+    (paths.home / ".cache" / "uv").mkdir(parents=True)
+    make_tree(paths.previous)
+    ui = ScriptedUI({"Tippe ja": "ja", "Kassensturz-Daten": "", "Sicherungen": "", "uv und seinen": ""})
+    assert setup_mac.run_uninstall(mac(ui=ui)) == 0
+    assert not paths.uv.exists() and not (paths.home / ".local" / "share" / "uv").exists()
+    assert not (paths.home / ".cache" / "uv").exists()
+    assert all(not p.name.startswith(".") for p in paths.trash.iterdir())
+    assert any(p.name.startswith("Kassensturz-Programm-vorher") for p in paths.trash.iterdir())
+    assert ui.lines[-1].startswith("Fertig.")
+
+
+def test_uninstall_keeps_a_zprofile_it_did_not_create_and_a_foreign_uv(mac):
+    mac.paths.home.mkdir(parents=True, exist_ok=True)
+    mac.paths.zprofile.write_text("export EDITOR=vim\n")
+    _installed(mac)
+    mac.paths.uv.write_bytes(b"someone else's uv")
+    ui = ScriptedUI({"Tippe ja": "ja", "Kassensturz-Daten": "", "Sicherungen": ""})
+    assert setup_mac.run_uninstall(mac(ui=ui)) == 0
+    assert mac.paths.zprofile.read_text().strip() == "export EDITOR=vim" and mac.paths.uv.exists()
+    assert not any("uv und seinen" in p for p in ui.asked)
+
+
+def test_the_context_uses_the_keychain_account(monkeypatch):
+    from kassensturz import keychain
+
+    monkeypatch.setattr(keychain, "current_user", lambda: "max-am-mac")
+    monkeypatch.setenv("USER", "jemand-anders")
+    assert setup_mac.default_context().user == "max-am-mac"

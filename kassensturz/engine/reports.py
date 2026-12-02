@@ -350,7 +350,7 @@ def review_report(db: Database, month: str, today: date) -> Optional[dict]:
             typical_groups[group["key"]].append(totals.get(group["key"], 0))
 
     contracts_new, price_increases = [], []
-    for row in db.all("SELECT * FROM contracts WHERE user_state<>'ignored' ORDER BY id"):
+    for row in db.all(f"SELECT * FROM contracts WHERE user_state<>'ignored' AND {recurring.SHOWN_CONTRACT_SQL} ORDER BY id"):
         c = recurring.effective(row)
         interval = recurring.BY_KEY.get(c["interval"])
         if c["first_date"] and period.start.isoformat() <= c["first_date"] <= period.end.isoformat():

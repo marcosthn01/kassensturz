@@ -265,6 +265,27 @@ def test_setup_asks_once(db, monkeypatch):
     assert lines == [keychain.UNAVAILABLE]
 
 
+def test_setup_question_repeats_unclear_answers_and_uses_the_setups_confirm(db, monkeypatch):
+    fast_scrypt(monkeypatch)
+    Security(db).set_password(PASSWORD)
+    chain = FakeKeychain()
+    answers = iter(["jaa", "nein"])
+    prompts, lines = [], []
+
+    def ask_line(prompt):
+        prompts.append(prompt)
+        return next(answers)
+
+    assert keychain.setup_interactive(db, None, password=PASSWORD, ask_line=ask_line, say=lines.append, keychain=chain) == 0
+    assert prompts == ["Automatisch weiter abrufen? (ja/nein, Enter = ja) "] * 2 and "Bitte „ja“ oder „nein“ eingeben." in lines
+    assert db.get_setting("auto_unlock") is False
+    asked = []
+    assert keychain.setup_interactive(db, None, password=PASSWORD, ask_line=lambda _p: pytest.fail("not asked"),
+                                      confirm=lambda prompt, default=False: asked.append((prompt, default)) or True,
+                                      say=lambda _l: None, keychain=chain) == 0
+    assert asked == [("Automatisch weiter abrufen?", True)] and chain.key
+
+
 def test_the_server_unlocks_from_the_keychain_at_start(tmp_path, monkeypatch):
     from .test_auth import HOST, mac_app
 

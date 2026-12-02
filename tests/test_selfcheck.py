@@ -655,6 +655,44 @@ def test_the_packages_check_compares_with_the_lockfile(tmp_path):
     assert selfcheck.check_packages(env, tmp_path / "fehlt.lock").status == "unknown"
 
 
+def test_a_package_locked_per_platform_counts_with_any_of_its_versions(tmp_path):
+    """uv.lock holds cryptography twice (48.0.1 for Intel Macs, the newest elsewhere): either installed version is fine."""
+    import importlib.metadata
+
+    version = importlib.metadata.version("fastapi")
+    lock = tmp_path / "uv.lock"
+    lock.write_text(f'version = 1\n[[package]]\nname = "fastapi"\nversion = "0.0.1"\n\n'
+                    f'[[package]]\nname = "fastapi"\nversion = "{version}"\n')
+    env = selfcheck.Env(config=Config(data_dir=tmp_path), db=None, tools=None, home=tmp_path)
+    assert selfcheck.check_packages(env, lock).status == "ok"
+    lock.write_text('version = 1\n[[package]]\nname = "fastapi"\nversion = "0.0.1"\n\n'
+                    '[[package]]\nname = "fastapi"\nversion = "0.0.2"\n')
+    assert selfcheck.check_packages(env, lock).details == f"Abweichend: fastapi {version} statt 0.0.1 oder 0.0.2 (festgelegt in uv.lock)."
+
+
+def test_the_server_shows_the_time_machine_result_the_terminal_saw(tmp_path):
+    """diskutil is not allowed in the sandbox: the server shows the Terminal's stored result, or a neutral note."""
+    from kassensturz import setup_mac
+
+    home = tmp_path / "home"
+    (home / ".config" / "kassensturz").mkdir(parents=True)
+    dests = plistlib.dumps({"Destinations": [{"Kind": "Local", "MountPoint": "/Volumes/TM", "Name": "TM"}]}).decode()
+    responses = {(macos.TMUTIL, "isexcluded"): "[Excluded]    /x\n", (macos.TMUTIL, "destinationinfo"): dests,
+                 (macos.DISKUTIL, "info"): plistlib.dumps({"FileVault": True}).decode()}
+    runner = macos.ScriptedRunner(responses)
+    tools = macos.Tools(runner=runner, exists=lambda _p: False, which=lambda _n: None)
+    server = selfcheck.Env(config=Config(data_dir=tmp_path), db=None, tools=tools, home=home, terminal=False)
+    first = selfcheck.check_timemachine(server)
+    assert first.status == "ok" and "im Terminal geprüft" in first.detail and not runner.called(macos.DISKUTIL)
+    terminal = selfcheck.Env(config=Config(data_dir=tmp_path), db=None, tools=tools, home=home, terminal=True)
+    assert selfcheck.check_timemachine(terminal).status == "ok" and runner.called(macos.DISKUTIL)
+    assert setup_mac.stored_tm_encryption(home)["state"] == "encrypted"
+    calls = len(runner.calls)
+    later = selfcheck.check_timemachine(server)
+    assert later.status == "ok" and "verschlüsselt" in later.detail and "im Terminal)" in later.detail
+    assert not any(c[0] == macos.DISKUTIL for c in runner.calls[calls:])
+
+
 def test_a_crashing_check_is_unknown(mac, monkeypatch):
     def boom(_env):
         raise RuntimeError("kaputt")

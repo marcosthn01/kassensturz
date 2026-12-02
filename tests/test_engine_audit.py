@@ -15,7 +15,7 @@ from kassensturz.engine.importer import ensure_account, set_balance, upsert_tran
 from kassensturz.engine.pipeline import refresh
 from kassensturz.engine.recurring import month_date
 from kassensturz.engine.taxonomy import Categories, seed_categories
-from kassensturz.engine.text import days_in_month, next_business_day, previous_business_day
+from kassensturz.engine.text import add_months, days_in_month, next_business_day, previous_business_day
 
 
 # -- helpers ---------------------------------------------------------------------------------------------------
@@ -204,6 +204,191 @@ def test_variable_bill_without_mandate_stays_one_contract(newdb):
     refresh(db, date(2026, 12, 2))
     cs = contracts(db)
     assert len(cs) == 1 and cs[0]["occurrences"] == 11 and cs[0]["variable"] == 1
+
+
+SALARY_IBAN = "DE75512108001245126199"
+
+
+def _salary_rows(dates, raise_from=date(2026, 4, 1)):
+    """Muster Technologies: 2.950 € until March 2026, 3.038,50 € from April."""
+    return [tx(d, 295000 if d < raise_from else 303850, "Muster Technologies GmbH", f"Lohn/Gehalt {d:%m/%Y}",
+               counterparty_iban=SALARY_IBAN) for d in dates]
+
+
+def _extra_at_the_old_amount(db):
+    """One 2.950 € booking from the same payer (same IBAN, another name) on a second account."""
+    add(db, acct(db, ext="giro2", name="Zweitkonto"),
+        [tx(date(2026, 11, 27), 295000, "Muster GmbH", "Lohn 11/2026", counterparty_iban=SALARY_IBAN)])
+
+
+def _incoming(db):
+    return [c for c in contracts(db) if c["direction"] == "in"]
+
+
+def test_an_extra_booking_at_an_older_salary_amount_never_splits_the_salary(newdb):
+    db = newdb(); a = acct(db)
+    add(db, a, _salary_rows([add_months(date(2025, 11, 27), i) for i in range(13)]))
+    _extra_at_the_old_amount(db)
+    set_balance(db, a, 300000, "2026-12-02")
+    today = date(2026, 12, 2)
+    refresh(db, today)
+    incoming = _incoming(db)
+    assert len(incoming) == 1
+    salary = incoming[0]
+    assert salary["is_salary"] == 1 and salary["occurrences"] == 13 and salary["amount_cents"] == 303850
+    assert salary["name"] == "Muster Technologies" and salary["status"] == "active"
+    assert json.loads(salary["price_history"]) == [{"date": "2026-04-27", "old": 295000, "new": 303850}]
+    extra = db.one("SELECT contract_id FROM transactions WHERE counterparty='Muster GmbH'")
+    assert extra["contract_id"] is None                  # the extra booking is no salary occurrence
+    assert "Gehalt noch nicht da" not in [i["title"] for i in ins(db, today)]
+
+
+def test_the_extra_booking_brings_no_phantom_income_after_the_next_salary(newdb):
+    """After the 24 Dec salary: one salary contract, nothing still expected, no „Gehalt noch nicht da"."""
+    db = newdb(); a = acct(db)
+    days = [previous_business_day(add_months(date(2025, 11, 27), i)) for i in range(13)] + [date(2026, 12, 24)]
+    add(db, a, _salary_rows(days))
+    _extra_at_the_old_amount(db)
+    set_balance(db, a, 300000, "2026-12-30")
+    today = date(2026, 12, 30)
+    refresh(db, today)
+    incoming = _incoming(db)
+    assert len(incoming) == 1 and incoming[0]["occurrences"] == 14 and incoming[0]["last_date"] == "2026-12-24"
+    f = forecast.build_forecast(db, today)
+    assert f["income_in"] == 0 and f["salary_late"] is None
+    assert f["period"]["start"] == "2026-12-24"
+    assert "Gehalt noch nicht da" not in [i["title"] for i in ins(db, today)]
+
+
+def test_extra_payments_of_the_salary_payer_never_join_the_salary(newdb):
+    """A separate Weihnachtsgeld a week before the salary, and a second part of 500 € every month."""
+    db = newdb(); a = acct(db)
+    days = [add_months(date(2025, 11, 27), i) for i in range(13)]
+    add(db, a, _salary_rows(days)
+        + [tx(date(2025, 11, 20), 180000, "Muster Technologies GmbH", "Weihnachtsgeld", counterparty_iban=SALARY_IBAN),
+           tx(date(2026, 11, 20), 180000, "Muster Technologies GmbH", "Weihnachtsgeld", counterparty_iban=SALARY_IBAN)]
+        + [tx(d, 50000, "Muster Technologies GmbH", "Lohn Teil 2", counterparty_iban=SALARY_IBAN) for d in days])
+    set_balance(db, a, 300000, "2026-12-02")
+    refresh(db, date(2026, 12, 2))
+    incoming = sorted(_incoming(db), key=lambda c: -c["amount_cents"])
+    assert [(c["amount_cents"], c["occurrences"], c["is_salary"]) for c in incoming] == [(303850, 13, 1), (50000, 13, 0)]
+    assert forecast.salary_contract(db)["id"] == incoming[0]["id"]
+
+
+def test_a_salary_that_came_late_still_belongs_to_it(newdb):
+    """The November salary came 9 days late (6 Dec): it is the salary, nothing is missing."""
+    db = newdb(); a = acct(db)
+    days = [previous_business_day(add_months(date(2025, 11, 27), i)) for i in range(12)] + [date(2026, 12, 6)]
+    add(db, a, _salary_rows(days, raise_from=date(2030, 1, 1)))
+    set_balance(db, a, 300000, "2026-12-07")
+    today = date(2026, 12, 7)
+    refresh(db, today)
+    incoming = _incoming(db)
+    assert len(incoming) == 1 and incoming[0]["occurrences"] == 13 and incoming[0]["last_date"] == "2026-12-06"
+    assert forecast.build_forecast(db, today)["salary_late"] is None
+    assert "Gehalt noch nicht da" not in [i["title"] for i in ins(db, today)]
+
+
+def test_gehalt_noch_nicht_da_follows_the_forecast(newdb):
+    """Only the salary contract of the forecast is „Gehalt noch nicht da", and only while `salary_late` says so.
+    A second salary-like income (the partner's, on the 15th) that is overdue is „Noch nicht eingegangen"."""
+    db = newdb(); a = acct(db)
+    add(db, a, [tx(_lastbd(2026, m), 300000, "Muster GmbH", "Gehalt") for m in range(1, 12)]
+        + [tx(previous_business_day(date(2026, m, 15)), 150000, "Partner AG", "Gehalt") for m in range(1, 11)])
+    set_balance(db, a, 300000, "2026-12-02")
+    today = date(2026, 12, 2)
+    refresh(db, today)
+    assert forecast.build_forecast(db, today)["salary_late"] is None
+    found = {(i["title"], i["subject"]) for i in ins(db, today) if i["type"] == "overdue"}
+    assert found == {("Noch nicht eingegangen", "Partner")}
+    # Now the main salary is late as well: exactly one „Gehalt noch nicht da", about the salary contract.
+    db2 = newdb(); _late_salary_household(db2)
+    refresh(db2, today)
+    late = forecast.build_forecast(db2, today)["salary_late"]
+    hints = [i for i in ins(db2, today) if i["title"] == "Gehalt noch nicht da"]
+    assert late and len(hints) == 1
+    assert hints[0]["data"]["contract_id"] == forecast.salary_contract(db2)["id"] and hints[0]["date"] == late["expected"]
+
+
+def _settings(db):
+    return {c["id"]: (c["name"], c["user_name"], c["note"], c["notice_kind"], c["cancel_notice_days"], c["term_end"],
+                      c["user_state"], c["user_category_id"]) for c in db.all("SELECT * FROM contracts ORDER BY id")}
+
+
+def _household_with_settings(db):
+    a = acct(db)
+    add(db, a, [tx(_lastbd(2026, m), 300000, "Muster GmbH", "Gehalt") for m in range(1, 12)]
+        + [tx(month_date(2026, m, 12), -1799, "NETFLIX.COM", "Netflix Abo") for m in range(1, 12)]
+        + [tx(month_date(2026, m, 5), -2999, "Vodafone GmbH", "Mobilfunk", creditor_id="DE1", mandate_ref="V") for m in range(1, 12)]
+        + [tx(month_date(2026, m, 20), -1290, "MVG", "Deutschlandticket", creditor_id="DE2", mandate_ref="M") for m in range(1, 12)]
+        + [tx(date(y, 1, 15), -48000, "Allianz Versicherungs-AG", "Kfz-Versicherung", creditor_id="DE3", mandate_ref="K")
+           for y in (2024, 2025, 2026)])
+    set_balance(db, a, 300000, "2026-12-02")
+    today = date(2026, 12, 2)
+    refresh(db, today)
+    by_name = {c["name"]: c["id"] for c in db.all("SELECT id, name FROM contracts")}
+    db.execute("UPDATE contracts SET note='Familienabo' WHERE id=?", (by_name["Netflix"],))
+    db.execute("UPDATE contracts SET user_name='Kfz-Versicherung', notice_kind='term_end', cancel_notice_days=30, "
+               "term_end='2026-12-31' WHERE id=?", (by_name["Allianz Versicherungs-AG"],))
+    db.execute("UPDATE contracts SET user_state='ignored' WHERE id=?", (by_name["MVG"],))
+    refresh(db, today)
+    return a, today, by_name
+
+
+def test_hiding_an_account_keeps_its_contracts_and_the_owners_settings(newdb):
+    db = newdb(); a, today, by_name = _household_with_settings(db)
+    before = _settings(db)
+    links = db.all("SELECT id, contract_id FROM transactions ORDER BY id")
+    assert len(before) == 5
+    db.execute("UPDATE accounts SET hidden=1 WHERE id=?", (a,))
+    refresh(db, today)
+    assert _settings(db) == before                       # untouched while hidden …
+    assert db.all("SELECT id, contract_id FROM transactions ORDER BY id") == links
+    assert forecast.salary_contract(db) is None          # … but it counts nowhere
+    assert recurring.reserve(db)["items"] == []
+    assert not [i for i in ins(db, today) if i["data"].get("contract_id")]
+    db.execute("UPDATE accounts SET hidden=0 WHERE id=?", (a,))
+    refresh(db, today)
+    assert _settings(db) == before                       # same ids, names, notes, notice settings, still ignored
+    assert db.all("SELECT id, contract_id FROM transactions ORDER BY id") == links
+    assert forecast.salary_contract(db)["id"] == by_name["Muster"]
+
+
+def test_a_contract_with_the_owners_settings_ends_instead_of_being_deleted(newdb):
+    db = newdb(); a, today, by_name = _household_with_settings(db)
+    netflix = by_name["Netflix"]
+    db.execute("UPDATE transactions SET excluded=1 WHERE counterparty='NETFLIX.COM'")
+    refresh(db, today)
+    row = db.one("SELECT * FROM contracts WHERE id=?", (netflix,))
+    assert row["status"] == "ended" and row["note"] == "Familienabo"
+    db.execute("UPDATE transactions SET excluded=0 WHERE counterparty='NETFLIX.COM'")
+    refresh(db, today)
+    row = db.one("SELECT * FROM contracts WHERE id=?", (netflix,))
+    assert row["status"] == "active" and row["note"] == "Familienabo" and row["occurrences"] == 11
+    # Without anything the owner set, a contract that is not found again is deleted (Vodafone: no settings).
+    db.execute("UPDATE transactions SET excluded=1 WHERE counterparty='Vodafone GmbH'")
+    refresh(db, today)
+    assert db.one("SELECT id FROM contracts WHERE id=?", (by_name["Vodafone"],)) is None
+
+
+def test_owner_settings_tell_the_automatic_subscription_notice_apart():
+    cats = Categories.load(_seeded())
+    abos = cats.id("abos")
+    plain = {"user_state": "", "note": "", "notice_kind": None, "cancel_notice_days": None, "category_id": abos}
+    assert not recurring.owner_settings(plain, cats)
+    assert not recurring.owner_settings({**plain, "notice_kind": "monthly", "cancel_notice_days": 30}, cats)
+    assert recurring.owner_settings({**plain, "notice_kind": "term_end", "cancel_notice_days": 30}, cats)
+    assert recurring.owner_settings({**plain, "notice_kind": "monthly", "cancel_notice_days": 30, "category_id": None}, cats)
+    for key, value in (("user_name", "Kfz"), ("note", "x"), ("user_category_id", 3), ("user_salary", 0),
+                       ("cancelled_at", "2026-11-02"), ("provider_email", "a@b.de"), ("provider_address", "Weg 1"),
+                       ("term_end", "2027-01-31"), ("user_state", "ignored")):
+        assert recurring.owner_settings({**plain, key: value}, cats), key
+
+
+def _seeded() -> Database:
+    db = Database(":memory:")
+    seed_categories(db)
+    return db
 
 
 def test_refresh_without_news_writes_nothing(newdb):

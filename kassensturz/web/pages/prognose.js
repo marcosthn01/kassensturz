@@ -155,7 +155,9 @@ function paceSentence(f, words) {
   const left = likelyLeft(f);
   const end = ISO.test(f.period?.end || "") ? dateShortDE(f.period.end) : "";
   const then = left !== null && end ? ` Dann bleiben am ${end} etwa ${eurWhole(left)}.` : "";
-  return `Kassensturz rechnet damit, dass du ${words.until} so weiter ausgibst wie bisher: etwa ${eurWhole(f.pace)} pro Tag.${then}`;
+  // „Bis zum Gehalt rechnet Kassensturz mit Ausgaben so wie bisher: etwa 43 € pro Tag. Dann bleiben am 23. Dez. etwa 5.706 €." (W16)
+  const until = words.until.charAt(0).toUpperCase() + words.until.slice(1);
+  return `${until} rechnet Kassensturz mit Ausgaben so wie bisher: etwa ${eurWhole(f.pace)} pro Tag.${then}`;
 }
 
 /** „So rechnet Kassensturz" sheet (§5.3): read-only, close circle; foot „Prognose ansehen" right under the content. */

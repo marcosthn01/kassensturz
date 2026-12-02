@@ -745,6 +745,31 @@ def check_files(env: Env) -> Result:
     return _r("files", "ok", "Nur du kannst die Daten, Protokolle und Sicherungen lesen.")
 
 
+# The neutral note while the Terminal has not checked it yet (the command itself stays out of the text).
+TM_PENDING = "Ob die Time-Machine-Sicherungen verschlüsselt sind, wird am Mac in der Selbstprüfung im Terminal geprüft."
+
+
+def _tm_encryption(env: Env) -> tuple:
+    """(probe, „ (geprüft am … im Terminal)“ or ""). The sandboxed server may not start diskutil (security model §3.22):
+    it shows what `kassensturz check` last saw in the Terminal, which stores its result in setup.json."""
+    from .setup_mac import german_date, store_tm_encryption, stored_tm_encryption
+
+    if env.terminal:
+        probe = env.tools.tm_encryption()
+        try:
+            store_tm_encryption(probe, env.home)
+        except OSError:
+            pass
+        return probe, ""
+    probe = env.tools.tm_encryption(allow_diskutil=False)
+    if probe.state != "unknown":
+        return probe, ""
+    stored = stored_tm_encryption(env.home)
+    if stored is None:
+        return macos.Probe("pending", TM_PENDING), ""
+    return macos.Probe(stored["state"], stored["detail"]), f" (geprüft am {german_date(stored['checked_at'])} im Terminal)"
+
+
 def check_timemachine(env: Env) -> Result:
     notes, worst = [], "ok"
     included = False
@@ -757,14 +782,16 @@ def check_timemachine(env: Env) -> Result:
     else:
         notes.append("Ob der Datenordner in Time Machine landet, ließ sich nicht prüfen.")
         worst = "unknown"
-    encryption = env.tools.tm_encryption()
-    if encryption.state == "encrypted":
+    encryption, seen_at = _tm_encryption(env)
+    if encryption.state == "pending":
         notes.append(encryption.detail)
+    elif encryption.state == "encrypted":
+        notes.append(encryption.detail + seen_at)
     elif encryption.state == "none":
         notes.append("Time Machine ist nicht eingerichtet; die verschlüsselten Sicherungen liegen nur auf diesem Mac.")
         worst = "warn"
     elif encryption.state == "unencrypted":
-        notes.append("Die Time-Machine-Sicherungen sind nicht verschlüsselt.")
+        notes.append("Die Time-Machine-Sicherungen sind nicht verschlüsselt." + seen_at)
         worst = "warn"
     else:
         notes.append("Ob die Time-Machine-Sicherungen verschlüsselt sind, ließ sich nicht prüfen.")
@@ -876,17 +903,18 @@ def _check_packages(path: Path) -> Result:
         return _r("packages", "unknown", "Die Liste der geprüften Programmversionen fehlt oder ist unlesbar.",
                   "Aktualisiere Kassensturz einmal am Mac.", "kassensturz update",
                   f"{path.name} fehlt oder ist unlesbar.")
-    wanted = {}
+    wanted: dict = {}
     for package in lock.get("package") or []:
         if isinstance(package, dict) and isinstance(package.get("name"), str) and isinstance(package.get("version"), str):
-            wanted[_canonical(package["name"])] = package["version"]
+            # A package can be locked in several versions, one per platform (cryptography for Intel Macs).
+            wanted.setdefault(_canonical(package["name"]), set()).add(package["version"])
     differences = []
     for dist in importlib.metadata.distributions():
         name = _canonical(dist.metadata.get("Name") or "")
         if not name or name == "kassensturz" or name not in wanted:
             continue
-        if dist.version != wanted[name]:
-            differences.append(f"{name} {dist.version} statt {wanted[name]}")
+        if dist.version not in wanted[name]:
+            differences.append(f"{name} {dist.version} statt {' oder '.join(sorted(wanted[name]))}")
     if differences:
         return _r("packages", "warn", "Ein Programmteil hat nicht die geprüfte Version.",
                   "Aktualisiere Kassensturz einmal am Mac.", "kassensturz update",

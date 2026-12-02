@@ -565,7 +565,8 @@ export function segmented({ name, options = [], value, label = "", fit = false, 
  * (.chip-main, data-value) and the ✕ a button with data-remove=value. menu: trailing chevron-down.
  */
 export function chips(items = [], { name = "", radio = false, label = "", wrap = false } = {}) {
-  return html`<div class="chips ${wrap ? "wrap" : ""}" data-chips="${name}" ${radio ? raw(`role="radiogroup" aria-label="${esc(label)}"`) : label ? raw(`aria-label="${esc(label)}"`) : ""}>
+  // a named row of chips is a radiogroup or a group: a <div> without a role may not carry a name (W11)
+  return html`<div class="chips ${wrap ? "wrap" : ""}" data-chips="${name}" ${radio || label ? html`role="${radio ? "radiogroup" : "group"}" aria-label="${label}"` : ""}>
     ${items.map((item) => {
       if (item.removable) {
         return html`<span class="chip removable"><button type="button" class="chip-main" data-value="${item.value ?? ""}">${item.label}</button><button type="button" class="chip-x" data-remove="${item.value ?? ""}" aria-label="Filter entfernen: ${item.label}">${icon("close", { size: 13, stroke: 2.4 })}</button></span>`;
@@ -1611,11 +1612,13 @@ const skHero = () => html`<div class="sk-hero"><span class="skeleton sk-line w55
  * for a part of a page (compat).
  */
 export function skeleton(kind = "list") {
-  if (isNum(kind)) return html`<div class="skeleton-rows" aria-busy="true" aria-label="Wird geladen">${skRows(Math.max(1, Math.min(8, kind)))}</div>`;
+  // role="status" with a spoken text, not a bare aria-label on a <div> (axe aria-prohibited-attr, W11).
+  const loading = html`<span class="sr-only">Wird geladen</span>`;
+  if (isNum(kind)) return html`<div class="skeleton-rows" role="status">${loading}${skRows(Math.max(1, Math.min(8, kind)))}</div>`;
   const title = html`<div class="sk-titlebar"><span class="skeleton sk-title"></span></div>`;
   let content;
   if (kind === "hero") content = html`${title}${skHero()}`;
   else if (kind === "start") content = html`${title}${skHero()}<div class="skeleton sk-card"></div>${skRows(3)}`;
   else content = html`${title}${skRows(5)}`;
-  return html`<div class="skeleton-page" aria-busy="true" aria-label="Wird geladen">${content}</div>`;
+  return html`<div class="skeleton-page" role="status">${loading}${content}</div>`;
 }

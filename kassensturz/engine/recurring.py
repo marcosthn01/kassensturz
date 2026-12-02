@@ -72,6 +72,8 @@ class Detected:
     price_history: list[dict] = field(default_factory=list)
     # The salary's amount without bonus months (Weihnachtsgeld in the November booking), when there were any.
     fixed_amount: Optional[int] = None
+    # A regular payment of the salary payer besides the salary (a second part, a Sachbezug): never the salary.
+    extra: bool = False
 
     @property
     def amount(self) -> int:
@@ -158,6 +160,16 @@ SAME_OCCURRENCE_DAYS = 3
 AMOUNT_CLUSTER_SHARE = 0.01
 # Salary: a booking this close to the expected day is the salary, whatever its amount (Weihnachtsgeld in it).
 SALARY_WINDOW_DAYS = 7
+# Salary: a month without a booking in that window takes one up to this many days from the expected day when its
+# amount is within ±25 % of the salary before it (a salary that came late).
+SALARY_LATE_DAYS = 14
+# The salary is followed month by month when the payer's booking days lie more than this many days apart (median);
+# a payer that pays more often (weekly wages) keeps the plain chains.
+SALARY_MONTHLY_MIN_GAP = 20
+# More bookings than this from one payer: the plain chains (the walk tries the bookings as starts).
+SALARY_WALK_LIMIT = 600
+# A regular payment of the salary payer besides the salary (a second part, a Sachbezug) needs this many occurrences.
+SALARY_EXTRA_MIN = 3
 # Salary months more than this factor above the median are bonus months; the contract amount ignores them.
 SALARY_BONUS_FACTOR = 1.25
 # A card payment by Lastschrift ("ELV") carries a fresh mandate reference: no evidence of a contract.
@@ -312,6 +324,75 @@ def _chains(txs: list[dict], salary: bool = False) -> list[list[dict]]:
         else:
             best.absorb(piece)
     return [chain.txs for chain in chains]
+
+
+def _salary_walk(txs: list[dict], days: list[date], start: int) -> list[int]:
+    """The salary occurrences (indices into `txs`, sorted by date) when the salary starts with `txs[start]`.
+
+    The next occurrence is expected one month after the last one (from its booking day). Of the bookings within
+    ±SALARY_WINDOW_DAYS of that day the one whose amount is closest to the previous occurrence is the salary, whatever
+    its amount (Weihnachtsgeld in it); the others in that window are not. A month without such a booking takes one up
+    to SALARY_LATE_DAYS away whose amount is within ±25 % (a late salary; the month after is expected from the
+    expected day, not from the late one). A month without either is skipped."""
+    taken = [start]
+    anchor, months, previous = days[start], 1, txs[start]["amount_cents"]
+    index, count = start + 1, len(txs)
+    while index < count:
+        expected = month_date(anchor.year, anchor.month + months, anchor.day)
+        while index < count and (expected - days[index]).days > SALARY_LATE_DAYS:
+            index += 1  # between two months: never the salary
+        end = index
+        while end < count and (days[end] - expected).days <= SALARY_LATE_DAYS:
+            end += 1
+        near = [i for i in range(index, end) if abs((days[i] - expected).days) <= SALARY_WINDOW_DAYS]
+        late = [i for i in range(index, end) if i not in near and _loose_match(txs[i]["amount_cents"], previous)]
+        candidates = near or late
+        if not candidates:
+            months += 1
+            continue
+        pick = min(candidates, key=lambda i: (abs(abs(txs[i]["amount_cents"]) - abs(previous)), days[i], txs[i]["id"]))
+        taken.append(pick)
+        anchor, months, previous = (days[pick] if near else expected), 1, txs[pick]["amount_cents"]
+        index = end
+    return taken
+
+
+def _salary_chains(txs: list[dict]) -> Optional[tuple[list[dict], list[dict]]]:
+    """The salary payer's incoming bookings as (salary, other bookings): chained by rhythm before any amount.
+
+    Every booking that is not yet part of a walk starts one (`_salary_walk`); the salary is the walk with at least two
+    occurrences that brought the most money (then: more occurrences, the earlier start). Extra payments, a second
+    account's booking or a second part never join or start the salary: they are the other bookings. None when the
+    payer does not pay monthly (median gap between its booking days up to SALARY_MONTHLY_MIN_GAP days) or no walk has
+    two occurrences: then the plain chains (`_chains`) apply."""
+    ordered = sorted(txs, key=lambda tx: (_day(tx), tx["id"]))
+    if not 2 <= len(ordered) <= SALARY_WALK_LIMIT:
+        return None
+    days = [_day(tx) for tx in ordered]
+    distinct = [days[0]]
+    for day in days[1:]:
+        if (day - distinct[-1]).days > SAME_OCCURRENCE_DAYS:
+            distinct.append(day)
+    gaps = [(b - a).days for a, b in zip(distinct, distinct[1:])]
+    if not gaps or statistics.median(gaps) <= SALARY_MONTHLY_MIN_GAP:
+        return None
+    best: Optional[list[int]] = None
+    best_key: Optional[tuple] = None
+    covered: set[int] = set()
+    for start in range(len(ordered)):
+        if start in covered:
+            continue  # a walk from here follows the one that already holds this booking
+        walk = _salary_walk(ordered, days, start)
+        covered.update(walk)
+        if len(walk) < 2:
+            continue
+        key = (sum(abs(ordered[i]["amount_cents"]) for i in walk), len(walk), -start)
+        if best_key is None or key > best_key:
+            best, best_key = walk, key
+    if best is None:
+        return None
+    chosen = set(best)
+    return [ordered[i] for i in best], [tx for i, tx in enumerate(ordered) if i not in chosen]
 
 
 def _dedupe_same_period(chain: list[dict]) -> list[dict]:
@@ -489,13 +570,24 @@ def detect(db: Database, today: Optional[date] = None) -> list[Detected]:
                 _is_mandate_evidence(tx, categories, processor_creditors) for tx in txs):
             continue  # shopping habits: never a contract (the same rule as in _analyze, for the whole merchant)
         salary = direction == "in" and key in salary_keys
-        for chain in _chains(txs, salary):
-            detected = _analyze(chain, categories, today, salary=salary, processor_creditors=processor_creditors)
-            if detected:
-                found.append(detected)
+        split = _salary_chains(txs) if salary else None
+        if split is None:
+            chains = [(chain, salary) for chain in _chains(txs, salary)]
+        else:
+            # The salary followed month by month; the payer's other bookings are ordinary chains of their own.
+            chains = [(split[0], True)] + [(chain, False) for chain in _chains(split[1])]
+        for chain, as_salary in chains:
+            detected = _analyze(chain, categories, today, salary=as_salary, processor_creditors=processor_creditors)
+            if detected is None:
+                continue
+            if salary and not as_salary:
+                if len(detected.dates) < SALARY_EXTRA_MIN:
+                    continue
+                detected.extra = True
+            found.append(detected)
 
     # Salary: regular income in the salary category, otherwise the largest regular monthly income.
-    incomes = [d for d in found if d.direction == "in" and d.interval.key in ("monthly", "biweekly", "weekly")]
+    incomes = [d for d in found if d.direction == "in" and not d.extra and d.interval.key in ("monthly", "biweekly", "weekly")]
     salaries = [d for d in incomes if d.category_id == salary_id]
     if not salaries:
         salaries = sorted((d for d in incomes if d.amount >= 50000), key=lambda d: d.amount, reverse=True)[:1]
@@ -604,6 +696,21 @@ def _write_changes(db: Database, contract: dict, values: dict, now: str) -> bool
     return True
 
 
+def owner_settings(row: dict, categories: Categories) -> bool:
+    """The owner set something on this contract: confirmed, ignored or cancelled it, named it, wrote a note, chose a
+    category, answered „Ist das dein Gehalt?", entered a Kündigungsfrist, a term end or the provider's address."""
+    if row.get("user_state") or row.get("user_name") or row.get("note") or row.get("user_category_id") \
+            or row.get("user_salary") is not None or row.get("cancelled_at") or row.get("provider_email") \
+            or row.get("provider_address") or row.get("term_end"):
+        return True
+    kind, days = row.get("notice_kind"), row.get("cancel_notice_days")
+    if kind is None and days is None:
+        return False
+    # Detection itself starts a subscription as monthly cancellable: that alone is no setting of the owner's.
+    automatic = kind == "monthly" and days == MONTHLY_NOTICE_DAYS and categories.key(row.get("category_id")) == "abos"
+    return not automatic
+
+
 def detect_contracts(db: Database, today: Optional[date] = None) -> dict:
     """Detect and merge into the contracts table, link bookings. Returns counts.
 
@@ -613,14 +720,22 @@ def detect_contracts(db: Database, today: Optional[date] = None) -> dict:
     # A merchant the owner marked as a contract himself is his: detection does not make a second one of it.
     owned = {(c["direction"], c["merchant_key"]) for c in _manual_merchant_contracts(db)}
     detected = [d for d in detect(db, today) if (d.direction, d.merchant_key) not in owned]
-    existing = db.all("SELECT * FROM contracts WHERE manual=0")
+    # Contracts of a hidden account stay as they are (detection does not see its bookings) until it is shown again.
+    hidden = {row["id"] for row in db.all("SELECT id FROM accounts WHERE hidden=1")}
+    existing, kept = [], set()
+    for row in db.all("SELECT * FROM contracts WHERE manual=0"):
+        if row["account_id"] in hidden:
+            kept.add(row["id"])
+        else:
+            existing.append(row)
     by_identity: dict[tuple[str, str, str], list[dict]] = {}
     for row in existing:
         by_identity.setdefault((row["direction"], row["merchant_key"] or "", row["interval"]), []).append(row)
     manual_ids = {row["id"] for row in db.all("SELECT id FROM contracts WHERE manual=1")}
     # Current links of the detected contracts (and links to contracts that no longer exist).
     current: dict[int, int] = {row["id"]: row["contract_id"] for row in db.all(
-        "SELECT id, contract_id FROM transactions WHERE contract_id IS NOT NULL") if row["contract_id"] not in manual_ids}
+        "SELECT id, contract_id FROM transactions WHERE contract_id IS NOT NULL")
+        if row["contract_id"] not in manual_ids and row["contract_id"] not in kept}
     linked: dict[int, set[int]] = {}
     for tx_id, contract_id in current.items():
         linked.setdefault(contract_id, set()).add(tx_id)
@@ -694,7 +809,9 @@ def detect_contracts(db: Database, today: Optional[date] = None) -> dict:
         for row in existing:
             if row["id"] in seen_ids:
                 continue
-            if row["user_state"]:
+            if owner_settings(row, categories):
+                # The owner's name, note, category, Kündigungsfrist … never get lost: the contract ends instead, and
+                # a later detection of the same merchant and rhythm takes this row up again.
                 if row["status"] != "ended":
                     db.execute("UPDATE contracts SET status='ended', updated_at=? WHERE id=?", (now, row["id"]))
             else:
@@ -738,6 +855,9 @@ def effective(contract: dict) -> dict:
 
 # SQL for the same rule, for queries that pick the salary contract directly.
 EFFECTIVE_SALARY_SQL = "COALESCE(user_salary, is_salary)=1"
+# The contracts that take part (api-contract §2.9): the detected contracts of a hidden account („Ausgeblendet": counts
+# nowhere) are kept with the owner's settings but left out until it is shown again; contracts added by hand stay.
+SHOWN_CONTRACT_SQL = "(manual=1 OR account_id IS NULL OR account_id NOT IN (SELECT id FROM accounts WHERE hidden=1))"
 
 
 def cancel_deadline(term_end: date, kind: Optional[str], days: int) -> date:
@@ -913,7 +1033,7 @@ def reserve(db: Database, categories: Optional[Categories] = None) -> dict:
     """
     categories = categories or Categories.load(db)
     items = []
-    for row in db.all("SELECT * FROM contracts WHERE direction='out' ORDER BY next_date, id"):
+    for row in db.all(f"SELECT * FROM contracts WHERE direction='out' AND {SHOWN_CONTRACT_SQL} ORDER BY next_date, id"):
         c = effective(row)
         if not is_active(c) or c["interval"] not in RESERVE_INTERVALS or categories.kind(c["category_id"]) == "neutral":
             continue

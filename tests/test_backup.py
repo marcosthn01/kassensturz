@@ -338,3 +338,13 @@ def test_the_app_shows_only_the_status(home):
         assert ".kbak" not in json.dumps(status) and str(home) not in json.dumps(status)
         assert c.get("/api/export/backup").status_code == 404
     db.close()
+
+
+def test_the_setup_names_the_first_backup_only_once(home):
+    data = home / "Kassensturz-Daten"
+    db = make_household(data)
+    first, again = [], []
+    assert backup.setup_interactive(db, data, password=PASSWORD, say=first.append) == 0
+    assert any("(erste: kassensturz-" in line for line in first)
+    assert backup.setup_interactive(db, data, password=PASSWORD, say=again.append) == 0  # a re-run of the setup
+    assert again and not any("erste:" in line for line in again) and "Verschlüsselte Sicherungen" in again[-1]

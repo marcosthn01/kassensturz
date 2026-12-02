@@ -320,8 +320,8 @@ class _Setup:
             row["config"]["checked_at"] = checked
             self.db.execute("UPDATE connections SET config=?, last_error=NULL WHERE id=?", (json.dumps(row["config"]), connection_id))
         self.say("Der Test-Abruf hat geklappt. Enable Banking ist eingerichtet.")
-        self.say("Nächster Schritt in Kassensturz auf dem iPhone: Konten → DKB → „Bei der Bank freigeben“, dann in der")
-        self.say("DKB-App bestätigen. Dort steht nur ein Zugriff auf Kontoinformationen, nie ein Betrag.")
+        self.say("Nächster Schritt in Kassensturz auf dem iPhone: Konten → Bankverbindungen → DKB → „Lesezugriff bei der")
+        self.say("Bank erlauben“, dann in der DKB-App bestätigen. Dort steht nur ein Zugriff auf Kontoinformationen, nie ein Betrag.")
         return 0
 
     def another(self, rows: list[dict]) -> int:
@@ -333,7 +333,8 @@ class _Setup:
         config = {k: source["config"][k] for k in ("app_id", "bank", "country", "checked_at") if k in source["config"]}
         self.insert(name, config, self.vault(source)[0]["private_key"])
         self.say(f"„{name}“ ist angelegt, mit demselben Schlüssel und derselben Application.")
-        self.say("Nächster Schritt in Kassensturz auf dem iPhone: bei dieser Verbindung „Bei der Bank freigeben“.")
+        self.say(f"Nächster Schritt in Kassensturz auf dem iPhone: Konten → Bankverbindungen → {name} → „Lesezugriff bei der "
+                 "Bank erlauben“.")
         return 0
 
     def new_key(self, rows: list[dict]) -> int:

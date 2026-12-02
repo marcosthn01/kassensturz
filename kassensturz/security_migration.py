@@ -68,6 +68,12 @@ class Report:
     todos: list[dict]
     already_done: bool = False
     vault_key: Optional[bytes] = field(default=None, repr=False)  # in memory only, for finish()
+    old_install: bool = False  # a database with a password, connections or accounts from before
+
+    @property
+    def brand_new(self) -> bool:
+        """Nothing from before: no password, no removed connector, no secrets, no key file, no data."""
+        return not (self.removed or self.had_secrets or self.had_keyfile or self.old_install)
 
 
 class _Undecryptable(Exception):
@@ -133,7 +139,8 @@ def prepare(db: Database, data_dir: Path | str, old_password: Optional[str] = No
         report = _switch(db, vault_key, keyfile.exists())
     else:
         report = Report(removed=list(setting.get("removed") or []), had_secrets=bool(setting.get("had_secrets")),
-                        had_keyfile=bool(setting.get("had_keyfile")), todos=todos(db), already_done=True)
+                        had_keyfile=bool(setting.get("had_keyfile")), todos=todos(db), already_done=True,
+                        old_install=_old_install(setting))
     report.vault_key = vault_key
     setting = db.get_setting(SETTING) or {}
     if not setting.get("cleanup_done"):
@@ -242,6 +249,7 @@ def _switch(db: Database, vault_key: Optional[bytes], had_keyfile: bool) -> Repo
         "removed": sorted(found["types"]),
         "had_secrets": had_secrets,
         "had_keyfile": had_keyfile,
+        "old_install": found["old_install"],  # setup offers to delete Time Machine snapshots only after an old install
         "todos": todo_list,
         "cleanup_done": False,
         "completed": None,
@@ -279,7 +287,19 @@ def _switch(db: Database, vault_key: Optional[bytes], had_keyfile: bool) -> Repo
     except BaseException:
         con.execute("ROLLBACK")
         raise
-    return Report(removed=setting["removed"], had_secrets=had_secrets, had_keyfile=had_keyfile, todos=todo_list)
+    return Report(removed=setting["removed"], had_secrets=had_secrets, had_keyfile=had_keyfile, todos=todo_list,
+                  old_install=found["old_install"])
+
+
+def _old_install(setting: Any) -> bool:
+    """An earlier record: ``old_install`` as stored, or (older records without it) its removed types and items."""
+    if not isinstance(setting, dict):
+        return False
+    if "old_install" in setting:
+        return bool(setting.get("old_install"))
+    items = setting.get("todos") if isinstance(setting.get("todos"), list) else []
+    return bool(setting.get("removed") or setting.get("had_secrets") or setting.get("had_keyfile")
+                or any(isinstance(t, dict) and t.get("id") == "alte_sicherungen" for t in items))
 
 
 def _cleanup(db: Database, data_dir: Path, tempdir: Optional[Path | str]) -> None:
@@ -440,9 +460,11 @@ def run_interactive(db: Database, data_dir: Path | str, *, ask: Optional[Callabl
     ask = ask or getpass.getpass
     data_dir = Path(data_dir)
     if completed(db) and not db.security_migration_pending:
-        say("Die Umstellung auf die Nur-Lesen-Version ist schon erledigt.")
-        for line in describe(Report(removed=[], had_secrets=False, had_keyfile=False, todos=todos(db))):
-            say(line)
+        if _old_install(db.get_setting(SETTING)) or open_todos(db):
+            # The wording of the switch only for a real upgrade; a brand-new installation never had an old version.
+            say("Die Umstellung auf die Nur-Lesen-Version ist schon erledigt.")
+            for line in describe(Report(removed=[], had_secrets=False, had_keyfile=False, todos=todos(db))):
+                say(line)
         return 0
     needs_old = db.get_setting("auth") is not None
     keyfile_hint = (data_dir / ".vaultkey").is_file()
@@ -459,11 +481,15 @@ def run_interactive(db: Database, data_dir: Path | str, *, ask: Optional[Callabl
     if report is None:
         say("Abgebrochen. Es wurde nichts verändert. Starte „kassensturz setup“ erneut.")
         return 1
-    say("Umstellung auf die Nur-Lesen-Version: alte Zugangsdaten sind gelöscht.")
-    for line in describe(report):
-        say(line)
-    say("Jetzt ein neues Kassensturz-Passwort: mindestens 12 Zeichen, anders als das bisherige und "
-        "nicht dasselbe wie in der Testversion.")
+    fresh = report.brand_new and not needs_old
+    if fresh:
+        say("Lege jetzt dein Kassensturz-Passwort fest: mindestens 12 Zeichen, nirgends sonst benutzt.")
+    else:
+        say("Umstellung auf die Nur-Lesen-Version: alte Zugangsdaten sind gelöscht.")
+        for line in describe(report):
+            say(line)
+        say("Jetzt ein neues Kassensturz-Passwort: mindestens 12 Zeichen, anders als das bisherige und "
+            "nicht dasselbe wie in der Testversion.")
     for _attempt in range(5):
         new = ask("Neues Kassensturz-Passwort: ")
         again = ask("Noch einmal: ")
@@ -475,7 +501,7 @@ def run_interactive(db: Database, data_dir: Path | str, *, ask: Optional[Callabl
         except MigrationError as exc:
             say(str(exc))
             continue
-        say("Fertig. Das neue Passwort gilt ab sofort; alle Geräte müssen sich neu anmelden.")
+        say("Gespeichert." if fresh else "Fertig. Das neue Passwort gilt ab sofort; alle Geräte müssen sich neu anmelden.")
         return 0
     say("Abgebrochen. Die alten Zugangsdaten sind gelöscht, das Passwort ist noch das alte. "
         "Starte „kassensturz setup“ erneut, um ein neues festzulegen.")

@@ -98,7 +98,8 @@ def salary_contract(db: Database) -> Optional[dict]:
     """The contract that sets the Gehaltsmonat: the owner's confirmed salary, else the detected one."""
     return db.one(
         f"""SELECT * FROM contracts WHERE {recurring.EFFECTIVE_SALARY_SQL} AND direction='in' AND user_state<>'ignored'
-            AND status<>'ended' AND interval='monthly' ORDER BY amount_cents DESC, id LIMIT 1"""
+            AND status<>'ended' AND interval='monthly' AND {recurring.SHOWN_CONTRACT_SQL}
+            ORDER BY amount_cents DESC, id LIMIT 1"""
     )
 
 
@@ -150,7 +151,8 @@ def _salary_boundaries(db: Database, current: Period) -> list[tuple[date, Option
         return [(current.start, None)]
     others = db.all(
         f"""SELECT id, due_day FROM contracts WHERE direction='in' AND {recurring.EFFECTIVE_SALARY_SQL}
-            AND user_state<>'ignored' AND interval='monthly' AND id<>? ORDER BY last_date DESC, id""", (salary["id"],))
+            AND user_state<>'ignored' AND interval='monthly' AND id<>? AND {recurring.SHOWN_CONTRACT_SQL}
+            ORDER BY last_date DESC, id""", (salary["id"],))
     days: list[tuple[date, Optional[int]]] = []
     edge: Optional[date] = None
     for contract in [salary, *others]:

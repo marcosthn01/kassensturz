@@ -537,21 +537,25 @@ export async function render(view, _route, app) {
     </div>
   `);
 
-  // Desktop (≥ 1000 px): the Konten section moves into the left column, so both columns end at about the
-  // same height (W16). On the phone it stays in the order of design-spec §1.2.
+  // Desktop (≥ 1000 px): the Konten section goes into whichever column lets both columns end at about the
+  // same height (W16) – the left one when the right one is the longer, as with open Einrichten steps and
+  // Hinweise. On the phone it stays in the order of design-spec §1.2.
   const desktop = window.matchMedia?.("(min-width: 1000px)");
   const placeAccounts = () => {
     const slot = view.querySelector("[data-accounts-slot]");
     const main = view.querySelector(".st-main");
     const side = view.querySelector(".st-side");
     if (!slot || !main || !side) return;
-    if (desktop?.matches) {
-      if (slot.parentElement !== main) main.append(slot);
-    } else if (slot.parentElement !== side) {
-      side.insertBefore(slot, side.querySelector(".trust-line") || null);
-    }
+    const toSide = () => {
+      if (slot.parentElement !== side) side.insertBefore(slot, side.querySelector(".trust-line") || null);
+    };
+    toSide();
+    if (!desktop?.matches) return;
+    const left = main.getBoundingClientRect().height;
+    const right = side.getBoundingClientRect().height;
+    const own = slot.getBoundingClientRect().height;
+    if (Math.abs(left + own - (right - own)) < Math.abs(left - right)) main.append(slot);
   };
-  placeAccounts();
   desktop?.addEventListener?.("change", placeAccounts);
 
   // A „denied" switch can change in the iPhone settings while Kassensturz is in the background (W06).
@@ -562,6 +566,7 @@ export async function render(view, _route, app) {
   document.addEventListener("visibilitychange", recheckPush);
 
   drawForecast(view, f, words, app);
+  placeAccounts(); // after the chart has its height
   wireHints(view, { items: list(data.hints), onChange: () => app.refresh() });
   on(view, "click", "[data-action=explain]", () => openCalcSheet(f, app));
 
