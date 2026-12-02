@@ -416,6 +416,165 @@ def test_one_large_bonus_month_does_not_raise_the_bar(newdb):
     assert json.loads(salary["price_history"]) == []
 
 
+# -- round 4: one rule for the same salary from the same payer -----------------------------------------------------
+# It comes around the same day every month at its level. An amount far from that level is a one-off until it repeats:
+# below half a bonus or an Erstattung beside the salary, above +25 % a bonus month; repeated, it is the new level
+# (a drop such as Elternteilzeit, Azubi months at the start, a raise).
+
+
+def _salary_days(start, months, amount=303850, changes=None, skip=()):
+    """(day, cents) of a salary on the 27th (the business day before on weekends and holidays) for `months` months
+    from `start`: `amount`, other amounts in `changes` {month number from 0: cents}, no booking in the months `skip`."""
+    changes = changes or {}
+    return [(previous_business_day(add_months(start, i)), changes.get(i, amount)) for i in range(months) if i not in skip]
+
+
+def _payer_household(db, salaries, extra=(), today=date(2026, 12, 2)):
+    """Muster Technologies pays `salaries` [(day, cents)] and `extra` [(day, cents, purpose)] from the same IBAN."""
+    a = acct(db)
+    add(db, a, [tx(d, cents, "Muster Technologies GmbH", f"Lohn/Gehalt {d:%m/%Y}", counterparty_iban=SALARY_IBAN)
+                for d, cents in salaries]
+        + [tx(d, cents, "Muster Technologies GmbH", purpose, counterparty_iban=SALARY_IBAN) for d, cents, purpose in extra])
+    set_balance(db, a, 300000, today.isoformat())
+    refresh(db, today)
+
+
+def _contract_of(db, day, cents):
+    return db.one("SELECT contract_id FROM transactions WHERE booking_date=? AND amount_cents=?", (day, cents))["contract_id"]
+
+
+@pytest.mark.parametrize("changes", [
+    pytest.param({12: 531738}, id="+75 % in November (Weihnachtsgeld)"),
+    pytest.param({7: 455775}, id="+50 % in June (Urlaubsgeld)"),
+    pytest.param({0: 455775, 1: 455775}, id="Weihnachtsgeld split over November and December 2025"),
+    pytest.param({11: 455775, 12: 455775}, id="Weihnachtsgeld split over October and November 2026"),
+])
+def test_bonus_months_are_the_salary_but_not_its_amount(newdb, changes):
+    """One or two months in a row more than 25 % above the salary: the salary all the same, the amount stays."""
+    db = newdb(); _payer_household(db, _salary_days(date(2025, 11, 27), 13, changes=changes))
+    (salary,) = _incoming(db)
+    assert salary["is_salary"] == 1 and salary["occurrences"] == 13 and salary["last_date"] == "2026-11-27"
+    assert salary["amount_cents"] == 303850 and json.loads(salary["price_history"]) == []
+    assert forecast.build_forecast(db, date(2026, 12, 2))["period"]["start"] == "2026-11-27"
+
+
+@pytest.mark.parametrize("old, new, first_raised", [
+    pytest.param(228000, 303850, "2026-09-25", id="Teilzeit to Vollzeit, +33 %"),
+    pytest.param(95000, 280000, "2026-09-25", id="Übernahme after the Ausbildung, x2.9"),
+])
+def test_a_raise_of_more_than_25_percent_counts_from_the_third_month(newdb, old, new, first_raised):
+    """The salary rose for good: from the third raised month in a row the amount follows it, and the price change is
+    dated to the first one. With two raised months they are still bonus months."""
+    raised = {i: new for i in (10, 11, 12)}
+    db = newdb(); _payer_household(db, _salary_days(date(2025, 11, 27), 13, amount=old, changes=raised))
+    (salary,) = _incoming(db)
+    assert salary["is_salary"] == 1 and salary["occurrences"] == 13
+    assert salary["amount_cents"] == new
+    assert json.loads(salary["price_history"]) == [{"date": first_raised, "old": old, "new": new}]
+    two = newdb(); _payer_household(two, _salary_days(date(2025, 11, 27), 13, amount=old, changes={11: new, 12: new}))
+    (salary,) = _incoming(two)
+    assert salary["amount_cents"] == old and json.loads(salary["price_history"]) == []
+
+
+def test_a_weihnachtsgeld_month_after_a_raise_is_still_a_bonus_month(newdb):
+    """Vollzeit from September (+33 %), November with Weihnachtsgeld in it: the amount is the new salary."""
+    changes = {9: 303850, 10: 303850, 11: 303850, 12: 607700}
+    db = newdb(); _payer_household(db, _salary_days(date(2025, 11, 27), 13, amount=228000, changes=changes))
+    (salary,) = _incoming(db)
+    assert salary["amount_cents"] == 303850
+    assert json.loads(salary["price_history"]) == [{"date": "2026-08-27", "old": 228000, "new": 303850}]
+
+
+def test_an_erstattung_before_the_first_salary_does_not_lower_the_bar(newdb):
+    """150 € Erstattung on 22 Oct 2025, the first salary on 27 Nov, the December salary late on 5 Jan and a bonus of
+    800 € on 20 Dec: the bar for December is half the salary, not half the median of Erstattung and salary."""
+    salaries = _salary_days(date(2025, 11, 27), 13, skip=(1,)) + [(date(2026, 1, 5), 303850)]
+    db = newdb(); _payer_household(db, sorted(salaries), [(date(2025, 10, 22), 15000, "Erstattung"),
+                                                           (date(2025, 12, 20), 80000, "Bonus")])
+    (salary,) = _incoming(db)
+    assert salary["occurrences"] == 13 and salary["first_date"] == "2025-11-27" and salary["amount_cents"] == 303850
+    assert json.loads(salary["price_history"]) == []
+    assert _contract_of(db, "2025-12-20", 80000) is None
+    assert _contract_of(db, "2026-01-05", 303850) == salary["id"]
+    assert _contract_of(db, "2025-10-22", 15000) is None
+
+
+@pytest.mark.parametrize("reduced", [2, 4])
+def test_a_lasting_drop_below_half_stays_the_salary(newdb, reduced):
+    """Elternteilzeit: 3.038,50 € → 1.215,40 € (40 %) for the last `reduced` months. One salary contract with the new
+    amount and the change in its price history; no „Gehalt noch nicht da", the Gehaltsmonat goes on."""
+    first = 13 - reduced
+    salaries = _salary_days(date(2025, 11, 27), 13, changes={i: 121540 for i in range(first, 13)})
+    db = newdb(); _payer_household(db, salaries)
+    (salary,) = _incoming(db)
+    assert salary["is_salary"] == 1 and salary["occurrences"] == 13 and salary["status"] == "active"
+    assert salary["amount_cents"] == 121540 and salary["last_date"] == "2026-11-27"
+    assert json.loads(salary["price_history"]) == [{"date": salaries[first][0].isoformat(), "old": 303850, "new": 121540}]
+    today = date(2026, 12, 2)
+    f = forecast.build_forecast(db, today)
+    assert f["salary_late"] is None and f["period"]["mode"] == "salary" and f["period"]["start"] == "2026-11-27"
+    assert "Gehalt noch nicht da" not in [i["title"] for i in ins(db, today)]
+
+
+def test_the_first_reduced_month_alone_is_a_missing_salary(newdb):
+    """One reduced month (1.215,40 € on 27 Nov) looks like a bonus while the salary has not come: still expected."""
+    db = newdb(); _payer_household(db, _salary_days(date(2025, 11, 27), 13, changes={12: 121540}))
+    (salary,) = _incoming(db)
+    assert salary["amount_cents"] == 303850 and salary["last_date"] == "2026-10-27"
+    assert forecast.build_forecast(db, date(2026, 12, 2))["salary_late"] == {"expected": "2026-11-27"}
+
+
+def test_two_bonuses_before_the_salary_day_are_no_drop(newdb):
+    """The November salary is missing; 1.000 € bonuses on 20 Nov and 20 Dec. On 22 Dec the December salary (24 Dec)
+    has not come yet: the salary is still 3.038,50 € and the November salary is still expected."""
+    today = date(2026, 12, 22)
+    db = newdb(); _payer_household(db, _salary_days(date(2025, 10, 27), 13),
+                                   [(date(2026, 11, 20), 100000, "Bonus"), (date(2026, 12, 20), 100000, "Bonus")], today=today)
+    (salary,) = _incoming(db)
+    assert salary["amount_cents"] == 303850 and salary["last_date"] == "2026-10-27"
+    assert json.loads(salary["price_history"]) == []
+    assert _contract_of(db, "2026-12-20", 100000) is None
+    assert forecast.build_forecast(db, today)["salary_late"] == {"expected": "2026-11-27"}
+
+
+@pytest.mark.parametrize("today, occurrences, late", [
+    (date(2026, 4, 22), 4, {"expected": "2026-03-27"}),
+    (date(2026, 12, 2), 12, None),
+])
+def test_monthly_reisekosten_never_stand_in_for_a_missing_salary(newdb, today, occurrences, late):
+    """85 € Reisekosten every 20th from the same payer; the March salary is missing. On 22 April (the April salary is
+    due on the 27th) the March salary is still expected; the Reisekosten stay a contract of their own."""
+    salaries = [(d, c) for d, c in _salary_days(date(2025, 11, 27), 13, skip=(4,)) if d <= today]
+    reisekosten = [(previous_business_day(add_months(date(2025, 11, 20), i)), 8500, "Reisekosten") for i in range(13)]
+    db = newdb(); _payer_household(db, salaries, [r for r in reisekosten if r[0] <= today], today=today)
+    salary = forecast.salary_contract(db)
+    assert salary["amount_cents"] == 303850 and salary["occurrences"] == occurrences
+    assert db.one("SELECT COUNT(*) AS n FROM transactions WHERE purpose='Reisekosten' AND contract_id=?",
+                  (salary["id"],))["n"] == 0
+    assert forecast.build_forecast(db, today)["salary_late"] == late
+
+
+@pytest.mark.parametrize("azubi, change", [(6, "2026-05-27"), (9, "2026-08-27")])
+def test_azubi_months_at_the_start_are_part_of_the_salary(newdb, azubi, change):
+    """950 € for the Ausbildung, then 2.800 € after the Übernahme, from the same IBAN: one salary contract with the
+    change in its price history, whichever amount has the most months."""
+    db = newdb()
+    _payer_household(db, _salary_days(date(2025, 11, 27), 13, amount=280000, changes={i: 95000 for i in range(azubi)}))
+    (salary,) = _incoming(db)
+    assert salary["is_salary"] == 1 and salary["occurrences"] == 13 and salary["first_date"] == "2025-11-27"
+    assert salary["amount_cents"] == 280000
+    assert json.loads(salary["price_history"]) == [{"date": change, "old": 95000, "new": 280000}]
+
+
+def test_two_small_erstattungen_before_the_first_salary_are_no_start_phase(newdb):
+    """150 € and 140 € Erstattung in September and October 2025 (less than a fifth of the salary): not part of it."""
+    db = newdb()
+    _payer_household(db, _salary_days(date(2025, 11, 27), 13), [(date(2025, 9, 22), 15000, "Erstattung"),
+                                                                (date(2025, 10, 22), 14000, "Erstattung")])
+    (salary,) = _incoming(db)
+    assert salary["occurrences"] == 13 and salary["first_date"] == "2025-11-27" and json.loads(salary["price_history"]) == []
+
+
 def _settings(db):
     return {c["id"]: (c["name"], c["user_name"], c["note"], c["notice_kind"], c["cancel_notice_days"], c["term_end"],
                       c["user_state"], c["user_category_id"]) for c in db.all("SELECT * FROM contracts ORDER BY id")}

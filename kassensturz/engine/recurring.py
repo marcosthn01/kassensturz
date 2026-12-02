@@ -158,12 +158,23 @@ def status_for(last: date, interval: Interval, today: date) -> str:
 SAME_OCCURRENCE_DAYS = 3
 # Bookings of one amount: ±1 %, at least 5 cents.
 AMOUNT_CLUSTER_SHARE = 0.01
-# Salary: a booking this close to the expected day is the salary however much larger it is (Weihnachtsgeld in it) …
+# The salary: the same salary from the same payer. It comes around the same day every month, at its level (what its
+# normal months bring). An amount far from that level is a one-off until it repeats; then it is the new level:
+# - smaller than SALARY_MIN_SHARE of the level: a bonus or an Erstattung beside the salary, never the salary itself.
+#   It is the salary only as a lower phase of at least SALARY_PHASE_MIN_SHARE of the level that repeats: the salary
+#   dropped for good (Elternteilzeit: two months in a row instead of the salary, `_salary_dropped`) or began lower
+#   (Azubi months before the Übernahme, `_trim_salary_start`).
+# - more than SALARY_BONUS_FACTOR above the level: a bonus month (Weihnachtsgeld in it, also split over two months);
+#   the contract amount ignores it. SALARY_RAISE_MONTHS such months in a row are a raise (Teilzeit to Vollzeit,
+#   Übernahme): the amount follows it (`_salary_normal`).
+# A booking this close to the expected day is the salary however much larger it is (Weihnachtsgeld in it) …
 SALARY_WINDOW_DAYS = 7
 # … but never when it brings less than this share of the salary before it (a bonus, an Erstattung): it is one of the
 # payer's other bookings, and the salary is still expected. Bookings at the start of the salary below this share of
 # its median are not part of it either (an Erstattung a month before the first salary).
 SALARY_MIN_SHARE = 0.5
+# A lower phase of the salary (a drop, the Azubi months) brings at least this share of the level: never an Erstattung.
+SALARY_PHASE_MIN_SHARE = 0.2
 # Salary: a month without a booking in that window takes one up to this many days from the expected day when its
 # amount is within ±25 % of the salary before it (a salary that came late).
 SALARY_LATE_DAYS = 14
@@ -174,8 +185,10 @@ SALARY_MONTHLY_MIN_GAP = 20
 SALARY_WALK_LIMIT = 600
 # A regular payment of the salary payer besides the salary (a second part, a Sachbezug) needs this many occurrences.
 SALARY_EXTRA_MIN = 3
-# Salary months more than this factor above the median are bonus months; the contract amount ignores them.
+# Salary months more than this factor above the median are bonus months; the contract amount ignores them …
 SALARY_BONUS_FACTOR = 1.25
+# … unless this many months in a row are: the salary rose for good. One or two stay bonus months.
+SALARY_RAISE_MONTHS = 3
 # A card payment by Lastschrift ("ELV") carries a fresh mandate reference: no evidence of a contract.
 _ELV = re.compile(r"(?i)kartenzahlung|\belv(?=\b|\d)")
 
@@ -330,18 +343,20 @@ def _chains(txs: list[dict], salary: bool = False) -> list[list[dict]]:
     return [chain.txs for chain in chains]
 
 
-def _salary_walk(txs: list[dict], days: list[date], start: int) -> list[int]:
+def _salary_walk(txs: list[dict], days: list[date], start: int, today: date) -> list[int]:
     """The salary occurrences (indices into `txs`, sorted by date) when the salary starts with `txs[start]`.
 
     The next occurrence is expected one month after the last one (from its booking day). Of the bookings within
-    ±SALARY_WINDOW_DAYS of that day that bring at least SALARY_MIN_SHARE of the salary before it (of the smaller of
-    the previous occurrence and the median of the last three: one bonus month does not raise the bar) the one whose
-    amount is closest to the previous occurrence is the salary, however much larger it is (Weihnachtsgeld in it); of
-    two equally close ones (±1 %, at least 5 cents) the one nearer the expected day, then the earlier one, then the
-    lower id. The other bookings in that window are not the salary, and a smaller one (a bonus, an Erstattung) never
-    is, not even alone. A month without such a booking takes one up to SALARY_LATE_DAYS away whose amount is within
-    ±25 % (a late salary; the month after is expected from the expected day, not from the late one). A month without
-    either is skipped."""
+    ±SALARY_WINDOW_DAYS of that day that bring at least SALARY_MIN_SHARE of the salary's level (the smaller of the
+    previous occurrence and the median of the last three, leaving out the bookings at the start that are not part of
+    the salary, `_trim_salary_start`: one bonus month does not raise the bar, an Erstattung before the first salary
+    does not lower it) the one whose amount is closest to the previous occurrence is the salary, however much larger it
+    is (Weihnachtsgeld in it); of two equally close ones (±1 %, at least 5 cents) the one nearer the expected day, then
+    the earlier one, then the lower id. The other bookings in that window are not the salary, and a smaller one (a
+    bonus, an Erstattung) is not either, not even alone. A month without such a booking takes one up to
+    SALARY_LATE_DAYS away whose amount is within ±25 % (a late salary; the month after is expected from the expected
+    day, not from the late one); a month without either takes the smaller booking that the month after confirms as the
+    salary's new level (`_salary_dropped`), and is skipped without one."""
     taken = [start]
     anchor, months = days[start], 1
     index, count = start + 1, len(txs)
@@ -353,11 +368,17 @@ def _salary_walk(txs: list[dict], days: list[date], start: int) -> list[int]:
         while end < count and (days[end] - expected).days <= SALARY_LATE_DAYS:
             end += 1
         previous = abs(txs[taken[-1]]["amount_cents"])
-        floor = SALARY_MIN_SHARE * min(previous, statistics.median(abs(txs[i]["amount_cents"]) for i in taken[-3:]))
+        # The trim never passes the walk's median booking: from five occurrences on it keeps the last three.
+        recent = (taken if len(taken) >= 5 else _trim_salary_start(txs, taken))[-3:]
+        level = min(previous, statistics.median(abs(txs[i]["amount_cents"]) for i in recent))
+        floor = SALARY_MIN_SHARE * level
         window = [i for i in range(index, end) if abs((days[i] - expected).days) <= SALARY_WINDOW_DAYS]
         near = [i for i in window if abs(txs[i]["amount_cents"]) >= floor]
         late = [i for i in range(index, end) if i not in window and _loose_match(txs[i]["amount_cents"], previous)]
-        candidates = near or late
+        candidates, on_its_day = near or late, bool(near)
+        if not candidates:
+            dropped = _salary_dropped(txs, days, window, expected, level, today)
+            candidates, on_its_day = ([dropped], True) if dropped is not None else ([], False)
         if not candidates:
             months += 1
             continue
@@ -370,28 +391,61 @@ def _salary_walk(txs: list[dict], days: list[date], start: int) -> list[int]:
         pick = min((i for i in candidates if off(i) - closest <= tie),
                    key=lambda i: (abs((days[i] - expected).days), days[i], txs[i]["id"]))
         taken.append(pick)
-        anchor, months = (days[pick] if near else expected), 1
+        anchor, months = (days[pick] if on_its_day else expected), 1
         index = end
     return taken
 
 
+def _salary_dropped(txs: list[dict], days: list[date], window: list[int], expected: date, level: float,
+                    today: date) -> Optional[int]:
+    """The booking of this month's window that is the salary after it dropped for good below SALARY_MIN_SHARE of its
+    level (Elternteilzeit), or None. Called only when the window holds no booking at the level and no late salary came.
+
+    It brings at least SALARY_PHASE_MIN_SHARE of the level (never an Erstattung or Reisekosten); of several, the one
+    nearest the expected day, then the earlier one, then the lower id. The month after must confirm it once its
+    expected day has come (`today`): within ±SALARY_WINDOW_DAYS of that day a booking within ±25 % of it, and within
+    ±SALARY_LATE_DAYS of that day none at the level (at least SALARY_MIN_SHARE of it). So the first reduced month alone
+    still reads as a missing salary beside a bonus, and so does a bonus a week before the next salary day while that
+    salary has not come yet; from the second reduced month on, both are the salary."""
+    smaller = [i for i in window if abs(txs[i]["amount_cents"]) >= SALARY_PHASE_MIN_SHARE * level]
+    if not smaller:
+        return None
+    pick = min(smaller, key=lambda i: (abs((days[i] - expected).days), days[i], txs[i]["id"]))
+    following = month_date(expected.year, expected.month + 1, expected.day)
+    if following > today:
+        return None  # whether the salary comes again that month is not known yet
+    span = range(bisect.bisect_left(days, following - timedelta(days=SALARY_LATE_DAYS)),
+                 bisect.bisect_right(days, following + timedelta(days=SALARY_LATE_DAYS)))
+    if any(abs(txs[j]["amount_cents"]) >= SALARY_MIN_SHARE * level for j in span):
+        return None  # the salary came again: the smaller booking was one of the payer's other payments
+    confirmed = any(abs((days[j] - following).days) <= SALARY_WINDOW_DAYS
+                    and _loose_match(txs[j]["amount_cents"], txs[pick]["amount_cents"]) for j in span)
+    return pick if confirmed else None
+
+
 def _trim_salary_start(txs: list[dict], walk: list[int]) -> list[int]:
-    """The walk without the bookings at its start that bring less than SALARY_MIN_SHARE of its median (an Erstattung
-    a month before the first salary). A first partial month of half the salary or more stays."""
-    middle = statistics.median(abs(txs[i]["amount_cents"]) for i in walk)
+    """The walk without the bookings at its start that are not part of the salary: those below SALARY_MIN_SHARE of
+    its median (an Erstattung a month before the first salary, a first partial month of less than half) – unless the
+    next occurrence repeats it (±25 %) and it brings at least SALARY_PHASE_MIN_SHARE of the median: then the salary
+    began with a lower phase (Azubi months before the Übernahme), and that phase is part of it. A first partial month
+    of half the salary or more stays as well."""
+    amounts = [abs(txs[i]["amount_cents"]) for i in walk]
+    middle = statistics.median(amounts)
     first = 0
-    while abs(txs[walk[first]]["amount_cents"]) < SALARY_MIN_SHARE * middle:
+    while amounts[first] < SALARY_MIN_SHARE * middle and not (
+            amounts[first] >= SALARY_PHASE_MIN_SHARE * middle and _loose_match(amounts[first + 1], amounts[first])):
         first += 1  # never past the median booking itself
     return walk[first:]
 
 
-def _salary_chains(txs: list[dict]) -> Optional[tuple[list[dict], list[dict]]]:
+def _salary_chains(txs: list[dict], today: date) -> Optional[tuple[list[dict], list[dict]]]:
     """The salary payer's incoming bookings as (salary, other bookings): chained by rhythm before any amount.
 
-    Every booking that is not yet part of a walk starts one (`_salary_walk`), without the small bookings at its start
-    (`_trim_salary_start`); the salary is the walk with at least two occurrences that brought the most money (then:
-    more occurrences, the earlier start). Extra payments, a bonus, an Erstattung, a second account's booking or a second
-    part never join or start the salary: they are the other bookings. None when the payer does not pay monthly (median
+    Every booking that is not yet part of a walk starts one (`_salary_walk`), without the bookings at its start that
+    are not part of the salary (`_trim_salary_start`); the salary is the walk with at least two occurrences that brought
+    the most money (then: more occurrences, the earlier start). Extra payments, a bonus, an Erstattung, a second
+    account's booking or a second part never join or start the salary: they are the other bookings (a smaller amount
+    joins it only as a lasting lower phase, see SALARY_PHASE_MIN_SHARE). None when the payer does not pay monthly (median
     gap between its booking days up to SALARY_MONTHLY_MIN_GAP days) or no walk has two occurrences: then the plain
     chains (`_chains`) apply."""
     ordered = sorted(txs, key=lambda tx: (_day(tx), tx["id"]))
@@ -411,7 +465,7 @@ def _salary_chains(txs: list[dict]) -> Optional[tuple[list[dict], list[dict]]]:
     for start in range(len(ordered)):
         if start in covered:
             continue  # a walk from here follows the one that already holds this booking
-        walk = _salary_walk(ordered, days, start)
+        walk = _salary_walk(ordered, days, start, today)
         covered.update(walk)
         walk = _trim_salary_start(ordered, walk)  # what it dropped becomes one of the other bookings
         if len(walk) < 2:
@@ -462,9 +516,23 @@ def _price_history(dates: list[date], amounts: list[int]) -> list[dict]:
 
 
 def _salary_normal(amounts: list[int]) -> list[bool]:
-    """Which salary bookings are normal months (not more than 25 % above the median: no Weihnachtsgeld in it)."""
-    middle = statistics.median(abs(a) for a in amounts[-12:])
-    return [abs(a) <= middle * SALARY_BONUS_FACTOR for a in amounts]
+    """Which salary bookings are normal months: not more than SALARY_BONUS_FACTOR above the median of the last twelve
+    (no Weihnachtsgeld in it). One or two such months in a row are bonus months (Weihnachtsgeld in November, or split
+    over November and December); SALARY_RAISE_MONTHS or more in a row are a raise (Teilzeit to Vollzeit, Übernahme
+    after the Ausbildung), and among them the same rule picks the bonus months against their own median."""
+    values = [abs(a) for a in amounts]
+    bar = statistics.median(values[-12:]) * SALARY_BONUS_FACTOR
+    normal = [value <= bar for value in values]
+    start = 0
+    while start < len(values):
+        end = start
+        while end < len(values) and not normal[end]:
+            end += 1
+        if end - start >= SALARY_RAISE_MONTHS:
+            own = statistics.median(values[start:end]) * SALARY_BONUS_FACTOR
+            normal[start:end] = [value <= own for value in values[start:end]]
+        start = end + 1
+    return normal
 
 
 def _is_mandate_evidence(tx: dict, categories: Categories, processor_creditors: set[str]) -> bool:
@@ -600,7 +668,7 @@ def detect(db: Database, today: Optional[date] = None) -> list[Detected]:
                 _is_mandate_evidence(tx, categories, processor_creditors) for tx in txs):
             continue  # shopping habits: never a contract (the same rule as in _analyze, for the whole merchant)
         salary = direction == "in" and key in salary_keys
-        split = _salary_chains(txs) if salary else None
+        split = _salary_chains(txs, today) if salary else None
         if split is None:
             chains = [(chain, salary) for chain in _chains(txs, salary)]
         else:

@@ -430,17 +430,35 @@ account** are not touched at all while it is hidden (detection does not see its 
 until the account is shown again, and then they carry on with the same `id`. `GET /api/contracts/{id}` still answers
 for them. Contracts added by hand (`manual: 1`) are listed as before.
 
-**The salary is followed month by month** (detection, before any grouping by amount). From one salary booking the
-next is expected one month later. Of the payer's bookings within ±7 days of that day that bring at least half of the
-salary before it (half of the smaller of the last salary and the median of the last three, so one bonus month does
-not raise the bar), the one whose amount is closest to the previous salary is the salary, however much larger it is
-(Weihnachtsgeld in it); of two that are equally close (within ±1 %, at least 5 cents) the one nearer the expected
-day, then the earlier one. A smaller booking in that window (a bonus of 1.000 € a week before a salary of 3.000 €,
-an Erstattung) is never the salary, not even while that month's salary has not come: then the salary is still
-expected (`salary_late`, §2.6) and the period does not start. A month without such a booking takes one up to 14 days
-away whose amount is within ±25 % (a salary that came late); a month without either is skipped. Bookings at the
-start of the salary that bring less than half of its median (an Erstattung of 150 € a month before the first
-salary) are not part of it; a first partial month of half the salary or more is. The payer's other bookings (an
+**The salary is followed month by month** (detection, before any grouping by amount). One rule decides what is the
+same salary from the same payer: it comes around the same day every month, at its level (what its normal months
+bring). An amount far from that level is a one-off until it repeats; then it is the salary's new level:
+
+| Amount against the level | One-off | Lasting: the new level |
+|---|---|---|
+| Less than half | A bonus or an Erstattung beside the salary: never the salary; the salary is still expected | At least a fifth of the level, and it repeats (±25 %): two months in a row instead of the salary (Elternteilzeit), or the first months of the salary (Azubi months before the Übernahme). `price_history` shows the change |
+| More than 25 % above | A bonus month (Weihnachtsgeld in the salary booking, also split over two months): it is the salary, `amount_cents` leaves it out | Three months in a row (Teilzeit to Vollzeit, Übernahme): `amount_cents` follows from the third month, `price_history` dates the change to the first |
+
+In detail: from one salary booking the next is expected one month later. Of the payer's bookings within ±7 days of
+that day that bring at least half of the salary's level (the smaller of the last salary and the median of the last
+three; that median leaves out the bookings at the start that are not part of the salary, see below, so one bonus
+month does not raise the bar and an Erstattung before the first salary does not lower it), the one whose amount is
+closest to the previous salary is the salary, however much larger it is (Weihnachtsgeld in it); of two that are
+equally close (within ±1 %, at least 5 cents) the one nearer the expected day, then the earlier one. A smaller booking
+in that window (a bonus of 1.000 € a week before a salary of 3.000 €, an Erstattung) is not the salary, not even while
+that month's salary has not come: then the salary is still expected (`salary_late`, §2.6) and the period does not
+start. A month without such a booking takes one up to 14 days away whose amount is within ±25 % (a salary that came
+late). A month without either takes its smaller booking of at least a fifth of the level (the one nearest the expected
+day) when the month after confirms the drop, once that month's expected day has come: within ±7 days of it a booking
+within ±25 % of the smaller one, and within ±14 days of it none of half the level or more. So after a lasting drop the
+first reduced month is `salary_late` until the second one comes, and from then on both are the salary; a bonus a week
+before the next salary day confirms nothing while that salary has not come. A month without any of these is skipped.
+Bookings at the start of the salary that bring less than half of its median are not part of it (an Erstattung of
+150 € a month before the first salary, a first partial month of a third) unless the next salary repeats the amount
+(±25 %) and it brings at least a fifth of the median (Azubi months); a first partial month of half the salary or more
+is part of it as well. The salary's `amount_cents` is the median of its last three normal months: a month more than
+25 % above the median of the last twelve is a bonus month, unless three or more such months come in a row (a raise;
+among them a month more than 25 % above their own median is still a bonus month). The payer's other bookings (an
 extra payment at an older salary amount, a booking on a second account, a separate Weihnachtsgeld, a bonus, a
 second part) never join or start the salary contract: they become a contract of their own (`is_salary` false) only
 when they recur at least 3 times on their own rhythm. A payer whose booking days lie 20 days apart or less (weekly
