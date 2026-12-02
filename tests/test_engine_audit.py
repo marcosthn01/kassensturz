@@ -1,0 +1,612 @@
+"""Engine audit findings (contracts, salary periods, forecast, Hinweise, budgets, Kündigungsfristen).
+
+Each test describes a household situation and the result the owner expects to see.
+"""
+from __future__ import annotations
+
+import json
+from datetime import date, datetime, timedelta, timezone
+
+import pytest
+
+from kassensturz.db import Database
+from kassensturz.engine import budgets, forecast, insights, recurring, reports
+from kassensturz.engine.importer import ensure_account, set_balance, upsert_transactions
+from kassensturz.engine.pipeline import refresh
+from kassensturz.engine.recurring import month_date
+from kassensturz.engine.taxonomy import Categories, seed_categories
+from kassensturz.engine.text import days_in_month, next_business_day, previous_business_day
+
+
+# -- helpers ---------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def newdb():
+    made = []
+
+    def make() -> Database:
+        db = Database(":memory:")
+        seed_categories(db)
+        made.append(db)
+        return db
+
+    yield make
+    for db in made:
+        db.close()
+
+
+def acct(db, ext="giro", type_="giro", iban=None, name=None, **kw):
+    return ensure_account(db, connection_id=None, external_id=ext, name=name or ext, institution="Testbank",
+                          type=type_, iban=iban, **kw)
+
+
+def add(db, account, rows, source="csv"):
+    return upsert_transactions(db, account, rows, source, replace_pending=False)
+
+
+def tx(day, cents, cp, purpose="", **kw):
+    row = {"booking_date": day if isinstance(day, str) else day.isoformat(), "amount_cents": cents, "counterparty": cp,
+           "purpose": purpose}
+    row.update(kw)
+    return row
+
+
+def ins(db, today):
+    return insights.generate(db, today)
+
+
+def contracts(db):
+    return [recurring.effective(c) for c in db.all("SELECT * FROM contracts ORDER BY id")]
+
+
+def _lastbd(y, m):
+    return previous_business_day(date(y, m, days_in_month(y, m)))
+
+
+# -- contracts (B01) -------------------------------------------------------------------------------------------
+
+
+def test_E01_bonus_month_salary_is_still_the_salary(newdb):
+    """Weihnachtsgeld paid with the November salary in one booking (5.600 instead of 3.200)."""
+    db = newdb(); a = acct(db)
+    add(db, a, [tx(_lastbd(2026, m), 560000 if m == 11 else 320000, "Muster GmbH", "Lohn/Gehalt") for m in range(1, 12)]
+        + [tx(date(2026, m, 3), -95000, "Hausverwaltung Meier", "Miete") for m in range(1, 13)])
+    set_balance(db, a, 700000, "2026-12-02")
+    today = date(2026, 12, 2)
+    refresh(db, today)
+    f = forecast.build_forecast(db, today)
+    assert f["period"]["start"] == "2026-11-30"
+    assert f["period"]["days_left"] > 20
+    assert f["fixed_out"] == 95000
+    salary = forecast.salary_contract(db)
+    assert salary["amount_cents"] == 320000          # the normal months, not the bonus month
+    titles = [i["title"] for i in ins(db, date(2026, 12, 10))]
+    assert "Gehalt noch nicht da" not in titles
+
+
+def test_E03_price_increase_above_25pct_stays_one_contract(newdb):
+    """Strom-Abschlag 80 € -> 120 € from October (mandate)."""
+    rows = [tx(month_date(2026, m, 1), -8000 if m < 10 else -12000, "Stadtwerke Muenchen GmbH", "Abschlag Strom",
+               creditor_id="DE22ZZZ00000012345", mandate_ref="SWM-1") for m in range(1, 12)]
+    db = newdb(); a = acct(db)
+    add(db, a, rows); set_balance(db, a, 300000, "2026-11-02")
+    today = date(2026, 11, 2)
+    refresh(db, today)
+    cs = [c for c in db.all("SELECT * FROM contracts") if c["status"] != "ended"]
+    assert len(cs) == 1 and cs[0]["amount_cents"] == -12000
+    assert json.loads(cs[0]["price_history"]) == [{"date": "2026-10-01", "old": -8000, "new": -12000}]
+    assert cs[0]["status"] == "active"
+    f = forecast.build_forecast(db, today)
+    assert sum(e["amount"] for e in f["upcoming"] if e["date"] <= "2026-12-02") == -12000
+    titles = [i["title"] for i in ins(db, today)]
+    assert "Nicht abgebucht" not in titles and "Teurer geworden" in titles
+    assert "Neuer Vertrag erkannt" not in titles
+
+
+def test_E07_paypal_one_off_purchases_are_no_contract(newdb):
+    db = newdb(); a = acct(db)
+    add(db, a, [tx("2026-10-14", -2499, "PayPal Europe S.a.r.l. et Cie S.C.A", "1039 PP.1234.PP . PayPal Zahlung",
+                   creditor_id="LU96ZZZ0000000000000000058", mandate_ref="4ZJ2"),
+                tx("2026-11-13", -2650, "PayPal Europe S.a.r.l. et Cie S.C.A", "1040 PP.1234.PP . PayPal Zahlung",
+                   creditor_id="LU96ZZZ0000000000000000058", mandate_ref="4ZJ2")])
+    set_balance(db, a, 100000, "2026-12-02")
+    refresh(db, date(2026, 12, 2))
+    assert db.all("SELECT * FROM contracts") == []
+
+
+def test_E08_two_subscriptions_of_one_merchant(newdb):
+    db = newdb(); a = acct(db)
+    rows = []
+    for m in range(5, 12):
+        rows += [tx(date(2026, m, 7), -299, "APPLE.COM/BILL", "iCloud+ 50 GB"), tx(date(2026, m, 21), -499, "APPLE.COM/BILL", "App-Abo")]
+    add(db, a, rows); set_balance(db, a, 100000, "2026-12-02")
+    refresh(db, date(2026, 12, 2))
+    assert sorted(c["amount_cents"] for c in db.all("SELECT * FROM contracts")) == [-499, -299]
+
+
+def test_E09_two_mandates_same_amount_are_two_contracts(newdb):
+    db = newdb(); a = acct(db)
+    rows = []
+    for m in range(1, 12):
+        d = next_business_day(date(2026, m, 5))
+        rows += [tx(d, -18000, "Landeshauptstadt Muenchen", "Kita Kind 1", creditor_id="DE77ZZZ00000000099", mandate_ref="KITA-LENA"),
+                 tx(d, -18000, "Landeshauptstadt Muenchen", "Kita Kind 2", creditor_id="DE77ZZZ00000000099", mandate_ref="KITA-PAUL")]
+    add(db, a, rows); set_balance(db, a, 300000, "2026-11-20")
+    today = date(2026, 11, 20)
+    refresh(db, today)
+    assert len(db.all("SELECT * FROM contracts")) == 2
+    f = forecast.build_forecast(db, today)
+    assert sum(e["amount"] for e in f["upcoming"]) == -36000
+    # A second refresh keeps both contracts (and their ids).
+    ids = sorted(c["id"] for c in db.all("SELECT id FROM contracts"))
+    refresh(db, today)
+    assert sorted(c["id"] for c in db.all("SELECT id FROM contracts")) == ids
+
+
+def test_card_subscription_price_increase_is_one_contract(newdb):
+    """Netflix by card 9,99 € -> 13,99 € (+40 %) from September: one contract with a price history."""
+    db = newdb(); a = acct(db)
+    add(db, a, [tx(month_date(2026, m, 12), -999 if m < 9 else -1399, "NETFLIX.COM", "Kartenzahlung") for m in range(1, 12)])
+    set_balance(db, a, 100000, "2026-12-02")
+    refresh(db, date(2026, 12, 2))
+    cs = contracts(db)
+    assert len(cs) == 1 and cs[0]["amount_cents"] == -1399 and cs[0]["status"] == "active"
+    assert json.loads(cs[0]["price_history"])[-1]["new"] == -1399
+
+
+@pytest.mark.parametrize("old, new, name, purpose", [
+    (-1990, -2990, "FitX Deutschland GmbH", "Mitgliedsbeitrag"),
+    (-2999, -1999, "Vodafone GmbH", "Mobilfunk"),
+])
+def test_mandate_price_change_stays_one_contract(newdb, old, new, name, purpose):
+    db = newdb(); a = acct(db)
+    add(db, a, [tx(month_date(2026, m, 5), old if m < 9 else new, name, purpose, creditor_id="DE98ZZZ09999999999",
+                   mandate_ref="M-1") for m in range(1, 12)])
+    set_balance(db, a, 100000, "2026-12-02")
+    refresh(db, date(2026, 12, 2))
+    cs = contracts(db)
+    assert len(cs) == 1 and cs[0]["amount_cents"] == new
+    assert json.loads(cs[0]["price_history"]) == [{"date": "2026-09-05", "old": old, "new": new}]
+
+
+def test_supermarket_card_payments_by_lastschrift_are_no_contract(newdb):
+    """REWE ELV weekly: every booking carries a fresh mandate reference."""
+    db = newdb(); a = acct(db)
+    d, rows, k = date(2026, 9, 1), [], 0
+    while d < date(2026, 12, 2):
+        rows.append(tx(d, -(4200 + (k * 137) % 1000), "REWE Markt GmbH", "SEPA-Lastschrift Kartenzahlung",
+                       creditor_id="DE00ZZZ00099999999", mandate_ref=f"ELV{d:%m%d}"))
+        d += timedelta(days=7); k += 1
+    add(db, a, rows); set_balance(db, a, 100000, "2026-12-02")
+    refresh(db, date(2026, 12, 2))
+    assert db.all("SELECT * FROM contracts") == []
+
+
+def test_processor_subscription_needs_three_regular_bookings(newdb):
+    """A subscription paid via PayPal (same mandate as every PayPal purchase) is a contract once it is regular."""
+    db = newdb(); a = acct(db)
+    add(db, a, [tx(month_date(2026, m, 3), -999, "PayPal Europe S.a.r.l. et Cie S.C.A",
+                   f"10{m} PP.1234.PP . Spotify AB, Ihr Einkauf bei Spotify AB", creditor_id="LU96ZZZ0000000000000000058",
+                   mandate_ref="4ZJ2") for m in range(6, 12)])
+    set_balance(db, a, 100000, "2026-12-02")
+    refresh(db, date(2026, 12, 2))
+    cs = contracts(db)
+    assert len(cs) == 1 and cs[0]["amount_cents"] == -999
+
+
+def test_variable_bill_without_mandate_stays_one_contract(newdb):
+    """A bill whose amount varies a little every month (paid by transfer, same day)."""
+    db = newdb(); a = acct(db)
+    amounts = [-3012, -3544, -3010, -3321, -2987, -3400, -3012, -3290, -3550, -3105, -3200]
+    add(db, a, [tx(month_date(2026, m, 15), amounts[m - 1], "Stadtwerke Wasser", "Abschlag") for m in range(1, 12)])
+    set_balance(db, a, 100000, "2026-12-02")
+    refresh(db, date(2026, 12, 2))
+    cs = contracts(db)
+    assert len(cs) == 1 and cs[0]["occurrences"] == 11 and cs[0]["variable"] == 1
+
+
+def test_refresh_without_news_writes_nothing(newdb):
+    db = newdb(); a = acct(db)
+    add(db, a, [tx(_lastbd(2026, m), 300000, "Muster GmbH", "Gehalt") for m in range(1, 12)]
+        + [tx(month_date(2026, m, 5), -2999, "Vodafone GmbH", "Mobilfunk", creditor_id="DE1", mandate_ref="V") for m in range(1, 12)])
+    set_balance(db, a, 100000, "2026-12-02")
+    today = date(2026, 12, 2)
+    refresh(db, today)
+    refresh(db, today)
+    con = db.conn()
+    before = con.total_changes
+    recurring.detect_contracts(db, today)
+    assert con.total_changes == before
+
+
+# -- salary periods (B02) --------------------------------------------------------------------------------------
+
+
+def test_E02_salary_periods_have_distinct_month_labels(newdb):
+    """Salary on the 16th: 16 Feb – 15 Mar is Februar, 16 Mar – 15 Apr is März; Februar has a Rückblick."""
+    db = newdb(); a = acct(db)
+    days = [previous_business_day(month_date(y, m, 16)) for y in (2025, 2026) for m in range(1, 13) if date(y, m, 1) <= date(2026, 6, 1)]
+    add(db, a, [tx(d, 300000, "Muster GmbH", "Gehalt") for d in days]
+        + [tx(date(d.year, d.month, 5), -4000, "REWE Markt", "Einkauf") for d in days])
+    set_balance(db, a, 500000, "2026-06-20")
+    today = date(2026, 6, 20)
+    refresh(db, today)
+    periods = forecast.period_list(db, today, 8)
+    labels = [p.label_month for p in periods]
+    assert len(labels) == len(set(labels))
+    assert labels[:3] == ["2026-06", "2026-05", "2026-04"]
+    assert reports.review_report(db, "2026-02", today) is not None
+
+
+def test_consecutive_labels_always_differ(newdb):
+    """Every label month of the whole history comes before the next one (also around a job change)."""
+    db = newdb(); a = acct(db)
+    rows = [tx(previous_business_day(date(y, m, 27)), 280000, "Alte Firma AG", "Gehalt") for y in (2025, 2026) for m in range(1, 13)
+            if date(2025, 6, 1) <= date(y, m, 1) <= date(2026, 5, 1)]
+    rows += [tx(next_business_day(date(2026, m, 3)), 330000, "Neue Firma GmbH", "Gehalt") for m in range(6, 13)]
+    rows += [tx(date(2025, 2, 10), -3000, "REWE", "Einkauf")]
+    add(db, a, rows); set_balance(db, a, 500000, "2026-12-02")
+    today = date(2026, 12, 4); refresh(db, today)
+    labels = [p.label_month for p in forecast.period_list(db, today)]
+    assert all(newer > older for newer, older in zip(labels, labels[1:]))
+    assert labels[-1] == "2025-02"
+
+
+def test_E06_next_salary_last_business_day(newdb):
+    db = newdb(); a = acct(db)
+    sal = [_lastbd(y, m) for y in (2026, 2027) for m in range(1, 13) if date(y, m, 1) <= date(2027, 2, 1)]
+    add(db, a, [tx(d, 300000, "Muster GmbH", "Gehalt") for d in sal]); set_balance(db, a, 250000, "2027-03-01")
+    refresh(db, date(2027, 3, 1))
+    assert forecast.current_period(db, date(2027, 3, 1)).salary_date == date(2027, 3, 31)
+    db2 = newdb(); a2 = acct(db2)
+    add(db2, a2, [tx(_lastbd(2026, m), 300000, "Muster GmbH", "Gehalt") for m in range(1, 12)])
+    set_balance(db2, a2, 250000, "2026-12-01")
+    refresh(db2, date(2026, 12, 1))
+    assert forecast.current_period(db2, date(2026, 12, 1)).salary_date == date(2026, 12, 31)
+
+
+def test_E15_job_change_keeps_older_periods(newdb):
+    db = newdb(); a = acct(db)
+    rows = [tx(previous_business_day(date(y, m, 27)), 280000, "Alte Firma AG", "Gehalt") for y in (2025, 2026) for m in range(1, 13)
+            if date(2025, 6, 1) <= date(y, m, 1) <= date(2026, 5, 1)]
+    rows += [tx(_lastbd(2026, m), 330000, "Neue Firma GmbH", "Gehalt") for m in range(6, 12)]
+    rows += [tx(date(y, m, 10), -30000, "REWE", "Einkauf") for y in (2025, 2026) for m in range(1, 13) if date(2025, 6, 1) <= date(y, m, 1) <= date(2026, 11, 1)]
+    add(db, a, rows); set_balance(db, a, 500000, "2026-12-02")
+    today = date(2026, 12, 2); refresh(db, today)
+    assert reports.review_report(db, "2026-03", today) is not None
+
+
+def _late_salary_household(db):
+    """Salary on the last business day until October; the November salary (due Mon 30 Nov) has not come."""
+    a = acct(db)
+    add(db, a, [tx(_lastbd(2026, m), 300000, "Muster GmbH", "Gehalt") for m in range(1, 11)]
+        + [tx(date(2026, m, 3), -95000, "Hausverwaltung Meier", "Miete", creditor_id="DE44ZZZ1", mandate_ref="M1") for m in range(1, 12)])
+    set_balance(db, a, 150000, "2026-12-02")
+    return a
+
+
+def test_late_salary_keeps_the_period_and_the_rent(newdb):
+    db = newdb(); _late_salary_household(db)
+    today = date(2026, 12, 2)
+    refresh(db, today)
+    f = forecast.build_forecast(db, today)
+    assert f["fixed_out"] == 95000                       # the rent on 3 Dec still counts
+    assert f["free"] == 55000
+    assert f["period"]["days_left"] >= 7 and f["per_day"] < f["free"]
+    assert f["salary_late"] == {"expected": "2026-11-30"}
+    assert f["status"] in ("tight", "short")
+    salary_events = [p for p in f["curve"] if any(e["is_salary"] for e in p.get("events", []))]
+    assert salary_events[0]["date"] == f["period"]["salary_date"]
+    assert "Gehalt noch nicht da" in [i["title"] for i in ins(db, today)]
+
+
+def test_salary_is_late_from_the_second_business_day(newdb):
+    db = newdb(); _late_salary_household(db)
+    refresh(db, date(2026, 12, 1))
+    f = forecast.build_forecast(db, date(2026, 12, 1))
+    assert f["salary_late"] is None
+    assert "Gehalt noch nicht da" not in [i["title"] for i in ins(db, date(2026, 12, 1))]
+    assert f["period"]["days_left"] >= 7                 # the period does not collapse on the late day either
+
+
+def test_six_years_of_salary_periods(newdb):
+    db = newdb(); a = acct(db)
+    rows = []
+    for y in range(2021, 2027):
+        for m in range(1, 13):
+            if date(y, m, 1) <= date(2026, 11, 1):
+                rows.append(tx(_lastbd(y, m), 300000, "Muster GmbH", "Gehalt"))
+                rows.append(tx(date(y, m, 12), -5000, "REWE Markt", "Einkauf"))
+    add(db, a, rows); set_balance(db, a, 500000, "2026-12-02")
+    today = date(2026, 12, 2); refresh(db, today)
+    assert forecast.period_at(db, -60, today) is not None
+    assert reports.review_report(db, "2021-12", today) is not None
+    assert forecast.period_for_month(db, "2021-06", today) is not None
+
+
+# -- forecast sums (B03) ---------------------------------------------------------------------------------------
+
+
+def test_E04_pending_debit_of_a_contract_is_not_counted_twice(newdb):
+    db = newdb(); a = acct(db)
+    add(db, a, [tx(_lastbd(2026, m), 300000, "Muster GmbH", "Gehalt") for m in range(1, 12)]
+        + [tx(next_business_day(date(2026, m, 3)), -95000, "Hausverwaltung Meier GmbH", "Miete Whg 3",
+              creditor_id="DE44ZZZ00000000011", mandate_ref="MIETE1") for m in range(1, 12)])
+    set_balance(db, a, 280000, "2026-12-02")
+    today = date(2026, 12, 2)
+    refresh(db, today)
+    before = forecast.build_forecast(db, today)
+    assert before["free"] == 185000 and before["fixed_out"] == 95000
+    upsert_transactions(db, a, [tx("2026-12-03", -95000, "Hausverwaltung Meier GmbH", "Miete Whg 3", status="pending",
+                                   creditor_id="DE44ZZZ00000000011", mandate_ref="MIETE1")], "enablebanking")
+    refresh(db, today)
+    after = forecast.build_forecast(db, today)
+    assert after["free"] == 185000 and after["fixed_out"] == 0
+    assert not [e for e in after["upcoming"] if e["amount"] == -95000 and e["date"] <= "2026-12-30"]
+
+
+def test_E14_status_not_ok_when_free_is_negative(newdb):
+    db = newdb(); a = acct(db)
+    add(db, a, [tx(_lastbd(2026, m), 300000, "Muster GmbH", "Gehalt") for m in range(1, 12)])
+    set_balance(db, a, 80000, "2026-12-02"); db.set_setting("buffer_cents", 100000)
+    refresh(db, date(2026, 12, 2))
+    f = forecast.build_forecast(db, date(2026, 12, 2))
+    assert f["free"] < 0 and f["status"] != "ok"
+    assert f["projected_end"] == f["free"] - f["usual_rest"]
+
+
+# -- Hinweise (B04) --------------------------------------------------------------------------------------------
+
+
+def test_E09_two_mandates_raise_no_duplicate_alarm(newdb):
+    db = newdb(); a = acct(db)
+    rows = []
+    for m in range(1, 12):
+        d = next_business_day(date(2026, m, 5))
+        rows += [tx(d, -18000, "Landeshauptstadt Muenchen", "Kita Kind 1", creditor_id="DE77ZZZ00000000099", mandate_ref="KITA-LENA"),
+                 tx(d, -18000, "Landeshauptstadt Muenchen", "Kita Kind 2", creditor_id="DE77ZZZ00000000099", mandate_ref="KITA-PAUL")]
+    add(db, a, rows); set_balance(db, a, 300000, "2026-11-20")
+    today = date(2026, 11, 20)
+    refresh(db, today)
+    assert not [i for i in ins(db, today) if i["type"] == "duplicate"]
+
+
+def test_E10_interest_credit_is_no_mini_transfer_alarm(newdb):
+    db = newdb(); g = acct(db); s = acct(db, "tagesgeld", "savings", name="Tagesgeld")
+    add(db, g, [tx("2026-08-01", -1000, "REWE", "Einkauf")])
+    add(db, s, [tx("2026-08-01", 100000, "Max Muster", "Einzahlung"),
+                tx("2026-11-30", 37, "", "Abschluss per 30.11.2026 Habenzinsen", booking_text="Zinsen")])
+    refresh(db, date(2026, 12, 2))
+    assert not [i for i in ins(db, date(2026, 12, 2)) if i["type"] == "mini_transfer"]
+
+
+def test_mini_transfer_from_a_stranger_still_warns(newdb):
+    db = newdb(); g = acct(db)
+    add(db, g, [tx("2026-08-01", -1000, "REWE", "Einkauf"), tx("2026-11-30", 1, "Fremder Absender", "Rueckruf unter 0800 123")])
+    refresh(db, date(2026, 12, 2))
+    assert [i for i in ins(db, date(2026, 12, 2)) if i["type"] == "mini_transfer"]
+
+
+def test_E11_salary_hinweis_states_the_amount_that_came_in(newdb):
+    db = newdb(); a = acct(db)
+    add(db, a, [tx(_lastbd(2026, m), 360000 if m == 11 else 300000, "Muster GmbH", "Lohn/Gehalt") for m in range(1, 12)])
+    set_balance(db, a, 500000, "2026-12-01")
+    refresh(db, date(2026, 12, 1))
+    salary = [i for i in ins(db, date(2026, 12, 1)) if i["type"] == "salary"][0]
+    assert salary["body"] == "3.600,00 € sind eingegangen." and salary["data"]["amount_cents"] == 360000
+
+
+def test_E16_triple_debit_is_one_hinweis(newdb):
+    db = newdb(); a = acct(db)
+    add(db, a, [tx(d, -4999, "Vodafone GmbH", "Rechnung 11/2026", creditor_id="DE11ZZZ1", mandate_ref="V1")
+                for d in ("2026-11-30", "2026-12-01", "2026-12-02")])
+    set_balance(db, a, 100000, "2026-12-02"); refresh(db, date(2026, 12, 2))
+    dups = [i for i in ins(db, date(2026, 12, 2)) if i["type"] == "duplicate"]
+    assert len(dups) == 1
+    assert dups[0]["body"].startswith("Dreimal 49,99 €, am ")
+    assert len(dups[0]["data"]["transaction_ids"]) == 3
+    first = db.scalar("SELECT MIN(id) FROM transactions")
+    assert dups[0]["key"] == f"dup:{first}"
+
+
+def test_double_debit_is_still_found(newdb):
+    db = newdb(); a = acct(db)
+    add(db, a, [tx(d, -4999, "Vodafone GmbH", "Rechnung 11/2026", creditor_id="DE11ZZZ1", mandate_ref="V1")
+                for d in ("2026-12-01", "2026-12-02")])
+    set_balance(db, a, 100000, "2026-12-02"); refresh(db, date(2026, 12, 2))
+    dups = [i for i in ins(db, date(2026, 12, 2)) if i["type"] == "duplicate"]
+    assert len(dups) == 1 and dups[0]["body"].startswith("Zweimal 49,99 €, am ")
+
+
+def test_consent_warning_uses_the_real_utc_moment(newdb):
+    """2 Dec 00:30 in Berlin is 1 Dec 23:30 UTC; the consent ends 2 Dec 10:00 UTC: not expired yet."""
+    db = newdb()
+    db.execute("INSERT INTO connections(type, name, created_at, consent_until) "
+               "VALUES('enablebanking', 'DKB', '2026-01-01', '2026-12-02T10:00:00Z')")
+    found = [i for i in insights.generate(db, date(2026, 12, 2), now=datetime(2026, 12, 1, 23, 30, tzinfo=timezone.utc))
+             if i["type"] == "consent_expiry"]
+    assert [(i["severity"], i["title"]) for i in found] == [("warn", "Bankfreigabe bald erneuern")]
+    expired = [i for i in insights.generate(db, date(2026, 12, 2), now=datetime(2026, 12, 2, 10, 1, tzinfo=timezone.utc))
+               if i["type"] == "consent_expiry"]
+    assert [i["title"] for i in expired] == ["Bankfreigabe abgelaufen"]
+
+
+def test_overdrawn_account_gets_no_kontowecker_as_well(newdb):
+    db = newdb(); a = acct(db)
+    add(db, a, [tx("2026-11-20", -1000, "REWE", "Einkauf")]); set_balance(db, a, -12000, "2026-12-02")
+    db.execute("UPDATE accounts SET low_balance_cents=50000 WHERE id=?", (a,))
+    found = [i["type"] for i in ins(db, date(2026, 12, 2)) if i["type"] in ("overdrawn", "low_balance")]
+    assert found == ["overdrawn"]
+    set_balance(db, a, 20000, "2026-12-02")
+    found = [i["type"] for i in ins(db, date(2026, 12, 2)) if i["type"] in ("overdrawn", "low_balance")]
+    assert found == ["low_balance"]
+
+
+# -- Kündigungsfristen (B06) -----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("term_end, days, cancel_by", [
+    ("2027-12-31", 90, "2027-09-30"),
+    ("2027-12-31", 30, "2027-11-30"),
+    ("2027-03-31", 30, "2027-02-28"),
+    ("2027-03-31", 90, "2026-12-31"),
+    ("2028-02-29", 90, "2027-11-30"),
+    ("2028-03-31", 30, "2028-02-29"),
+    ("2027-06-30", 30, "2027-05-31"),
+])
+def test_E05_term_end_deadline_uses_calendar_months(term_end, days, cancel_by):
+    c = {"notice_kind": "term_end", "cancel_notice_days": days, "term_end": term_end, "user_state": ""}
+    assert recurring.notice(c, date(2026, 12, 2))["cancel_by"] == cancel_by
+
+
+def test_custom_notice_keeps_plain_days():
+    c = {"notice_kind": "custom", "cancel_notice_days": 30, "term_end": "2027-03-31", "user_state": ""}
+    assert recurring.notice(c, date(2026, 12, 2))["cancel_by"] == "2027-03-01"
+
+
+def test_term_end_rolls_from_the_original_date():
+    """29 Feb 2024 rolls to 28 Feb 2025, 2026, 2027 and back to 29 Feb 2028."""
+    c = {"notice_kind": "term_end", "cancel_notice_days": 90, "term_end": "2024-02-29", "user_state": ""}
+    assert recurring.notice(c, date(2026, 11, 1))["effective_term_end"] == "2027-02-28"
+    late = recurring.notice(c, date(2026, 12, 2))
+    assert (late["effective_term_end"], late["cancel_by"]) == ("2028-02-29", "2027-11-30")
+
+
+def test_min_term_before_and_after_its_end():
+    c = {"notice_kind": "min_term", "cancel_notice_days": 30, "term_end": "2027-03-31", "user_state": ""}
+    before = recurring.notice(c, date(2026, 12, 2))
+    assert (before["cancel_by"], before["effective_term_end"], before["cancel_text"]) == ("2027-02-28", "2027-03-31", None)
+    assert recurring.notice(c, date(2027, 2, 28))["cancel_by"] == "2027-02-28"
+    after = recurring.notice(c, date(2027, 3, 1))
+    assert (after["cancel_by"], after["effective_term_end"], after["cancel_text"]) == (None, None, "jederzeit, mit 1 Monat Frist")
+
+
+def test_min_term_hinweis_says_what_happens_afterwards(newdb):
+    db = newdb()
+    db.execute("INSERT INTO contracts(id, key, name, direction, interval, amount_cents, next_date, status, manual, notice_kind, "
+               "cancel_notice_days, term_end, created_at, updated_at) VALUES(5, 'k', 'Handy', 'out', 'monthly', -3000, "
+               "'2026-12-15', 'active', 1, 'min_term', 30, '2027-01-31', 'x', 'x')")
+    hints = [i for i in insights.generate(db, date(2026, 12, 2)) if i["type"] == "notice"]
+    assert len(hints) == 1 and hints[0]["key"] == "notice:5:2026-12-31"
+    assert hints[0]["body"].endswith("kündigen, sonst läuft der Vertrag danach weiter – dann monatlich kündbar.")
+
+
+def test_cancelled_monthly_contract_keeps_its_last_payment():
+    c = {"notice_kind": "monthly", "cancel_notice_days": 30, "term_end": None, "user_state": "cancelled",
+         "cancelled_at": "2026-12-02", "interval": "monthly", "next_date": "2027-01-04", "due_day": 1, "direction": "out",
+         "status": "active"}
+    today = date(2026, 12, 2)
+    assert recurring.occurrences(c, today, date(2027, 2, 28), today) == [date(2027, 1, 4)]
+    custom = {**c, "notice_kind": "custom", "cancel_notice_days": 60}
+    assert recurring.occurrences(custom, today, date(2027, 4, 30), today) == [date(2027, 1, 4)]
+    assert recurring.occurrences({**c, "cancelled_at": None}, today, date(2027, 2, 28), today) == []
+
+
+def test_cancelled_contract_with_a_term_end_runs_until_then():
+    c = {"notice_kind": "term_end", "cancel_notice_days": 30, "term_end": "2027-03-31", "user_state": "cancelled",
+         "cancelled_at": "2026-12-02", "interval": "monthly", "next_date": "2027-01-04", "due_day": 1, "direction": "out",
+         "status": "active"}
+    today = date(2026, 12, 2)
+    assert recurring.occurrences(c, today, date(2027, 6, 30), today) == [date(2027, 1, 4), date(2027, 2, 1), date(2027, 3, 1)]
+
+
+# -- budgets (B05) ---------------------------------------------------------------------------------------------
+
+
+def test_E12_budget_carry_does_not_jump_when_the_amount_changes(newdb):
+    db = newdb(); a = acct(db)
+    add(db, a, [tx(date(2026, m, 10), -25000, "REWE Markt", "Einkauf") for m in range(1, 13)])
+    set_balance(db, a, 300000, "2026-12-02"); db.set_setting("period_mode", "calendar")
+    today = date(2026, 12, 2); refresh(db, today)
+    lm = Categories.load(db).id("lebensmittel")
+    db.execute("INSERT INTO budgets(category_id, amount_cents, rollover, created_at) VALUES(?, 30000, 1, '2026-06-01')", (lm,))
+    carry = budgets.budget_status(db, today)[0]["carry"]
+    assert carry == 6 * 5000
+    budgets.set_budget(db, lm, 40000, True, today)          # PUT /api/budgets/{id}
+    now = budgets.budget_status(db, today)[0]
+    assert now["carry"] == carry and now["amount"] == 40000 and now["available"] == 40000 + carry
+    june = budgets.budget_status(db, today, forecast.period_at(db, -6, today))[0]
+    assert june["amount"] == 30000
+
+
+def test_budget_carry_runs_over_all_periods(newdb):
+    """t19: 13 months of 300 € spending on a 300 € budget since Oct 2025: the carry is the October rest."""
+    db = newdb(); a = acct(db)
+    rows = [tx("2025-10-10", -10000, "REWE Markt", "Einkauf")]
+    rows += [tx(date(y, m, 10), -30000, "REWE Markt", "Einkauf") for y in (2025, 2026) for m in range(1, 13)
+             if date(2025, 11, 1) <= date(y, m, 1) <= date(2026, 11, 1)]
+    add(db, a, rows); set_balance(db, a, 300000, "2026-11-20")
+    db.set_setting("period_mode", "calendar")
+    refresh(db, date(2026, 11, 20))
+    lm = Categories.load(db).id("lebensmittel")
+    db.execute("INSERT INTO budgets(category_id, amount_cents, rollover, created_at) VALUES(?, 30000, 1, '2025-10-01')", (lm,))
+    for day in (date(2026, 10, 9), date(2026, 11, 9)):
+        b = budgets.budget_status(db, day)[0]
+        assert (b["carry"], b["available"]) == (20000, 50000), day
+
+
+def test_budget_carry_never_goes_below_one_period(newdb):
+    db = newdb(); a = acct(db)
+    add(db, a, [tx(date(2026, m, 10), -60000, "REWE Markt", "Einkauf") for m in range(6, 12)])
+    set_balance(db, a, 300000, "2026-12-02"); db.set_setting("period_mode", "calendar")
+    today = date(2026, 12, 2); refresh(db, today)
+    lm = Categories.load(db).id("lebensmittel")
+    db.execute("INSERT INTO budgets(category_id, amount_cents, rollover, created_at) VALUES(?, 30000, 1, '2026-06-01')", (lm,))
+    b = budgets.budget_status(db, today)[0]
+    assert b["carry"] == -30000 and b["available"] == 0
+
+
+def test_E13_budget_projection_ignores_contract_already_paid(newdb):
+    db = newdb(); a = acct(db)
+    add(db, a, [tx(next_business_day(date(2026, m, 1)), -5000, "FitX Deutschland GmbH", "Mitgliedsbeitrag",
+                   creditor_id="DE98ZZZ09999999999", mandate_ref="M-1") for m in range(1, 13)])
+    set_balance(db, a, 300000, "2026-12-02"); db.set_setting("period_mode", "calendar")
+    today = date(2026, 12, 2); refresh(db, today)
+    db.execute("INSERT INTO budgets(category_id, amount_cents, rollover, created_at) VALUES(?, 7500, 0, '2026-12-01')",
+               (Categories.load(db).id("sport"),))
+    b = budgets.budget_status(db, today)[0]
+    assert b["state"] == "ok" and b["projected"] == 5000
+    assert not [i for i in ins(db, today) if i["type"] == "budget"]
+
+
+def test_budget_projection_counts_the_contract_still_to_come(newdb):
+    """The gym fee is due on the 15th and not paid yet: it is part of the projection."""
+    db = newdb(); a = acct(db)
+    add(db, a, [tx(next_business_day(date(2026, m, 15)), -5000, "FitX Deutschland GmbH", "Mitgliedsbeitrag",
+                   creditor_id="DE98ZZZ09999999999", mandate_ref="M-1") for m in range(1, 12)])
+    set_balance(db, a, 300000, "2026-12-02"); db.set_setting("period_mode", "calendar")
+    today = date(2026, 12, 2); refresh(db, today)
+    db.execute("INSERT INTO budgets(category_id, amount_cents, rollover, created_at) VALUES(?, 7500, 0, '2026-12-01')",
+               (Categories.load(db).id("sport"),))
+    assert budgets.budget_status(db, today)[0]["projected"] == 5000
+
+
+@pytest.mark.parametrize("today, spent_days, state", [
+    (date(2026, 11, 25), range(1, 25), "warn"),     # late in the period, clearly over: wird knapp
+    (date(2026, 11, 3), (1,), "ok"),                # first week, a quarter spent: calm
+])
+def test_budget_warns_calmly(newdb, today, spent_days, state):
+    db = newdb(); a = acct(db)
+    history = [tx(date(2026, m, d), -1500, "Pizzeria Roma", "Essen") for m in (8, 9, 10) for d in range(1, 29)]
+    add(db, a, history + [tx(date(2026, 11, d), -1500, "Pizzeria Roma", "Essen") for d in spent_days])
+    set_balance(db, a, 300000, today.isoformat()); db.set_setting("period_mode", "calendar")
+    refresh(db, today)
+    cat = db.scalar("SELECT category_id FROM transactions LIMIT 1")
+    db.execute("INSERT INTO budgets(category_id, amount_cents, rollover, created_at) VALUES(?, 40000, 0, '2026-11-01')", (cat,))
+    b = budgets.budget_status(db, today)[0]
+    assert b["state"] == state, b
+
+
+def test_budget_slightly_above_plan_is_no_warning(newdb):
+    """Projected 3 % over the budget: no „wird knapp“."""
+    db = newdb(); a = acct(db)
+    history = [tx(date(2026, m, d), -1000, "Pizzeria Roma", "Essen") for m in (8, 9, 10) for d in range(1, 31) if d <= 28]
+    add(db, a, history + [tx(date(2026, 11, d), -1000, "Pizzeria Roma", "Essen") for d in range(1, 11)])
+    set_balance(db, a, 300000, "2026-11-11"); db.set_setting("period_mode", "calendar")
+    today = date(2026, 11, 11); refresh(db, today)
+    cat = db.scalar("SELECT category_id FROM transactions LIMIT 1")
+    db.execute("INSERT INTO budgets(category_id, amount_cents, rollover, created_at) VALUES(?, 27000, 0, '2026-11-01')", (cat,))
+    b = budgets.budget_status(db, today)[0]
+    assert b["projected"] > b["available"] and b["projected"] < b["available"] * 1.1
+    assert b["state"] == "ok"

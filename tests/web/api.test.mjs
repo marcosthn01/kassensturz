@@ -336,3 +336,48 @@ test("api.js", async (t) => {
     assert.deepEqual(event.emergency, result);
   });
 });
+
+test("time limits: a Mac that never answers becomes the offline error (W05)", async () => {
+  const { timeoutFor, TIMEOUTS, latestBuild } = mod;
+  assert.equal(timeoutFor("GET", "/api/auth/state", undefined, { passive: true }), TIMEOUTS.passive);
+  assert.equal(timeoutFor("GET", "/api/auth/state", undefined, {}), 8000);
+  assert.equal(timeoutFor("GET", "/api/jobs/abc", undefined, {}), 8000);
+  assert.equal(timeoutFor("GET", "/api/overview", undefined, { passive: true }), 8000);
+  assert.equal(timeoutFor("GET", "/api/overview", undefined, {}), 20000);
+  assert.equal(timeoutFor("POST", "/api/contracts", {}, {}), 20000);
+  assert.equal(timeoutFor("POST", "/api/sync-all", {}, {}), 120000);
+  assert.equal(timeoutFor("POST", "/api/connections/3/sync", {}, {}), 120000);
+  assert.equal(timeoutFor("POST", "/api/import/csv", new FormData(), {}), 120000);
+  assert.equal(timeoutFor("GET", "/api/overview", undefined, { timeout: 5000 }), 5000);
+
+  // A request that hangs until its signal aborts, with a short limit for the test.
+  setSessionActive(true);
+  respond = (path, options) => new Promise((resolve, reject) => {
+    options.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+  });
+  const before = epoch();
+  const started = performance.now();
+  const error = await api.get("/api/overview", { timeout: 60 }).then(() => null, (e) => e);
+  assert.ok(error instanceof ApiError, String(error));
+  assert.equal(error.offline, true);
+  assert.equal(error.status, 0);
+  assert.match(error.message, /Mac an und Tailscale/);
+  assert.ok(performance.now() - started < 1000);
+  assert.equal(epoch(), before, "a timeout is no wipe");
+
+  // A wipe while a request hangs: the request never settles (no page code on a wiped screen).
+  const hanging = api.get("/api/overview", { timeout: 60 });
+  mod.endEpoch();
+  assert.equal(await pending(hanging, 150), "pending");
+  setSessionActive(true);
+
+  // The update check reads the build id from the start page, with no-store, and never throws.
+  respond = () => ({ status: 200, body: '<meta name="ks-build" content="2026-12-02.7">' });
+  calls.length = 0;
+  assert.equal(await latestBuild(), "2026-12-02.7");
+  assert.equal(calls[0].path, "/");
+  respond = () => "network";
+  assert.equal(await latestBuild(), null);
+  respond = () => ({ status: 200, body: "<html></html>" });
+  assert.equal(await latestBuild(), null);
+});

@@ -13,22 +13,26 @@
 //   to the app after that time, the server session is locked (POST /api/auth/lock, best effort, never
 //   awaited), the view DOM and all in-memory data are wiped first, then the
 //   lock screen shows. The server locks on its own as well (401 {locked}).
-// - Privacy cover while the app is in the background.
+// - Privacy cover while the app is in the background (created once, shown by a class, W08).
+// - Update check (W05): the build id in <meta name="ks-build"> is compared with the server's start page
+//   on start, after unlock and when the app comes back (at most every 5 minutes): new files load at once
+//   on the lock and login screens, inside the app a toast offers „Neu laden".
 // - Blocked screens for every blocked reason, the network gate (empty 403) and an unreachable Mac.
 // - The shared password sheet for step-up and a locked vault (registered with lib/api.js).
 // - Only our own service worker (/sw.js, scope /) may exist; stale push subscriptions go away.
 // No inline handlers, no inline scripts, nothing from other servers (CSP, §3.8).
 
 import {
-  api, ApiError, endEpoch, idleSince, lastContact, lockSession, logout, onApi, setPasswordPrompt, setSessionActive,
+  api, ApiError, endEpoch, idleSince, lastContact, latestBuild, lockSession, logout, onApi, OFFLINE_TEXT, setPasswordPrompt, setSessionActive,
 } from "./lib/api.js";
 import {
-  $, busy, closeAllSheets, closeMenus, emptyState, html, icon, LOGO, menu, mount, noteNavigation, sheet, shellState, showError,
+  $, busy, closeAllSheets, closeMenus, emptyState, ensureToastHost, fitMetas, focusKey, html, icon, LOGO, menu, mount, noteNavigation, pageHeader,
+  refocus, sheet, shellState, showError, toast,
 } from "./lib/dom.js";
 import { timeHM } from "./lib/format.js";
 import { followJob } from "./lib/jobs.js";
 import { showWelcome, welcomeDue } from "./lib/onboarding.js";
-import { checkPushSubscription } from "./lib/push.js";
+import { checkPushSubscription, markPushRemoved } from "./lib/push.js";
 import { commandBlock, invalidateCaches } from "./lib/shared.js";
 
 // ---------------------------------------------------------------------------- routes (§2.3, §2.4)
@@ -170,9 +174,11 @@ export const app = {
   /** Re-render the current page (after data changed), keeping the scroll position. */
   async refresh() {
     if (mode !== "shell") return undefined;
+    // The focused control comes back after the re-render (W10): remember it before anything changes.
+    const key = focusKey(document.activeElement);
     invalidateCaches();
     await loadState().catch(() => {});
-    return renderRoute({ keepScroll: true, refresh: true });
+    return renderRoute({ keepScroll: true, refresh: true, focus: key });
   },
   /** Update the query string of the current page without adding history entries. */
   setQuery(query) {
@@ -265,6 +271,7 @@ function shell() {
   });
   syncThemeColor();
   renderTrust();
+  ensureToastHost(); // the live region exists before the first message (W11)
 }
 
 function renderTrust(syncing = false) {
@@ -414,11 +421,66 @@ function notFound(view, { missing = false } = {}) {
   }));
 }
 
+// Titles for the shell's own notices (offline, a page that did not load), so the view still has a heading.
+const NOTICE_TITLES = {
+  start: "Übersicht", prognose: "Prognose", hinweise: "Hinweise", buchungen: "Buchungen", analyse: "Ausgaben", budgets: "Budgets",
+  rueckblick: "Rückblick", vertraege: "Verträge", vermoegen: "Konten", verbindungen: "Bankverbindungen", ziele: "Sparziel", konto: "Konto",
+  mehr: "Einstellungen", mitteilungen: "Mitteilungen",
+};
+
+/** The shell's notice in place of a page: header (with ‹ back on detail pages), a callout and one button. */
+function shellNotice(view, route, { title, text, button, attr }) {
+  const back = route.parent ? { label: route.parent.label, href: route.parent.href } : null;
+  const heading = route.module === "vertraege" && route.params.id ? "Vertrag" : route.module === "analyse" && route.params.id ? "Kategorie" : NOTICE_TITLES[route.module] || "Kassensturz";
+  mount(view, html`${pageHeader({ title: heading, back, modal: Boolean(route.modal) })}
+    <div class="card mt-3 shell-notice"><div class="callout">${icon("exclamation-circle")}<div><div class="title">${title}</div>
+    <div class="text">${text}</div></div></div><div class="mt-2"><button type="button" class="btn" ${attr}>${icon("refresh")} ${button}</button></div></div>`);
+}
+
+/** The Mac does not answer (a page module could not be loaded and /api/auth/state did not answer either). */
+function offlineView(view, route) {
+  const [first, ...rest] = OFFLINE_TEXT.split(/(?<=\.)\s+/);
+  shellNotice(view, route, { title: first, text: rest.join(" "), button: "Erneut versuchen", attr: html`data-shell-retry` });
+}
+
+/** The page's code did not load although the Mac answers (an old file in a cache, a broken download). */
+function loadFailedView(view, route) {
+  shellNotice(view, route, {
+    title: "Diese Seite ließ sich nicht laden.", text: "Lade Kassensturz neu. Hilft das nicht, starte Kassensturz am Mac neu.",
+    button: "Neu laden", attr: html`data-shell-reload`,
+  });
+}
+
+/**
+ * A page module failed to import: offline → the offline notice; a new version on the Mac → reload
+ * (two versions must not mix); else „Diese Seite ließ sich nicht laden." (never „Seite nicht gefunden").
+ */
+async function importFailed(view, route) {
+  let reachable = true;
+  try {
+    await api.get("/api/auth/state", { passive: true, timeout: 5000 });
+  } catch (error) {
+    reachable = !(error instanceof ApiError && error.offline);
+  }
+  if (!reachable) return offlineView(view, route);
+  if (await checkForUpdate({ force: true, reloadInShell: true })) return undefined;
+  return loadFailedView(view, route);
+}
+
 function errorView(view, error) {
   // Only our own German texts reach the screen; a program error says so in German.
   const text = error instanceof ApiError ? error.message : "In der Anzeige ist ein Fehler aufgetreten. Lade die Seite neu; hilft das nicht, starte Kassensturz am Mac neu.";
   mount(view, html`<div class="card mt-3"><div class="callout alert">${icon("exclamation-circle")}<div><div class="title">Diese Seite konnte nicht geladen werden</div>
     <div class="text">${text}</div></div></div><div class="mt-2"><button type="button" class="btn" data-shell-reload>${icon("refresh")} Neu laden</button></div></div>`);
+}
+
+/**
+ * The ‹ back bar of a detail page gets the bar material as soon as anything scrolls under it (iOS,
+ * W09): `.is-scrolled` while scrollY > 0. One passive listener for the whole app.
+ */
+function markScrolled() {
+  const navbar = document.querySelector("#view [data-navbar]");
+  navbar?.classList.toggle("is-scrolled", window.scrollY > 0);
 }
 
 /** Compact nav bar: stuck once the title sentinel scrolls under it (§4.4). */
@@ -427,6 +489,7 @@ function wireHeader(view) {
   headerObserver = null;
   const navbar = view.querySelector("[data-navbar]");
   view.classList.toggle("detail", Boolean(navbar?.classList.contains("detail")));
+  if (view.id === "view") markScrolled();
   const sentinel = view.querySelector(".title-sentinel");
   if (!navbar || !sentinel || !("IntersectionObserver" in window)) return;
   const height = Math.round(navbar.getBoundingClientRect().height) || 44;
@@ -458,12 +521,38 @@ function legacyShim(view, route, module) {
   head.append(box);
 }
 
-async function renderRoute({ keepScroll = false, refresh = false } = {}) {
+/** Title of the tab and the browser history: „Verträge – Kassensturz" (W10). */
+function syncTitle(view) {
+  const h1 = view.querySelector("h1");
+  const text = (h1?.textContent || "").replace(/\s+/g, " ").trim();
+  document.title = text ? `${text} – Kassensturz` : "Kassensturz";
+}
+
+/**
+ * After a real navigation the focus goes to the new page (W10): its title (tabindex=-1), or ‹ back on a
+ * detail page, unless the control that started it is still there (tab bar, sidebar keep the focus).
+ */
+function focusNewPage(view, opener) {
+  if (opener && opener !== document.body && opener.isConnected && !opener.closest?.(".page")) return;
+  const active = document.activeElement;
+  if (active && active !== document.body && active.isConnected && !active.closest?.(".page.is-pending")) {
+    // Something took the focus in the meantime (a sheet the page opened, a field): leave it.
+    if (!view.contains(active) || active.matches("input, textarea, select")) return;
+  }
+  const target = view.querySelector(".navbar.detail .back-btn") || view.querySelector("h1");
+  if (!target) return;
+  if (target.tagName === "H1" && !target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1");
+  target.focus({ preventScroll: true });
+}
+
+async function renderRoute({ keepScroll = false, refresh = false, focus = null } = {}) {
   if (mode !== "shell") return;
   const host = document.getElementById("main");
   const old = document.getElementById("view");
   if (!host || !old) return;
   const prev = current;
+  const opener = document.activeElement;
+  const focusAgain = refresh ? focus || focusKey(opener) : null;
   const route = resolveRoute();
   const token = ++renderToken;
   const pathChanged = !prev || route.path !== prev.path;
@@ -496,8 +585,19 @@ async function renderRoute({ keepScroll = false, refresh = false } = {}) {
   view.className = "page is-pending";
   old.after(view);
   const record = { view, cleanup: null, settled: false, swapped: false, retired: false, dead: false };
+  let announced = false;
   const placeScroll = () => {
-    if (!restoreInfo || restoreInfo.done || !record.swapped || !record.settled || token !== renderToken) return;
+    if (!record.swapped || !record.settled || token !== renderToken) return;
+    if (!announced) {
+      // Title and focus once the page is both on screen and drawn (W10).
+      announced = true;
+      syncTitle(view);
+      fitMetas(view);
+      if (refresh) refocus(view, focusAgain);
+      else focusNewPage(view, opener);
+      markScrolled();
+    }
+    if (!restoreInfo || restoreInfo.done) return;
     restoreInfo.done = true;
     if (!restoreInfo.skip) window.scrollTo(0, restoreInfo.y);
   };
@@ -552,10 +652,19 @@ async function renderRoute({ keepScroll = false, refresh = false } = {}) {
     });
   };
   const staleTimer = refresh ? setTimeout(() => old.classList.add("is-stale"), 150) : null;
-  const revealTimer = refresh ? null : setTimeout(() => token === renderToken && reveal(), 300);
+  // After 300 ms the new view goes on screen even if the page is still loading; an empty view shows a
+  // spinner instead of nothing (W05), which the page's own content replaces.
+  const revealTimer = refresh ? null : setTimeout(() => {
+    if (token !== renderToken) return;
+    if (!record.settled && !view.firstElementChild) {
+      mount(view, html`<div class="view-loading" data-view-loading><span class="spinner" role="img" aria-label="Wird geladen"></span></div>`);
+    }
+    reveal();
+  }, 300);
   const finish = () => {
     clearTimeout(staleTimer);
     clearTimeout(revealTimer);
+    view.querySelector(":scope > [data-view-loading]")?.remove();
   };
   /** A newer navigation won: this page leaves now (or when its successor is swapped in, if on screen). */
   const superseded = (result) => {
@@ -569,6 +678,7 @@ async function renderRoute({ keepScroll = false, refresh = false } = {}) {
     notFound(view);
     settle(record, null);
     reveal();
+    placeScroll();
     firstRender = false;
     return;
   }
@@ -577,11 +687,14 @@ async function renderRoute({ keepScroll = false, refresh = false } = {}) {
     module = await import(`./pages/${route.module}.js`);
   } catch (error) {
     if (token !== renderToken) return superseded(null);
-    finish();
     console.warn(error);
-    notFound(view, { missing: true });
+    await importFailed(view, route);
+    if (token !== renderToken) return superseded(null);
+    finish();
     settle(record, null);
+    wireHeader(view);
     reveal();
+    placeScroll();
     firstRender = false;
     return;
   }
@@ -618,6 +731,11 @@ function onShellClick(event) {
     return;
   }
   if (mode !== "shell") return;
+  const retry = target.closest("[data-shell-retry]");
+  if (retry) {
+    busy(retry, () => app.refresh());
+    return;
+  }
   const nav = target.closest("[data-nav]");
   if (nav) {
     event.preventDefault();
@@ -656,15 +774,33 @@ function onHashChange() {
   renderRoute();
 }
 
+const TYPING = "input:not([type=checkbox]):not([type=radio]):not([type=button]):not([type=submit]):not([type=range]), textarea, select, [contenteditable]:not([contenteditable=false])";
+
+/**
+ * The on-screen keyboard (W07): open only while a field has the focus, the page is not pinch-zoomed
+ * (scale < 1.05) and the visual viewport lost more than a quarter of the height. Publishes --kb (the
+ * keyboard's height) on <html>, so open sheets keep their foot button above it.
+ */
 function watchKeyboard() {
   const vv = window.visualViewport;
   if (!vv) return;
+  const root = document.documentElement;
   const update = () => {
-    const open = vv.height < window.innerHeight * 0.75;
-    if (open) document.documentElement.dataset.keyboard = "open";
-    else delete document.documentElement.dataset.keyboard;
+    const active = document.activeElement;
+    const typing = Boolean(active && active !== document.body && active.matches?.(TYPING));
+    const open = typing && vv.scale < 1.05 && vv.height < window.innerHeight * 0.75;
+    if (open) {
+      root.dataset.keyboard = "open";
+      root.style.setProperty("--kb", `${Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop))}px`);
+    } else {
+      delete root.dataset.keyboard;
+      root.style.removeProperty("--kb");
+    }
   };
   vv.addEventListener("resize", update);
+  vv.addEventListener("scroll", update);
+  document.addEventListener("focusin", update);
+  document.addEventListener("focusout", () => setTimeout(update, 0));
 }
 
 /** {demo, test_instance, has_data, intro_seen} from GET /api/onboarding (never from /api/auth/state). */
@@ -732,6 +868,7 @@ function wipeDom() {
   invalidateCaches();
   shellState.attention = 0;
   window.scrollTo(0, 0);
+  ensureToastHost();
 }
 
 // ---------------------------------------------------------------------------- idle lock (§3.7)
@@ -764,25 +901,78 @@ function checkIdle() {
 
 // ---------------------------------------------------------------------------- privacy cover (§3.12, V11)
 
-let cover = null;
+// The cover exists from the start (hidden) and is shown by a class on <html>: nothing has to be built
+// in the moment the system takes the app-switcher picture (W08). Shown on hidden, pagehide and blur;
+// hidden again on focus or visible, after the idle check (which wipes first). Never wipes on blur.
 
-function showCover() {
-  if (cover) return;
-  cover = document.createElement("div");
+function createCover() {
+  if (document.querySelector("body > .privacy-cover")) return;
+  const cover = document.createElement("div");
   cover.className = "privacy-cover";
   cover.setAttribute("aria-hidden", "true");
   mount(cover, LOGO);
   document.body.append(cover);
 }
 
+function showCover() {
+  document.documentElement.classList.add("is-covered");
+}
+
 function hideCover() {
-  cover?.remove();
-  cover = null;
+  document.documentElement.classList.remove("is-covered");
 }
 
 function onVisible() {
   checkIdle(); // wipes before the cover goes away
   hideCover();
+  checkForUpdate();
+}
+
+function onFocus() {
+  if (document.visibilityState === "hidden") return;
+  checkIdle();
+  hideCover();
+}
+
+// ---------------------------------------------------------------------------- update check (W05)
+
+const BUILD = document.querySelector('meta[name="ks-build"]')?.getAttribute("content") || "";
+const UPDATE_EVERY_MS = 5 * 60000;
+// The build this page was reloaded for (kept in history.state across the reload): a start page that
+// still came from a cache must not reload again and again.
+const reloadedFor = typeof history.state?.ksReloadedFor === "string" ? history.state.ksReloadedFor : "";
+let lastUpdateCheck = 0;
+let updateOffered = false;
+
+function reloadForBuild(latest) {
+  if (latest === reloadedFor) return false;
+  try {
+    history.replaceState({ ...(history.state || {}), ksReloadedFor: latest }, "", location.href);
+  } catch {
+    /* the reload happens all the same */
+  }
+  location.reload();
+  return true;
+}
+
+/**
+ * Is a newer version on the Mac? Returns true when it reloaded (or offered to). On the lock and login
+ * screens (and right after the idle wipe) it reloads at once; inside the app it shows a toast with
+ * „Neu laden", or reloads when `reloadInShell` (a page module could not be loaded).
+ */
+async function checkForUpdate({ force = false, reloadInShell = false } = {}) {
+  if (!BUILD || BUILD === "__KS_BUILD__") return false; // a copy without build ids (development)
+  const now = Date.now();
+  if (!force && now - lastUpdateCheck < UPDATE_EVERY_MS) return false;
+  lastUpdateCheck = now;
+  const latest = await latestBuild();
+  if (!latest || latest === BUILD || latest === "__KS_BUILD__") return false;
+  if (mode !== "shell" || reloadInShell) return reloadForBuild(latest);
+  if (!updateOffered) {
+    updateOffered = true;
+    toast("Kassensturz wurde aktualisiert", { action: { label: "Neu laden", onClick: () => location.reload() }, timeout: 20000 });
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------- screens
@@ -801,15 +991,15 @@ function friendlyError(error) {
 
 const usernameField = () => html`<input class="sr-only" type="text" name="username" autocomplete="username" value="kassensturz" tabindex="-1" aria-hidden="true">`;
 
-function passwordRow({ id, label = "Passwort", autocomplete = "current-password", name = "password" }) {
+function passwordRow({ id, label = "Passwort", autocomplete = "current-password", name = "password", describedBy = "" }) {
   return html`<div class="form-row pw-row">
     <label for="${id}">${label}</label>
-    <input id="${id}" type="password" name="${name}" autocomplete="${autocomplete}" required autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go">
+    <input id="${id}" type="password" name="${name}" autocomplete="${autocomplete}" required autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go" ${describedBy ? html`aria-describedby="${describedBy}"` : ""}>
     <button type="button" class="pw-eye" data-eye aria-label="Passwort anzeigen" aria-pressed="false">${icon("eye")}</button>
   </div>`;
 }
 
-const formError = () => html`<p class="form-error auth-error" data-error role="alert" hidden>${icon("exclamation-circle")}<span data-error-text></span></p>`;
+const formError = (id = "") => html`<p class="form-error auth-error" data-error role="alert" ${id ? html`id="${id}"` : ""} hidden>${icon("exclamation-circle")}<span data-error-text></span></p>`;
 
 function setFormError(form, text) {
   const box = form.querySelector("[data-error]");
@@ -831,8 +1021,8 @@ function wireEyes(root) {
     if (!input) return;
     const show = input.type === "password";
     input.type = show ? "text" : "password";
+    // The name stays „Passwort anzeigen"; aria-pressed says whether it is shown (a toggle button).
     eye.setAttribute("aria-pressed", show ? "true" : "false");
-    eye.setAttribute("aria-label", show ? "Passwort verbergen" : "Passwort anzeigen");
     mount(eye, icon(show ? "eye-off" : "eye"));
     input.focus({ preventScroll: true });
   });
@@ -840,7 +1030,7 @@ function wireEyes(root) {
 
 function screen(markup, name) {
   const root = document.getElementById("app");
-  mount(root, html`<div class="auth" data-screen="${name}">${markup}</div>`);
+  mount(root, html`<main class="auth" data-screen="${name}">${markup}</main>`);
   window.scrollTo(0, 0);
   return root.firstElementChild;
 }
@@ -867,11 +1057,11 @@ function showAuth({ setup = false, testInstance = false, demoPassword = null } =
       <form data-auth method="post" action="/" novalidate>
         ${usernameField()}
         <div class="form-group">
-          ${passwordRow({ id: "auth-pw", autocomplete: setup ? "new-password" : "current-password" })}
-          ${setup ? passwordRow({ id: "auth-repeat", label: "Wiederholen", autocomplete: "new-password", name: "repeat" }) : ""}
+          ${passwordRow({ id: "auth-pw", autocomplete: setup ? "new-password" : "current-password", describedBy: "auth-error" })}
+          ${setup ? passwordRow({ id: "auth-repeat", label: "Wiederholen", autocomplete: "new-password", name: "repeat", describedBy: "auth-error" }) : ""}
         </div>
         ${setup ? html`<p class="auth-hint" data-hint>Mindestens 12 Zeichen</p>` : ""}
-        ${formError()}
+        ${formError("auth-error")}
         <button type="submit" class="btn primary block">${setup ? "Weiter" : "Anmelden"}</button>
       </form>
       ${testInstance ? "" : html`<p class="auth-foot">${icon("lock", { size: 14 })}<span>${setup
@@ -924,8 +1114,8 @@ function showLock(message = "") {
       <p class="auth-sub">${message || `Nach ${idleMinutes} ${idleMinutes === 1 ? "Minute" : "Minuten"} ohne Eingabe sperrt sich Kassensturz. Gib dein Passwort ein, um weiterzumachen.`}</p>
       <form data-auth data-unlock method="post" action="/" novalidate>
         ${usernameField()}
-        <div class="form-group">${passwordRow({ id: "lock-pw" })}</div>
-        ${formError()}
+        <div class="form-group">${passwordRow({ id: "lock-pw", describedBy: "auth-error" })}</div>
+        ${formError("auth-error")}
         <button type="submit" class="btn primary block">Entsperren</button>
       </form>
       <button type="button" class="btn plain lock-logout" data-logout>Abmelden</button>
@@ -948,6 +1138,7 @@ function showLock(message = "") {
       }
       form.reset();
       enterShell();
+      checkForUpdate({ force: true });
     });
   });
   root.querySelector("[data-logout]").addEventListener("click", (event) => busy(event.currentTarget, () => logout()));
@@ -1151,8 +1342,8 @@ function passwordSheet({ kind = "step_up", text = "" } = {}) {
   const s = sheet(title, html`<p class="sheet-lead-text">${lead}</p>
     <form id="${formId}" data-confirm method="post" action="/" novalidate>
       ${usernameField()}
-      <div class="form-group">${passwordRow({ id: `${formId}-pw` })}</div>
-      ${formError()}
+      <div class="form-group">${passwordRow({ id: `${formId}-pw`, describedBy: `${formId}-error` })}</div>
+      ${formError(`${formId}-error`)}
     </form>`, {
     detent: "medium",
     foot: html`<button type="submit" form="${formId}" class="btn primary block">${vault ? "Entsperren" : "Bestätigen"}</button>`,
@@ -1244,11 +1435,18 @@ async function enterShell() {
   await renderRoute();
   if (mode !== "shell") return;
   maybeWelcome();
-  checkPushSubscription().catch(() => {});
+  checkPushSubscription().then((result) => {
+    // A subscription that did not survive the new login: the Übersicht and Mitteilungen offer
+    // „Wieder einschalten" (W06). Nothing is rebound on the server.
+    if (result !== "removed" || typeof Notification === "undefined" || Notification.permission !== "granted") return;
+    markPushRemoved();
+    if (mode === "shell" && ["start", "einstellungen/mitteilungen"].includes(current?.path)) app.refresh();
+  }, () => {});
 }
 
 async function start() {
   clearTimeout(retryTimer);
+  checkForUpdate({ force: true });
   let state;
   try {
     state = await api.get("/api/auth/state", { passive: true });
@@ -1315,7 +1513,9 @@ document.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("pagehide", showCover);
 window.addEventListener("pageshow", onVisible);
-window.addEventListener("focus", checkIdle);
+window.addEventListener("blur", showCover);
+window.addEventListener("focus", onFocus);
+window.addEventListener("scroll", markScrolled, { passive: true });
 setInterval(checkIdle, IDLE_CHECK_MS);
 watchKeyboard();
 navigator.serviceWorker?.addEventListener("message", onWorkerMessage);
@@ -1329,5 +1529,6 @@ try {
 syncThemeColor();
 new MutationObserver(syncThemeColor).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
 
+createCover();
 setUpServiceWorker();
 start();

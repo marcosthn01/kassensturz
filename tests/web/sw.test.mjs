@@ -128,7 +128,7 @@ test("the cache allowlist holds only shell files and never /api/", () => {
 
 // ---- the worker itself, in a simulated service-worker scope
 
-function worker() {
+function worker({ respond = null } = {}) {
   class ServiceWorkerGlobalScope {}
   class Response {
     constructor(body, { status = 200, type = "basic", redirected = false } = {}) {
@@ -161,19 +161,22 @@ function worker() {
     keys: async () => [...store.keys()],
     delete: async (name) => deleted.push(name) && store.delete(name),
   };
+  const requests = [];
   const fetch = async (request) => {
     const url = typeof request === "string" ? request : request.url;
     fetched.push(url);
+    requests.push(request);
+    if (respond) return respond(url, () => new Response(`body of ${url}`));
     return new Response(`body of ${url}`);
   };
-  vm.runInNewContext(SOURCE, { self, ServiceWorkerGlobalScope, URL, caches, fetch, console, setTimeout, Promise });
+  vm.runInNewContext(SOURCE, { self, ServiceWorkerGlobalScope, URL, Request, caches, fetch, console, setTimeout, clearTimeout, Promise });
   const dispatch = (type, event) => {
     const waits = [];
     const full = { waitUntil: (p) => waits.push(p), ...event };
     listeners[type](full);
     return Promise.all(waits).then(() => full);
   };
-  return { listeners, shown, opened, fetched, store, deleted, dispatch };
+  return { listeners, shown, opened, fetched, requests, store, deleted, dispatch };
 }
 
 const pushEvent = (json) => ({ data: { json: () => (typeof json === "function" ? json() : json), text: () => "Rufen Sie 0800 an" } });
@@ -248,4 +251,56 @@ test("install caches exactly the allowlist; activate deletes every other cache",
   w.store.set("fremd", new Map());
   await w.dispatch("activate", {});
   assert.deepEqual([...w.store.keys()], [sw.CACHE]);
+});
+
+test("the cache name carries the build id the server writes into sw.js and index.html", () => {
+  assert.equal(sw.CACHE, "kassensturz-shell-__KS_BUILD__");
+  const index = readFileSync(new URL("../../kassensturz/web/index.html", import.meta.url), "utf8");
+  assert.match(index, /<meta name="ks-build" content="__KS_BUILD__">/);
+  assert.equal(sw.NETWORK_WAIT_MS, 3500);
+});
+
+test("fetch: shell files are revalidated (no-cache); the update check (no-store) is not touched", async () => {
+  const w = worker();
+  let response;
+  const waits = [];
+  w.listeners.fetch({ request: { method: "GET", url: `${ORIGIN}/`, mode: "navigate" }, respondWith: (p) => (response = p), waitUntil: (p) => waits.push(p) });
+  await response;
+  await Promise.all(waits);
+  assert.equal(w.requests.at(-1).cache, "no-cache");
+  assert.equal(w.requests.at(-1).url, `${ORIGIN}/`);
+  let answered = false;
+  w.listeners.fetch({ request: { method: "GET", url: `${ORIGIN}/`, cache: "no-store" }, respondWith: () => (answered = true), waitUntil: () => {} });
+  assert.equal(answered, false);
+});
+
+test("fetch: a slow Mac answers from the cache after the time limit and still updates the cache", async () => {
+  let release;
+  const slow = new Promise((resolve) => (release = resolve));
+  const w = worker({ respond: async (url, make) => (url.endsWith("/app.js") ? slow.then(make) : make()) });
+  const cache = await (async () => {
+    w.store.set(sw.CACHE, new Map([["/app.js", { body: "old", status: 200, ok: true }]]));
+    return w.store.get(sw.CACHE);
+  })();
+  let response;
+  const waits = [];
+  const started = Date.now();
+  w.listeners.fetch({ request: { method: "GET", url: `${ORIGIN}/app.js` }, respondWith: (p) => (response = p), waitUntil: (p) => waits.push(p) });
+  const answer = await response;
+  const waited = Date.now() - started;
+  assert.equal(answer.body, "old");
+  assert.ok(waited >= sw.NETWORK_WAIT_MS - 50 && waited < sw.NETWORK_WAIT_MS + 1500, String(waited));
+  release();
+  await Promise.all(waits);
+  assert.equal(cache.get("/app.js").body, `body of ${ORIGIN}/app.js`);
+});
+
+test("fetch: a network error answers from the cache; without a cache it fails", async () => {
+  const w = worker({ respond: async () => { throw new TypeError("offline"); } });
+  w.store.set(sw.CACHE, new Map([["/styles.css", { body: "cached css", status: 200, ok: true }]]));
+  let response;
+  w.listeners.fetch({ request: { method: "GET", url: `${ORIGIN}/styles.css` }, respondWith: (p) => (response = p), waitUntil: () => {} });
+  assert.equal((await response).body, "cached css");
+  w.listeners.fetch({ request: { method: "GET", url: `${ORIGIN}/app.js` }, respondWith: (p) => (response = p), waitUntil: () => {} });
+  await assert.rejects(response);
 });

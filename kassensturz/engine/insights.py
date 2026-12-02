@@ -26,7 +26,7 @@ from .analysis import Classifier, first_booking, load_transactions, summarize
 from .budgets import budget_status
 from .forecast import build_forecast, current_period, periods_before
 from .goals import list_goals
-from .taxonomy import HABIT_CATEGORIES
+from .taxonomy import HABIT_CATEGORIES, Categories
 from .text import (add_months, alnum_key, format_day_de, format_eur, format_eur_whole, mask_ibans_in_text, month_name_de,
                    subject_text, to_date)
 
@@ -158,6 +158,8 @@ def _low_balance(db: Database, today: date, add) -> None:
             continue
         if account["balance_cents"] >= threshold:
             continue
+        if account["type"] == "giro" and account["balance_cents"] < 0:
+            continue  # „Konto im Minus“ already says it, one Hinweis per state
         key = str(account["id"])
         first = since.get(key) if isinstance(since.get(key), str) else today.isoformat()
         kept[key] = first
@@ -168,9 +170,11 @@ def _low_balance(db: Database, today: date, add) -> None:
         db.set_setting("low_balance_since", kept)
 
 
-def _consents(db: Database, today: date, add) -> None:
-    """The bank consent ends within 14 days (or ended): renew it in the app (security-model §3.4)."""
-    now = datetime.combine(today, datetime.now(timezone.utc).time(), tzinfo=timezone.utc)
+def _consents(db: Database, today: date, add, now: Optional[datetime] = None) -> None:
+    """The bank consent ends within 14 days (or ended): renew it in the app (security-model §3.4).
+
+    Compared with the real moment in UTC (`now`, for tests), never the local date with the UTC time of day."""
+    now = now or datetime.now(timezone.utc)
     for row in db.all("SELECT id, name, consent_until FROM connections WHERE type='enablebanking' AND consent_until IS NOT NULL"):
         until = _parse_moment(row["consent_until"])
         if until is None or until - now > timedelta(days=CONSENT_WARN_DAYS):
@@ -185,6 +189,30 @@ def _consents(db: Database, today: date, add) -> None:
                 f"Die Lese-Freigabe endet am {_dot(format_day_de(day, today))} Erneuern kannst du sie unter Konten › Bankverbindungen. "
                 "Die DKB-App zeigt dabei nur einen Zugriff auf Kontoinformationen, nie einen Betrag.",
                 today, subject=row["name"], connection_id=row["id"])
+
+
+def _subtree(categories: Categories, key: str) -> set[int]:
+    """The id of a category and of its sub-categories."""
+    if key not in categories.by_key:
+        return set()
+    root = categories.id(key)
+    return {root} | {row["id"] for row in categories.rows if row["parent_id"] == root}
+
+
+def _days_text(days: list[str], today: date) -> str:
+    """„am 1. Dez. und 2. Dez.“, „am 30. Nov., 1. Dez. und 2. Dez.“"""
+    parts = [format_day_de(day, today) for day in days]
+    return "am " + (parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " und " + parts[-1])
+
+
+def _same_debit(a: dict, b: dict) -> bool:
+    """Same merchant and amount, and nothing that tells the two apart (two Kita mandates are two contracts)."""
+    if b["merchant_key"] != a["merchant_key"] or b["amount_cents"] != a["amount_cents"]:
+        return False
+    for field in ("mandate_ref", "e2e_ref"):
+        if a.get(field) and b.get(field) and str(a[field]).strip() != str(b[field]).strip():
+            return False
+    return True
 
 
 def _fraud_warnings(db: Database, today: date, add) -> None:
@@ -211,12 +239,17 @@ def _fraud_warnings(db: Database, today: date, add) -> None:
             "dort melden.", to_date(tx["booking_date"]), subject=tx["merchant"] or tx["counterparty"],
             transaction_ids=[tx["id"]], amount_cents=tx["amount_cents"])
 
+    capital = _subtree(Categories.load(db), "kapitalertrag")
     for tx in db.all(
-        """SELECT t.id, t.booking_date, t.amount_cents, t.counterparty, t.counterparty_iban, t.purpose
+        """SELECT t.id, t.booking_date, t.amount_cents, t.counterparty, t.counterparty_iban, t.purpose, t.category_id
            FROM transactions t JOIN accounts a ON a.id=t.account_id
            WHERE a.hidden=0 AND t.amount_cents>0 AND t.amount_cents<? AND t.status='booked' AND t.is_transfer=0
              AND t.booking_date>=? AND t.booking_date<=? AND TRIM(t.purpose)<>'' ORDER BY t.booking_date, t.id""",
             (MINI_TRANSFER_CENTS, recent_start, today.isoformat())):
+        if tx["category_id"] in capital:
+            continue  # interest and dividends
+        if not str(tx["counterparty"] or "").strip() and not tx["counterparty_iban"]:
+            continue  # no sender at all: the bank's own booking (Abschluss … Habenzinsen)
         if tx["counterparty_iban"]:
             known = db.scalar("SELECT 1 FROM transactions WHERE counterparty_iban=? AND id<>? AND booking_date<=? LIMIT 1",
                               (tx["counterparty_iban"], tx["id"], tx["booking_date"]))
@@ -232,7 +265,7 @@ def _fraud_warnings(db: Database, today: date, add) -> None:
             to_date(tx["booking_date"]), subject=tx["counterparty"], transaction_ids=[tx["id"]], amount_cents=tx["amount_cents"])
 
 
-def generate(db: Database, today: Optional[date] = None) -> list[dict]:
+def generate(db: Database, today: Optional[date] = None, now: Optional[datetime] = None) -> list[dict]:
     today = today or date.today()
     out: list[dict] = []
 
@@ -246,9 +279,12 @@ def generate(db: Database, today: Optional[date] = None) -> list[dict]:
     # Salary arrived.
     for c in contracts:
         if c["is_salary"] and c["direction"] == "in" and c["last_date"] and 0 <= (today - to_date(c["last_date"])).days <= 4:
+            # What was booked that day (with Weihnachtsgeld in it, more than the contract amount).
+            booked = db.scalar("SELECT SUM(amount_cents) FROM transactions WHERE contract_id=? AND booking_date=? "
+                               "AND amount_cents>0 AND excluded=0", (c["id"], c["last_date"])) or c["amount_cents"]
             add(f"salary:{c['id']}:{c['last_date']}", "salary", "good", "Dein Gehalt ist da",
-                f"{format_eur(c['amount_cents'])} sind eingegangen.", to_date(c["last_date"]), subject=c["name"],
-                contract_id=c["id"], amount_cents=c["amount_cents"])
+                f"{format_eur(booked)} sind eingegangen.", to_date(c["last_date"]), subject=c["name"],
+                contract_id=c["id"], amount_cents=booked)
 
     # Price changes, new and overdue contracts, notice periods.
     for c in contracts:
@@ -288,33 +324,50 @@ def generate(db: Database, today: Optional[date] = None) -> list[dict]:
         if notice["cancel_by"] and c["user_state"] != "cancelled" and c["status"] != "ended":
             deadline = to_date(notice["cancel_by"])
             if 0 <= (deadline - today).days <= 30:
+                after = ("sonst läuft der Vertrag danach weiter – dann monatlich kündbar." if notice["notice_kind"] == "min_term"
+                         else "sonst verlängert sich der Vertrag.")
                 add(f"notice:{c['id']}:{deadline.isoformat()}", "notice", "warn", "Kündigungsfrist läuft ab",
-                    f"Bis {format_day_de(deadline, today)} kündigen, sonst verlängert sich der Vertrag.",
+                    f"Bis {format_day_de(deadline, today)} kündigen, {after}",
                     today, subject=c["name"], contract_id=c["id"])
 
     recent = load_transactions(db, today - timedelta(days=35), today)
     # Doubled debits: same merchant, same amount, within three days (whole bookings, never the parts of a split).
+    # Bookings that follow each other within three days are one cluster and one Hinweis („Dreimal …“).
     outgoing = [t for t in load_transactions(db, today - timedelta(days=35), today, parts=False)
                 if t["amount_cents"] < 0 and not t["is_transfer"] and t["status"] == "booked"]
+    refs = {r["id"]: r for r in db.all(
+        "SELECT id, mandate_ref, e2e_ref FROM transactions WHERE booking_date BETWEEN ? AND ? AND amount_cents<0",
+        ((today - timedelta(days=35)).isoformat(), today.isoformat()))}
+    for t in outgoing:
+        t.update({key: refs.get(t["id"], {}).get(key) for key in ("mandate_ref", "e2e_ref")})
+    clustered: set[int] = set()
+    words = {2: "Zweimal", 3: "Dreimal", 4: "Viermal", 5: "Fünfmal"}
     for i, a in enumerate(outgoing):
+        if a["id"] in clustered:
+            continue
+        cluster = [a]
         for b in outgoing[i + 1:]:
-            if b["merchant_key"] != a["merchant_key"] or b["amount_cents"] != a["amount_cents"]:
+            if (to_date(b["booking_date"]) - to_date(cluster[-1]["booking_date"])).days > 3:
                 continue
-            if (to_date(b["booking_date"]) - to_date(a["booking_date"])).days > 3:
-                continue
-            key = classifier.categories.key(a["category_id"])
-            if key in HABIT_CATEGORIES and not a["contract_id"]:
-                continue
-            if a["contract_id"] or abs(a["amount_cents"]) >= 2000:
-                # Both bookings in one list: the merchant between the two days (api-contract §2.10).
-                link = {"merchant_key": a["merchant_key"], "start": a["booking_date"], "end": b["booking_date"]} \
-                    if MERCHANT_KEY.fullmatch(a["merchant_key"] or "") else {}
-                add(f"dup:{a['id']}:{b['id']}", "duplicate", "warn", "Doppelt abgebucht?",
-                    f"Zweimal {format_eur(abs(a['amount_cents']))}, am {format_day_de(a['booking_date'], today)} und "
-                    f"{_dot(format_day_de(b['booking_date'], today))} Ist eine davon falsch, hol sie bei deiner Bank zurück – "
-                    "bei einer Lastschrift geht das 8 Wochen lang.",
-                    to_date(b["booking_date"]), subject=a["merchant"], transaction_ids=[a["id"], b["id"]],
-                    amount_cents=a["amount_cents"], **link)
+            if b["id"] not in clustered and all(_same_debit(c, b) for c in cluster):
+                cluster.append(b)
+        if len(cluster) < 2:
+            continue
+        clustered.update(t["id"] for t in cluster)
+        key = classifier.categories.key(a["category_id"])
+        if key in HABIT_CATEGORIES and not a["contract_id"]:
+            continue
+        if a["contract_id"] or abs(a["amount_cents"]) >= 2000:
+            last = cluster[-1]
+            # All bookings in one list: the merchant between the first and the last day (api-contract §2.10).
+            link = {"merchant_key": a["merchant_key"], "start": a["booking_date"], "end": last["booking_date"]} \
+                if MERCHANT_KEY.fullmatch(a["merchant_key"] or "") else {}
+            count = words.get(len(cluster), f"{len(cluster)}-mal")
+            add(f"dup:{a['id']}", "duplicate", "warn", "Doppelt abgebucht?",
+                f"{count} {format_eur(abs(a['amount_cents']))}, {_dot(_days_text([t['booking_date'] for t in cluster], today))} "
+                "Ist eine davon falsch, hol sie bei deiner Bank zurück – bei einer Lastschrift geht das 8 Wochen lang.",
+                to_date(last["booking_date"]), subject=a["merchant"], transaction_ids=[t["id"] for t in cluster],
+                amount_cents=a["amount_cents"], **link)
 
     # Unusually large spending: far above what this category usually costs.
     history = load_transactions(db, today - timedelta(days=365), today - timedelta(days=15))
@@ -355,7 +408,7 @@ def generate(db: Database, today: Optional[date] = None) -> list[dict]:
     for b in budget_status(db, today, period):
         if b["state"] == "over":
             body = (f"{_eur_sentence(b['spent'])} von {_eur_sentence(b['available'])} ausgegeben." if b["available"] > 0 else
-                    f"Durch Überziehungen der Vormonate liegt das Budget schon {_eur_sentence(-b['available'])} im Minus.")
+                    "Durch Überziehungen der Vormonate ist für diesen Zeitraum nichts mehr übrig.")
             add(f"budget:{b['category_id']}:over", "budget", "warn", "Budget überschritten", body, today, subject=b["name"],
                 category_id=b["category_id"])
         elif b["state"] == "warn":
@@ -403,8 +456,9 @@ def generate(db: Database, today: Optional[date] = None) -> list[dict]:
                         f"gespart {format_eur_whole(s['saved'])}.")
                 if top:
                     body += f" Am meisten ging für {top} drauf."
-                add(f"review:{previous.label_month}", "review", "info", f"Dein {month_name_de(previous.label_month)} im Rückblick",
-                    body, today, month=previous.label_month)
+                # The key holds the period's start: two periods never share one Rückblick, even if labels moved.
+                add(f"review:{previous.start.isoformat()}:{previous.label_month}", "review", "info",
+                    f"Dein {month_name_de(previous.label_month)} im Rückblick", body, today, month=previous.label_month)
 
     # Price change announcements found in e-mails (the sender's own words are never shown). When the sender is
     # one of the contracts, the Hinweis is about that contract and opens it; otherwise it opens the Hinweise.
@@ -428,7 +482,7 @@ def generate(db: Database, today: Optional[date] = None) -> list[dict]:
                 f"{format_eur_whole(goal['target'])} sind zusammen – geschafft.", today, subject=goal["name"],
                 goal_id=goal["id"], amount_cents=goal["target"])
 
-    _consents(db, today, add)
+    _consents(db, today, add, now)
     _fraud_warnings(db, today, add)
     return out
 

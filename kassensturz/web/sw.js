@@ -1,13 +1,21 @@
 // Kassensturz service worker (security-model §3.11, §3.12; api-contract §4).
 // - Caches only the fixed list of shell files below (code, styles, icons), network first, so the
-//   app starts and can say „Mac nicht erreichbar". Never /api/, never a page with data.
+//   app starts and can say „Mac nicht erreichbar". Never /api/, never a page with data. Every shell
+//   file and the start page are fetched with `cache: "no-cache"` (the browser revalidates, so a new
+//   version arrives on the next start); when the Mac takes longer than NETWORK_WAIT_MS the cached copy
+//   answers and the cache is still updated once the network answers. Never cache first: a cached
+//   shell next to newer page modules could mix two versions.
+// - CACHE carries the build id: the server writes it in place of __KS_BUILD__ (here and in the
+//   <meta name="ks-build"> of index.html), so every new version installs a new worker and a new cache.
+// - A request made with `cache: "no-store"` (the shell's update check) goes to the network untouched.
 // - Push: shows only its own fixed German texts, chosen by `kind`. `title` and `body` in a payload
 //   are ignored; an amount is shown only as an integer number of cents this file formats itself.
 // - A tap on a notification opens Kassensturz itself and nothing else (safeTarget).
 // Node tests load this file in a sandbox and read the exported functions (tests/web/sw.test.js).
 "use strict";
 
-const CACHE = "kassensturz-shell-v3";
+const CACHE = "kassensturz-shell-__KS_BUILD__";
+const NETWORK_WAIT_MS = 3500;
 const SHELL = Object.freeze([
   "/", "/styles.css", "/app.js", "/manifest.webmanifest",
   "/lib/api.js", "/lib/charts.js", "/lib/dom.js", "/lib/format.js", "/lib/jobs.js",
@@ -124,19 +132,39 @@ async function precache() {
   }));
 }
 
-async function networkFirst(event, path) {
-  try {
-    const response = await fetch(event.request);
+/** The cached copy of a shell path, or undefined. */
+function fromCache(path) {
+  return caches.open(CACHE).then((cache) => cache.match(path)).catch(() => undefined);
+}
+
+/**
+ * Network first with a time limit: the network (revalidated, `no-cache`) answers if it does so within
+ * NETWORK_WAIT_MS; after that the cached copy answers (if there is one) while the network keeps going
+ * and still updates the cache. A network error answers from the cache, or fails without one.
+ */
+function networkFirst(event, path) {
+  let store = Promise.resolve();
+  const url = new URL(path, self.location.origin).href;
+  const network = fetch(new Request(url, { cache: "no-cache", credentials: "same-origin" })).then((response) => {
     if (response.ok && response.type === "basic" && !response.redirected) {
       const copy = response.clone();
-      event.waitUntil(caches.open(CACHE).then((cache) => cache.put(path, copy)).catch(() => {}));
+      store = caches.open(CACHE).then((cache) => cache.put(path, copy)).catch(() => {});
     }
     return response;
-  } catch (error) {
-    const hit = await caches.open(CACHE).then((cache) => cache.match(path)).catch(() => undefined);
-    if (hit) return hit;
-    throw error;
-  }
+  });
+  // Registered now, while the event is still being handled: the worker stays alive until the cache is written.
+  event.waitUntil(network.then(() => store, () => {}));
+  const WAITED = {};
+  let timer = null;
+  const wait = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(WAITED), NETWORK_WAIT_MS);
+  });
+  return Promise.race([network.catch(() => WAITED), wait]).then(async (first) => {
+    clearTimeout(timer);
+    if (first !== WAITED) return first;
+    const hit = await fromCache(path);
+    return hit || network; // nothing cached: keep waiting for the network (or its error)
+  });
 }
 
 async function openTarget(target) {
@@ -184,6 +212,7 @@ if (typeof ServiceWorkerGlobalScope !== "undefined" && self instanceof ServiceWo
   self.addEventListener("fetch", (event) => {
     const request = event.request;
     if (request.method !== "GET") return;
+    if (request.cache === "no-store") return; // the update check reads the real start page
     if (!cacheable(request.url, self.location.origin)) return; // /api/ and everything else: the network only
     event.respondWith(networkFirst(event, new URL(request.url).pathname));
   });
@@ -211,5 +240,5 @@ if (typeof ServiceWorkerGlobalScope !== "undefined" && self instanceof ServiceWo
 }
 
 if (typeof module === "object" && module && module.exports) {
-  module.exports = { CACHE, SHELL, TITLE, TEXTS, formatAmount, notificationFor, safeTarget, cacheable };
+  module.exports = { CACHE, SHELL, TITLE, TEXTS, NETWORK_WAIT_MS, formatAmount, notificationFor, safeTarget, cacheable };
 }

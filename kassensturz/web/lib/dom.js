@@ -8,7 +8,7 @@
 // Feather Contributors (Cole Bemis) 2013-2022. Full text: lib/LICENSE-lucide.txt.
 // Nothing is loaded from anywhere else: no CDN, no icon font, no SF Symbols.
 
-import { eur, eurParts, eurSpoken, weekdayShort } from "./format.js";
+import { dateShortDE, eur, eurParts, eurSpoken, weekdayShort } from "./format.js";
 
 const ESCAPES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 
@@ -407,7 +407,7 @@ export function hero({ label, cents, whole, size = "lg", status, delta, explain,
   const deltaGlyph = delta && delta.dir === "up" ? "arrow-up" : delta && delta.dir === "down" ? "arrow-down" : null;
   return html`<section class="hero ${size === "md" ? "md" : ""}" aria-labelledby="${id}-label">
     <p class="hero-label" id="${id}-label">${label}</p>
-    <p class="hero-value ${negative ? "alert" : ""}" aria-label="${spoken}">${value}</p>
+    <p class="hero-value ${negative ? "alert" : ""}"><span class="sr-only">${spoken}</span><span aria-hidden="true">${value}</span></p>
     ${status ? html`<p class="hero-status">${statusDot(status.tone)}<span class="status-text"><span class="status-word">${status.text}</span>${status.extra ? html`<span class="status-extra"> · ${String(status.extra).replace(/^[\s·]+/, "")}</span>` : ""}</span></p>` : ""}
     ${delta ? html`<p class="hero-delta ${deltaTone}">${deltaGlyph ? icon(deltaGlyph, { size: 16 }) : ""}<span>${delta.text}</span></p>` : ""}
     ${explain !== undefined && explain !== null ? html`<p class="hero-explain" data-hero-explain>${explain}</p>` : ""}
@@ -421,22 +421,37 @@ export function hero({ label, cents, whole, size = "lg", status, delta, explain,
  * Temporarily replace the hero explain line (chart scrubbing), null restores it (§4.13).
  * The line is never hidden.
  */
+const heroOriginals = new WeakMap();
 export function setHeroExplain(root, text) {
   const line = (root || document).querySelector("[data-hero-explain]");
   if (!line) return;
-  if (line.dataset.original === undefined) line.dataset.original = line.textContent;
-  line.textContent = text === null || text === undefined ? line.dataset.original : text;
+  // The original may hold more than text (a second line, W16): keep its nodes and put them back.
+  if (!heroOriginals.has(line)) heroOriginals.set(line, [...line.childNodes].map((node) => node.cloneNode(true)));
+  if (text === null || text === undefined) line.replaceChildren(...heroOriginals.get(line).map((node) => node.cloneNode(true)));
+  else line.textContent = text;
 }
 
 // ---------------------------------------------------------------------------- sections, groups, rows
 
-/** section({title, link: {label, href}, count, body, foot, id, cls}) */
+/**
+ * section({title, link: {label, href, aria}, count, body, foot, id, cls}). link.aria: a longer name that
+ * starts with the visible words („Alle Zahlungen der nächsten 7 Tage" for „Alle", W12).
+ */
 export function section({ title, link, count, body, foot, id, cls = "" } = {}) {
+  const linkName = link && link.aria ? html` aria-label="${link.aria}"` : "";
   return html`<section class="section ${cls}" ${id ? raw(`id="${esc(id)}"`) : ""}>
-    ${title ? html`<div class="section-head"><h2>${title}</h2>${link ? html`<a class="section-link" href="${link.href}">${link.label}</a>` : count !== undefined && count !== null ? html`<span class="section-count">${count}</span>` : ""}</div>` : ""}
+    ${title ? html`<div class="section-head"><h2>${title}</h2>${link ? html`<a class="section-link" href="${link.href}"${linkName}>${link.label}</a>` : count !== undefined && count !== null ? html`<span class="section-count">${count}</span>` : ""}</div>` : ""}
     ${body || ""}
     ${foot ? html`<p class="section-foot">${foot}</p>` : ""}
   </section>`;
+}
+
+/**
+ * Head above a group (day heads, categories, buckets): looks like .group-head and is a level-3
+ * heading for screen readers (W11). groupHead(title, {end, cls, id}) – end: text at the right (a sum).
+ */
+export function groupHead(title, { end = null, cls = "", id = "" } = {}) {
+  return html`<div class="group-head ${cls}" role="heading" aria-level="3" ${id ? html`id="${id}"` : ""}><span>${title}</span>${end !== null && end !== undefined && end !== "" ? html`<span>${end}</span>` : ""}</div>`;
 }
 
 /** group(rows, {footer, tag = "div", cls}) – an inset grouped list. */
@@ -506,14 +521,21 @@ function textLength(label) {
  * fit: true lets the labels shrink (to 11 px at most) so the longest one fits its segment, like iOS,
  * instead of ending in „…" (narrow places such as the sidebar, or larger text sizes). The control
  * must then take its width from its container (a block, a grid cell or a stretched flex item).
+ * A pure choice is a radio group (role=radio, aria-checked; arrow keys move the choice). Only a control
+ * that switches a panel passes `panel` (the panel's id): then it is a tab list with aria-controls, and
+ * the page gives the panel role="tabpanel" (W11).
  */
-export function segmented({ name, options = [], value, label = "", fit = false } = {}) {
+export function segmented({ name, options = [], value, label = "", fit = false, panel = "" } = {}) {
   const index = Math.max(0, options.findIndex((o) => String(o.value) === String(value)));
   const chars = Math.min(40, Math.max(1, ...options.map((o) => textLength(o.label))));
   const style = fit ? `--n: ${options.length}; --i: ${index}; --chars: ${chars}` : `--n: ${options.length}; --i: ${index}`;
-  return html`<div class="segmented${fit ? " fit" : ""}" role="tablist" aria-label="${label}" data-seg="${name}" style="${style}">
+  const tabs = Boolean(panel);
+  const item = (o, i) => (tabs
+    ? html`<button type="button" role="tab" aria-selected="${i === index ? "true" : "false"}" aria-controls="${panel}" tabindex="${i === index ? 0 : -1}" data-value="${o.value}">${o.label}</button>`
+    : html`<button type="button" role="radio" aria-checked="${i === index ? "true" : "false"}" tabindex="${i === index ? 0 : -1}" data-value="${o.value}">${o.label}</button>`);
+  return html`<div class="segmented${fit ? " fit" : ""}" role="${tabs ? "tablist" : "radiogroup"}" aria-label="${label}" data-seg="${name}" style="${style}">
     <span class="seg-thumb" aria-hidden="true"></span>
-    ${options.map((o, i) => html`<button type="button" role="tab" aria-selected="${i === index ? "true" : "false"}" tabindex="${i === index ? 0 : -1}" data-value="${o.value}">${o.label}</button>`)}
+    ${options.map(item)}
   </div>`;
 }
 
@@ -550,6 +572,17 @@ export function amountInput(name, cents, { label = "Betrag", placeholder = "0,00
 }
 
 /**
+ * A date row (W17): the value as German text („2. Dez.") with the native date picker laid over it,
+ * transparent, so an iPhone set to English never shows „12/02/2026". The <input type="date"> keeps the
+ * name, the label and the value; a tap opens its picker. dateField({id, name, label, value, required})
+ */
+export function dateField({ id, name, label, value = "", required = false } = {}) {
+  return html`<div class="form-row date-row"><label for="${id}">${label}</label>
+    <span class="date-field"><span class="date-text" aria-hidden="true">${value ? dateShortDE(value) : "Datum wählen"}</span>
+    <input type="date" class="date-native" id="${id}" name="${name}" value="${value}" ${required ? raw("required") : ""}></span></div>`;
+}
+
+/**
  * Search field (§4.19) with clear button and the phone-only "Abbrechen". The field sits in a
  * <label> that is a 44 px target (pages need no band around it); the ✕ is 44 × 44 as well.
  */
@@ -569,15 +602,23 @@ function emit(element, value) {
   element.dispatchEvent(new CustomEvent("change", { bubbles: true, detail: { value } }));
 }
 
+/** The German text of a dateField() follows its native input. */
+function syncDateField(input) {
+  if (!(input instanceof HTMLInputElement) || !input.classList.contains("date-native")) return;
+  const label = input.parentElement?.querySelector(".date-text");
+  if (label) label.textContent = input.value ? dateShortDE(input.value) : "Datum wählen";
+}
+
 function selectSegment(button, focus = false) {
   const seg = button.closest("[data-seg]");
   if (!seg) return;
   const buttons = [...seg.querySelectorAll(":scope > button")];
   const index = buttons.indexOf(button);
   if (index < 0) return;
-  const changed = button.getAttribute("aria-selected") !== "true";
+  const attr = button.getAttribute("role") === "radio" ? "aria-checked" : "aria-selected";
+  const changed = button.getAttribute(attr) !== "true";
   buttons.forEach((b, i) => {
-    b.setAttribute("aria-selected", i === index ? "true" : "false");
+    b.setAttribute(attr, i === index ? "true" : "false");
     b.tabIndex = i === index ? 0 : -1;
   });
   seg.style.setProperty("--i", index);
@@ -672,6 +713,18 @@ function installBehaviour() {
     const input = event.target;
     if (input instanceof HTMLInputElement && input.closest(".search-wrap")) {
       input.closest(".search-wrap").classList.toggle("has-value", Boolean(input.value));
+    }
+    syncDateField(input);
+  });
+  document.addEventListener("change", (event) => syncDateField(event.target));
+  // A tap anywhere on a date row opens the picker (Chromium opens it only from its own icon otherwise).
+  document.addEventListener("click", (event) => {
+    const input = event.target instanceof Element ? event.target.closest(".date-field > .date-native") : null;
+    if (!input || typeof input.showPicker !== "function") return;
+    try {
+      input.showPicker();
+    } catch {
+      /* not allowed here: the native control still works */
     }
   });
   document.addEventListener("focusin", (event) => {
@@ -785,8 +838,11 @@ export function menu(anchorEl, items = [], { label = "" } = {}) {
 
 let toastHost;
 
-/** Glass toast (§4.16): toast(message, {error, action: {label, onClick}, timeout}). */
-export function toast(message, { error = false, action = null, timeout } = {}) {
+/**
+ * The toast live region (role=status). app.js creates it empty when the shell starts and again after
+ * every wipe, so screen readers know it before the first message arrives (W11).
+ */
+export function ensureToastHost() {
   if (!toastHost || !toastHost.isConnected) {
     toastHost = document.createElement("div");
     toastHost.className = "toast-host";
@@ -794,11 +850,22 @@ export function toast(message, { error = false, action = null, timeout } = {}) {
     toastHost.setAttribute("aria-live", "polite");
     document.body.append(toastHost);
   }
+  return toastHost;
+}
+
+/**
+ * Glass toast (§4.16): toast(message, {error, action: {label, onClick}, timeout}). An error is an
+ * alert; the timer pauses while the toast is hovered or has the focus; a toast with an action
+ * („Rückgängig", „Neu laden") stays at least 10 s.
+ */
+export function toast(message, { error = false, action = null, timeout } = {}) {
+  ensureToastHost();
   // Only the newest „Rückgängig" can be tapped: an older undo would restore a state that is gone.
   if (action && action.label) toastHost.querySelectorAll(".toast.has-action").forEach((old) => old.remove());
   while (toastHost.children.length >= 2) toastHost.firstElementChild.remove();
   const element = document.createElement("div");
   element.className = `toast ${error ? "error" : ""}`;
+  if (error) element.setAttribute("role", "alert");
   element.innerHTML = String(icon(error ? "exclamation-circle" : "check", { size: 18, stroke: error ? 2 : 2.4 }));
   const text = document.createElement("span");
   text.className = "toast-text";
@@ -824,7 +891,30 @@ export function toast(message, { error = false, action = null, timeout } = {}) {
   }
   toastHost.append(element);
   requestAnimationFrame(() => element.classList.add("is-in"));
-  timer = setTimeout(remove, timeout || (error ? 6000 : action ? 5000 : 3000));
+  const hasAction = Boolean(action && action.label);
+  const total = hasAction ? Math.max(10000, timeout || 0) : timeout || (error ? 6000 : 3000);
+  let left = total;
+  let since = Date.now();
+  let held = 0; // pointer over it and/or focus inside it
+  const pause = () => {
+    held += 1;
+    if (held === 1) {
+      clearTimeout(timer);
+      left = Math.max(1500, left - (Date.now() - since));
+    }
+  };
+  const resume = () => {
+    held = Math.max(0, held - 1);
+    if (held === 0 && element.isConnected && !element.classList.contains("is-out")) {
+      since = Date.now();
+      timer = setTimeout(remove, left);
+    }
+  };
+  element.addEventListener("mouseenter", pause);
+  element.addEventListener("mouseleave", resume);
+  element.addEventListener("focusin", pause);
+  element.addEventListener("focusout", resume);
+  timer = setTimeout(remove, total);
   return { close: remove };
 }
 
@@ -839,6 +929,22 @@ export function showError(error) {
 const openSheets = [];
 let sheetSeq = 0;
 const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+/** Can the element take the focus right now (not inert, not display:none, not visibility:hidden)? */
+function canFocus(el) {
+  if (el.closest("[inert]")) return false;
+  if (typeof el.checkVisibility === "function") return el.checkVisibility({ visibilityProperty: true }) !== false;
+  return el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden";
+}
+
+/** The focusable elements inside `root`, in tab order of the document (for focus traps). */
+export function focusables(root) {
+  return [...root.querySelectorAll(FOCUSABLE)].filter(canFocus);
+}
+
+// The element that had the focus when busy() started (a sheet opened while a button is busy returns there).
+let busyFocus = null;
+let busyDepth = 0;
 
 const prefersReducedMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 const isDialogWidth = () => window.matchMedia?.("(min-width: 700px)").matches;
@@ -881,7 +987,9 @@ export function closeAllSheets({ all = false, silent = false } = {}) {
 /**
  * Bottom sheet; a centred dialog at >= 700 px (§4.18).
  * sheet(title, content, {detent = "auto"|"medium"|"large", lead, trail, foot, onClose, wide,
- *                        dismissible = true, className, ariaLabel})
+ *                        dismissible = true, className, ariaLabel, opener})
+ *   opener: where the focus returns on close (default: the focused element, or the one focused when
+ *   a busy() button started).
  *   lead / trail = {label, action(sheetApi) | "close", strong, disabled}; with no trail there is a close circle.
  * Returns {element, body, foot, close(value), done, setTitle(text), setDetent(d), markClean()}.
  * Legacy content keeps working: [data-close] closes, .sheet-actions is styled.
@@ -889,7 +997,9 @@ export function closeAllSheets({ all = false, silent = false } = {}) {
 export function sheet(title, content, options = {}) {
   const { detent = "auto", lead = null, trail = null, foot = null, onClose, wide = false, dismissible = true, className = "", ariaLabel = "" } = options;
   const titleId = `sheet-title-${++sheetSeq}`;
-  const opener = document.activeElement;
+  // Where the focus returns: the opener given, else what had the focus (or what had it when busy() started).
+  const focused = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
+  const opener = options.opener instanceof Element ? options.opener : focused || (busyFocus?.isConnected ? busyFocus : null);
   const overlay = document.createElement("div");
   overlay.className = "overlay";
   overlay.style.zIndex = String(50 + openSheets.length * 2);
@@ -929,6 +1039,7 @@ export function sheet(title, content, options = {}) {
       if (h) h.textContent = text;
     },
     setDetent(value) {
+      element.classList.remove("hug");
       element.dataset.detent = value === "large" ? "large" : "medium";
     },
     markClean() {
@@ -983,7 +1094,7 @@ export function sheet(title, content, options = {}) {
       event.preventDefault();
       requestClose();
     } else if (event.key === "Tab") {
-      const items = [...element.querySelectorAll(FOCUSABLE)].filter((el) => el.offsetParent !== null || el === document.activeElement);
+      const items = focusables(element);
       if (!items.length) {
         event.preventDefault();
         element.focus();
@@ -1021,18 +1132,23 @@ export function sheet(title, content, options = {}) {
       else if (leadButton && dismissible) requestClose();
       else close(undefined);
     }
-    if (event.target.closest(".sheet-grabber")) api.setDetent(element.dataset.detent === "large" ? "medium" : "large");
+    if (event.target.closest(".sheet-grabber")) api.setDetent(element.dataset.detent === "large" && !element.classList.contains("hug") ? "medium" : "large");
   });
 
-  // Detent: medium if the content fits, otherwise large.
+  // Detent: medium if the content fits, otherwise large – hugging its content (no empty band between
+  // the content and the foot); the grabber still makes it full height.
   const fit = () => {
     if (detent === "large" || detent === "medium") {
       element.dataset.detent = detent;
       return;
     }
+    element.classList.remove("hug");
     element.dataset.detent = "medium";
     const overflowing = body.scrollHeight > body.clientHeight + 1;
-    if (overflowing) element.dataset.detent = "large";
+    if (overflowing) {
+      element.dataset.detent = "large";
+      element.classList.add("hug");
+    }
   };
   fit();
   requestAnimationFrame(() => {
@@ -1159,9 +1275,21 @@ export function confirmDialog(title, text, { confirm = "OK", danger = false } = 
 
 // ---------------------------------------------------------------------------- busy, copy
 
-/** Button loading state (§4.11): label stays, spinner replaces the leading glyph, width locked. */
+/** While busy, taps on the button do nothing (it stays focusable, W11). */
+function swallowClick(event) {
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}
+
+/**
+ * Button loading state (§4.11): label stays, spinner replaces the leading glyph, width locked. The
+ * button keeps the focus (aria-disabled, taps ignored) instead of becoming disabled, so the focus
+ * never falls back to the page; a sheet opened meanwhile returns the focus to it.
+ */
 export async function busy(button, action) {
   if (!button) return action();
+  if (busyDepth === 0) busyFocus = document.activeElement && document.activeElement !== document.body ? document.activeElement : button;
+  busyDepth += 1;
   const lockWidth = button.style.minWidth;
   button.style.minWidth = `${button.offsetWidth}px`;
   const spinner = document.createElement("span");
@@ -1172,8 +1300,9 @@ export async function busy(button, action) {
   else button.prepend(spinner);
   button.setAttribute("aria-busy", "true");
   button.classList.add("loading");
-  const wasDisabled = button.disabled;
-  if ("disabled" in button) button.disabled = true;
+  const hadAria = button.getAttribute("aria-disabled");
+  button.setAttribute("aria-disabled", "true");
+  button.addEventListener("click", swallowClick, true);
   try {
     return await action();
   } finally {
@@ -1183,8 +1312,12 @@ export async function busy(button, action) {
     }
     button.removeAttribute("aria-busy");
     button.classList.remove("loading");
-    if ("disabled" in button) button.disabled = wasDisabled;
+    button.removeEventListener("click", swallowClick, true);
+    if (hadAria === null) button.removeAttribute("aria-disabled");
+    else button.setAttribute("aria-disabled", hadAria);
     button.style.minWidth = lockWidth;
+    busyDepth = Math.max(0, busyDepth - 1);
+    if (busyDepth === 0) busyFocus = null;
   }
 }
 
@@ -1236,11 +1369,142 @@ export async function copyText(text, { message = "Kopiert.", error = COPY_FAILED
   return ok;
 }
 
+// ---------------------------------------------------------------------------- row metas (W17)
+
+/**
+ * A one-line row meta („Internet & Mobilfunk · DKB") never ends in a segment that collapsed to „…": when
+ * less than about three letters of its last „ · " segment would show, that segment is dropped. Runs over
+ * the rows in `root` that are laid out (a content-visibility group that is skipped is checked later).
+ */
+export function fitMetas(root) {
+  if (!root || typeof document.createRange !== "function") return;
+  const metas = [...root.querySelectorAll(".item .meta")].filter((m) => m.textContent.includes(" · "));
+  for (let pass = 0; pass < 3; pass += 1) {
+    const cut = [];
+    for (const meta of metas) {
+      // A group skipped by content-visibility is not laid out: it is checked when it comes into view.
+      if (!meta.isConnected || meta.checkVisibility?.({ contentVisibilityAuto: true }) === false) continue;
+      if (meta.scrollWidth <= meta.clientWidth + 1) continue;
+      if (getComputedStyle(meta).whiteSpace !== "nowrap") continue;
+      const node = lastSegmentNode(meta);
+      if (!node) continue;
+      const range = document.createRange();
+      const at = node.nodeValue.lastIndexOf(" · ");
+      range.setStart(node, at + 3);
+      range.setEnd(node, node.nodeValue.length);
+      const shown = meta.getBoundingClientRect().right - range.getBoundingClientRect().left;
+      if (shown < 36) cut.push([node, at]);
+    }
+    if (!cut.length) return;
+    for (const [node, at] of cut) node.nodeValue = node.nodeValue.slice(0, at);
+  }
+}
+
+function lastSegmentNode(meta) {
+  const walker = document.createTreeWalker(meta, NodeFilter.SHOW_TEXT);
+  let found = null;
+  while (walker.nextNode()) if (walker.currentNode.nodeValue.includes(" · ")) found = walker.currentNode;
+  return found;
+}
+
+// ---------------------------------------------------------------------------- focus across re-renders (W10)
+
+const CSS_ESCAPE = (value) => (typeof CSS !== "undefined" && CSS.escape ? CSS.escape(String(value)) : String(value).replace(/["\\]/g, "\\$&"));
+const GENERATED_ID = /(?:^|-)\d+$|^(?:sheet-title|disclosure|as)-/;
+const VOLATILE_DATA = /^data-(?:i|open|state|original)$/;
+
+/**
+ * A description of the focused element that survives a re-render: selectors from its id, name,
+ * data-* attributes (e.g. data-action + data-id), its place in a segmented control or chip group,
+ * its aria-label, and its text. null for nothing focused.
+ */
+export function focusKey(el) {
+  if (!(el instanceof Element) || el === document.body || el === document.documentElement) return null;
+  const tag = el.tagName.toLowerCase();
+  const selectors = [];
+  if (el.id && !GENERATED_ID.test(el.id)) selectors.push(`#${CSS_ESCAPE(el.id)}`);
+  const control = el.closest("[data-seg], [data-chips]");
+  if (control && el.dataset.value !== undefined) {
+    const attr = control.hasAttribute("data-seg") ? "data-seg" : "data-chips";
+    selectors.push(`[${attr}="${CSS_ESCAPE(control.getAttribute(attr))}"] [data-value="${CSS_ESCAPE(el.dataset.value)}"]`);
+  }
+  const name = el.getAttribute("name");
+  if (name) {
+    if (el.type === "radio" || el.type === "checkbox") selectors.push(`${tag}[name="${CSS_ESCAPE(name)}"][value="${CSS_ESCAPE(el.value)}"]`);
+    selectors.push(`${tag}[name="${CSS_ESCAPE(name)}"]`);
+  }
+  const data = el.getAttributeNames().filter((a) => a.startsWith("data-") && !VOLATILE_DATA.test(a));
+  if (data.length) selectors.push(`${tag}${data.map((a) => `[${a}="${CSS_ESCAPE(el.getAttribute(a))}"]`).join("")}`);
+  const label = el.getAttribute("aria-label");
+  if (label) selectors.push(`${tag}[aria-label="${CSS_ESCAPE(label)}"]`);
+  const href = el.getAttribute("href");
+  if (tag === "a" && href) selectors.push(`a[href="${CSS_ESCAPE(href)}"]`);
+  const sheetEl = el.closest(".sheet");
+  return {
+    selectors, tag, text: (el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 80),
+    sheet: sheetEl ? (sheetEl.querySelector(".sheet-title")?.textContent || "").trim() : null,
+  };
+}
+
+/**
+ * Put the focus back on the element a focusKey() describes, inside `root` (or, for an element of a
+ * sheet, inside the open sheet with the same title). Falls back to the view's title, so the focus is
+ * never left on <body>. Returns the focused element.
+ */
+export function refocus(root, key) {
+  const active = document.activeElement;
+  const lost = !active || active === document.body || !active.isConnected;
+  if (!key) {
+    if (!lost || !root) return null;
+    return focusTitle(root);
+  }
+  let scopes = [root];
+  if (key.sheet !== null) {
+    const sheets = [...document.querySelectorAll("body > .overlay .sheet")].reverse();
+    scopes = sheets.filter((s) => (s.querySelector(".sheet-title")?.textContent || "").trim() === key.sheet);
+    if (!scopes.length) scopes = sheets.slice(0, 1);
+  }
+  for (const scope of scopes.filter(Boolean)) {
+    for (const selector of key.selectors) {
+      let found = null;
+      try {
+        found = [...scope.querySelectorAll(selector)].find(canFocus) || null;
+      } catch {
+        found = null;
+      }
+      if (found) {
+        found.focus({ preventScroll: true });
+        return found;
+      }
+    }
+    if (key.text) {
+      const same = [...scope.querySelectorAll(key.tag)].find((el) => canFocus(el) && (el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 80) === key.text);
+      if (same) {
+        same.focus({ preventScroll: true });
+        return same;
+      }
+    }
+  }
+  const still = document.activeElement;
+  if (still && still !== document.body && still.isConnected) return still;
+  return root ? focusTitle(root) : null;
+}
+
+/** Focus the title (h1) of a view, or the first heading in a sheet (tabindex=-1, no scrolling). */
+export function focusTitle(root) {
+  const heading = root.querySelector("h1, .sheet-title, h2");
+  if (!heading) return null;
+  if (!heading.hasAttribute("tabindex")) heading.setAttribute("tabindex", "-1");
+  heading.focus({ preventScroll: true });
+  return heading;
+}
+
 // ---------------------------------------------------------------------------- empty, skeleton
 
 /**
- * Empty state (§4.17): emptyState({icon, title, text, action}); action is markup or
- * {label, href | action, primary}. compat: emptyState(icon, title, text, actionHtml).
+ * Empty state (§4.17): emptyState({icon, title, text, action, level}); action is markup or
+ * {label, href | action, primary}; level: heading level of the title (2 by default, 3 inside a
+ * section). compat: emptyState(icon, title, text, actionHtml).
  */
 export function emptyState(a, b, c, d) {
   const o = a && typeof a === "object" && !isTemplate(a) ? a : { icon: a, title: b, text: c, action: d };
@@ -1249,8 +1513,9 @@ export function emptyState(a, b, c, d) {
     const cls = `btn ${action.primary ? "primary" : ""}`;
     action = action.href ? html`<a class="${cls}" href="${action.href}">${action.label}</a>` : html`<button type="button" class="${cls}" data-action="${action.action || ""}">${action.label}</button>`;
   }
+  const level = o.level === 3 ? 3 : 2;
   return html`<div class="empty"><span class="empty-icon" aria-hidden="true">${icon(o.icon || "dots", { size: 28 })}</span>
-    ${o.title ? html`<h3>${o.title}</h3>` : ""}${o.text ? html`<p>${o.text}</p>` : ""}${action ? html`<div class="empty-action">${action}</div>` : ""}</div>`;
+    ${o.title ? (level === 3 ? html`<h3 class="empty-title">${o.title}</h3>` : html`<h2 class="empty-title">${o.title}</h2>`) : ""}${o.text ? html`<p>${o.text}</p>` : ""}${action ? html`<div class="empty-action">${action}</div>` : ""}</div>`;
 }
 
 const skRows = (n) => html`<div class="group sk-group">${Array.from({ length: n }, () => html`<div class="sk-row"><span class="skeleton sk-avatar"></span><span class="sk-lines"><span class="skeleton sk-line w60"></span><span class="skeleton sk-line w40"></span></span></div>`)}</div>`;

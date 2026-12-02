@@ -12,11 +12,21 @@
 /* ---------------- two columns at >= 1000 px (§2.7: 7fr 5fr, gap 24) ---------------- */
 @media (min-width: 1000px) {
   .st-grid { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 0 24px; align-items: start; }
-  .st-side > .section:first-child { margin-top: 20px; }
+  .st-side > .section:first-child, .st-side > .st-accounts-slot:first-child > .section { margin-top: 20px; }
   .st-side > .trust-line:first-child { margin-top: 20px; }
   /* „Beispieldaten" already stands in the sidebar: say it once (W48) */
   .trust-line.st-demo-trust { display: none; }
 }
+
+/* a shared everyday account counts into „Noch frei": its own line under the explain sentence (W16) */
+.st-shared-line { display: block; margin-top: 2px; }
+
+/* Mitteilungen went off with the new login: one calm row with „Wieder einschalten" (W06) */
+.st-push-notice { margin-top: 16px; align-items: center; }
+.st-push-notice > div { flex: 1 1 auto; min-width: 0; }
+.st-push-notice > .btn { flex: none; }
+.st-steps { margin: 0 0 12px; padding-left: 1.4em; font: var(--t-body); letter-spacing: var(--ls-body); color: var(--ink); }
+.st-steps li + li { margin-top: 8px; }
 
 /* ---------------- Prognose card ---------------- */
 .st-forecast { margin-top: 12px; }
@@ -72,6 +82,7 @@ button.section-link { border: 0; background: none; padding: 0; cursor: pointer; 
 /* ---------------- no accounts at all (§5.2 states) ---------------- */
 .st-empty .empty { padding-top: 48px; }
 .st-empty-actions { display: flex; flex-direction: column; align-items: stretch; gap: 8px; width: min(100%, 20rem); }
+.st-empty-actions > .btn { width: 100%; }
 
 /* ---------------- Prognose page (§5.3) ---------------- */
 .pg-range { margin-top: 16px; }

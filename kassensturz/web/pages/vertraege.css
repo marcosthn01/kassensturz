@@ -130,8 +130,10 @@
 .vt-preview-head { margin: 20px 16px 6px; }
 .vt-preview {
   background: var(--surface-sheet-row); box-shadow: none; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink);
-  white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40dvh; overflow: auto; overscroll-behavior: contain;
+  white-space: pre-wrap; overflow-wrap: anywhere;
 }
+/* the whole letter grows inside the sheet body (no inner scroll box, W19); it can be selected and copied */
+.vt-preview { -webkit-user-select: text; user-select: text; }
 .vt-preview:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
 .vt-ph { background: var(--warning-soft); color: var(--ink); border-radius: var(--r-xs); padding: 0 2px; }
 .vt-letter .section-foot a { color: var(--tint); }
@@ -155,3 +157,7 @@
   white-space: normal; overflow-wrap: break-word; -webkit-hyphens: auto; hyphens: auto;
 }
 .vt-how .item .title { white-space: normal; }
+
+/* „Kündigung": only visible rows get a separator, and only below another visible row (W19) */
+.vt-notice-fields > *::before { display: none; }
+.vt-notice-fields > :not([hidden]) ~ :not([hidden])::before { display: block; }

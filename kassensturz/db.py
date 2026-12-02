@@ -322,6 +322,30 @@ MIGRATIONS: list[str] = [
     CREATE INDEX idx_splits_tx ON splits(tx_id);
     CREATE INDEX idx_splits_category ON splits(category_id);
     """,
+    # 8: indexes for the lookups every refresh makes: Apple-Pay events by booking, and the pending bookings.
+    """
+    CREATE INDEX IF NOT EXISTS idx_wallet_tx ON wallet_events(tx_id);
+    CREATE INDEX IF NOT EXISTS idx_wallet_pending ON wallet_events(pending_tx_id);
+    CREATE INDEX IF NOT EXISTS idx_tx_pending ON transactions(account_id) WHERE status<>'booked';
+    """,
+    # 9: the amount history of a budget (api-contract §2.8). Every period uses the amount valid at its start, so a
+    # changed amount neither rewrites the past periods nor makes the carry-over jump. One row per budget from its
+    # start; a new budget (any INSERT) starts its history afresh.
+    """
+    CREATE TABLE budget_amounts (
+        category_id INTEGER NOT NULL REFERENCES budgets(category_id) ON DELETE CASCADE,
+        amount_cents INTEGER NOT NULL,
+        valid_from TEXT NOT NULL,
+        PRIMARY KEY (category_id, valid_from)
+    );
+    INSERT INTO budget_amounts(category_id, amount_cents, valid_from)
+        SELECT category_id, amount_cents, substr(created_at, 1, 10) FROM budgets;
+    CREATE TRIGGER budget_amounts_new AFTER INSERT ON budgets BEGIN
+        DELETE FROM budget_amounts WHERE category_id = NEW.category_id;
+        INSERT INTO budget_amounts(category_id, amount_cents, valid_from)
+            VALUES (NEW.category_id, NEW.amount_cents, substr(NEW.created_at, 1, 10));
+    END;
+    """,
 ]
 
 # user_version once the read-only migration has run. Below it the database may still hold the
@@ -374,6 +398,13 @@ def has_tag(tags: Optional[str], tag: Optional[str]) -> int:
     return int(bool(wanted) and any(part.casefold() == wanted for part in split_tags(tags)))
 
 
+def _mask_ibans(text: Optional[str]) -> str:
+    """SQL function ks_mask_ibans(text): the text with every IBAN masked, as the app shows it."""
+    from .engine.text import mask_ibans_in_text
+
+    return mask_ibans_in_text(text if isinstance(text, str) else ("" if text is None else str(text)))
+
+
 class Database:
     """Thin wrapper around sqlite3 with one connection per thread."""
 
@@ -411,7 +442,11 @@ class Database:
             con.execute("PRAGMA busy_timeout=30000")
             # Deleted content is overwritten with zeros instead of lingering in free pages.
             con.execute("PRAGMA secure_delete=ON")
+            # The write-ahead log shrinks back to at most 4 MB after a checkpoint.
+            con.execute("PRAGMA journal_size_limit=4194304")
             con.create_function("ks_has_tag", 2, has_tag, deterministic=True)
+            # Search sees texts only as every answer shows them: IBANs masked (security-model §3.23).
+            con.create_function("ks_mask_ibans", 1, _mask_ibans, deterministic=True)
             self._local.con = con
         return con
 

@@ -187,7 +187,24 @@ function roundedBottom(x, y, w, h, r) {
   return `M${fmt(x)},${fmt(y)}V${fmt(y + h - r)}Q${fmt(x)},${fmt(y + h)} ${fmt(x + r)},${fmt(y + h)}H${fmt(x + w - r)}Q${fmt(x + w)},${fmt(y + h)} ${fmt(x + w)},${fmt(y + h - r)}V${fmt(y)}Z`;
 }
 
-const textEl = (cls, x, y, anchor, text, extra = "") => `<text class="${cls}" x="${fmt(x)}" y="${fmt(y)}" text-anchor="${anchor}"${extra}>${esc(text)}</text>`;
+// Text inside a chart is never read on its own: the group's name (line charts) or the hit areas (columns)
+// carry the words, so every label is aria-hidden (W15).
+const textEl = (cls, x, y, anchor, text, extra = "") => `<text class="${cls}" x="${fmt(x)}" y="${fmt(y)}" text-anchor="${anchor}" aria-hidden="true"${extra}>${esc(text)}</text>`;
+
+/** „am 2. Jan." + „." → „am 2. Jan." (never „Jan.."): one sentence end. */
+export function sentence(text) {
+  const t = String(text ?? "").trim();
+  return t ? `${t.replace(/[.\s]+$/, "")}.` : "";
+}
+
+/** Estimated box of a caption at (x, y) (baseline), about 12 px high. */
+function textBox(x, y, text, anchor, bold = false) {
+  const w = captionWidth(text) * (bold ? 1.08 : 1);
+  const left = anchor === "start" ? x : anchor === "end" ? x - w : x - w / 2;
+  return { left, right: left + w, top: y - 10, bottom: y + 3 };
+}
+
+const overlaps = (a, b, gap = 2) => a.left < b.right + gap && b.left < a.right + gap && a.top < b.bottom + gap && b.top < a.bottom + gap;
 
 // ---------------------------------------------------------------------------- line chart
 
@@ -216,8 +233,11 @@ function scrubText(point, format) {
  *   height (96 compact, 140, 200), axis "right" | "none", markers [{index, label}] (<= 3),
  *   threshold {value, label} (compat: a number), format, onScrub(point|null, index), onTap(),
  *   ariaLabel (the answer sentence), xLabel(point, i) (compat), zero (compat: include 0).
- * Compact mode (axis "none"): no ticks or labels inside the SVG; the marker labels become one
- * left-aligned HTML caption line below the chart, in time order, joined by „ · ".
+ * Compact mode (axis "none"): no ticks or labels inside the SVG and no area fill (a drop does not read
+ * as a cliff); the marker labels become one left-aligned caption below the chart, in time order, joined
+ * by „ · ", each part on one line, wrapping between the parts.
+ * Marker labels of the detail chart never cross the line: each tries its place, the other side, above the
+ * line's highest point under it and the left side, and takes the first that is free (W15).
  */
 export function lineChart(element, options = {}) {
   const {
@@ -237,7 +257,7 @@ export function lineChart(element, options = {}) {
   element.classList.add("chart", "line-chart");
   element.classList.toggle("compact", compact);
   if (!element.hasAttribute("tabindex") && points.length) element.tabIndex = 0;
-  if (ariaLabel) element.setAttribute("aria-label", ariaLabel);
+  element.setAttribute("aria-label", ariaLabel || "Verlauf");
   element.setAttribute("role", "group");
   if (!element.getAttribute("aria-roledescription")) element.setAttribute("aria-roledescription", "Diagramm");
 
@@ -293,7 +313,23 @@ export function lineChart(element, options = {}) {
     }
     const line = points.map((p, i) => `${i ? "L" : "M"}${fmt(x(i))},${fmt(y(p.y))}`).join("");
     const baseY = top + plotH;
-    svg += `<path class="area" d="${line}L${fmt(x(points.length - 1))},${fmt(baseY)}L${fmt(x(0))},${fmt(baseY)}Z" fill="${color}"/>`;
+    if (!compact) svg += `<path class="area" d="${line}L${fmt(x(points.length - 1))},${fmt(baseY)}L${fmt(x(0))},${fmt(baseY)}Z" fill="${color}"/>`;
+    /** The line's y at plot x (linear between points). */
+    const lineY = (px) => {
+      if (points.length === 1) return y(points[0].y);
+      const t = Math.max(0, Math.min(points.length - 1, ((px - 4) / Math.max(1, plotW - 8)) * (points.length - 1)));
+      const i = Math.min(points.length - 2, Math.floor(t));
+      return y(points[i].y) + (y(points[i + 1].y) - y(points[i].y)) * (t - i);
+    };
+    /** Does the line pass through the box (sampled every 2 px)? */
+    const crossesLine = (box) => {
+      for (let px = Math.max(0, box.left - 2); px <= Math.min(plotW, box.right + 2); px += 2) {
+        const ly = lineY(px);
+        if (ly > box.top - 3 && ly < box.bottom + 3) return true;
+      }
+      return false;
+    };
+    const placed = [];
     // The threshold is drawn only when it lies inside the domain (it is included when the data
     // comes within 10 % of it); far away it would only squash the line.
     if (threshold && threshold.value >= lo && threshold.value <= hi) {
@@ -326,9 +362,27 @@ export function lineChart(element, options = {}) {
       let below = lineAbove;
       if (below && my + 20 > baseY) below = false;
       if (!below && my - 12 < top + 8) below = true;
-      const ly = below ? my + 20 : my - 10;
+      const clampY = (v) => Math.min(baseY - 3, Math.max(top + 10, v));
       const lx = anchor === "end" ? mx - 6 : anchor === "start" ? mx + 6 : mx;
-      svg += textEl("mark-label", lx, Math.min(baseY - 3, Math.max(top + 10, ly)), anchor, marker.label);
+      const first = { x: lx, y: clampY(below ? my + 20 : my - 10), anchor };
+      const w = captionWidth(marker.label);
+      const spanLeft = anchor === "end" ? lx - w : anchor === "start" ? lx : lx - w / 2;
+      let highest = Infinity;
+      for (let px = Math.max(0, spanLeft); px <= Math.min(plotW, spanLeft + w); px += 2) highest = Math.min(highest, lineY(px));
+      const candidates = [
+        first,
+        { x: lx, y: clampY(below ? my - 10 : my + 20), anchor },
+        { x: lx, y: clampY(highest - 8), anchor },
+        { x: mx - 10, y: clampY(my + 4), anchor: "end" },
+        { x: mx - 10, y: clampY(my - 10), anchor: "end" },
+      ];
+      const free = (c) => {
+        const box = textBox(c.x, c.y, marker.label, c.anchor);
+        return box.left >= -2 && box.right <= plotW + 2 && !crossesLine(box) && !placed.some((b) => overlaps(b, box, 4));
+      };
+      const spot = candidates.find(free) || first;
+      placed.push(textBox(spot.x, spot.y, marker.label, spot.anchor));
+      svg += textEl("mark-label", spot.x, spot.y, spot.anchor, marker.label);
     }
     if (!compact) {
       // First, middle and last date; the middle one is left out when it would touch a neighbour.
@@ -348,11 +402,14 @@ export function lineChart(element, options = {}) {
     svg += `<line class="crosshair" x1="0" x2="0" y1="${fmt(top)}" y2="${fmt(baseY)}" visibility="hidden"/>`;
     svg += `<circle class="cross-dot" r="4" fill="${color}" visibility="hidden"/>`;
     svg += `<rect class="hit" x="0" y="0" width="${fmt(plotW)}" height="${height}"/>`;
-    // One left-aligned line in time order, so the captions never read like the ends of an axis.
+    // One left-aligned line in time order, so the captions never read like the ends of an axis. Each part
+    // stays on one line; the caption wraps between parts (W15). The group's name already says it all.
+    const captionParts = [...captions].sort((a, b) => a.index - b.index).map((c) => `<span class="cap">${esc(c.label)}</span>`);
     const captionHtml = compact && captions.length
-      ? `<div class="chart-captions"><span>${esc([...captions].sort((a, b) => a.index - b.index).map((c) => c.label).join(" · "))}</span></div>`
+      ? `<div class="chart-captions" aria-hidden="true">${captionParts.join('<span class="cap-sep"> · </span>')}</div>`
       : "";
-    element.innerHTML = `<svg viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="${esc(ariaLabel || "Verlauf")}" preserveAspectRatio="none">${svg}</svg>${captionHtml}`;
+    // The group carries the name (aria-label above); the drawing itself is hidden from screen readers.
+    element.innerHTML = `<svg viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" aria-hidden="true" focusable="false" preserveAspectRatio="none">${svg}</svg>${captionHtml}`;
     const svgEl = element.querySelector("svg");
     const cross = element.querySelector(".crosshair");
     const dot = element.querySelector(".cross-dot");
@@ -533,10 +590,12 @@ export function columnChart(element, options = {}) {
     }
     if (bottomValue < 0) svg += `<line class="axis-line" x1="0" x2="${fmt(plotW)}" y1="${fmt(y(0))}" y2="${fmt(y(0))}"/>`;
     let valueLabel = null;
+    const bars = [];
     data.forEach((d, i) => {
       const cx = slot * i + slot / 2;
       const base = y(0);
       const h = Math.abs(y(d.value) - base);
+      bars.push({ left: cx - colW / 2, right: cx + colW / 2, top: d.value >= 0 ? base - h : base, bottom: d.value >= 0 ? base : base + h });
       const path = d.value >= 0 ? roundedTop(cx - colW / 2, base - h, colW, h, 4) : roundedBottom(cx - colW / 2, base, colW, h, 4);
       const isSel = selected === i;
       if (path) svg += `<path class="col ${isSel ? "sel" : ""}" d="${path}"/>`;
@@ -544,11 +603,7 @@ export function columnChart(element, options = {}) {
       svg += textEl(`tick-label x ${isSel ? "sel" : ""}`, cx, height - 6, "middle", d.label);
     });
     // Text boxes (estimated): a caption is about 12 px high, its baseline 3 px above the bottom.
-    const labelBox = (lx, ly, text, anchor, bold = false) => {
-      const w = captionWidth(text) * (bold ? 1.08 : 1);
-      const left = anchor === "start" ? lx : anchor === "end" ? lx - w : lx - w / 2;
-      return { left, right: left + w, top: ly - 10, bottom: ly + 3 };
-    };
+    const labelBox = textBox;
     const touches = (a, b) => a.left < b.right + 4 && b.left < a.right + 4 && a.top < b.bottom + 2 && b.top < a.bottom + 2;
     let avgLabel = null;
     if (average && isNum(average.value)) {
@@ -558,16 +613,19 @@ export function columnChart(element, options = {}) {
       // … which moves just above the line when the line would strike through it.
       if (valueLabel && ay > valueLabel.y - 12 && ay < valueLabel.y + 5) valueLabel.y = Math.max(12, ay - 5);
       const text = average.label || `Ø ${eurWhole(average.value)}`;
-      // „Ø …" sits at the right end of its line; at the left end when that would touch the value
-      // label, and under the line when both ends would.
-      avgLabel = { x: plotW - 2, y: ay - 5, anchor: "end", text };
-      if (valueLabel) {
-        const value = labelBox(valueLabel.x, valueLabel.y, valueLabel.text, "middle", true);
-        if (touches(labelBox(avgLabel.x, avgLabel.y, text, "end"), value)) {
-          avgLabel = { x: 2, y: ay - 5, anchor: "start", text };
-          if (touches(labelBox(avgLabel.x, avgLabel.y, text, "start"), value)) avgLabel = { x: plotW - 2, y: Math.min(height - labelBand - 2, ay + 15), anchor: "end", text };
-        }
-      }
+      // „Ø …" sits at the right end of its line, else at the left end, else under the line (right, then
+      // left): the first place that touches neither the value label nor any column (W15).
+      const below = Math.min(height - labelBand - 2, ay + 15);
+      const spots = [
+        { x: plotW - 2, y: ay - 5, anchor: "end", text }, { x: 2, y: ay - 5, anchor: "start", text },
+        { x: plotW - 2, y: below, anchor: "end", text }, { x: 2, y: below, anchor: "start", text },
+      ];
+      const value = valueLabel ? labelBox(valueLabel.x, valueLabel.y, valueLabel.text, "middle", true) : null;
+      const clear = (spot) => {
+        const box = labelBox(spot.x, spot.y, text, spot.anchor);
+        return !(value && touches(box, value)) && !bars.some((bar) => touches(box, bar));
+      };
+      avgLabel = spots.find(clear) || spots.find((spot) => !(value && touches(labelBox(spot.x, spot.y, text, spot.anchor), value))) || spots[0];
     }
     if (valueLabel) svg += textEl("value-label", valueLabel.x, valueLabel.y, "middle", valueLabel.text);
     if (avgLabel) svg += textEl("mark-label", avgLabel.x, avgLabel.y, avgLabel.anchor, avgLabel.text);
@@ -733,13 +791,18 @@ const METER_STATES = { ok: "", good: "", warn: "warn", warning: "warn", over: "o
 
 /**
  * Meter (§4.14): meter(ratio, state = "ok"|"warn"|"over"|"neutral", tick (0..1, "today"),
- * {valuetext, dense}). Text always sits next to it (remainder left, tag right, meta line).
+ * {valuetext, dense, label, hidden}). Text always sits next to it (remainder left, tag right, meta line).
+ * label: the meter's name (aria-label). hidden: true where the row already says the numbers in words –
+ * the meter is then only a picture (aria-hidden), so nothing is read twice (W12).
  */
-export function meter(ratio, state = "ok", tick = null, { valuetext = "", dense = false } = {}) {
+export function meter(ratio, state = "ok", tick = null, { valuetext = "", dense = false, label = "", hidden = false } = {}) {
   const r = isNum(ratio) ? ratio : 0;
   const width = Math.max(0, Math.min(1, r)) * 100;
   const cls = METER_STATES[state] ?? "";
   const now = Math.round(Math.max(0, r) * 100);
+  const fill = html`<span style="width:${width.toFixed(1)}%"></span>${isNum(tick) ? html`<i class="tick" style="left:${(Math.max(0, Math.min(1, tick)) * 100).toFixed(1)}%"></i>` : ""}`;
+  if (hidden) return html`<div class="meter ${cls} ${dense ? "dense" : ""}" aria-hidden="true">${fill}</div>`;
+  if (label) return html`<div class="meter ${cls} ${dense ? "dense" : ""}" role="meter" aria-label="${label}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.min(100, now)}" aria-valuetext="${valuetext || `${now} %`}">${fill}</div>`;
   return html`<div class="meter ${cls} ${dense ? "dense" : ""}" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.min(100, now)}" ${valuetext ? raw(`aria-valuetext="${esc(valuetext)}"`) : raw(`aria-valuetext="${now} %"`)}>
     <span style="width:${width.toFixed(1)}%"></span>${isNum(tick) ? html`<i class="tick" style="left:${(Math.max(0, Math.min(1, tick)) * 100).toFixed(1)}%"></i>` : ""}</div>`;
 }

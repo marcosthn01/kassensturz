@@ -279,9 +279,17 @@ def test_salary_periods_follow_the_salary_bookings(demo_db):
     days = sorted(r["booking_date"] for r in demo_db.all(
         "SELECT booking_date FROM transactions WHERE contract_id=? AND amount_cents>0", (salary["id"],)))
     periods = period_list(demo_db, TODAY)
-    starts = sorted(p.start.isoformat() for p in periods)
+    salary_periods = [p for p in periods if p.mode == "salary"]
+    starts = sorted(p.start.isoformat() for p in salary_periods)
     assert starts == days  # one period per salary, starting on its booking day
-    assert all(p.mode == "salary" for p in periods)
+    # Before the first salary: calendar months, back to the first booking (api-contract §2.1).
+    older = periods[len(salary_periods):]
+    assert periods[:len(salary_periods)] == salary_periods
+    assert all(p.mode == "calendar" for p in older)
+    if older:
+        assert older[0].end == date.fromisoformat(days[0]) - timedelta(days=1)
+        first = demo_db.scalar("SELECT MIN(booking_date) FROM transactions")
+        assert older[-1].start.isoformat() <= first <= older[-1].end.isoformat()
 
 
 def test_month_wins_over_offset_and_errors_are_clear(demo):
@@ -622,6 +630,8 @@ def test_every_insight_has_a_route(demo):
                             "VALUES('enablebanking', 'DKB', '{\"app_id\": \"a\", \"bank\": \"DKB\"}', ?, 'ok', '2026-11-01')",
                             ((TODAY + timedelta(days=5)).isoformat() + "T00:00:00+00:00",)).lastrowid
     db.execute("UPDATE goals SET saved_cents=target_cents")
+    freizeit = db.scalar("SELECT id FROM categories WHERE key='freizeit'")
+    assert demo.put(f"/api/budgets/{freizeit}", json={"amount_cents": 5000}, headers=H).status_code == 200  # overspent
     demo.post("/api/refresh", headers=H)
     items = demo.get("/api/insights").json()
     kinds = {i["kind"] for i in items}
@@ -708,7 +718,8 @@ def test_push_amounts_only_when_allowed(db):
 
 def test_a_review_in_the_first_seven_days_of_a_period(demo_db):
     review = demo_db.one("SELECT * FROM insights WHERE type='review'")
-    assert review["key"] == "review:2026-11" and review["title"] == "Dein November im Rückblick"
+    # The key holds the period's start and label (two periods never share one Rückblick).
+    assert re.fullmatch(r"review:\d{4}-\d{2}-\d{2}:2026-11", review["key"]) and review["title"] == "Dein November im Rückblick"
     assert json.loads(review["data"]) == {"month": "2026-11"}
     later = [i for i in insights.generate(demo_db, TODAY + timedelta(days=10)) if i["type"] == "review"]
     assert later == []
@@ -956,7 +967,9 @@ def test_the_reserve_lowers_free_by_exactly_its_amount(demo):
     assert after["free"] == before["free"] - monthly - 30000
     # The "So rechne ich" table sums to "Noch frei".
     assert after["balance"] + after["pending"] + after["income_in"] - after["fixed_out"] - after["buffer"] - after["reserve"] == after["free"]
-    assert after["projected_end"] == before["projected_end"] - monthly  # the status uses the same value
+    # The status uses the same value: projected_end subtracts the Puffer and the Rücklage like `free`.
+    assert after["projected_end"] == before["projected_end"] - monthly - 30000
+    assert after["projected_end"] == after["free"] - after["usual_rest"]
 
 
 def test_the_forecast_hinweis_counts_the_reserve(db):
@@ -984,7 +997,12 @@ def test_notice_presets(demo):
     assert c["effective_term_end"] == "2027-03-31" and c["cancel_text"] is None
 
     demo.patch(url, json={"notice_kind": "term_end", "cancel_notice_days": 30, "term_end": "2027-03-31"}, headers=H)
-    assert demo.get(url).json()["cancel_by"] == "2027-03-01"
+    assert demo.get(url).json()["cancel_by"] == "2027-02-28"  # 1 calendar month before the end
+
+    demo.patch(url, json={"notice_kind": "min_term", "term_end": "2027-06-30"}, headers=H)
+    c = demo.get(url).json()
+    assert (c["notice_kind"], c["cancel_notice_days"], c["term_end"], c["cancel_by"]) == ("min_term", 30, "2027-06-30", "2027-05-31")
+    assert c["effective_term_end"] == "2027-06-30"
 
     demo.patch(url, json={"notice_kind": "monthly"}, headers=H)
     c = demo.get(url).json()
@@ -1010,6 +1028,7 @@ def test_notice_presets(demo):
     {"notice_kind": "custom", "cancel_notice_days": 0},
     {"notice_kind": "custom", "cancel_notice_days": 731},
     {"notice_kind": "custom", "cancel_notice_days": True},
+    {"notice_kind": "min_term"},
     {"notice_kind": "jaehrlich"},
 ])
 def test_notice_presets_are_validated(demo, body):
@@ -1024,7 +1043,7 @@ def test_the_notice_rolls_forward_and_warns_30_days_ahead(db):
     assert recurring.notice({**contract, "term_end": "2025-03-31"}, TODAY)["effective_term_end"] == "2027-03-31"
     # Once the last day to cancel has passed, the next one is a year later (the contract renewed).
     rolled = recurring.notice(contract, date(2027, 1, 5))
-    assert (rolled["effective_term_end"], rolled["cancel_by"]) == ("2028-03-31", "2028-01-01")  # 2028 is a leap year
+    assert (rolled["effective_term_end"], rolled["cancel_by"]) == ("2028-03-31", "2027-12-31")  # 3 calendar months
 
     db.execute("INSERT INTO contracts(id, key, name, direction, interval, amount_cents, next_date, status, manual, notice_kind, "
                "cancel_notice_days, term_end, created_at, updated_at) VALUES(5, 'k', 'Fitness', 'out', 'monthly', -3000, "
@@ -1183,7 +1202,8 @@ def test_the_demo_shows_every_block(demo):
     assert overview["forecast"]["curve"] and overview["upcoming_week"]  # Prognose card, Diese Woche
     assert overview["hints_count"] > 2 and len(overview["hints"]) == 2  # Hinweise with "Alle N"
     assert overview["setup"]["salary_candidate"] and not overview["setup"]["has_real_account"]  # Einrichten
-    assert overview["budgets_count"] > 0 and overview["budgets_at_risk"]  # Budgets
+    # Budgets (the fitted demo budgets read calm under the „wird knapp“ rule of §2.8, so none may be at risk).
+    assert overview["budgets_count"] > 0 and isinstance(overview["budgets_at_risk"], list)
     assert overview["liquid"]["accounts"] and overview["goal_top"]  # Konten: Alltagskonten + Sparziel
     assert all(a["connection_last_sync_at"] for a in overview["liquid"]["accounts"])
     contracts = demo.get("/api/contracts").json()
@@ -1354,7 +1374,8 @@ SHAPES = {
               "overdue"},
     "forecast": {"today", "period", "balance", "pending", "income_in", "fixed_out", "buffer", "reserve", "reserve_monthly",
                  "reserve_in_free", "free", "per_day", "pace", "spent_variable", "projected_end", "shortfall", "status",
-                 "period_lowest", "lowest", "runway", "monthly_net", "curve", "upcoming", "has_salary", "accounts"},
+                 "period_lowest", "lowest", "runway", "monthly_net", "curve", "upcoming", "has_salary", "accounts",
+                 "usual_rest", "salary_late"},
     "forecast_period": {"start", "end", "mode", "label", "label_month", "salary_date", "days_total", "days_left", "days_elapsed"},
     "period": {"start", "end", "mode", "label_month", "label", "label_short", "salary_date", "days_total", "days_elapsed", "running"},
     "summary": {"start", "end", "income", "expenses", "saved", "net", "fixed", "variable", "count", "savings_rate", "groups", "incomes"},

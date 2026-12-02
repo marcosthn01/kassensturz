@@ -1705,6 +1705,10 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
                 if days not in recurring.TERM_END_NOTICE_DAYS:
                     raise ValueError("Zum Laufzeitende gibt es 1 Monat (30 Tage) oder 3 Monate (90 Tage) Frist.")
                 sets.update(notice_kind="term_end", cancel_notice_days=days, term_end=term_end_date(data.get("term_end"), True))
+            elif kind == "min_term":
+                # Mindestlaufzeit: 1 month before its end, afterwards monthly (§3.8).
+                sets.update(notice_kind="min_term", cancel_notice_days=recurring.MONTHLY_NOTICE_DAYS,
+                            term_end=term_end_date(data.get("term_end"), True))
             elif kind == "custom":
                 sets.update(notice_kind="custom", cancel_notice_days=notice_days(data.get("cancel_notice_days")),
                             term_end=term_end_date(data.get("term_end"), False))
@@ -1930,11 +1934,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             raise ValueError("Bitte einen Betrag angeben.")
         if category_id not in Categories.load(db).by_id:
             raise HTTPException(404, "Kategorie nicht gefunden.")
-        db.execute(
-            """INSERT INTO budgets(category_id, amount_cents, rollover, created_at) VALUES(?, ?, ?, ?)
-               ON CONFLICT(category_id) DO UPDATE SET amount_cents=excluded.amount_cents, rollover=excluded.rollover""",
-            (category_id, abs(cents), int(bool(data.get("rollover"))), current_period(db, date.today()).start.isoformat()),
-        )
+        # A changed amount applies from the current period on; earlier periods keep theirs (§2.8).
+        budgets.set_budget(db, category_id, abs(cents), bool(data.get("rollover")), date.today())
         refresh_insights(db)
         return {"ok": True}
 

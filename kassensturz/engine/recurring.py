@@ -8,15 +8,18 @@ the user's own settings (ignored, cancelled, renamed, notice period) survive re-
 
 from __future__ import annotations
 
+import bisect
 import json
+import re
 import statistics
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Optional
 
 from ..db import Database, utcnow
+from .merchants import payment_processor
 from .taxonomy import HABIT_CATEGORIES, Categories
-from .text import add_months, days_in_month, next_business_day, previous_business_day, to_date
+from .text import add_months, days_in_month, is_business_day, next_business_day, previous_business_day, to_date
 
 
 @dataclass(frozen=True)
@@ -43,9 +46,10 @@ BY_KEY = {interval.key: interval for interval in INTERVALS}
 SKIP_CATEGORIES = {"abhebung", "umbuchung", "kreditkartenabrechnung", "kapitalertrag"}
 # Contracts that do not come every month: the "Rücklage für Jahresverträge" saves for them monthly.
 RESERVE_INTERVALS = ("bimonthly", "quarterly", "fourmonthly", "halfyearly", "yearly")
-# Kündigungsfrist presets (design-spec §7.11): 'monthly', 'term_end' (1 or 3 months before the end of
-# the term) and 'custom' (own number of days, optional term end).
-NOTICE_KINDS = ("monthly", "term_end", "custom")
+# Kündigungsfrist presets (design-spec §7.11): 'monthly', 'term_end' (1 or 3 calendar months before the end of
+# the term), 'min_term' (Mindestlaufzeit, 1 month before its end, afterwards monthly, § 309 Nr. 9 BGB) and
+# 'custom' (own number of days, optional term end).
+NOTICE_KINDS = ("monthly", "term_end", "min_term", "custom")
 TERM_END_NOTICE_DAYS = (30, 90)
 MONTHLY_NOTICE_DAYS = 30
 MONTHLY_NOTICE_TEXT = "jederzeit, mit 1 Monat Frist"
@@ -66,12 +70,16 @@ class Detected:
     has_mandate: bool
     is_salary: bool = False
     price_history: list[dict] = field(default_factory=list)
+    # The salary's amount without bonus months (Weihnachtsgeld in the November booking), when there were any.
+    fixed_amount: Optional[int] = None
 
     @property
     def amount(self) -> int:
-        """Per payment: the median of the last three. After a price increase of an outgoing contract (the latest
+        """Per payment: the median of the last three (the salary: of the last three normal months). After a price increase of an outgoing contract (the latest
         `price_history` entry costs more) the newest price counts at once, from the payments since the change,
         so the monthly and yearly sums and the forecast do not lag behind the bank."""
+        if self.fixed_amount is not None:
+            return self.fixed_amount
         recent = self.amounts[-3:]
         if self.direction == "out" and self.price_history:
             change = self.price_history[-1]
@@ -89,11 +97,15 @@ class Detected:
     @property
     def variable(self) -> bool:
         """The amount changes often (phone bill), as opposed to a single price change."""
-        recent = [abs(a) for a in self.amounts[-7:]]
-        if len(recent) < 3:
-            return False
-        changes = sum(1 for a, b in zip(recent, recent[1:]) if abs(b - a) > max(a * 0.01, 5))
-        return changes >= max(2, (len(recent) - 1) // 2)
+        return _varies(self.amounts)
+
+
+def _varies(amounts: list[int]) -> bool:
+    recent = [abs(a) for a in amounts[-7:]]
+    if len(recent) < 3:
+        return False
+    changes = sum(1 for a, b in zip(recent, recent[1:]) if abs(b - a) > max(a * 0.01, 5))
+    return changes >= max(2, (len(recent) - 1) // 2)
 
 
 def grace_days(interval: Interval) -> float:
@@ -140,29 +152,173 @@ def status_for(last: date, interval: Interval, today: date) -> str:
     return "ended"
 
 
-def _chains(txs: list[dict]) -> list[list[dict]]:
-    """Split one merchant's bookings into chains of similar amounts."""
-    chains: list[list[dict]] = []
-    for tx in txs:
+# Bookings closer than this belong to one occurrence (a correction, a split payment); never across two mandates.
+SAME_OCCURRENCE_DAYS = 3
+# Bookings of one amount: ±1 %, at least 5 cents.
+AMOUNT_CLUSTER_SHARE = 0.01
+# Salary: a booking this close to the expected day is the salary, whatever its amount (Weihnachtsgeld in it).
+SALARY_WINDOW_DAYS = 7
+# Salary months more than this factor above the median are bonus months; the contract amount ignores them.
+SALARY_BONUS_FACTOR = 1.25
+# A card payment by Lastschrift ("ELV") carries a fresh mandate reference: no evidence of a contract.
+_ELV = re.compile(r"(?i)kartenzahlung|\belv(?=\b|\d)")
+
+
+def _day(tx: dict) -> date:
+    day = tx.get("_day")
+    if day is None:
+        day = tx["_day"] = to_date(tx["booking_date"])
+    return day
+
+
+def _mandate_identity(tx: dict) -> Optional[tuple[str, str]]:
+    """(creditor id, mandate reference) of a SEPA debit; None without a mandate reference."""
+    ref = str(tx.get("mandate_ref") or "").strip()
+    if not ref:
+        return None
+    return str(tx.get("creditor_id") or "").strip().upper(), ref.upper()
+
+
+def _loose_match(amount: int, reference: int) -> bool:
+    """Similar amounts without any other evidence: ±25 %, at least 3 €."""
+    amount, reference = abs(amount), abs(reference)
+    return abs(amount - reference) <= max(0.25 * reference, 300)
+
+
+def _rhythm(dates: list[date]) -> Optional[float]:
+    """Median gap in days between the occurrences (bookings a few days apart count once)."""
+    gaps = [(b - a).days for a, b in zip(dates, dates[1:]) if (b - a).days > SAME_OCCURRENCE_DAYS]
+    return float(statistics.median(gaps)) if gaps else None
+
+
+def _month_day_distance(a: int, b: int) -> int:
+    diff = abs(a - b)
+    return min(diff, 31 - diff)
+
+
+class _Chain:
+    """Bookings that are one contract: at most one mandate, sorted by date."""
+
+    def __init__(self, txs: list[dict], mandate: Optional[tuple[str, str]] = None):
+        self.mandate = mandate
+        self._set(txs)
+
+    def _set(self, txs: list[dict]) -> None:
+        self.txs = sorted(txs, key=lambda tx: (_day(tx), tx["id"]))
+        self.dates = [_day(tx) for tx in self.txs]
+        self.first, self.last = self.dates[0], self.dates[-1]
+        self.rhythm = _rhythm(self.dates)
+
+    def absorb(self, other: "_Chain") -> None:
+        self.mandate = self.mandate or other.mandate
+        self._set(self.txs + other.txs)
+
+
+def _amount_clusters(txs: list[dict]) -> list[_Chain]:
+    """Bookings without a mandate, grouped by amount (±1 %)."""
+    clusters: list[list[dict]] = []
+    reference = 0
+    for tx in sorted(txs, key=lambda t: (abs(t["amount_cents"]), _day(t), t["id"])):
         amount = abs(tx["amount_cents"])
-        best, best_diff = None, None
-        for chain in chains:
-            last = abs(chain[-1]["amount_cents"])
-            diff = abs(amount - last)
-            if diff <= max(0.25 * last, 300) and (best_diff is None or diff < best_diff):
-                best, best_diff = chain, diff
-        if best is None:
-            chains.append([tx])
+        if clusters and amount - reference <= max(reference * AMOUNT_CLUSTER_SHARE, 5):
+            clusters[-1].append(tx)
         else:
-            best.append(tx)
-    return chains
+            clusters.append([tx])
+            reference = amount
+    return [_Chain(cluster) for cluster in clusters]
+
+
+def _follows(chain: _Chain, cluster: _Chain, salary: bool) -> Optional[float]:
+    """`cluster` starts after `chain` ends: is it the same contract with a new amount? Lower is a better fit."""
+    gap = (cluster.first - chain.last).days
+    old, new = abs(chain.txs[-1]["amount_cents"]), abs(cluster.txs[0]["amount_cents"])
+    rhythm = chain.rhythm
+    if rhythm:
+        window = SALARY_WINDOW_DAYS if salary and 25 <= rhythm <= 35 else max(5.0, rhythm * 0.25)
+        for step in (1, 2):
+            off = abs(gap - step * rhythm)
+            if off <= window:
+                # Same identity at the expected date: a changed amount is the next occurrence (a price change).
+                # Without a mandate one lone booking must stay within half to double the amount.
+                if cluster.mandate or salary or len(cluster.txs) >= 2 or (old and 0.5 <= new / old <= 2):
+                    return off
+                break
+    if _loose_match(new, old):
+        return 1000.0 + abs(new - old)
+    return None
+
+
+def _fills(chain: _Chain, cluster: _Chain, salary: bool) -> Optional[float]:
+    """`cluster` lies inside the time span of `chain`: does it fill gaps in its rhythm (a bill whose amount varies),
+    or does it run in parallel (a second subscription of the same merchant on another day)?"""
+    rhythm = chain.rhythm
+    if rhythm is None:
+        return None
+    if not salary and not _loose_match(cluster.txs[0]["amount_cents"], chain.txs[-1]["amount_cents"]):
+        return None
+    dates = chain.dates
+    distance = None
+    for day in cluster.dates:
+        index = bisect.bisect_left(dates, day)
+        near = [abs((dates[i] - day).days) for i in (index - 1, index) if 0 <= i < len(dates)]
+        nearest = min(near) if near else 0
+        distance = nearest if distance is None else min(distance, nearest)
+    if distance is None:
+        return None
+    if distance >= 0.6 * rhythm:
+        return float(-distance)
+    if rhythm >= 50 and distance >= 25:
+        # Every second month in one amount, the months between in another: one bill on the same day.
+        typical = _typical_day(dates, "out")
+        if all(_month_day_distance(day.day, typical) <= 5 for day in cluster.dates):
+            return float(-distance)
+    return None
+
+
+def _chains(txs: list[dict], salary: bool = False) -> list[list[dict]]:
+    """Split one merchant's bookings (one direction) into contracts: identity first, amount second.
+
+    Bookings with a mandate reference form one chain per mandate, whatever their amounts; two mandates never
+    share a chain. Bookings without one are grouped by amount; two groups become one chain only when they follow
+    each other in time (a price change at the expected date) or when one fills the other's gaps on the same day
+    of the month (a bill whose amount varies), never when they run side by side (two subscriptions). For the
+    salary (`salary`) a booking at the expected date belongs to it whatever its amount."""
+    by_mandate: dict[tuple[str, str], list[dict]] = {}
+    plain: list[dict] = []
+    for tx in txs:
+        identity = _mandate_identity(tx)
+        if identity:
+            by_mandate.setdefault(identity, []).append(tx)
+        else:
+            plain.append(tx)
+    pieces = [_Chain(group, identity) for identity, group in by_mandate.items()] + _amount_clusters(plain)
+    pieces.sort(key=lambda piece: (piece.first, piece.txs[0]["id"]))
+    chains: list[_Chain] = []
+    for piece in pieces:
+        best, best_fit = None, None
+        for chain in chains:
+            if piece.mandate and chain.mandate:
+                continue
+            if piece.first > chain.last:
+                fit = _follows(chain, piece, salary)
+            elif piece.mandate:
+                fit = None  # a mandate is a contract of its own, not the gaps of another
+            else:
+                fit = _fills(chain, piece, salary)
+            if fit is not None and (best_fit is None or fit < best_fit):
+                best, best_fit = chain, fit
+        if best is None:
+            chains.append(piece)
+        else:
+            best.absorb(piece)
+    return [chain.txs for chain in chains]
 
 
 def _dedupe_same_period(chain: list[dict]) -> list[dict]:
     """Two bookings within 3 days (a correction, a split payment) count as one occurrence."""
     out: list[dict] = []
     for tx in chain:
-        if out and (to_date(tx["booking_date"]) - to_date(out[-1]["booking_date"])).days <= 3:
+        if out and (_day(tx) - _day(out[-1])).days <= SAME_OCCURRENCE_DAYS:
             continue
         out.append(tx)
     return out
@@ -194,19 +350,49 @@ def _price_history(dates: list[date], amounts: list[int]) -> list[dict]:
     return history
 
 
-def _analyze(chain: list[dict], categories: Categories, today: date) -> Optional[Detected]:
+def _salary_normal(amounts: list[int]) -> list[bool]:
+    """Which salary bookings are normal months (not more than 25 % above the median: no Weihnachtsgeld in it)."""
+    middle = statistics.median(abs(a) for a in amounts[-12:])
+    return [abs(a) <= middle * SALARY_BONUS_FACTOR for a in amounts]
+
+
+def _is_mandate_evidence(tx: dict, categories: Categories, processor_creditors: set[str]) -> bool:
+    """A mandate or creditor id that speaks for a contract: not a payment processor (PayPal, Klarna …: one mandate
+    for every purchase) and not a card payment by Lastschrift (ELV, a new mandate reference every time)."""
+    if not (tx.get("mandate_ref") or tx.get("creditor_id")):
+        return False
+    if payment_processor(tx.get("counterparty") or "") or (tx.get("creditor_id") or "").strip().upper() in processor_creditors:
+        return False
+    if _ELV.search(f"{tx.get('booking_text') or ''} {tx.get('purpose') or ''}"):
+        return False
+    return categories.key(tx.get("category_id")) not in HABIT_CATEGORIES
+
+
+def _analyze(chain: list[dict], categories: Categories, today: date, *, salary: bool = False,
+             processor_creditors: Optional[set[str]] = None) -> Optional[Detected]:
     chain = _dedupe_same_period(chain)
     if len(chain) < 2:
         return None
-    dates = [to_date(tx["booking_date"]) for tx in chain]
+    dates = [_day(tx) for tx in chain]
     amounts = [tx["amount_cents"] for tx in chain]
     gaps = [(b - a).days for a, b in zip(dates, dates[1:])]
     match = _match_interval(gaps)
     if match is None:
         return None
     interval, regular = match
-    has_mandate = any(tx["mandate_ref"] or tx["creditor_id"] for tx in chain)
-    spread = (max(map(abs, amounts)) - min(map(abs, amounts))) / max(1, statistics.median(map(abs, amounts)))
+    has_mandate = any(_is_mandate_evidence(tx, categories, processor_creditors or set()) for tx in chain)
+    mandate_like = any(tx.get("mandate_ref") or tx.get("creditor_id") for tx in chain)
+    normal = _salary_normal(amounts) if salary else [True] * len(amounts)
+    usual = [a for a, keep in zip(amounts, normal) if keep] or amounts
+    usual_dates = [d for d, keep in zip(dates, normal) if keep] or dates
+    history = [] if salary and len(usual) < 2 else _price_history(usual_dates, usual)
+    segment = [abs(a) for a in usual]
+    if history and not _varies(usual):
+        # One lasting price change: the spread of the amounts since then.
+        since = to_date(history[-1]["date"])
+        recent = [abs(a) for d, a in zip(usual_dates, usual) if d >= since]
+        segment = recent if len(recent) >= 2 else segment
+    spread = (max(segment) - min(segment)) / max(1, statistics.median(segment))
     category_ids = [tx["category_id"] for tx in chain if tx["category_id"]]
     category_id = statistics.mode(category_ids) if category_ids else None
     category_key = categories.key(category_id)
@@ -217,6 +403,10 @@ def _analyze(chain: list[dict], categories: Categories, today: date) -> Optional
         return None
     if has_mandate:
         if regular < 0.6:
+            return None
+    elif mandate_like:
+        # PayPal, Klarna or a card payment by Lastschrift: like a card payment, it has to show the contract itself.
+        if len(chain) < 3 or regular < 0.7 or spread > 0.3:
             return None
     elif interval.days >= 90:
         # Rare rhythms: two bookings are enough when the amount is exactly the same.
@@ -241,8 +431,10 @@ def _analyze(chain: list[dict], categories: Categories, today: date) -> Optional
         account_id=chain[-1]["account_id"],
         has_mandate=has_mandate,
     )
+    if salary and len(usual) < len(amounts):
+        detected.fixed_amount = int(statistics.median(usual[-3:]))
     if not detected.variable:
-        detected.price_history = _price_history(dates, amounts)
+        detected.price_history = history
     return detected
 
 
@@ -252,16 +444,31 @@ def detect(db: Database, today: Optional[date] = None) -> list[Detected]:
     categories = Categories.load(db)
     rows = db.all(
         """SELECT t.id, t.account_id, t.booking_date, t.amount_cents, t.merchant, t.merchant_key, t.category_id,
-                  t.creditor_id, t.mandate_ref
+                  t.creditor_id, t.mandate_ref, t.counterparty, t.counterparty_iban, t.booking_text, t.purpose
            FROM transactions t JOIN accounts a ON a.id = t.account_id
            WHERE t.status='booked' AND t.is_transfer=0 AND t.excluded=0 AND a.hidden=0
-             AND t.merchant_key IS NOT NULL AND t.amount_cents<>0
-           ORDER BY t.booking_date, t.id"""
+             AND t.merchant_key IS NOT NULL AND t.amount_cents<>0 AND t.booking_date<=?
+           ORDER BY t.booking_date, t.id""", (today.isoformat(),)
     )
+    salary_id = categories.id("gehalt")
+    processor_creditors = {str(tx["creditor_id"]).strip().upper() for tx in rows
+                           if tx["creditor_id"] and payment_processor(tx["counterparty"] or "")}
+    # The salary payer: bookings in the salary category, or the payer of a contract that is (or was) the salary.
+    salary_keys = {tx["merchant_key"] for tx in rows if tx["amount_cents"] > 0 and salary_id and tx["category_id"] == salary_id}
+    salary_keys |= {row["merchant_key"] for row in db.all(
+        f"SELECT merchant_key FROM contracts WHERE direction='in' AND {EFFECTIVE_SALARY_SQL} AND merchant_key IS NOT NULL")}
+    payer_of_iban: dict[str, str] = {}
+    for tx in rows:
+        if tx["amount_cents"] > 0 and tx["merchant_key"] in salary_keys and tx["counterparty_iban"]:
+            payer_of_iban.setdefault(tx["counterparty_iban"], tx["merchant_key"])
+
     groups: dict[tuple[str, str], list[dict]] = {}
     for tx in rows:
         direction = "in" if tx["amount_cents"] > 0 else "out"
-        groups.setdefault((direction, tx["merchant_key"]), []).append(tx)
+        key = tx["merchant_key"]
+        if direction == "in" and tx["counterparty_iban"] in payer_of_iban:
+            key = payer_of_iban[tx["counterparty_iban"]]  # the same payer under another name
+        groups.setdefault((direction, key), []).append(tx)
 
     # Regular transfers from everyday accounts into savings accounts or depots ("Sparrate").
     sparen_id = categories.id("sparen")
@@ -270,21 +477,24 @@ def detect(db: Database, today: Optional[date] = None) -> list[Detected]:
                   p.name AS peer_name
            FROM transactions t JOIN accounts a ON a.id = t.account_id JOIN accounts p ON p.id = t.transfer_account_id
            WHERE t.status='booked' AND t.is_transfer=1 AND t.excluded=0 AND a.hidden=0 AND a.include_liquid=1
-             AND p.include_liquid=0 AND t.amount_cents<0
-           ORDER BY t.booking_date, t.id"""
+             AND p.include_liquid=0 AND t.amount_cents<0 AND t.booking_date<=?
+           ORDER BY t.booking_date, t.id""", (today.isoformat(),)
     ):
         tx.update(merchant=f"Sparen: {tx['peer_name']}", merchant_key=f"sparen{tx['transfer_account_id']}", category_id=sparen_id)
         groups.setdefault(("out", tx["merchant_key"]), []).append(tx)
 
     found: list[Detected] = []
-    for (_direction, _key), txs in groups.items():
-        for chain in _chains(txs):
-            detected = _analyze(chain, categories, today)
+    for (direction, key), txs in groups.items():
+        if all(categories.key(tx["category_id"]) in HABIT_CATEGORIES for tx in txs) and not any(
+                _is_mandate_evidence(tx, categories, processor_creditors) for tx in txs):
+            continue  # shopping habits: never a contract (the same rule as in _analyze, for the whole merchant)
+        salary = direction == "in" and key in salary_keys
+        for chain in _chains(txs, salary):
+            detected = _analyze(chain, categories, today, salary=salary, processor_creditors=processor_creditors)
             if detected:
                 found.append(detected)
 
     # Salary: regular income in the salary category, otherwise the largest regular monthly income.
-    salary_id = categories.id("gehalt")
     incomes = [d for d in found if d.direction == "in" and d.interval.key in ("monthly", "biweekly", "weekly")]
     salaries = [d for d in incomes if d.category_id == salary_id]
     if not salaries:
@@ -294,17 +504,28 @@ def detect(db: Database, today: Optional[date] = None) -> list[Detected]:
     return found
 
 
-def _typical_day(dates: list[date]) -> int:
-    """Nominal day of month, robust against payments that move across the month end."""
+def _is_last_business_day(day: date) -> bool:
+    return day == previous_business_day(date(day.year, day.month, days_in_month(day.year, day.month)))
+
+
+def _typical_day(dates: list[date], direction: str = "out") -> int:
+    """Nominal day of month, robust against payments that move across the month end.
+
+    Bank holidays and weekends move incoming money earlier and outgoing money later, so the nominal day is the
+    latest (incoming) or earliest (outgoing) of the recent days. Incoming money that always came on the last
+    business day of the month is due on the 31st (the month's last day)."""
+    if direction == "in" and len(dates) >= 2 and all(_is_last_business_day(d) for d in dates[-6:]):
+        return 31
     recent = dates[-3:]
+    pick = max if direction == "in" else min
     plain = [d.day for d in recent]
     # Late-month days as offsets from the next month's start: 30 Oct -> -1, 1 Nov -> 1.
     shifted = [d.day - days_in_month(d.year, d.month) if d.day >= 25 else d.day for d in recent]
     spread_shifted, spread_plain = max(shifted) - min(shifted), max(plain) - min(plain)
     if spread_shifted < spread_plain or (min(plain) >= 28 and spread_shifted <= spread_plain):
-        middle = int(statistics.median(shifted))
+        middle = pick(shifted)
         return middle if middle >= 1 else 31 + middle
-    return int(statistics.median(plain))
+    return pick(plain)
 
 
 MANUAL_TOLERANCE = 0.2  # „Als Vertrag markieren“: later bookings within ±20 % of the contract amount belong to it
@@ -343,17 +564,51 @@ def link_manual_contracts(db: Database, today: date) -> int:
         history = _price_history(dates, amounts) if len(amounts) >= 2 else []
         recent = sorted(amounts[-3:], key=abs)
         due_day = c["due_day"] if interval.months else None
-        db.execute(
-            """UPDATE contracts SET first_date=?, last_date=?, occurrences=?, amount_cents=?, price_history=?, next_date=?,
-                                    status=? WHERE id=?""",
-            (dates[0].isoformat(), dates[-1].isoformat(), len(dates), recent[len(recent) // 2], json.dumps(history),
-             next_due(dates[-1], interval, due_day, c["direction"]).isoformat(), status_for(dates[-1], interval, today),
-             c["id"]))
+        values = {"first_date": dates[0].isoformat(), "last_date": dates[-1].isoformat(), "occurrences": len(dates),
+                  "amount_cents": recent[len(recent) // 2], "price_history": json.dumps(history),
+                  "next_date": next_due(dates[-1], interval, due_day, c["direction"]).isoformat(),
+                  "status": status_for(dates[-1], interval, today)}
+        changed = {key: value for key, value in values.items() if c.get(key) != value}
+        if changed:
+            db.execute(f"UPDATE contracts SET {', '.join(f'{key}=?' for key in changed)} WHERE id=?",
+                       (*changed.values(), c["id"]))
     return linked
 
 
+def salary_overdue_from(expected: date) -> date:
+    """The salary counts as late from the 2nd business day after the day it was expected."""
+    day, found = expected, 0
+    while found < 2:
+        day += timedelta(days=1)
+        if is_business_day(day):
+            found += 1
+    return day
+
+
+def salary_status(last: date, upcoming: date, interval: Interval, today: date) -> str:
+    """Status of the salary: by date (late from the 2nd business day after the expected date), not by the gap."""
+    status = status_for(last, interval, today)
+    if status == "ended":
+        return status
+    return "overdue" if today >= salary_overdue_from(upcoming) else "active"
+
+
+def _write_changes(db: Database, contract: dict, values: dict, now: str) -> bool:
+    """Update only the columns whose value changed (and then `updated_at`). True when something changed."""
+    changed = {key: value for key, value in values.items() if contract.get(key) != value}
+    if not changed:
+        return False
+    changed["updated_at"] = now
+    assignments = ", ".join(f"{key}=?" for key in changed)
+    db.execute(f"UPDATE contracts SET {assignments} WHERE id=?", (*changed.values(), contract["id"]))
+    return True
+
+
 def detect_contracts(db: Database, today: Optional[date] = None) -> dict:
-    """Detect and merge into the contracts table, link bookings. Returns counts."""
+    """Detect and merge into the contracts table, link bookings. Returns counts.
+
+    Only differences are written: a contract row changes when one of its values changed, a booking's link when
+    it points elsewhere now, so a refresh with nothing new writes nothing."""
     today = today or date.today()
     # A merchant the owner marked as a contract himself is his: detection does not make a second one of it.
     owned = {(c["direction"], c["merchant_key"]) for c in _manual_merchant_contracts(db)}
@@ -362,17 +617,35 @@ def detect_contracts(db: Database, today: Optional[date] = None) -> dict:
     by_identity: dict[tuple[str, str, str], list[dict]] = {}
     for row in existing:
         by_identity.setdefault((row["direction"], row["merchant_key"] or "", row["interval"]), []).append(row)
+    manual_ids = {row["id"] for row in db.all("SELECT id FROM contracts WHERE manual=1")}
+    # Current links of the detected contracts (and links to contracts that no longer exist).
+    current: dict[int, int] = {row["id"]: row["contract_id"] for row in db.all(
+        "SELECT id, contract_id FROM transactions WHERE contract_id IS NOT NULL") if row["contract_id"] not in manual_ids}
+    linked: dict[int, set[int]] = {}
+    for tx_id, contract_id in current.items():
+        linked.setdefault(contract_id, set()).add(tx_id)
+    keys = {row["key"] for row in db.all("SELECT key FROM contracts")}
 
     now = utcnow()
     seen_ids: set[int] = set()
     new_count = 0
-    links: list[tuple[int, int]] = []
+    wanted: dict[int, int] = {}
     categories = Categories.load(db)
     with db.transaction():
         for d in detected:
             candidates = [c for c in by_identity.get((d.direction, d.merchant_key, d.interval.key), []) if c["id"] not in seen_ids]
-            match = min(candidates, key=lambda c: abs(abs(c["amount_cents"]) - abs(d.amount)), default=None)
-            typical = _typical_day(d.dates) if d.interval.months else None
+            ids = set(d.tx_ids)
+            # The contract that already holds most of these bookings (two Kita mandates of the same amount keep
+            # their own contract and the owner's settings), else the one with the closest amount.
+            match = min(candidates, key=lambda c: (-len(ids & linked.get(c["id"], set())),
+                                                   abs(abs(c["amount_cents"]) - abs(d.amount)), c["id"]), default=None)
+            typical = _typical_day(d.dates, d.direction) if d.interval.months else None
+            upcoming = next_due(d.dates[-1], d.interval, typical, d.direction)
+            salary = bool(match["user_salary"]) if match and match["user_salary"] is not None else d.is_salary
+            if salary and d.direction == "in":
+                status = salary_status(d.dates[-1], upcoming, d.interval, today)
+            else:
+                status = status_for(d.dates[-1], d.interval, today)
             values = {
                 "name": d.name,
                 "merchant_key": d.merchant_key,
@@ -384,20 +657,24 @@ def detect_contracts(db: Database, today: Optional[date] = None) -> dict:
                 "variable": int(d.variable),
                 "first_date": d.dates[0].isoformat(),
                 "last_date": d.dates[-1].isoformat(),
-                "next_date": next_due(d.dates[-1], d.interval, typical, d.direction).isoformat(),
+                "next_date": upcoming.isoformat(),
                 "due_day": typical,
                 "occurrences": len(d.dates),
-                "status": status_for(d.dates[-1], d.interval, today),
+                "status": status,
                 "is_salary": int(d.is_salary),
                 "price_history": json.dumps(d.price_history),
-                "updated_at": now,
             }
             if match:
                 contract_id = match["id"]
-                assignments = ", ".join(f"{key}=?" for key in values)
-                db.execute(f"UPDATE contracts SET {assignments} WHERE id=?", (*values.values(), contract_id))
+                _write_changes(db, match, values, now)
             else:
                 key = f"{d.direction}:{d.merchant_key}:{d.interval.key}:{d.dates[0].isoformat()}:{abs(d.amount)}"
+                suffix = 2
+                while key in keys:  # two contracts of one merchant that started on the same day (two mandates)
+                    key = f"{d.direction}:{d.merchant_key}:{d.interval.key}:{d.dates[0].isoformat()}:{abs(d.amount)}:{suffix}"
+                    suffix += 1
+                keys.add(key)
+                values["updated_at"] = now
                 if d.direction == "out" and categories.key(d.category_id) == "abos":
                     # Streaming and other subscriptions can almost always be cancelled monthly.
                     values["notice_kind"] = "monthly"
@@ -411,20 +688,23 @@ def detect_contracts(db: Database, today: Optional[date] = None) -> dict:
             seen_ids.add(contract_id)
             if not (match and match["user_state"] == "ignored"):
                 # Bookings of an ignored contract count as ordinary spending again.
-                links.extend((contract_id, tx_id) for tx_id in d.tx_ids)
+                for tx_id in d.tx_ids:
+                    wanted[tx_id] = contract_id
 
         for row in existing:
             if row["id"] in seen_ids:
                 continue
             if row["user_state"]:
-                db.execute("UPDATE contracts SET status='ended', updated_at=? WHERE id=?", (now, row["id"]))
+                if row["status"] != "ended":
+                    db.execute("UPDATE contracts SET status='ended', updated_at=? WHERE id=?", (now, row["id"]))
             else:
                 db.execute("DELETE FROM contracts WHERE id=?", (row["id"],))
 
-        db.execute(
-            "UPDATE transactions SET contract_id=NULL WHERE contract_id IS NOT NULL AND contract_id NOT IN (SELECT id FROM contracts WHERE manual=1)"
-        )
-        db.executemany("UPDATE transactions SET contract_id=? WHERE id=?", links)
+        db.executemany("UPDATE transactions SET contract_id=NULL WHERE id=? AND contract_id IS NOT NULL",
+                       [(tx_id,) for tx_id in current if tx_id not in wanted])
+        db.executemany("UPDATE transactions SET contract_id=? WHERE id=? AND contract_id IS NOT ?",
+                       [(contract_id, tx_id, contract_id) for tx_id, contract_id in wanted.items()
+                        if current.get(tx_id) != contract_id])
         link_manual_contracts(db, today)
         roll_manual_contracts(db, today)
     return {"contracts": len(detected), "new": new_count}
@@ -460,12 +740,35 @@ def effective(contract: dict) -> dict:
 EFFECTIVE_SALARY_SQL = "COALESCE(user_salary, is_salary)=1"
 
 
+def cancel_deadline(term_end: date, kind: Optional[str], days: int) -> date:
+    """The last day to cancel for a term that ends on `term_end`.
+
+    'term_end' and 'min_term' count calendar months: 30 days mean 1 month, 90 days 3 months, so a term ending on
+    31 Dec with 3 months notice must be cancelled by 30 Sep (term end + 1 day, minus the months, minus 1 day).
+    'custom' counts plain days."""
+    if kind in ("term_end", "min_term") and days in TERM_END_NOTICE_DAYS:
+        return add_months(term_end + timedelta(days=1), -(days // 30)) - timedelta(days=1)
+    return term_end - timedelta(days=days)
+
+
+def _reference_day(contract: dict, today: date) -> date:
+    """The day that decides which term end counts: the cancellation day of a cancelled contract, else today."""
+    if contract.get("user_state") == "cancelled" and contract.get("cancelled_at"):
+        try:
+            return to_date(str(contract["cancelled_at"])[:10])
+        except (TypeError, ValueError):
+            return today
+    return today
+
+
 def notice(contract: dict, today: date) -> dict:
     """The Kündigungsfrist of a contract: preset, the last day to cancel and the effective term end.
 
-    With a term end, the term rolls forward in 12-month steps while it lies in the past, and once
-    more when the last day to cancel has passed (the contract then usually renews for 12 months).
-    'monthly' has no deadline, only the sentence "jederzeit, mit 1 Monat Frist".
+    With a term end, the term rolls forward in 12-month steps (from the original term end, so 29 Feb stays
+    29 Feb in leap years) while it lies in the past, and once more when the last day to cancel has passed (the
+    contract then usually renews for 12 months). 'monthly' has no deadline, only the sentence "jederzeit, mit
+    1 Monat Frist". 'min_term' has the end of its minimum term until the deadline before it has passed, then it
+    is monthly (no 12-month roll).
     """
     kind = contract.get("notice_kind")
     days = contract.get("cancel_notice_days")
@@ -475,38 +778,60 @@ def notice(contract: dict, today: date) -> dict:
     if kind == "monthly":
         out["cancel_text"] = MONTHLY_NOTICE_TEXT
         return out
+    reference = _reference_day(contract, today)
+    if kind == "min_term":
+        try:
+            end = to_date(str(term_end)) if term_end else None
+        except (TypeError, ValueError):
+            end = None
+        if end is not None:
+            deadline = cancel_deadline(end, kind, MONTHLY_NOTICE_DAYS)
+            if reference <= deadline:
+                out.update(cancel_by=deadline.isoformat(), effective_term_end=end.isoformat())
+                return out
+        out["cancel_text"] = MONTHLY_NOTICE_TEXT
+        return out
     if not term_end or (days is None and not cancelled):
         return out
     try:
-        end = to_date(str(term_end))
+        original = to_date(str(term_end))
         notice_days = int(days) if days is not None else 0
     except (TypeError, ValueError):
         return out
     # A running contract renews: the next term end whose deadline has not passed. A cancelled one does not: it
     # ends at the first term end its cancellation was in time for (`cancelled_at`; unknown for contracts marked
     # before that date was kept: then today), and that end stays, also once it has passed.
-    reference = today
-    if cancelled and contract.get("cancelled_at"):
-        try:
-            reference = to_date(str(contract["cancelled_at"])[:10])
-        except (TypeError, ValueError):
-            reference = today
-    for _ in range(200):
-        if end - timedelta(days=notice_days) >= reference:
+    end = original
+    for step in range(200):
+        end = add_months(original, 12 * step)
+        if cancel_deadline(end, kind, notice_days) >= reference:
             break
-        end = add_months(end, 12)
     out["effective_term_end"] = end.isoformat()
-    out["cancel_by"] = (end - timedelta(days=notice_days)).isoformat() if days is not None else None
+    out["cancel_by"] = cancel_deadline(end, kind, notice_days).isoformat() if days is not None else None
     return out
 
 
 def end_of_contract(contract: dict, today: date) -> tuple[bool, Optional[date]]:
-    """(cancelled, last day). A contract marked as cancelled runs until its effective term end and has no
-    further payments without one; any other contract has no end here (it renews)."""
+    """(cancelled, last day). A contract marked as cancelled runs until its effective term end; without one, a
+    monthly cancellable contract one month after the cancellation (a custom one: its notice days after it), and
+    any other has no further payments. A contract that is not cancelled has no end here (it renews)."""
     if contract.get("user_state") != "cancelled":
         return False, None
-    end = notice(contract, today)["effective_term_end"]
-    return True, to_date(end) if end else None
+    info = notice(contract, today)
+    if info["effective_term_end"]:
+        return True, to_date(info["effective_term_end"])
+    if not contract.get("cancelled_at"):
+        return True, None
+    cancelled_at = _reference_day(contract, today)
+    kind = contract.get("notice_kind")
+    if kind in ("monthly", "min_term"):
+        return True, add_months(cancelled_at, 1)
+    if kind == "custom" and contract.get("cancel_notice_days"):
+        try:
+            return True, cancelled_at + timedelta(days=int(contract["cancel_notice_days"]))
+        except (TypeError, ValueError):
+            return True, None
+    return True, None
 
 
 def _scheduled(first: date, anchor: date, interval: Interval, due_day: int, direction: str, step: int) -> date:
@@ -630,10 +955,14 @@ def occurrences(contract: dict, start: date, end: date, today: date) -> list[dat
     step = 0
     while step < 600:
         scheduled = _scheduled(first, anchor, interval, due_day, direction, step)
+        # The date the payment is due for (before weekend shifts): a fee due 1 Jan and booked 4 Jan still belongs
+        # to a contract that ends on 2 Jan.
+        nominal = month_date(anchor.year, anchor.month + interval.months * step, due_day) if interval.months and step else (
+            anchor if interval.months else scheduled)
         step += 1
         if scheduled > end:
             break
-        if term_end and scheduled > term_end:
+        if term_end and min(scheduled, nominal) > term_end:
             break
         effective_day = scheduled
         if scheduled <= today:

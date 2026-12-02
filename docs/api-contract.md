@@ -165,7 +165,7 @@ Used as `period` in the budgets, review and category reports. The forecast has i
 |---|---|---|
 | `start`, `end` | date | First and last day (both included) |
 | `mode` | `"salary"`\|`"calendar"`\|`"day"` | Gehaltsmonat, Kalendermonat, or fixed Stichtag |
-| `label_month` | `YYYY-MM` | Month of the period's middle day. „Dein November" = `2026-11`. This is the key for `?month=`. |
+| `label_month` | `YYYY-MM` | The month the period's salary belongs to: the start month for nominal pay days 1–24, the following month from the 25th (a salary due on the 31st or the 1st and paid on 30 Oct starts „November"; calendar mode: the month itself; Stichtag mode: the same rule with the Stichtag). Never the middle day. Consecutive periods always have different labels (an older one that would collide gets the month before). „Dein November" = `2026-11`. This is the key for `?month=`. |
 | `label` | string | German month name of `label_month` („November") |
 | `label_short` | string | Short month name like `Intl` gives it („Nov.", „Juni", „Sept.") |
 | `salary_date` | date\|null | Salary mode only: the day after `end` (the next salary) |
@@ -175,10 +175,15 @@ Used as `period` in the budgets, review and category reports. The forecast has i
 
 **Periods are the same everywhere** (design-spec §1.1 rule 6). The Übersicht, Ausgaben, Kategorie,
 Budgets and Rückblick all use these periods. In salary mode the periods run from one salary booking to
-the day before the next one; when the next salary is late, the running period lasts until today. Without a
+the day before the next one; the boundaries are the booking days of every contract that is or was the salary
+(`is_salary` or the owner's answer, ended ones included: a job change keeps the older periods). When the next
+salary is late (its expected day has come and it has not), the running period lasts until it arrives, at least
+until today + 6 days, so the contract payments of the next week still count (see `salary_late`, §2.6). Without a
 salary in the last 45 days, salary mode falls back to calendar months (`mode` then says `calendar`). In calendar
 and Stichtag mode the periods shift by whole months. Offsets: `0` is the running period, `-1` the one before, and
-so on, back to `-36` at most (salary mode: back to the oldest salary booking).
+so on, back to the first booking (calendar and Stichtag mode: at least `-36`; salary mode: before the first salary
+booking the periods are calendar months, `mode` `calendar`). Only the `months` parameter of trend and category is
+capped at 1–36.
 
 ### 2.2 Account
 
@@ -302,15 +307,23 @@ detail, contract bookings, category report, CSV import answer).
 | `per_day` | int | `free / days_left` |
 | `pace` | int | Usual flexible spending per day |
 | `spent_variable` | int | Flexible spending in this period so far |
-| `projected_end` | int | Expected balance at the period end after the usual spending, minus the reserve |
+| `usual_rest` | int | The usual flexible spending the forecast assumes from today to the period end (`pace × (days_left − 1)`, ≥ 0). „Übliche Ausgaben bis zum Gehalt" |
+| `projected_end` | int | What is expected to be left at the period end: `free − usual_rest` (so the Puffer and the reserve are subtracted, like in `free`) |
 | `shortfall` | int | `−projected_end` when negative, else 0 |
-| `status` | `ok`\|`tight`\|`short` | Hero status: Reicht / Wenig Spielraum / Es fehlen {shortfall} |
+| `status` | `ok`\|`tight`\|`short` | Hero status: Reicht / Wenig Spielraum / Es fehlen {shortfall}. `short` when `projected_end < 0`; else `tight` when `projected_end < max(7 × pace, 50 €)`, when `free < 0` (the Puffer is attacked) or while `salary_late` is set; else `ok` |
+| `salary_late` | `{expected: date}`\|null | The salary has not come by the 2nd business day after its expected date (`expected`). From that day the Hinweis „Gehalt noch nicht da" appears. While it is late the period runs on (§2.1): the late salary is not counted in `income_in`; it is expected on `period.salary_date` |
 | `period_lowest` | `{balance, date}` | Lowest point until the period end |
 | `lowest` | `{balance, date}` | Lowest point over the whole horizon |
 | `runway` | `{date, days, horizon_days}` | First day below 0 (`date`/`days` null if never within the horizon) |
 | `monthly_net` | int | Average left over per month in the long run |
 | `curve` | `[{date, balance, events?}]` | Today + 120 days. `events` = `[{name: string, amount: int, is_salary: bool}]`, present only on days with contract bookings. In salary mode the first event with `is_salary: true` lies on `period.salary_date` (a test pins it): place the „Gehalt“ marker by `is_salary`. |
 | `upcoming` | Event[] | Expected bookings in the next 30 days |
+
+An expected contract booking that is already there is counted once: a pending (vorgemerkt) booking of an
+Alltagskonto in the period, or a booked one without a contract, of the same contract (same merchant, or the same
+creditor id and mandate reference), within ±20 % of the amount and inside the contract's grace window
+(max(5 days, a quarter of its rhythm)) stands for that expected booking. It then appears in neither `fixed_out`,
+`upcoming`, `upcoming_week` nor the `curve` (the vorgemerkt rent is in `pending` only).
 | `has_salary` | bool | |
 | `accounts` | `[{id, name, balance}]` | The Alltagskonten |
 
@@ -374,7 +387,7 @@ detail, contract bookings, category report, CSV import answer).
 | `cancelled_at` | date\|null | The day the owner marked it as cancelled (`user_state` `cancelled`); `null` otherwise. Read-only; it fixes the cancelled contract's end (§3.8) |
 | `user_name` | string\|null | |
 | `user_category_id` | int\|null | |
-| `notice_kind` | `monthly`\|`term_end`\|`custom`\|null | Kündigungsfrist preset (§3.8) |
+| `notice_kind` | `monthly`\|`term_end`\|`min_term`\|`custom`\|null | Kündigungsfrist preset (§3.8) |
 | `cancel_notice_days` | int\|null | |
 | `term_end` | date\|null | As entered |
 | `effective_term_end` | date\|null | The term end rolled forward in 12-month steps (see §3.8); for a cancelled contract the end its cancellation was in time for (it does not roll on, also once it has passed) |
@@ -1014,19 +1027,33 @@ Kündigungsschreiben. `reason`: empty or `price` (else 400).
 | Monatlich kündbar | `{notice_kind: "monthly"}` | days 30, no term end → `cancel_by: null`, `cancel_text: "jederzeit, mit 1 Monat Frist"` |
 | 1 Monat zum Laufzeitende | `{notice_kind: "term_end", cancel_notice_days: 30, term_end: "YYYY-MM-DD"}` | |
 | 3 Monate zum Laufzeitende | `{notice_kind: "term_end", cancel_notice_days: 90, term_end: "YYYY-MM-DD"}` | |
+| Mindestlaufzeit, danach monatlich | `{notice_kind: "min_term", term_end: "YYYY-MM-DD"}` (`term_end` = end of the minimum term, required) | days 30 |
 | Eigene … | `{notice_kind: "custom", cancel_notice_days: n, term_end?: date}` | |
 | (none) | `{notice_kind: null}` | clears all three |
 
-`term_end` requires a term end and exactly 30 or 90 days; `custom` requires 1–730 days. Otherwise 400.
-`cancel_by = effective_term_end − cancel_notice_days`. The term end rolls forward in 12-month steps while it
-lies in the past, **and once more when its `cancel_by` has passed** (the contract renewed), so `cancel_by` is
-always the next date that still matters. Example: `term_end` 2027-03-31 with 90 days → `cancel_by` 2026-12-31.
+`term_end` requires a term end and exactly 30 or 90 days; `min_term` requires a term end; `custom` requires
+1–730 days. Otherwise 400.
+**Calendar months**: for `term_end` (and `min_term`) 30 days mean 1 month and 90 days 3 months:
+`cancel_by = add_months(effective_term_end + 1 day, −n) − 1 day` (31 Dec with 3 months → 30 Sep; 31 Mar with
+1 month → 28 Feb). `custom` counts plain days: `cancel_by = effective_term_end − cancel_notice_days`. The term
+end rolls forward in 12-month steps from the original `term_end` (`add_months(term_end, 12·k)`, so 29 Feb 2024
+rolls to 29 Feb 2028) while it lies in the past, **and once more when its `cancel_by` has passed** (the contract
+renewed), so `cancel_by` is always the next date that still matters. Examples: `term_end` 2027-03-31 with 90 days
+→ `cancel_by` 2026-12-31; 2027-12-31 with 90 days → 2027-09-30; 2027-12-31 with 30 days → 2027-11-30; 2028-02-29
+with 90 days → 2027-11-30.
+**`min_term`** (§ 309 Nr. 9 BGB): until `cancel_by` (= `term_end` minus 1 calendar month, the rule above) has
+passed, `cancel_by` is that day and `effective_term_end` is `term_end`; afterwards `cancel_by` and
+`effective_term_end` are `null` and `cancel_text` is „jederzeit, mit 1 Monat Frist" (no 12-month roll). Its
+Hinweis says „Bis … kündigen, sonst läuft der Vertrag danach weiter – dann monatlich kündbar."
 **A cancelled contract** (`user_state` `cancelled`) does not renew: its `effective_term_end` is the first term end whose
 `cancel_by` was not before `cancelled_at` (the cancellation was in time for it), and it stays there, also after
 `cancel_by` and after the end itself have passed (a contract marked before `cancelled_at` existed uses today instead).
 A cancelled contract with a term end but no notice days ends at that term end (rolled while it lies before the
-cancellation), `cancel_by` `null`. Without a term end (or „Monatlich kündbar") it has no `effective_term_end`, and then
-no `upcoming` dates and no forecast payments (§2.9).
+cancellation), `cancel_by` `null`. Without a term end it has no `effective_term_end`: a cancelled „Monatlich kündbar"
+(or `min_term` after its minimum term) contract keeps its payments due up to `cancelled_at` + 1 month, a `custom`
+one those due up to `cancelled_at` + `cancel_notice_days` (the due day before weekend shifts counts: a fee due on
+1 Jan and booked on 4 Jan still comes when the contract ends on 2 Jan), then no `upcoming` dates and no forecast
+payments (§2.9). Without a notice preset (or without `cancelled_at`) it has none at all.
 A Hinweis „Kündigungsfrist läuft ab" appears from 30 days before `cancel_by`.
 Newly detected contracts in „Streaming & Abos" start as `monthly`.
 

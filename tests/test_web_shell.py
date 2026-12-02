@@ -153,7 +153,7 @@ CONSTANT_RAW = re.compile(r"""\braw\((?:"[^"\\$`]*"|'[^'\\$`]*'|`[^`\\$]*`)\)"""
 # No page writes raw HTML: every page renders through html`` and mount().
 PINNED_SINKS = {
     "kassensturz/web/lib/charts.js": {
-        "ed113a6e9288": (1, "line chart: svg built from numbers and esc(), caption from html``"),
+        "88033c5d0880": (1, "line chart: aria-hidden svg built from numbers and esc(), caption parts through esc()"),
         "60313bc6f977": (2, "column chart and ranked bars: svg built from numbers and esc()"),
         "a2b686b63331": (1, "legend key colour through safeColor()"),
         "5af1fafb133d": (1, "segmented bar colour through safeColor()"),

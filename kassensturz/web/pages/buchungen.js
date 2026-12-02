@@ -1,6 +1,6 @@
 // Buchungen `#/buchungen` (design-spec §5.5): „Was ist auf meinen Konten passiert?"
-// Every booking of every account, newest first, in day groups. A sticky search, the kind chips
-// [Alle | Ausgaben | Einnahmen | Vorgemerkt] with the filter chip, removable chips for the active
+// Every booking of every account, newest first, in day groups. A sticky search with the filter button
+// (count badge), the segmented control [Alle | Ausgaben | Einnahmen], removable chips for the active
 // filters, a summary line with the sum, the Stichwort as a collection (§7.13), paging by 50, the
 // filter sheet (§5.5.1) and the sheet for a booking entered by hand (§5.5.3). The booking sheet
 // itself is shared (`openTransaction`, lib/shared.js, §5.5.2).
@@ -17,7 +17,7 @@
 
 import { api, qs } from "../lib/api.js";
 import {
-  $, actionSheet, amountInput, avatar, busy, CHEVRON, chips, emptyState, html, icon, iconTile, mount, on, pageHeader, raw,
+  $, actionSheet, amountInput, avatar, busy, CHEVRON, chips, dateField, emptyState, fitMetas, html, icon, iconTile, mount, on, pageHeader, raw,
   searchField, segmented, sheet, showError, skeleton, toast,
 } from "../lib/dom.js";
 import { centsToInput, dateShortDE, eur, isoDate, parseEuro, parseISO, periodLabel, todayISO } from "../lib/format.js";
@@ -34,7 +34,8 @@ const ISO = /^\d{4}-\d{2}-\d{2}$/;
 const ID = /^\d{1,9}$/;
 
 const KINDS = ["", "expense", "income", "transfer", "pending", "uncategorized", "excluded"];
-const KIND_CHIPS = [["", "Alle"], ["expense", "Ausgaben"], ["income", "Einnahmen"], ["pending", "Vorgemerkt"]];
+// The segmented control above the list (W22); every other kind („Vorgemerkt" …) is a filter of the sheet.
+const KIND_CHIPS = [["", "Alle"], ["expense", "Ausgaben"], ["income", "Einnahmen"]];
 const KIND_LABELS = {
   "": "Alle", expense: "Ausgaben", income: "Einnahmen", transfer: "Zwischen deinen Konten", pending: "Vorgemerkt",
   uncategorized: "Ohne Kategorie", excluded: "Nicht mitgezählt",
@@ -250,7 +251,8 @@ export async function render(view, route, app) {
       subtitle: { key: "buchungen", explain: SUBTITLE_EXPLAIN, context },
       actions: [{ icon: "plus", label: "Buchung von Hand eintragen", action: "bk-add" }],
     })}
-    <div class="bk-search" role="search">${searchField({ name: "q", placeholder: "Suchen", value: state.q })}</div>
+    <div class="bk-search" role="search">${searchField({ name: "q", placeholder: "Suchen", value: state.q })}
+      <button type="button" class="nav-plain bk-filter-btn" data-bk-filter aria-haspopup="dialog" aria-label="Filter">${icon("filter", { size: 22, stroke: 2 })}<span class="bk-badge" data-bk-badge aria-hidden="true" hidden></span></button></div>
     <div class="bk-controls" data-bk-controls></div>
     <div class="bk-status" data-bk-status aria-live="polite"></div>
     <div class="bk-results" data-bk-results></div>
@@ -259,29 +261,43 @@ export async function render(view, route, app) {
   const controls = $("[data-bk-controls]", view);
   const status = $("[data-bk-status]", view);
   const results = $("[data-bk-results]", view);
+  // A day group that comes into view (content-visibility) gets its row metas fitted then (W17).
+  results.addEventListener("contentvisibilityautostatechange", (event) => {
+    if (!event.skipped && event.target instanceof Element) fitMetas(event.target);
+  }, true);
   const foot = $("[data-bk-foot]", view);
   const searchInput = $(".bk-search input", view);
 
   // ------------------------------------------------------------------ rendering
 
-  /** The chip rows. The kind chips are drawn once and only updated, so their scroll position and focus stay. */
+  /**
+   * The full-width segmented control (Alle | Ausgaben | Einnahmen) and the active filter chips (W22). The
+   * control is drawn once and only updated, so its focus stays; „Filter" is the icon button beside the
+   * search field, with a count badge while filters are on.
+   */
   function renderControls() {
     if (!controls.firstElementChild) {
       mount(controls, html`
-        <div class="bk-chipbar">
-          ${chips(KIND_CHIPS.map(([value, label]) => ({ value, label, active: state.kind === value })), { name: "bk-kind", label: "Welche Buchungen" })}
-          <button type="button" class="chip bk-filter-chip" data-bk-filter aria-haspopup="dialog">${icon("filter", { size: 16, stroke: 2.2 })}<span data-bk-filter-label>Filter</span></button>
-        </div>
+        <div class="bk-segbar">${segmented({ fit: true, name: "bk-kind", label: "Welche Buchungen", value: CHIP_KINDS.has(state.kind) ? state.kind : "", options: KIND_CHIPS.map(([value, label]) => ({ value, label })) })}</div>
         <div class="bk-active" data-bk-active></div>`);
     }
-    for (const chip of controls.querySelectorAll("[data-chips=bk-kind] .chip")) {
-      chip.setAttribute("aria-pressed", (chip.dataset.value || "") === state.kind ? "true" : "false");
-    }
+    const seg = $("[data-seg=bk-kind]", controls);
+    const buttons = seg ? [...seg.querySelectorAll(":scope > button")] : [];
+    const index = Math.max(0, buttons.findIndex((b) => (b.dataset.value || "") === (CHIP_KINDS.has(state.kind) ? state.kind : "")));
+    buttons.forEach((b, i) => {
+      b.setAttribute("aria-checked", i === index ? "true" : "false");
+      b.tabIndex = i === index ? 0 : -1;
+    });
+    seg?.style.setProperty("--i", index);
     const n = filterCount(state);
-    const filterChip = $("[data-bk-filter]", controls);
-    filterChip.classList.toggle("active", n > 0);
-    filterChip.setAttribute("aria-label", n ? `Filter, ${n} aktiv` : "Filter");
-    $("[data-bk-filter-label]", filterChip).textContent = n ? `Filter · ${n}` : "Filter";
+    const filterButton = $("[data-bk-filter]", view);
+    const badge = $("[data-bk-badge]", view);
+    filterButton?.classList.toggle("active", n > 0);
+    filterButton?.setAttribute("aria-label", n ? `Filter, ${n} aktiv` : "Filter");
+    if (badge) {
+      badge.hidden = n === 0;
+      badge.textContent = n ? String(n) : "";
+    }
 
     const category = state.category ? findCategory(state.category) : null;
     const active = [];
@@ -297,16 +313,6 @@ export async function render(view, route, app) {
     mount(activeBox, active.length ? chips(active.map((a) => ({ ...a, removable: true })), { name: "bk-active", label: "Aktive Filter", wrap: true }) : "");
   }
 
-  /** An active kind chip outside the visible part of the row (e.g. „Vorgemerkt" from a link) is scrolled into view. */
-  function revealActiveKind() {
-    const box = $("[data-chips=bk-kind]", controls);
-    const chip = box && $('.chip[aria-pressed="true"]', box);
-    if (!chip) return;
-    const r = chip.getBoundingClientRect();
-    const b = box.getBoundingClientRect();
-    const overflow = r.right - (b.right - 28);
-    if (overflow > 0) box.scrollLeft += overflow;
-  }
 
   function renderStatus() {
     if (results.querySelector(".bk-error")) {
@@ -346,7 +352,9 @@ export async function render(view, route, app) {
 
   /** One day block: the shared day head and group, wrapped so the sticky head leaves with its day. */
   function dayBlock(day, dayItems) {
-    return html`<section class="bk-day" data-day="${day}">${txListByDay(dayItems)}</section>`;
+    // The account only when several accounts are in one list without an account filter (W17).
+    const showAccount = !state.account && new Set(items.map((t) => t.account_id ?? t.account_name)).size > 1;
+    return html`<section class="bk-day" data-day="${day}">${txListByDay(dayItems, { showAccount })}</section>`;
   }
 
   function groupByDay(list) {
@@ -788,13 +796,11 @@ export async function render(view, route, app) {
     }
   }));
 
-  offs.push(on(view, "click", "[data-chips=bk-kind] .chip", (_event, chip) => {
-    const value = chip.dataset.value || "";
-    if (!KINDS.includes(value) || state.kind === value) return;
+  offs.push(on(view, "change", "[data-seg=bk-kind]", (event) => {
+    const value = String(event.detail?.value ?? "");
+    if (!CHIP_KINDS.has(value) || state.kind === value) return;
     state.kind = value;
     update();
-    const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-    chip.scrollIntoView({ block: "nearest", inline: "nearest", behavior: reduce ? "auto" : "smooth" });
   }));
 
   let filterOpen = false;
@@ -866,7 +872,6 @@ export async function render(view, route, app) {
   // ------------------------------------------------------------------ go
 
   renderControls();
-  revealActiveKind();
   if (listOk) {
     renderResults();
     renderStatus();
@@ -966,7 +971,7 @@ function addBooking({ accountList, findCategory, preset, kind, onSaved }) {
         <div class="form-row"><label for="bk-merchant-${id}">Händler</label><input id="bk-merchant-${id}" name="counterparty" maxlength="120" placeholder="z. B. Wochenmarkt" autocomplete="off" enterkeyhint="next"></div>
         <button type="button" class="form-row as-button" data-bk-pick="category"><span class="label">Kategorie</span><span class="form-value" data-bk-category>${categoryValue()}</span></button>
         <button type="button" class="form-row as-button" data-bk-pick="account"><span class="label">Konto</span><span class="form-value" data-bk-account>${accountValue()}</span></button>
-        <div class="form-row"><label for="bk-date-${id}">Datum</label><input type="date" id="bk-date-${id}" name="date" value="${todayISO()}" required></div>
+        ${dateField({ id: `bk-date-${id}`, name: "date", label: "Datum", value: todayISO(), required: true })}
         <div class="form-row"><label for="bk-note-${id}">Notiz</label><input id="bk-note-${id}" name="note" maxlength="500" placeholder="Optional" autocomplete="off" enterkeyhint="done"></div>
       </div>
     </form>`, {
@@ -1043,8 +1048,10 @@ function addBooking({ accountList, findCategory, preset, kind, onSaved }) {
   async function save() {
     if (saving) return;
     if (!valid()) {
+      // The first field that is not right gets the focus (W12).
       showAmountError(!cents());
       if (!cents()) amount.focus();
+      else if (!validISO(date.value)) date.focus();
       return;
     }
     saving = true;

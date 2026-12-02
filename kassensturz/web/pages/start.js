@@ -11,17 +11,17 @@
 // hiding a Hinweis and loading the sample data.
 
 import { api } from "../lib/api.js";
-import { lineChart, meter } from "../lib/charts.js";
+import { lineChart, meter, sentence } from "../lib/charts.js";
 import {
-  avatar, busy, CHEVRON, dateTile, disclosure, emptyState, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section,
-  setHeroExplain, sheet, showError, skeleton, tag, toast,
+  avatar, busy, CHEVRON, dateTile, disclosure, emptyState, focusTitle, group, groupHead, hero, html, icon, iconTile, mount, on, pageHeader, row,
+  section, setHeroExplain, sheet, showError, skeleton, tag, toast,
 } from "../lib/dom.js";
-import { ACCOUNT_TYPES, agoShort, dateShortDE, eur, eurWhole, isoDate, monthLabel, relDay, timeHM, todayISO, weekdayShort } from "../lib/format.js";
+import { ACCOUNT_TYPES, agoShort, dateShortDE, eur, eurWhole, isoDate, monthLabel, timeHM, todayISO, weekdayShort } from "../lib/format.js";
 import { showHomeScreenHelp } from "../lib/onboarding.js";
-import { enablePush, pushStatus } from "../lib/push.js";
+import { enablePush, IOS_ALLOW_STEPS, isIOS, PUSH_HELP, PUSH_REENABLE_TEXT, pushNeedsReenable, pushStatus } from "../lib/push.js";
 import { attentionRows, budgetWords, needsAttention } from "../lib/shared.js";
 import { collapse, hintRow, validHint, wireHints } from "./hinweise.js";
-import { dayWord, errorNotice, heroStatus, openCalcSheet, periodText, salaryIndexOf } from "./prognose.js";
+import { dayWord, errorNotice, heroStatus, lateSentence, nearDay, openCalcSheet, periodText, salaryIndexOf, salaryLate } from "./prognose.js";
 
 export const css = "start";
 export const shell = 2;
@@ -50,13 +50,26 @@ function securityBanners(red) {
 
 // ---------------------------------------------------------------------------- hero and Prognose card
 
-function heroBlock(f, words) {
+/** Shared everyday accounts that count into „Noch frei" (overview `liquid.accounts`, shared = 1). */
+function sharedLiquid(data) {
+  return list(data?.liquid?.accounts).filter((a) => a && Number(a.shared) === 1 && isCents(a.balance));
+}
+
+function heroBlock(f, words, data) {
+  // A shared Alltagskonto counts in: the hero says so in its own line (W16). Excluding it stays the
+  // „Zählt zu Alltagskonten" switch on the account's page.
+  const shared = sharedLiquid(data);
+  const sum = shared.reduce((total, a) => total + a.balance, 0);
+  const sharedLine = shared.length
+    ? html`<span class="st-shared-line">inkl. ${shared.length === 1 ? "Gemeinschaftskonto" : `${shared.length} Gemeinschaftskonten`} (${eurWhole(sum)})</span>`
+    : "";
+  const text = words.late ? lateSentence(words.late) : "Miete, Abos und Sparraten sind abgezogen.";
   return hero({
     label: words.heroLabel,
     cents: f.free,
     size: "lg",
     status: heroStatus(f, words),
-    explain: "Miete, Abos und Sparraten bis dahin sind schon abgezogen.",
+    explain: html`${text}${sharedLine}`,
     link: { label: "Wie rechnet Kassensturz das?", action: "explain" },
   });
 }
@@ -83,11 +96,12 @@ function drawForecast(view, f, words, app) {
   const points = curvePoints(f, 60);
   if (points.length < 2) return;
   const markers = [];
-  // The salary marker sits on the curve's salary event (is_salary), not on a date guessed here.
-  const salaryIndex = salaryIndexOf(points);
-  const salaryDate = salaryIndex >= 0 ? points[salaryIndex].x : words.salaryDate;
-  // Captions without amounts, one line in time order („Tiefster Stand am 23. Dez. · Gehalt am 24. Dez."):
-  // the hero above is the only big number, and nothing reads like an axis end.
+  // The salary marker sits on the curve's salary event (is_salary), not on a date guessed here; a late
+  // salary has no day, so it gets no marker and no „Gehalt am …" (W01).
+  const salaryIndex = words.late ? -1 : salaryIndexOf(points);
+  const salaryDate = words.late ? "" : salaryIndex >= 0 ? points[salaryIndex].x : words.salaryDate;
+  // One caption in time order with the one amount it needs („Tiefster Stand 5.706 € am 23. Dez. · Gehalt
+  // am 24. Dez.", W15): the compact line has no axis, so the lowest point says its amount.
   const onDay = (iso) => {
     const word = dayWord(iso);
     return /^\d/.test(word) ? `am ${word}` : word;
@@ -95,18 +109,19 @@ function drawForecast(view, f, words, app) {
   if (salaryIndex >= 0) markers.push({ index: salaryIndex, label: `Gehalt ${onDay(salaryDate)}` });
   const low = f.period_lowest;
   const lowIndex = low && ISO.test(low.date || "") ? points.findIndex((p) => p.x === low.date) : -1;
-  if (lowIndex >= 0 && lowIndex !== salaryIndex) markers.push({ index: lowIndex, label: `Tiefster Stand ${onDay(low.date)}` });
+  if (lowIndex >= 0 && lowIndex !== salaryIndex) markers.push({ index: lowIndex, label: `Tiefster Stand ${eurWhole(low.balance)} ${onDay(low.date)}` });
   const parts = [];
   if (lowIndex >= 0) parts.push(`tiefster Stand ${eurWhole(low.balance)} am ${dateShortDE(low.date)}`);
   if (salaryDate) parts.push(`Gehalt am ${dateShortDE(salaryDate)}`);
   const wide = window.matchMedia?.("(min-width: 1000px)").matches;
   lineChart(host, {
     points,
-    height: wide ? 120 : 96,
+    height: wide ? 120 : 84,
     axis: "none",
     markers,
     format: (v) => eurWhole(v),
-    ariaLabel: `${`Prognose${parts.length ? `: ${parts.join(", ")}` : ""}`.replace(/\.?$/, ".")} Antippen öffnet die Prognose.`,
+    // The card's link opens the Prognose; the chart's name is only its answer.
+    ariaLabel: sentence(`Prognose${parts.length ? `: ${parts.join(", ")}` : ""}`),
     onScrub: (point) => setHeroExplain(view, point ? `${weekdayShort(point.x)}, ${dateShortDE(point.x)}: ${eurWhole(point.y)} auf den Alltagskonten` : null),
     onTap: () => app.navigate("#/start/prognose"),
   });
@@ -119,14 +134,15 @@ function weekSection(data) {
   const rows = items.map((e) => row({
     lead: dateTile(e.date),
     title: e.name || "Vertrag",
-    meta: `${relDay(e.date)} · ${e.is_salary ? "Gehalt" : e.category || "Ohne Kategorie"}`,
+    // The tile shows the date; the meta names the day only as „heute", „morgen", „in 3 Tagen" (W17).
+    meta: [nearDay(e.date), e.is_salary ? "Gehalt" : e.category || "Ohne Kategorie"].filter(Boolean).join(" · "),
     amount: e.amount,
     href: idOk(e.contract_id) ? `#/vertraege/${Number(e.contract_id)}` : undefined,
   }));
   // `upcoming_week` holds the next 7 days (today included), not the calendar week (W47).
   return section({
     title: "Nächste 7 Tage",
-    link: { label: "Alle", href: "#/start/prognose" },
+    link: { label: "Alle", href: "#/start/prognose", aria: "Alle Zahlungen der nächsten 7 Tage" },
     body: group(rows.length ? rows : [row({ title: "In den nächsten 7 Tagen wird nichts Festes abgebucht.", kind: "plain", cls: "st-quiet" })]),
   });
 }
@@ -137,7 +153,7 @@ function hintsSection(data) {
   if (count <= 0 || !hints.length) return "";
   return section({
     title: "Hinweise",
-    link: count > 2 ? { label: `Alle ${count}`, href: "#/start/hinweise" } : undefined,
+    link: count > 2 ? { label: `Alle ${count}`, href: "#/start/hinweise", aria: `Alle ${count} Hinweise` } : undefined,
     body: group(hints.map((item) => hintRow(item)), { cls: "hints" }),
     id: "st-hints",
   });
@@ -149,21 +165,27 @@ function pushStep(status) {
   const base = { key: "push", title: "Mitteilungen einschalten" };
   if (status === "on") return { ...base, done: true, meta: "Erledigt" };
   // Not possible here: counted as done (nothing left to do on this device), but drawn with a grey dash, not a check.
-  if (status === "unsupported" || status === "denied") return { ...base, done: true, na: true, meta: "Auf diesem Gerät nicht möglich" };
+  if (status === "unsupported") return { ...base, done: true, na: true, meta: "Auf diesem Gerät nicht möglich" };
+  // Switched off in the settings: still open, with the way to allow it (W06).
+  if (status === "denied") {
+    return { ...base, done: false, meta: isIOS() ? "In den iPhone-Einstellungen erlauben" : "Im Browser erlauben", button: "So geht’s", action: "push-denied" };
+  }
   // One line each next to the step's button (design-spec §1.2: the Übersicht stays short).
   if (status === "needs-install") return { ...base, done: false, meta: "Erst auf den Home-Bildschirm", button: "So geht’s", action: "homescreen" };
   return { ...base, done: false, meta: "Direkt aufs Handy", button: "Einschalten", action: "push" };
 }
 
-async function setupSteps(data) {
+async function readPushStatus() {
+  try {
+    return await pushStatus();
+  } catch {
+    return "unsupported";
+  }
+}
+
+async function setupSteps(data, status) {
   const s = data.setup || {};
   if (data.test_instance || s.dismissed) return null;
-  let status = "unsupported";
-  try {
-    status = await pushStatus();
-  } catch {
-    status = "unsupported";
-  }
   const candidate = s.salary_candidate && isCents(s.salary_candidate.amount) ? s.salary_candidate : null;
   const day = candidate && Number.isInteger(candidate.day) && candidate.day >= 1 && candidate.day <= 31 ? candidate.day : null;
   const steps = [
@@ -175,7 +197,7 @@ async function setupSteps(data) {
       key: "salary", title: "Gehalt bestätigen", done: Boolean(s.salary_confirmed),
       // The payer's name is third-party text: it is shown in the sheet as a row, not in this sentence.
       // A question, not a fact: „um den 27." leaves room for a weekend or holiday shift (design-spec §4.24).
-      meta: candidate ? `Ist das dein Gehalt? ${eurWhole(candidate.amount)}${day ? ` um den ${day}.` : ""}` : "Noch kein Gehalt erkannt.",
+      meta: candidate ? `${eurWhole(candidate.amount)}${day ? ` um den ${day}.` : ""} – ist das dein Gehalt?` : "Noch kein Gehalt erkannt.",
       button: candidate ? "Ansehen" : "Festlegen", action: "salary",
     },
     pushStep(status),
@@ -210,6 +232,22 @@ function setupSection(steps) {
       <button type="button" class="section-link" data-setup-hide>Ausblenden</button></div>
     <div class="group checklist">${steps.map((s) => stepRow(s, s.key === currentKey))}</div>
   </section>`;
+}
+
+/** „So geht’s" for Mitteilungen that are switched off in the settings (W06). */
+function openPushDeniedSheet() {
+  const body = isIOS()
+    ? html`<ol class="st-steps">${IOS_ALLOW_STEPS.map((step) => html`<li>${step}</li>`)}</ol>
+      <p class="section-foot">Danach zeigt die Übersicht hier „Einschalten“.</p>`
+    : html`<p class="sheet-sub">${PUSH_HELP.denied}</p>`;
+  return sheet("Mitteilungen erlauben", body, { detent: "auto" });
+}
+
+/** The subscription did not survive the new login: one calm row at the top with „Wieder einschalten" (W06). */
+function pushNotice() {
+  if (!pushNeedsReenable()) return "";
+  return html`<div class="callout st-push-notice" role="status">${icon("bell")}<div><div class="title">${PUSH_REENABLE_TEXT}</div></div>
+    <button type="button" class="btn small" data-push-again>Wieder einschalten</button></div>`;
 }
 
 // ---------------------------------------------------------------------------- Gehalt sheet (§5.2)
@@ -275,7 +313,7 @@ function openSalarySheet(found, { onDone }) {
       return;
     }
     mount(box, items.length
-      ? html`<div class="group-head"><span>Regelmäßige Einnahmen</span></div>
+      ? html`${groupHead("Regelmäßige Einnahmen")}
         <div class="group">${items.map((c) => incomeRow({ ...c, meta: c.interval_label || "" }))}</div>`
       : html`<p class="sheet-sub">Kassensturz hat noch keine regelmäßige Einnahme erkannt.</p>`);
     s.setDetent("large");
@@ -312,7 +350,7 @@ function budgetsSection(data, f) {
     return html`<a class="item st-budget" href="#/ausgaben/budgets">
       ${avatar(b.group_key, b.icon)}
       <span class="body"><span class="st-budget-head"><span class="title">${b.name || "Budget"}</span>${over ? tag("critical", "überschritten") : tag("warning", "wird knapp")}</span>
-        ${meter(ratio, over ? "over" : "warn", tick, { dense: true, valuetext: `${wholeNumber(spent)} von ${eurWhole(b.available)}, ${leftText}` })}
+        ${meter(ratio, over ? "over" : "warn", tick, { dense: true, hidden: true })}
         <span class="meta">${meta}</span></span>
       ${CHEVRON}</a>`;
   });
@@ -360,7 +398,7 @@ function goalRow(goal) {
     return html`<a class="item st-goal" href="#/konten/ziel/${Number(goal.id)}">
       ${avatar("", goal.icon || "target")}
       <span class="body"><span class="title">${goal.name || "Sparziel"}</span>
-        ${meter(progress, "ok", tick, { dense: true, valuetext: `${wholeNumber(saved)} von ${eurWhole(goal.target)}` })}
+        ${meter(progress, "ok", tick, { dense: true, hidden: true })}
         <span class="meta">${meta.join(" · ")}</span></span>
       ${CHEVRON}</a>`;
   }
@@ -402,7 +440,8 @@ function localDay(isoUtc) {
 
 function trustLine(data) {
   if (list(data.attention).length) return "";
-  if (data.demo) return html`<p class="trust-line st-demo-trust">Beispieldaten</p>`;
+  // „Beispieldaten" stands in the demo pill at the top already: say it once (W48, design-spec §1.2 length).
+  if (data.demo) return "";
   if (list(data.jobs).length) return html`<p class="trust-line" role="status"><span class="spinner" aria-hidden="true"></span><span>Wird aktualisiert …</span></p>`;
   if (!(Number(data.connections_count) > 0)) return "";
   const button = html`<button type="button" class="btn plain" data-sync>Aktualisieren</button>`;
@@ -428,7 +467,7 @@ function noData(data) {
     title: "Noch keine Konten",
     text: data.test_instance
       ? "In der Testversion probierst du Kassensturz mit Beispieldaten aus. Bankverbindungen sind hier aus."
-      : "Einmal am Mac einrichten – Kassensturz kann nur lesen. Danach siehst du hier, wie viel bis zum Gehalt noch frei ist.",
+      : "Deine Bank verbindest du einmal am Mac – Kassensturz kann dort nur lesen. Danach siehst du hier, wie viel bis zum Gehalt noch frei ist.",
     action: html`<div class="st-empty-actions">${actions}</div>`,
   })}</div>`;
 }
@@ -451,7 +490,7 @@ export async function render(view, _route, app) {
   // Attention rows (§4.22, lib/shared.js): status_kind auth_needed, error or setup; „Ansehen" only opens the list.
   const attention = list(data.attention).filter(needsAttention);
   const f = data.has_data ? data.forecast : null;
-  const words = periodText(f?.period);
+  const words = periodText(f?.period, { late: salaryLate(f) });
   const header = pageHeader({
     title: "Übersicht",
     // The hero label already says what the number is; the subtitle gives the period from the first visit (W47).
@@ -460,7 +499,7 @@ export async function render(view, _route, app) {
     // attention rows and the Einstellungen row „Bankverbindungen" show; gearLabel() words it for all three.
     attention: attention.length,
   });
-  const top = html`${securityBanners(data.security?.red)}${attentionRows(attention)}`;
+  const top = html`${securityBanners(data.security?.red)}${attentionRows(attention)}${data.has_data && f ? pushNotice() : ""}`;
 
   if (!data.has_data || !f) {
     mount(view, html`${header}${top}${data.has_data ? errorNotice("Die Übersicht konnte nicht geladen werden.") : noData(data)}`);
@@ -477,13 +516,14 @@ export async function render(view, _route, app) {
     return null;
   }
 
-  const steps = await setupSteps(data);
+  const push = await readPushStatus();
+  const steps = await setupSteps(data, push);
   mount(view, html`
     ${header}
     ${top}
     <div class="st-grid">
       <div class="st-main">
-        ${heroBlock(f, words)}
+        ${heroBlock(f, words, data)}
         ${forecastCard(f)}
         ${weekSection(data)}
       </div>
@@ -491,11 +531,35 @@ export async function render(view, _route, app) {
         ${hintsSection(data)}
         ${setupSection(steps)}
         ${budgetsSection(data, f)}
-        ${accountsSection(data)}
+        <div class="st-accounts-slot" data-accounts-slot>${accountsSection(data)}</div>
         ${trustLine({ ...data, attention })}
       </div>
     </div>
   `);
+
+  // Desktop (≥ 1000 px): the Konten section moves into the left column, so both columns end at about the
+  // same height (W16). On the phone it stays in the order of design-spec §1.2.
+  const desktop = window.matchMedia?.("(min-width: 1000px)");
+  const placeAccounts = () => {
+    const slot = view.querySelector("[data-accounts-slot]");
+    const main = view.querySelector(".st-main");
+    const side = view.querySelector(".st-side");
+    if (!slot || !main || !side) return;
+    if (desktop?.matches) {
+      if (slot.parentElement !== main) main.append(slot);
+    } else if (slot.parentElement !== side) {
+      side.insertBefore(slot, side.querySelector(".trust-line") || null);
+    }
+  };
+  placeAccounts();
+  desktop?.addEventListener?.("change", placeAccounts);
+
+  // A „denied" switch can change in the iPhone settings while Kassensturz is in the background (W06).
+  const recheckPush = async () => {
+    if (document.visibilityState !== "visible" || !view.isConnected) return;
+    if ((await readPushStatus()) !== push) app.refresh();
+  };
+  document.addEventListener("visibilitychange", recheckPush);
 
   drawForecast(view, f, words, app);
   wireHints(view, { items: list(data.hints), onChange: () => app.refresh() });
@@ -512,6 +576,19 @@ export async function render(view, _route, app) {
   };
   on(view, "click", "[data-step=salary]", () => openSalarySheet(data.setup?.salary_candidate || null, { onDone: () => finish("salary") }));
   on(view, "click", "[data-step=homescreen]", () => showHomeScreenHelp());
+  on(view, "click", "[data-step=push-denied]", () => openPushDeniedSheet());
+  on(view, "click", "[data-push-again]", (_e, button) => {
+    // enablePush() handles the step-up itself (security-model §3.11); it must start inside this tap.
+    const work = enablePush();
+    busy(button, () => work)
+      .then(() => {
+        toast("Mitteilungen sind wieder an.");
+        return app.refresh();
+      })
+      .catch((error) => {
+        if (!error?.cancelled) showError(error);
+      });
+  });
   on(view, "click", "[data-step=push]", (_e, button) => {
     // enablePush() asks the browser for permission: it has to run right inside this tap.
     const work = enablePush();
@@ -531,7 +608,12 @@ export async function render(view, _route, app) {
       if (!error?.cancelled) showError(error);
       return;
     }
-    await collapse(view.querySelector("[data-setup]"));
+    // The focused „Ausblenden" goes with the section: the focus moves to the next section's heading (W10).
+    const setupEl = view.querySelector("[data-setup]");
+    const next = setupEl?.nextElementSibling?.querySelector?.("h2") || null;
+    await collapse(setupEl);
+    if (next) focusTitle(next.parentElement);
+    else focusTitle(view);
     toast("Einrichten ausgeblendet", {
       action: {
         label: "Rückgängig",
@@ -546,5 +628,8 @@ export async function render(view, _route, app) {
       },
     });
   }));
-  return null;
+  return () => {
+    desktop?.removeEventListener?.("change", placeAccounts);
+    document.removeEventListener("visibilitychange", recheckPush);
+  };
 }

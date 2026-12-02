@@ -41,6 +41,13 @@ def test_the_notice_and_budget_bodies_put_the_answer_first(demo):
     items = demo.get("/api/insights").json()
     notice = next(i for i in items if i["type"] == "notice")
     assert re.fullmatch(r"Bis \d{1,2}\. [A-ZÄÖÜ][a-zä]+\.? kündigen, sonst verlängert sich der Vertrag\.", notice["body"])
+    # A budget that the usual spending clearly overruns (§2.8): more than 10 % and 20 € over, more than half spent.
+    budget = next(b for b in demo.get("/api/budgets").json()["items"] if b["key"] == "freizeit")
+    spent, projected = budget["spent"], budget["projected"]
+    amount = next(a for a in range(5000, 200000, 1000)
+                  if spent / 0.8 < a < 2 * spent and projected > 1.1 * a and projected - a >= 2000)
+    assert demo.put(f"/api/budgets/{budget['category_id']}", json={"amount_cents": amount}, headers=H).status_code == 200
+    items = demo.get("/api/insights").json()
     tight = [i for i in items if i["type"] == "budget" and i["title"] == "Budget wird knapp"]
     assert tight
     for item in tight:

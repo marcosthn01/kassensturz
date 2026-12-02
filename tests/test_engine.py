@@ -177,7 +177,7 @@ def test_due_dates_across_month_ends_and_weekends():
 
     monthly = recurring.BY_KEY["monthly"]
     # Salary due on the 1st, paid early on Friday 30 Oct 2026: next one is 1 Dec (a Tuesday), not 2 Nov.
-    day = recurring._typical_day([date(2026, 9, 1), date(2026, 10, 1), date(2026, 10, 30)])
+    day = recurring._typical_day([date(2026, 9, 1), date(2026, 10, 1), date(2026, 10, 30)], "in")
     assert day == 1
     assert recurring.next_due(date(2026, 10, 30), monthly, day, "in") == date(2026, 12, 1)
     # A contract on the 30th whose next date moved to Monday 1 Feb still has its February payment.
@@ -190,7 +190,7 @@ def test_due_dates_across_month_ends_and_weekends():
 def test_salary_on_the_last_business_day():
     from kassensturz.engine import recurring
 
-    day = recurring._typical_day([date(2026, 8, 31), date(2026, 9, 30), date(2026, 10, 30)])
+    day = recurring._typical_day([date(2026, 8, 31), date(2026, 9, 30), date(2026, 10, 30)], "in")
     assert day == 31
     assert recurring.next_due(date(2026, 10, 30), recurring.BY_KEY["monthly"], day, "in") == date(2026, 11, 30)
 

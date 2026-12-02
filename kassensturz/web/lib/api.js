@@ -15,6 +15,9 @@
 //   device: DOM, in-memory data, Cache Storage, local and session storage, the push
 //   subscription and the service worker (§3.12). The server also sends Clear-Site-Data.
 //
+// - Every request has a time limit (timeoutFor): a Mac that does not answer turns into the usual
+//   offline ApiError, so „Mac nicht erreichbar" shows within about ten seconds instead of never.
+//
 // No DOM building here: app.js registers the password sheet with setPasswordPrompt() and
 // listens to the events. Pages use `api`, `qs`, `confirmPassword` and the protective helpers
 // at the end of this file (docs/ui-guide.md §4a).
@@ -26,7 +29,12 @@ const PASSIVE_PATH = /^\/api\/(?:jobs(?:[/?]|$)|auth\/state(?:\?|$)|health(?:\?|
 const INPUT_EVENTS = ["pointerdown", "keydown", "touchstart", "wheel"];
 const STEP_TIMEOUT_MS = 3000;
 
-const OFFLINE_TEXT = "Keine Verbindung zu Kassensturz. Ist dein Mac an und Tailscale verbunden?";
+// Time limits per request (W05): passive reads (/api/auth/state, polling) 8 s, everything else 20 s,
+// uploads (a FormData body) and syncs 120 s. A timeout is the same ApiError as a network error.
+export const TIMEOUTS = Object.freeze({ passive: 8000, normal: 20000, long: 120000 });
+const LONG_PATH = /^\/api\/(?:sync-all|connections\/[^/?#]+\/sync)(?:[?#]|$)/;
+
+export const OFFLINE_TEXT = "Keine Verbindung zu Kassensturz. Ist dein Mac an und Tailscale verbunden?";
 const CANCELLED_TEXT = "Abgebrochen. Es wurde nichts geändert.";
 
 export class ApiError extends Error {
@@ -204,6 +212,15 @@ function parse(text) {
   }
 }
 
+/** Milliseconds a request may take before it counts as „Mac nicht erreichbar" (exported for tests). */
+export function timeoutFor(method, path, body, options = {}) {
+  const own = Number(options.timeout);
+  if (Number.isFinite(own) && own > 0) return own;
+  if ((typeof FormData !== "undefined" && body instanceof FormData) || LONG_PATH.test(String(path))) return TIMEOUTS.long;
+  if (method === "GET" && (options.passive || isPassivePath(String(path)))) return TIMEOUTS.passive;
+  return TIMEOUTS.normal;
+}
+
 // Without an open session (lock screen, login, blocked screen, during a wipe) only these may go out:
 // login, unlock, confirm and state (`/api/auth/*`), the Notfall-Sperre and its bank step, and logging
 // out everywhere. Everything else is answered by never(): a change handler that fires while the idle
@@ -225,8 +242,11 @@ async function request(method, path, body, options = {}) {
     headers["Content-Type"] = "application/json";
     payload = JSON.stringify(body);
   }
+  // One controller per request: endEpoch() aborts it (a wipe), and so does the time limit. The timer
+  // aborts the same signal, which works where AbortSignal.any/timeout do not exist (older Safari).
   const controller = typeof AbortController === "function" ? new AbortController() : null;
   if (controller) inFlight.add(controller);
+  const limit = controller ? setTimeout(() => controller.abort(), timeoutFor(method, path, body, options)) : null;
   let response;
   let text;
   try {
@@ -238,6 +258,7 @@ async function request(method, path, body, options = {}) {
     if (myEpoch !== epochNo) return never();
     throw new ApiError(OFFLINE_TEXT, 0, null, { offline: true });
   } finally {
+    clearTimeout(limit);
     if (controller) inFlight.delete(controller);
   }
   if (myEpoch !== epochNo) return never();
@@ -310,6 +331,7 @@ async function afterSuccess(method, path, body, data) {
  * `api.get(path, options)`, `api.post(path, body, options)`, `api.patch`, `api.put`, `api.del(path, options)`,
  * `api.upload(path, formData, options)` → Promise of the parsed JSON (or null).
  * options: {passive: true} for anything the person did not start (refresh timers, prefetch);
+ *          {timeout: ms} instead of the usual time limit (timeoutFor);
  *          {stepUp: false} to get the 403 {step_up} / 423 {locked} as an ApiError instead of the sheet;
  *          {confirmText} the sentence the step-up sheet shows;
  *          {outsideSession: true} only for the shell's own reads while no session is open (the
@@ -334,6 +356,31 @@ export function qs(params) {
   }
   const text = search.toString();
   return text ? `?${text}` : "";
+}
+
+// ---------------------------------------------------------------------------- update check (W05)
+
+const BUILD_META = /<meta name="ks-build" content="([^"<>]{1,80})">/;
+
+/**
+ * The build id the server's start page names right now, or null when it cannot be read. The request
+ * uses `cache: "no-store"`, so neither the HTTP cache nor the service worker answers it. It carries no
+ * session data: the start page is the same for everyone (the shell compares it with its own meta).
+ */
+export async function latestBuild({ timeout = TIMEOUTS.passive } = {}) {
+  if (typeof fetch !== "function") return null;
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const limit = controller ? setTimeout(() => controller.abort(), timeout) : null;
+  try {
+    const response = await fetch("/", { cache: "no-store", credentials: "same-origin", signal: controller?.signal });
+    if (!response.ok) return null;
+    const match = BUILD_META.exec(await response.text());
+    return match ? match[1] : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(limit);
+  }
 }
 
 // ---------------------------------------------------------------------------- wiping the device

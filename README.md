@@ -163,13 +163,15 @@ direkt aufs Girokonto, da fehlt nichts.
 ### CSV-Dateien (DKB-Visa, ältere Umsätze, andere Banken)
 
 Im Online-Banking beim Konto oder der Karte → Umsätze → Zeitraum wählen → als CSV herunterladen. In Kassensturz unter
-Einstellungen → Import & Export hochladen. Konto, Kontostand und doppelte Buchungen erkennt Kassensturz selbst. DKB
-(auch die Formate vor 2023), Trade Republic und die meisten anderen Banken werden verstanden.
+Einstellungen → Import & Export hochladen. Konto, Kontostand und doppelte Buchungen erkennt Kassensturz selbst.
+Getestet mit den CSV-Dateien von DKB (auch den Formaten vor 2023), Trade Republic, ING, Sparkasse, comdirect, N26,
+Volksbank, Commerzbank, Postbank, Deutsche Bank und Consorsbank. Prüfe nach dem Import die Beträge.
 
 ### Trade Republic (nur CSV)
 
 Kassensturz fragt nie nach deiner Trade-Republic-Nummer oder -PIN. Stattdessen: In der Trade-Republic-App unter
-Profil den Transaktionsexport als CSV anfordern und in Kassensturz unter Einstellungen → Import & Export hochladen.
+Profil → Kontoauszüge → Transaktionsexport die CSV-Datei anfordern und in Kassensturz unter Einstellungen → Import &
+Export hochladen.
 Kassensturz bucht die Geldbewegungen aufs Trade-Republic-Konto und berechnet das Depot (Stückzahl, Einstandspreis,
 letzter Kurs aus dem Export) aus allen importierten Käufen und Verkäufen. Dieselbe Datei noch einmal hochladen ändert
 nichts. Für einen neuen Stand einfach einen neuen Export hochladen.

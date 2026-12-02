@@ -12,6 +12,33 @@ import { api, ApiError } from "./api.js";
 const SW_PATH = "/sw.js";
 const DEVICE_ID = /^[0-9a-f]{12}$/;
 
+// W06: the subscription of this device did not survive a new login (checkPushSubscription removed it)
+// while the browser still allows Mitteilungen. In memory only (no storage): the Übersicht and the
+// Mitteilungen page offer „Wieder einschalten" until it is on again or the page reloads.
+let removedAfterLogin = false;
+
+/** app.js: checkPushSubscription() answered "removed" and the permission is still "granted". */
+export function markPushRemoved() {
+  removedAfterLogin = true;
+}
+
+/** Whether to show „Mitteilungen sind nach der neuen Anmeldung aus" with „Wieder einschalten". */
+export function pushNeedsReenable() {
+  return removedAfterLogin && typeof Notification !== "undefined" && Notification.permission === "granted";
+}
+
+export const PUSH_REENABLE_TEXT = "Mitteilungen sind nach der neuen Anmeldung aus";
+
+/** iPhone, iPad (also with a Mac user agent) or the home-screen app: the settings live in iOS. */
+export function isIOS() {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  if (/iphone|ipad|ipod/i.test(ua)) return true;
+  if (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1) return true;
+  const standalone = typeof window !== "undefined" && window.matchMedia?.("(display-mode: standalone)").matches;
+  return Boolean(standalone && navigator.standalone === true);
+}
+
 function keyBytes(base64url) {
   const text = String(base64url || "");
   const padded = text.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (text.length % 4)) % 4);
@@ -100,6 +127,7 @@ export async function enablePush() {
       await subscription.unsubscribe().catch(() => {});
       throw error;
     }
+    removedAfterLogin = false;
   } catch (error) {
     throw germanError(error);
   }
@@ -160,8 +188,17 @@ export function sendTestPush() {
   return api.post("/api/push/test");
 }
 
+const DENIED_IOS = "Mitteilungen sind für Kassensturz ausgeschaltet. Erlauben kannst du sie in den iPhone-Einstellungen: Mitteilungen › Kassensturz › Mitteilungen erlauben.";
+const DENIED_BROWSER = "Mitteilungen sind für diese Seite blockiert. Du kannst sie in den Browser-Einstellungen wieder erlauben.";
+
+/** The three steps in the iPhone settings (the „So geht’s" sheet of the Übersicht). */
+export const IOS_ALLOW_STEPS = Object.freeze(["Öffne die Einstellungen deines iPhones.", "Tippe auf Mitteilungen und dann auf Kassensturz.", "Schalte „Mitteilungen erlauben“ ein."]);
+
 export const PUSH_HELP = {
   "needs-install": "Auf dem iPhone gehen Mitteilungen nur, wenn Kassensturz zum Home-Bildschirm hinzugefügt ist und von dort geöffnet wird.",
   unsupported: "Dieser Browser kann keine Mitteilungen empfangen.",
-  denied: "Mitteilungen sind für diese Seite blockiert. Du kannst sie in den Browser-Einstellungen wieder erlauben.",
+  /** On iOS the switch lives in the iPhone settings, elsewhere in the browser's (W06). */
+  get denied() {
+    return isIOS() ? DENIED_IOS : DENIED_BROWSER;
+  },
 };

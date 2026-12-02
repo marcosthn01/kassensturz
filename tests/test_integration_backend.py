@@ -27,7 +27,7 @@ from kassensturz.engine.forecast import current_period, period_list
 from kassensturz.engine.importer import ensure_account, upsert_transactions
 from kassensturz.engine.pipeline import refresh
 from kassensturz.engine.taxonomy import seed_categories
-from kassensturz.engine.text import mask_ibans_in_text
+from kassensturz.engine.text import add_months, mask_ibans_in_text
 
 from .auth_helpers import fast_scrypt
 from .eb_fake import in_days
@@ -217,17 +217,19 @@ def test_a_sub_category_budget_is_not_counted_twice(api):
 
 @pytest.mark.parametrize("day", ["2026-11-27", "2026-11-28", "2026-12-01", "2026-12-08", "2026-12-15", "2026-12-23",
                                  "2026-12-24", "2027-02-10", "2027-06-30"])
-def test_the_demo_shows_two_tight_budgets_on_any_day(day):
-    """api-contract §3.13: the test copy loads the demo on the day it starts, also on the first day of a period."""
+def test_the_demo_budgets_are_fitted_on_any_day(day):
+    """api-contract §3.13: the test copy loads the demo on the day it starts, also on the first day of a period. Essen &
+    Trinken and Freizeit are fitted to the spending of that day; under the calm „wird knapp“ rule (§2.8: only when the
+    projection is clearly over) they are never over and never a false alarm."""
     today = date.fromisoformat(day)
     db = demo_db(today)
     items = budget_status(db, today)
-    tight = [b for b in items if b["state"] == "warn"]
-    assert len(tight) >= 2, [(b["key"], b["state"]) for b in items]
-    assert {b["key"] for b in tight} >= set(TIGHT_BUDGETS)
     for item in items:
         if item["key"] in TIGHT_BUDGETS:
             assert item["amount"] % 1000 == 0 and item["amount"] >= 5000 and item["spent"] <= item["available"]
+            assert item["state"] != "over"
+            if item["state"] == "warn":
+                assert item["ratio"] >= 0.8 or item["projected"] > item["available"] * 1.1
     assert {b["key"] for b in items if b["rollover"]} == {"lebensmittel"}
     db.close()
 
@@ -280,9 +282,12 @@ def test_a_cancelled_contract_has_no_payments_after_its_end(demo, monkeypatch):
     assert spotify["notice_kind"] == "monthly" and len(demo.get(f"/api/contracts/{spotify['id']}").json()["upcoming"]) == 6
     demo.patch(f"/api/contracts/{spotify['id']}", json={"user_state": "cancelled"}, headers=H)
     detail = demo.get(f"/api/contracts/{spotify['id']}").json()
-    assert detail["upcoming"] == [] and detail["cancelled_at"] == TODAY.isoformat() and detail["effective_term_end"] is None
+    assert detail["cancelled_at"] == TODAY.isoformat() and detail["effective_term_end"] is None
+    # „Monatlich kündbar“: the payments due within the month of notice still come (§3.8), then none.
+    last = (add_months(TODAY, 1) + timedelta(days=4)).isoformat()
+    assert len(detail["upcoming"]) <= 1 and all(d <= last for d in detail["upcoming"])
     curve = demo.get("/api/overview").json()["forecast"]["curve"]
-    assert not any(e["name"] == "Spotify" for point in curve for e in point.get("events", []))
+    assert all(point["date"] <= last for point in curve for e in point.get("events", []) if e["name"] == "Spotify")
     # Back to running: the payments come back and the date of the cancellation goes.
     demo.patch(f"/api/contracts/{spotify['id']}", json={"user_state": ""}, headers=H)
     detail = demo.get(f"/api/contracts/{spotify['id']}").json()
@@ -364,7 +369,7 @@ def test_old_manuell_rows_are_migrated(tmp_path):
     con.commit()
     con.close()
     db = Database(path)
-    assert db.version == len(MIGRATIONS) == 7
+    assert db.version == len(MIGRATIONS) == 9
     assert [r["institution"] for r in db.all("SELECT institution FROM accounts ORDER BY id")] == ["", "Manuell", "Comdirect"]
     assert "cancelled_at" in db.columns("contracts")
     assert {"tx_id", "category_id", "amount_cents", "sort"} <= db.columns("splits")

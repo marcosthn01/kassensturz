@@ -9,30 +9,34 @@
 .bk-search {
   position: sticky; top: calc(var(--safe-top) + var(--navbar-h)); z-index: 15;
   margin: 12px calc(-1 * var(--gutter)) 0; padding: 8px var(--gutter);
-  background: var(--bg);
+  background: var(--bg); display: flex; align-items: center; gap: 4px;
 }
+.bk-search > .search-wrap { flex: 1 1 auto; }
 @media (min-width: 1000px) {
   .bk-search { top: 0; }
 }
-
-/* ---------- chips: kind chips scroll, the filter chip stays in view ---------- */
-.bk-controls { margin-top: 2px; }
-/* „Filter" has its own slot after the scroller: the kind chips end in a soft fade well before it, so no
-   chip ever looks covered by the button (scroll for the rest) */
-.bk-chipbar { display: flex; align-items: center; gap: 12px; min-width: 0; }
-/* scroll-padding: the snap must keep the first chip at the gutter, not at the screen edge */
-.bk-chipbar > .chips {
-  flex: 1 1 auto; min-width: 0; margin-right: 0; padding-right: 32px; scroll-padding-inline: var(--gutter) 36px;
-  -webkit-mask-image: linear-gradient(to right, black calc(100% - 40px), transparent);
-  mask-image: linear-gradient(to right, black calc(100% - 40px), transparent);
+/* „Filter": an icon button beside the search field; a count badge while filters are on (W22) */
+.bk-filter-btn { flex: none; margin-right: -10px; }
+.bk-filter-btn.active { color: var(--tint); }
+.bk-badge {
+  position: absolute; top: 4px; right: 2px; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px;
+  background: var(--tint-fill); color: #fff; font: 600 0.706rem/18px var(--font); text-align: center; font-variant-numeric: tabular-nums;
 }
-.bk-filter-chip { flex: none; gap: 6px; }
-.bk-filter-chip svg { width: 16px; height: 16px; flex: none; }
-.bk-active { margin-top: 2px; min-width: 0; }
+.bk-badge[hidden] { display: none; }
+
+/* ---------- Alle | Ausgaben | Einnahmen: full width; the active filters below ---------- */
+.bk-controls { margin-top: 4px; }
+.bk-segbar .segmented { width: 100%; }
+.bk-active { margin-top: 6px; min-width: 0; }
 .bk-active[hidden] { display: none; }
 .bk-active .chips { gap: 0 8px; }
-.bk-active .chip.removable { max-width: 100%; min-width: 0; }
-.bk-active .chip-main { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* the ✕ keeps its 40 px; only the label gives way, so a short one („Umzug") is never cut (W22) */
+.bk-active .chip.removable { max-width: 100%; min-width: 0; display: inline-flex; }
+.bk-active .chip-main { flex: 0 1 auto; min-width: 0; max-width: calc(100vw - 2 * var(--gutter) - 40px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bk-active .chip-x { flex: none; }
+
+/* every day group renders only when it comes near the screen (long lists, W22) */
+.bk-day { content-visibility: auto; contain-intrinsic-size: auto 600px; }
 
 /* ---------- summary line and the Stichwort collection ---------- */
 .bk-status { margin-top: 4px; }

@@ -452,8 +452,21 @@ body {
   -webkit-tap-highlight-color: transparent; overflow-x: hidden;
 }
 button, input, select, textarea { font: inherit; color: inherit; letter-spacing: inherit; }
+/* iOS zooms into a focused field whose text is under 16 px (W07): fields never go below 16 px, also
+   at the smaller Dynamic Type sizes (1rem = 14 or 15 px). Component rules repeat the floor after their font. */
+input, select, textarea { font-size: max(16px, 1rem); }
 button { cursor: pointer; -webkit-touch-callout: none; }
 a { color: var(--tint); text-decoration: none; }
+/* No link preview or „Kopieren" callout on a long press of chrome; no text selection on bars and titles (W07).
+   Text people copy stays selectable: IBANs and codes (.mono), the letter preview, notes. */
+a, .tabbar, .wallet-strip { -webkit-touch-callout: none; }
+.tabbar, .sidebar, .navbar, .titlebar, .large-title, .inline-title, .hero-label, .hero-value, .icon-tile, .date-tile, .tab-lens, .segmented, .chip {
+  -webkit-user-select: none; user-select: none;
+}
+.mono { -webkit-user-select: all; user-select: all; }
+.vt-letter, .vt-letter *, textarea, input, [contenteditable] { -webkit-user-select: text; user-select: text; }
+/* A title focused after a navigation (W10) is a starting point for the keyboard and screen readers, not a control: no ring. */
+h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus, .sheet-title[tabindex="-1"]:focus { outline: none; }
 h1, h2, h3, h4 { margin: 0; }
 p { margin: 0 0 0.6em; }
 :focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
@@ -592,6 +605,9 @@ svg.chev.down { width: 15px; height: 9px; transition: transform var(--dur-base) 
   transition: opacity var(--dur-fast), background-color var(--dur-fast), box-shadow var(--dur-fast);
 }
 .navbar.detail { opacity: 1; pointer-events: auto; }
+/* iOS: the ‹ back bar of a detail page gets its material as soon as anything scrolls under it (W09);
+   the compact title still fades in only when the large title has gone (.is-stuck). */
+.navbar.detail.is-scrolled,
 .navbar.is-stuck {
   opacity: 1; pointer-events: auto;
   background: var(--mat-bar); -webkit-backdrop-filter: var(--mat-blur); backdrop-filter: var(--mat-blur);
@@ -738,6 +754,19 @@ ul.group, ol.group { list-style: none; margin: 0; padding: 0; }
 .item.no-lead + .item::before, .item.no-lead + .item.no-lead::before, .item + .item.no-lead::before { left: 16px; }
 .item.date-lead { padding-top: 8px; padding-bottom: 8px; }
 .item.date-lead + .item::before { left: var(--row-inset-date); }
+/* Date-tile rows (W17): title and amount share the first line, the meta takes the full width below
+   them and may wrap to a second line rather than end in „…". */
+.item.date-lead {
+  display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content; grid-template-areas: "lead title end" "lead meta meta";
+  column-gap: 12px; row-gap: 1px; align-items: center;
+}
+.item.date-lead:has(> svg.chev) { grid-template-columns: max-content minmax(0, 1fr) max-content max-content; grid-template-areas: "lead title end chev" "lead meta meta chev"; }
+.item.date-lead > .date-tile, .item.date-lead > :first-child:not(.body) { grid-area: lead; }
+.item.date-lead > .body { display: contents; }
+.item.date-lead > .body > .title { grid-area: title; }
+.item.date-lead > .body > .meta { grid-area: meta; white-space: normal; }
+.item.date-lead > .end { grid-area: end; justify-self: end; max-width: none; }
+.item.date-lead > svg.chev { grid-area: chev; }
 .item.setting + .item::before, .item + .item.setting::before { left: var(--row-inset-sm); }
 .item.setting.no-lead + .item::before { left: 16px; }
 .item .body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
@@ -942,9 +971,10 @@ p .linklike, .text .linklike, .small .linklike { min-height: 0; display: inline;
 .chip.removable::after { display: none; }
 .chip-main { position: relative; min-width: 44px; min-height: 34px; padding: 0 4px 0 14px; border: 0; background: none; color: inherit; font: inherit; border-radius: var(--r-pill) 0 0 var(--r-pill); }
 .chip-main::after { content: ""; position: absolute; inset: -5px 0; }
-.chip-x { position: relative; width: 34px; min-height: 34px; padding: 0; border: 0; background: none; color: var(--ink-2); display: grid; place-items: center; border-radius: 0 var(--r-pill) var(--r-pill) 0; }
-/* 44 × 44: 4 px into the chip's own end padding, 6 px into the gap to the next chip */
-.chip-x::after { content: ""; position: absolute; inset: -5px -6px -5px -4px; }
+/* 40 px wide, the glyph a little left of centre; the 44 × 44 target reaches 4 px back into the label, never
+   beyond the chip, so nothing sticks out of it (W22) */
+.chip-x { position: relative; width: 40px; min-height: 34px; padding: 0 6px 0 0; border: 0; background: none; color: var(--ink-2); display: grid; place-items: center; border-radius: 0 var(--r-pill) var(--r-pill) 0; }
+.chip-x::after { content: ""; position: absolute; inset: -5px 0 -5px -4px; }
 .chip-x svg { width: 13px; height: 13px; }
 .chip.tagchip { background: var(--tint-soft); color: var(--tint); min-height: 30px; }
 .chip.tagchip .chip-x { color: inherit; opacity: 0.8; }
@@ -1045,10 +1075,12 @@ p .linklike, .text .linklike, .small .linklike { min-height: 0; display: inline;
 /* labels drawn over the tap areas never catch a tap */
 .chart svg text { pointer-events: none; }
 .chart .sel-band { fill: var(--surface-2); }
-.chart-captions { display: flex; justify-content: space-between; gap: 12px; margin-top: 8px; font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--ink-2); }
-.chart-captions > span:first-child { flex: none; max-width: 50%; }
-.chart-captions > span:only-child { max-width: none; }
-.chart-captions > span:last-child:not(:first-child) { text-align: right; min-width: 0; }
+/* One left-aligned caption: each part („Tiefster Stand 5.706 € am 23. Dez.") stays on one line, the
+   caption wraps between the parts; a single part that is wider than the chart wraps inside (W15, W13). */
+.chart-captions { display: flex; flex-wrap: wrap; justify-content: flex-start; column-gap: 0; row-gap: 2px; margin-top: 8px; font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--ink-2); white-space: normal; }
+.chart-captions > .cap { white-space: nowrap; }
+.chart-captions > .cap-sep { white-space: pre; }
+.chart-captions > span:only-child { flex: 1 1 auto; min-width: 0; white-space: normal; }
 .chart-tip {
   position: absolute; z-index: 5; pointer-events: none; min-width: 120px; max-width: 240px; padding: 8px 12px; border-radius: 12px;
   background: var(--surface-menu); -webkit-backdrop-filter: var(--mat-blur); backdrop-filter: var(--mat-blur); box-shadow: var(--shadow-float);
@@ -1157,6 +1189,10 @@ table.data tr:last-child td { border-bottom: 0; }
 .empty-action, .empty .empty-actions, .empty .row { margin-top: 8px; display: flex; flex-direction: column; align-items: center; gap: 8px; }
 .skeleton { background: var(--fill); border-radius: 6px; display: block; }
 .skeleton-page { padding-top: 8px; }
+/* the view went on screen before the page had drawn anything (W05): a calm spinner, never an empty view */
+.view-loading { display: grid; place-items: center; min-height: 50dvh; }
+.view-loading .spinner { width: 28px; height: 28px; }
+.shell-notice .callout .title { font-weight: 600; }
 .sk-titlebar { min-height: 52px; display: flex; align-items: center; }
 .sk-title { width: 46%; height: 30px; border-radius: 8px; }
 .sk-hero { margin: 24px 0 8px; display: flex; flex-direction: column; gap: 10px; }
@@ -1194,6 +1230,18 @@ table.data tr:last-child td { border-bottom: 0; }
 .sheet.is-dragging { transition: none !important; }
 .sheet[data-detent="medium"] { left: 8px; right: 8px; bottom: calc(8px + var(--safe-bottom)); border-radius: var(--r-sheet-float); max-height: min(62dvh, 560px); }
 .sheet[data-detent="large"] { left: 0; right: 0; bottom: 0; top: calc(var(--safe-top) + 8px); border-radius: var(--r-sheet) var(--r-sheet) 0 0; }
+/* „auto" sheets that are taller than medium hug their content (no empty band above the foot, W16) */
+.sheet[data-detent="large"].hug { top: auto; max-height: calc(100dvh - var(--safe-top) - 8px); }
+/* With the keyboard open (app.js publishes --kb, its height) the sheet sits on top of it, so the foot
+   button stays above the keyboard (W07). */
+:root[data-keyboard="open"] .sheet[data-detent="medium"] {
+  bottom: calc(8px + max(var(--safe-bottom), var(--kb, 0px))); max-height: min(62dvh, 560px, calc(100dvh - var(--kb, 0px) - var(--safe-top) - 24px));
+  transition: transform var(--dur-sheet) var(--ease-spring), bottom var(--dur-base) var(--ease-spring), max-height var(--dur-base) var(--ease-spring);
+}
+:root[data-keyboard="open"] .sheet[data-detent="large"] {
+  bottom: var(--kb, 0px); max-height: calc(100dvh - var(--kb, 0px) - var(--safe-top) - 8px);
+  transition: transform var(--dur-sheet) var(--ease-spring), bottom var(--dur-base) var(--ease-spring), max-height var(--dur-base) var(--ease-spring);
+}
 .sheet[data-detent="medium"] .sheet-foot { padding-bottom: 12px; }
 .sheet-grabber { position: relative; flex: none; display: block; width: 36px; height: 5px; padding: 0; border-radius: 3px; background: var(--fill-2); margin: 6px auto 0; border: 0; }
 /* 44 × 44 target: from the sheet's top edge down into the (non-interactive) middle of the title row;
@@ -1293,7 +1341,7 @@ table.data tr:last-child td { border-bottom: 0; }
 .form-row > label, .form-row > .label { font: var(--t-body); letter-spacing: var(--ls-body); color: var(--ink); min-width: min(7.5rem, 36%); flex: none; }
 .form-row input:not([type="checkbox"]):not([type="radio"]), .form-row select, .form-row textarea {
   flex: 1; min-width: 0; min-height: 44px; border: 0; background: none; padding: 0; outline: none;
-  font: var(--t-body); letter-spacing: var(--ls-body); color: var(--ink); text-align: right;
+  font: var(--t-body); font-size: max(16px, 1rem); letter-spacing: var(--ls-body); color: var(--ink); text-align: right;
 }
 /* no resize grips: fields grow with their text where the browser can (field-sizing) */
 .form-row textarea { text-align: left; padding: 12px 0; resize: none; field-sizing: content; }
@@ -1307,7 +1355,7 @@ table.data tr:last-child td { border-bottom: 0; }
 .field .help, .help { font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--ink-2); }
 .input, select.input, textarea.input {
   width: 100%; min-height: 50px; padding: 0 14px; border: 0; border-radius: var(--r-md);
-  background: var(--surface); box-shadow: inset 0 0 0 0.5px var(--separator); font: var(--t-body); letter-spacing: var(--ls-body); color: var(--ink);
+  background: var(--surface); box-shadow: inset 0 0 0 0.5px var(--separator); font: var(--t-body); font-size: max(16px, 1rem); letter-spacing: var(--ls-body); color: var(--ink);
   outline: none; transition: box-shadow var(--dur-fast);
 }
 .sheet .input, .sheet select.input, .sheet textarea.input { background: var(--surface-sheet-row); }
@@ -1320,6 +1368,15 @@ select.input, .form-row select {
 }
 .form-row select { padding-right: 22px; background-position: calc(100% - 8px) 50%, calc(100% - 2px) 50%; }
 input[type="date"].input { -webkit-appearance: none; appearance: none; }
+/* dateField() (W17): German text, the native date input transparent on top of it (it takes the taps) */
+.date-field { position: relative; flex: 1; min-width: 0; min-height: 44px; display: flex; align-items: center; justify-content: flex-end; }
+.date-field > .date-text { font: var(--t-body); letter-spacing: var(--ls-body); color: var(--ink); white-space: nowrap; pointer-events: none; }
+.form-row .date-field > .date-native {
+  position: absolute; inset: 0; width: 100%; height: 100%; min-height: 0; margin: 0; padding: 0; opacity: 0; cursor: pointer;
+  -webkit-appearance: none; appearance: none; color: transparent; background: none;
+}
+.date-field > .date-native::-webkit-calendar-picker-indicator { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.date-field:has(> .date-native:focus-visible) { outline: 3px solid var(--focus); outline-offset: 2px; border-radius: var(--r-xs); }
 .input[aria-invalid="true"] { box-shadow: inset 0 0 0 1.5px var(--critical-text); }
 .field-error, .form-error { display: flex; align-items: flex-start; gap: 6px; margin: 6px 16px 0; font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--critical-text); }
 .field-error svg, .form-error svg { width: 13px; height: 13px; flex: none; margin-top: 2px; }
@@ -1350,7 +1407,7 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; }
 .search-field .search-glass { position: absolute; left: 8px; width: 17px; height: 17px; color: var(--glyph); pointer-events: none; }
 .search-field input {
   flex: 1; min-width: 0; height: 100%; padding: 0 32px; border: 0; background: none; outline: none;
-  font: var(--t-body); letter-spacing: var(--ls-body); color: var(--ink); border-radius: var(--r-sm);
+  font: var(--t-body); font-size: max(16px, 1rem); letter-spacing: var(--ls-body); color: var(--ink); border-radius: var(--r-sm);
   -webkit-appearance: none; appearance: none;
 }
 .search-field input::placeholder { color: var(--ink-2); }
@@ -1360,13 +1417,18 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; }
 .search-clear::after { content: ""; position: absolute; inset: -4px; }
 .search-clear svg { width: 17px; height: 17px; }
 .search-wrap.has-value .search-clear { display: grid; }
+/* „Abbrechen" exists only while the field has the focus: collapsed it is invisible to taps, the Tab key and
+   screen readers (visibility goes after the collapse, W22); on the desktop there is none. */
 .search-cancel {
   flex: none; max-width: 0; overflow: hidden; opacity: 0; padding: 0; margin: 0; min-height: 44px; border: 0; background: none;
-  color: var(--tint); font: var(--t-body); letter-spacing: var(--ls-body); white-space: nowrap;
-  transition: max-width var(--dur-fast) var(--ease-standard), opacity var(--dur-fast), padding var(--dur-fast);
+  color: var(--tint); font: var(--t-body); letter-spacing: var(--ls-body); white-space: nowrap; visibility: hidden;
+  transition: max-width var(--dur-fast) var(--ease-standard), opacity var(--dur-fast), padding var(--dur-fast), visibility 0s linear var(--dur-fast);
 }
 @media (max-width: 999px) {
-  .search-wrap.is-focused .search-cancel { max-width: 120px; opacity: 1; padding-left: 12px; }
+  .search-wrap.is-focused .search-cancel { max-width: 120px; opacity: 1; padding-left: 12px; visibility: visible; transition-delay: 0s; }
+}
+@media (min-width: 1000px) {
+  .search-cancel { display: none; }
 }
 /* legacy search box */
 .search { position: relative; flex: 1; min-width: 0; }
@@ -1441,6 +1503,7 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; }
 .sheet-hero .merchant { font: var(--t-title2); letter-spacing: var(--ls-title2); margin: 0; max-width: 100%; overflow-wrap: anywhere; }
 .sheet-amount { font: 700 2rem/1.2 var(--font); letter-spacing: var(--ls-title1); font-variant-numeric: normal; margin: 0; white-space: nowrap; }
 .sheet-amount.pos { color: var(--money-in); }
+.sheet-amount .cents { font-size: 0.5em; font-weight: 600; letter-spacing: 0; color: var(--ink-2); }
 .sheet-hero .meta { font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); margin: 0; }
 .sheet-hero .tag-row { margin-top: 8px; }
 
@@ -1448,11 +1511,16 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; }
 .tx-form .form-row .form-value { display: flex; align-items: center; gap: 8px; min-width: 0; }
 /* value rows stay on one line and end in „…" (the picker shows the full name) */
 .tx-form .form-row .form-value > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* the category name takes a second line before it ends in „…" (W17) */
+.tx-form .form-row.as-button[data-tx-action="category"] .form-value > span {
+  white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow-wrap: break-word; text-align: right;
+}
 .tx-form .tags-row { flex-wrap: wrap; padding-top: 6px; padding-bottom: 6px; }
 .tx-form .tags-row > label { align-self: center; }
 .tx-tags { display: flex; flex-wrap: wrap; gap: 6px; flex: 1; justify-content: flex-end; min-width: 0; }
 .tx-tags .chip { margin: 4px 0; }
-.tx-tag-input { width: 9rem; min-height: 30px !important; padding: 0 12px !important; border-radius: var(--r-pill) !important; background: var(--fill) !important; text-align: left !important; font: var(--t-subhead) !important; }
+/* the 30 px pill stays; its text is body size with the 16 px floor, so iOS does not zoom in (W07) */
+.tx-tag-input { width: 9rem; min-height: 30px !important; padding: 0 12px !important; border-radius: var(--r-pill) !important; background: var(--fill) !important; text-align: left !important; font: var(--t-body) !important; font-size: max(16px, 1rem) !important; letter-spacing: var(--ls-body); }
 .form-row > .label.tint { color: var(--tint); }
 /* a split booking: one row per part under „Kategorie" (name ends in „…", the amount stays whole) */
 .tx-part-row > .label { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 10px; color: var(--ink); }
@@ -1557,7 +1625,9 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; }
 .auth > .spinner { width: 28px; height: 28px; }
 
 /* privacy cover (security-model §3.12, used by app.js on visibilitychange): above everything */
-.privacy-cover { position: fixed; inset: 0; z-index: 2147483000; background: var(--bg); display: grid; place-items: center; }
+/* created once at start (hidden); html.is-covered shows it in the same frame, nothing is built then (W08) */
+.privacy-cover { position: fixed; inset: 0; z-index: 2147483000; background: var(--bg); display: none; place-items: center; }
+html.is-covered .privacy-cover { display: grid; }
 .privacy-cover .logo { width: 64px; height: 64px; border-radius: 14px; }
 
 /* ---------------- secure shell (F2): login, lock, blocked screens, password sheet ---------------- */

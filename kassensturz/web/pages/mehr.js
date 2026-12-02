@@ -842,9 +842,9 @@ function csvGuideSheet() {
       ${head("DKB: Girokonto, Gemeinschaftskonto, Kreditkarte")}
       ${steps(["Im Browser bei banking.dkb.de anmelden.", "Das Konto öffnen und zu „Umsätze“ wechseln.", "Den Zeitraum wählen, zum Beispiel die letzten 12 Monate.", "„Exportieren“ antippen und „CSV“ wählen.", "Für die Kreditkarte genauso, direkt bei der Karte."])}
       ${head("Trade Republic")}
-      ${steps(["In der App unten rechts auf dein Profil tippen.", "„Transaktionsexport“ öffnen und „CSV“ wählen.", "Die Datei sichern, zum Beispiel in „Dateien“, und hier wählen."])}
+      ${steps(["In der App: Profil → Kontoauszüge → Transaktionsexport.", "„CSV“ wählen.", "Die Datei sichern, zum Beispiel in „Dateien“, und hier wählen."])}
       ${head("Andere Banken")}
-      <p class="section-foot ms-guide-text">Jede CSV-Datei mit Datum und Betrag funktioniert, zum Beispiel von ING, Sparkasse, N26 oder comdirect. Im Online-Banking steht der Export meist unter „Umsätze“. Die Spalten erkennt Kassensturz selbst.</p>
+      <p class="section-foot ms-guide-text">Getestet mit den CSV-Dateien von DKB, Trade Republic, ING, Sparkasse, comdirect, N26, Volksbank, Commerzbank, Postbank, Deutsche Bank und Consorsbank. Im Online-Banking steht der Export meist unter „Umsätze“. Prüfe nach dem Import die Beträge.</p>
     </div>`, { detent: "large" });
 }
 

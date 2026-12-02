@@ -3,9 +3,10 @@
 
 import { api } from "./api.js";
 import {
-  $, actionSheet, avatar, busy, CHEVRON, copyText, disclosure, esc, html, icon, iconTile, menu, mount, on, raw, searchField, sheet, showError, switchRow, tag, toast,
+  $, actionSheet, avatar, busy, CHEVRON, copyText, disclosure, esc, focusKey, html, icon, iconTile, menu, mount, on, raw, refocus, searchField, sheet, showError,
+  switchRow, tag, toast,
 } from "./dom.js";
-import { ACCOUNT_TYPES, agoShort, dateShortDE, dayHead, eur, eurShort, eurWhole, maskIban, MONTHS, parseEuro, timeHM, weekdayShort } from "./format.js";
+import { ACCOUNT_TYPES, agoShort, dateShortDE, dayHead, eur, eurParts, eurShort, eurWhole, maskIban, MONTHS, parseEuro, timeHM } from "./format.js";
 
 let categoryCache = null;
 let accountCache = null;
@@ -60,20 +61,37 @@ export function budgetWords(b) {
   return { left, leftText, ofText, meta: `${leftText} · ${ofText}` };
 }
 
+// The short word of a bank for a row meta („DKB", „TR"); a name that does not shorten is left out rather
+// than ending in „…" (W17).
+const BANK_WORDS = [
+  [/trade\s*republic/i, "TR"], [/\bdkb\b/i, "DKB"], [/\bing\b|ing-diba/i, "ING"], [/sparkasse/i, "Sparkasse"], [/comdirect/i, "comdirect"],
+  [/\bn26\b/i, "N26"], [/volksbank|raiffeisen/i, "Volksbank"], [/commerzbank/i, "Commerzbank"], [/postbank/i, "Postbank"],
+  [/deutsche\s*bank/i, "Deutsche Bank"], [/consors/i, "Consorsbank"], [/paypal/i, "PayPal"], [/\bbar(geld)?\b|portemonnaie|kasse/i, "Bargeld"],
+];
+
+/** „DKB Girokonto" → „DKB"; a short own name (≤ 12 letters) stays; anything else → "". */
+export function bankWord(name) {
+  const text = String(name || "").trim();
+  if (!text) return "";
+  for (const [re, word] of BANK_WORDS) if (re.test(text)) return word;
+  return text.length <= 12 ? text : "";
+}
+
 const RECEIPT_GLYPH = () => html`<span class="meta tx-receipt" role="img" aria-label="Beleg vorhanden">${icon("receipt", { size: 13 })}</span>`;
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const validId = (id) => (typeof id === "number" && Number.isSafeInteger(id) && id > 0) || (typeof id === "string" && /^\d{1,12}$/.test(id) && Number(id) > 0);
 
 /**
  * One booking as a list row (§5.5): button with data-tx. Lead avatar, title (merchant, else
- * counterparty, else "Unbekannt"), meta with state prefix · category · account (the word „Gemeinsam"
+ * counterparty, else "Unbekannt"), meta with state prefix · category · account (only with
+ * showAccount: several accounts in one unfiltered list, then the short bank word „DKB", W17; the word „Gemeinsam"
  * instead of a joint account's name: never a symbol alone, design-spec §1.3), signed amount (income
  * green with „+"; transfers and not-counted grey, without „+"), and a 13 px receipt glyph („Beleg
  * vorhanden") under the amount when receipts are linked (tx.emails > 0). A split booking (§3.4
  * `split`) shows the split glyph and „aufgeteilt" instead of a category; in a list about one category
  * (`part_amount_cents`) the row shows the part and „Teil von …" under it. No chevron: it opens a sheet.
  */
-export function txRow(tx, { showDate = false, showAccount = true } = {}) {
+export function txRow(tx, { showDate = false, showAccount = false } = {}) {
   const pending = Boolean(tx.status && tx.status !== "booked");
   const name = tx.merchant || tx.counterparty || "Unbekannt";
   const split = tx.split === true || tx.split === 1;
@@ -92,7 +110,7 @@ export function txRow(tx, { showDate = false, showAccount = true } = {}) {
     if (tx.category) rest.push(tx.category);
   }
   if (tx.account_shared) rest.push("Gemeinsam");
-  else if (showAccount && tx.account_name) rest.push(tx.account_name);
+  else if (showAccount && bankWord(tx.account_name)) rest.push(bankWord(tx.account_name));
   const prefix = tx.is_transfer ? "" : pending ? "vorgemerkt · " : tx.excluded ? "nicht mitgezählt · " : "";
   const muted = Boolean(tx.is_transfer || tx.excluded);
   const shown = part !== null ? part : tx.amount_cents;
@@ -108,8 +126,11 @@ export function txRow(tx, { showDate = false, showAccount = true } = {}) {
   </button>`;
 }
 
-/** Day groups (§5.5): a .group-head ("Heute, Di. 1. Dez." + day sum) and a .group of rows per day. */
-export function txListByDay(items) {
+/**
+ * Day groups (§5.5): a .group-head ("Heute, Di. 1. Dez." + day sum, a level-3 heading) and a .group of
+ * rows per day. showAccount: see txRow().
+ */
+export function txListByDay(items, { showAccount = false } = {}) {
   const days = new Map();
   for (const tx of items || []) {
     if (!days.has(tx.booking_date)) days.set(tx.booking_date, []);
@@ -117,9 +138,15 @@ export function txListByDay(items) {
   }
   return html`${[...days.entries()].map(([day, txs]) => {
     const sum = txs.filter((t) => !t.is_transfer && !t.excluded).reduce((s, t) => s + t.amount_cents, 0);
-    return html`<div class="group-head day-head"><span>${dayHead(day)}</span><span>${sum ? eur(sum, { sign: true }) : ""}</span></div>
-      <div class="group list">${txs.map((tx) => txRow(tx))}</div>`;
+    return html`<div class="group-head day-head" role="heading" aria-level="3"><span>${dayHead(day)}</span><span>${sum ? eur(sum, { sign: true }) : ""}</span></div>
+      <div class="group list">${txs.map((tx) => txRow(tx, { showAccount }))}</div>`;
   })}`;
+}
+
+/** The booking sheet's amount like the page heroes: whole euros big, the cents small and grey (W17). */
+function amountHero(cents, income) {
+  const [euros, rest] = eurParts(cents);
+  return html`<p class="sheet-amount ${income ? "pos" : ""}"><span class="sr-only">${eur(cents, { sign: true })}</span><span aria-hidden="true">${income ? "+" : ""}${euros}<span class="cents">${rest}</span></span></p>`;
 }
 
 // ---------------------------------------------------------------------------- pickers
@@ -413,8 +440,8 @@ export async function openTransaction(id, { onChange } = {}) {
       <div class="sheet-hero">
         ${avatar(tx.group_key, tx.icon, { size: 56 })}
         <p class="merchant">${name()}</p>
-        <p class="sheet-amount ${income ? "pos" : ""}">${eur(tx.amount_cents, { sign: true })}</p>
-        <p class="meta">${weekdayShort(tx.booking_date)}, ${dateShortDE(tx.booking_date)}${tx.account_name ? ` · ${tx.account_name}` : ""}</p>
+        ${amountHero(tx.amount_cents, income)}
+        <p class="meta">${dayHead(tx.booking_date)}${tx.account_name ? ` · ${tx.account_name}` : ""}</p>
         ${states.length ? html`<div class="tag-row">${states}</div>` : ""}
       </div>
       <div class="form-group tx-form">
@@ -444,7 +471,10 @@ export async function openTransaction(id, { onChange } = {}) {
   const paint = () => {
     const note = root.querySelector('input[name="note"]');
     if (note) savedNote = note.value;
+    // The switch, row or chip that had the focus gets it back after the re-render (W10).
+    const key = root.contains(document.activeElement) ? focusKey(document.activeElement) : null;
     mount(root, view());
+    if (key) refocus(root, key);
   };
   // Remember the disclosure state the user chose. This listener runs before the document-level
   // toggle in dom.js, so the new state is the opposite of the current attribute.

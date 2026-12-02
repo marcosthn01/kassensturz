@@ -798,7 +798,7 @@ function assistantList(banks, ctx) {
     <div class="vb-search" role="search">${searchField({ name: "bank-search", placeholder: "Bank suchen", cancel: false })}</div>
     <div data-bank-group>${groupHead("Beliebt")}<div class="group">${popular.map((b) => bankRow(b, ctx))}</div></div>
     <div data-bank-group>${groupHead("Weitere Banken")}<div class="group">${others.map((b) => bankRow(b, ctx))}</div>
-      <p class="section-foot">Alle über die offizielle Bank-Schnittstelle – nur zum Lesen.</p></div>
+      <p class="section-foot">Per CSV-Datei aus dem Online-Banking – nur zum Lesen.</p></div>
     <p class="vb-none" data-none hidden>Keine Bank gefunden. Umsätze jeder Bank kannst du als CSV-Datei importieren.</p>
     <div data-ways>${groupHead("Weitere Wege")}
     ${group([
@@ -813,8 +813,8 @@ function assistantList(banks, ctx) {
 function csvSteps(b) {
   if (b.key === "traderepublic") {
     return steps([
-      html`Öffne die Trade-Republic-App und tippe auf <strong>Profil</strong>.`,
-      html`Fordere den <strong>Transaktionsexport</strong> als CSV-Datei an und sichere ihn.`,
+      html`Öffne die Trade-Republic-App: <strong>Profil</strong> → <strong>Kontoauszüge</strong> → <strong>Transaktionsexport</strong>.`,
+      html`Wähle <strong>CSV</strong> und sichere die Datei, zum Beispiel in „Dateien“.`,
       html`Importiere die Datei hier. Kassensturz rechnet Konto und Depot daraus aus.`,
     ]);
   }

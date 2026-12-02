@@ -7,7 +7,7 @@
 // date computed here, so the hero, the chart marker and every sentence name the same day.
 
 import { api } from "../lib/api.js";
-import { lineChart, tableView } from "../lib/charts.js";
+import { lineChart, sentence, tableView } from "../lib/charts.js";
 import {
   dateTile, emptyState, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section, segmented, sheet, skeleton,
 } from "../lib/dom.js";
@@ -30,21 +30,58 @@ export function dayWord(iso) {
 }
 
 /**
+ * The salary is late (api-contract §2.6 `forecast.salary_late`, {expected: "YYYY-MM-DD"} or null): the
+ * expected date, else "". Then no sentence on the Übersicht or the Prognose names a salary date (W01).
+ */
+export function salaryLate(f) {
+  const late = f && typeof f.salary_late === "object" && f.salary_late ? f.salary_late : null;
+  return late && ISO.test(late.expected || "") ? late.expected : "";
+}
+
+/** The explain line of both heroes while the salary is late (W01). */
+export function lateSentence(expected) {
+  return `Erwartet war es am ${dateShortDE(expected)}. Kassensturz rechnet bis dahin mit der nächsten Woche.`;
+}
+
+/** „heute" … „in 7 Tagen" within a week (past or future), else "" (a date tile shows the date, W17). */
+export function nearDay(iso) {
+  const word = relDay(iso);
+  return /^(heute|morgen|übermorgen|gestern|in \d Tagen|vor \d Tagen)$/.test(word) ? word : "";
+}
+
+/** What is likely left at the end of the period: free − usual spending until then (`forecast.usual_rest`), or null. */
+export function likelyLeft(f) {
+  return isCents(f?.free) && isCents(f?.usual_rest) ? f.free - f.usual_rest : null;
+}
+
+/**
  * Everything that depends on the period mode, built only from `forecast.period`:
  * until (sentence part), heroLabel, ok (status word), lowest (Prognose hero label), due (section),
  * explain (subtitle of the Übersicht), context (its later subtitle).
  */
-export function periodText(period) {
+export function periodText(period, { late = "" } = {}) {
   const p = period || {};
   const total = Number(p.days_total) || 0;
   const elapsed = Math.min(total, Math.max(0, Number(p.days_elapsed) || 0));
   const day = total ? ` · Tag ${elapsed} von ${total}` : "";
   const range = ISO.test(p.start || "") && ISO.test(p.end || "") ? `${dateShortDE(p.start)} – ${dateShortDE(p.end)}` : "";
+  if (late && p.mode === "salary") {
+    // The salary did not come on its day: no date for it anywhere, the calculation runs a week on (W01).
+    return {
+      mode: "salary", salaryDate: null, late, until: "bis zum Gehalt",
+      heroLabel: "Noch frei – dein Gehalt ist noch nicht da", ok: "Gehalt noch nicht da",
+      likely: "Voraussichtlich übrig – dein Gehalt ist noch nicht da",
+      lowest: "Tiefster Stand bis zum Gehalt", due: "Bis zum Gehalt fällig",
+      explain: "So viel Geld ist bis zum Gehalt noch frei.",
+      context: "Dein Gehalt ist noch nicht da",
+    };
+  }
   if (p.mode === "salary" && ISO.test(p.salary_date || "")) {
     const salary = dateShortDE(p.salary_date);
     return {
       mode: "salary", salaryDate: p.salary_date, until: "bis zum Gehalt",
       heroLabel: `Noch frei bis zum Gehalt am ${salary}`, ok: "Reicht bis zum Gehalt",
+      likely: "Voraussichtlich übrig bis zum Gehalt",
       lowest: "Tiefster Stand bis zum Gehalt", due: "Bis zum Gehalt fällig",
       explain: "So viel Geld ist bis zum nächsten Gehalt noch frei.",
       context: range ? `Gehaltsmonat ${range}${day}` : "",
@@ -55,6 +92,7 @@ export function periodText(period) {
     return {
       mode: "day", salaryDate: null, until: `bis zum ${end}`,
       heroLabel: `Noch frei bis zum ${end}`, ok: `Reicht bis zum ${end}`,
+      likely: `Voraussichtlich übrig am ${end}`,
       lowest: `Tiefster Stand bis zum ${end}`, due: `Bis zum ${end} fällig`,
       explain: `So viel Geld ist bis zum ${end} noch frei.`,
       context: range ? `Zeitraum ${range}${day}` : "",
@@ -65,18 +103,20 @@ export function periodText(period) {
   return {
     mode: "calendar", salaryDate: null, until: "bis Monatsende",
     heroLabel: "Noch frei bis Monatsende", ok: "Reicht bis Monatsende",
+    likely: "Voraussichtlich übrig am Monatsende",
     lowest: "Tiefster Stand bis Monatsende", due: "Bis Monatsende fällig",
     explain: "So viel Geld ist bis zum Monatsende noch frei.",
     context: name ? `${name}${day}` : "",
   };
 }
 
-/** Hero status line (§5.2): ok / tight / short, always glyph + word. */
+/** Hero status line (§5.2): ok / tight / short, always glyph + word; a late salary is a warning (W01). */
 export function heroStatus(f, words) {
   const days = Number(f.period?.days_left) || 0;
   let extra = "";
-  if (isCents(f.per_day) && f.per_day > 0) extra = days === 1 ? `${eurWhole(f.per_day)} für heute` : `etwa ${eurWhole(f.per_day)} pro Tag`;
+  if (isCents(f.per_day) && f.per_day > 0) extra = days === 1 ? `du kannst heute noch ${eurWhole(f.per_day)} ausgeben` : `du kannst etwa ${eurWhole(f.per_day)} pro Tag ausgeben`;
   if (f.status === "short") return { tone: "critical", text: `Es fehlen ${eurWhole(Math.max(0, Number(f.shortfall) || 0))}` };
+  if (words.late) return { tone: "warning", text: words.ok, extra };
   if (f.status === "tight") return { tone: "warning", text: "Wenig Spielraum", extra };
   return { tone: "good", text: words.ok, extra };
 }
@@ -92,9 +132,18 @@ export function calcGroup(f, words) {
   if (f.buffer > 0) rows.push({ label: "Puffer", cents: -f.buffer });
   if (f.reserve > 0) rows.push({ label: "Rücklage für Jahresverträge", cents: -f.reserve });
   const amount = (r) => html`<span class="amount ${r.income && r.cents > 0 ? "pos" : ""}" role="cell">${eur(r.cents, { sign: Boolean(r.income) })}</span>`;
+  // After „Noch frei": the usual spending until the end of the period and what is likely left then
+  // (W16) – the Prognose hero shows that last number, so hero and table end in the same amount.
+  const left = likelyLeft(f);
+  const end = ISO.test(f.period?.end || "") ? dateShortDE(f.period.end) : "";
+  const pace = isCents(f.pace) && f.pace > 0 ? ` (etwa ${eurWhole(f.pace)} pro Tag)` : "";
+  const usual = left !== null ? html`
+    <div class="form-row" role="row"><span class="label" role="rowheader">Übliche Ausgaben ${words.until}${pace}</span><span class="amount" role="cell">${eur(-f.usual_rest)}</span></div>
+    <div class="form-row total" role="row"><span class="label" role="rowheader">Voraussichtlich übrig${end ? ` am ${end}` : ""}</span><span class="amount ${left < 0 ? "alert" : ""}" role="cell">${eur(left)}</span></div>` : "";
   return html`<div class="group calc" role="table" aria-label="So rechnet Kassensturz">
     ${rows.map((r) => html`<div class="form-row" role="row"><span class="label" role="rowheader">${r.label}</span>${amount(r)}</div>`)}
     <div class="form-row total" role="row"><span class="label" role="rowheader">Noch frei</span><span class="amount ${f.free < 0 ? "alert" : ""}" role="cell">${eur(f.free)}</span></div>
+    ${usual}
   </div>`;
 }
 
@@ -102,12 +151,15 @@ const CALC_FOOT = "Puffer und Rücklage stellst du unter Einstellungen › Berec
 
 function paceSentence(f, words) {
   if (!isCents(f.pace) || f.pace <= 0) return "";
-  return `Ob es ${words.until} reicht, schätzt Kassensturz mit deinen üblichen Ausgaben außerhalb von Verträgen: etwa ${eurWhole(f.pace)} pro Tag.`;
+  const left = likelyLeft(f);
+  const end = ISO.test(f.period?.end || "") ? dateShortDE(f.period.end) : "";
+  const then = left !== null && end ? ` Dann bleiben am ${end} etwa ${eurWhole(left)}.` : "";
+  return `Kassensturz rechnet damit, dass du ${words.until} so weiter ausgibst wie bisher: etwa ${eurWhole(f.pace)} pro Tag.${then}`;
 }
 
-/** „So rechnet Kassensturz" sheet (§5.3): medium, read-only, close circle; foot „Prognose ansehen". */
+/** „So rechnet Kassensturz" sheet (§5.3): read-only, close circle; foot „Prognose ansehen" right under the content. */
 export function openCalcSheet(f, app) {
-  const words = periodText(f.period);
+  const words = periodText(f.period, { late: salaryLate(f) });
   const pace = paceSentence(f, words);
   const s = sheet("So rechnet Kassensturz", html`
     <p class="sheet-sub">‚Noch frei‘ ist, was du von deinen Alltagskonten noch ausgeben kannst, wenn ${words.until} alle erwarteten Zahlungen gebucht sind.</p>
@@ -145,7 +197,8 @@ function dueRows(f, words) {
   const rows = items.map((e) => row({
     lead: dateTile(e.date),
     title: e.name || "Vertrag",
-    meta: `${relDay(e.date)} · ${e.is_salary ? "Gehalt" : e.category || "Ohne Kategorie"}`,
+    // The tile shows the date; the meta says „in 3 Tagen" only within a week (W17).
+    meta: [nearDay(e.date), e.is_salary ? "Gehalt" : e.category || "Ohne Kategorie"].filter(Boolean).join(" · "),
     amount: e.amount,
     href: idOk(e.contract_id) ? `#/vertraege/${Number(e.contract_id)}` : undefined,
   }));
@@ -179,8 +232,9 @@ function drawChart(host, f, words, days) {
   const points = all.slice(0, Math.min(all.length, days + 1));
   const wide = window.matchMedia?.("(min-width: 1000px)").matches;
   const markers = [];
-  const salaryIndex = salaryIndexOf(points);
-  const salaryDate = salaryIndex >= 0 ? points[salaryIndex].x : words.salaryDate;
+  // A late salary has no day: no salary marker and no „Gehalt am …" (W01).
+  const salaryIndex = words.late ? -1 : salaryIndexOf(points);
+  const salaryDate = words.late ? "" : salaryIndex >= 0 ? points[salaryIndex].x : words.salaryDate;
   const lowDate = f.period_lowest?.date;
   const lowIndex = ISO.test(lowDate || "") ? points.findIndex((p) => p.x === lowDate) : -1;
   if (salaryIndex > 0) markers.push({ index: salaryIndex, label: "Gehalt" });
@@ -191,7 +245,7 @@ function drawChart(host, f, words, days) {
   const buffer = Number(f.buffer) || 0;
   const threshold = buffer > 0 ? { value: buffer, label: `Puffer ${eurWhole(buffer)}` } : { value: 0, label: "0 €" };
   const answer = lowIndex >= 0
-    ? `Tiefster Stand ${eurWhole(f.period_lowest.balance)} am ${dateShortDE(lowDate)}${salaryDate ? `, Gehalt am ${dateShortDE(salaryDate)}` : ""}`.replace(/\.?$/, ".")
+    ? sentence(`Tiefster Stand ${eurWhole(f.period_lowest.balance)} am ${dateShortDE(lowDate)}${salaryDate ? `, Gehalt am ${dateShortDE(salaryDate)}` : ""}`)
     : "Verlauf deiner Alltagskonten.";
   const chart = document.createElement("div");
   chart.className = "chart";
@@ -240,12 +294,24 @@ export async function render(view, route, app) {
     return null;
   }
 
-  const words = periodText(f.period);
+  const late = salaryLate(f);
+  const words = periodText(f.period, { late });
   const n = liquid.length;
   const lowDate = f.period_lowest?.date;
-  const explain = ISO.test(lowDate || "")
-    ? `${lowDate === todayISO() ? "Heute" : `Am ${dateShortDE(lowDate)}`}${words.mode === "salary" ? " – danach kommt dein Gehalt." : "."}`
-    : "";
+  // The hero shows what is likely left at the end of the period (the table's last line, W16); without
+  // `usual_rest` from the server it shows the lowest point as before.
+  const left = likelyLeft(f);
+  let heroSpec;
+  if (left !== null) {
+    const lines = [`Noch frei ${eurWhole(f.free)}, abzüglich deiner üblichen Ausgaben bis dahin.`];
+    if (late) lines.unshift(lateSentence(late));
+    heroSpec = { label: words.likely, cents: left, explain: lines.join(" ") };
+  } else {
+    const explain = ISO.test(lowDate || "")
+      ? `${lowDate === todayISO() ? "Heute" : `Am ${dateShortDE(lowDate)}`}${words.mode === "salary" && !late ? " – danach kommt dein Gehalt." : "."}`
+      : "";
+    heroSpec = { label: late ? words.heroLabel : words.lowest, cents: late ? f.free : f.period_lowest?.balance, explain: late ? lateSentence(late) : explain };
+  }
   const due = dueRows(f, words);
   const run = longRun(f);
   const initial = Math.min(60, Math.max(1, chartPoints(f).length - 1));
@@ -256,7 +322,7 @@ export async function render(view, route, app) {
       title: "Prognose", back,
       subtitle: { key: "prognose", explain: "So entwickeln sich deine Alltagskonten, wenn du so weitermachst wie bisher.", context: `Alltagskonten · ${n} ${n === 1 ? "Konto" : "Konten"}` },
     })}
-    ${hero({ id: "pg-hero", size: "md", label: words.lowest, cents: f.period_lowest?.balance, status: heroStatus(f, words), explain })}
+    ${hero({ id: "pg-hero", size: "md", ...heroSpec, status: heroStatus(f, words) })}
     <div class="pg-range">${segmented({ name: "pg-range", label: "Zeitraum der Prognose", value: rangeValue, options: RANGES.map((d) => ({ value: d, label: `${d} Tage` })) })}</div>
     <div class="card pg-chart-card">
       <figure class="chart-card">
