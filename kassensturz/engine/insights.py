@@ -123,6 +123,12 @@ def _dot(text: str) -> str:
     return text if text.endswith(".") else text + "."
 
 
+def _eur_sentence(cents: int) -> str:
+    """Whole euros in a budget sentence, like the budget rows (design-spec §1.5): „6 €“; a positive amount under
+    1 € reads „weniger als 1 €“ instead of „0 €“ or „1 €“."""
+    return "weniger als 1 €" if 0 < cents < 100 else format_eur_whole(cents)
+
+
 def _pct(new: int, old: int) -> str:
     if not old:
         return ""
@@ -342,23 +348,25 @@ def generate(db: Database, today: Optional[date] = None) -> list[dict]:
                 to_date(t["booking_date"]), subject=t["merchant"], transaction_ids=[t["id"]], amount_cents=t["amount_cents"])
 
     # Budgets. „Bis wann“ in the words of the period mode (design-spec §1.4: never „Zeitraum“ outside the settings).
+    # Every amount in whole euros, like the budget rows on Übersicht, Ausgaben and Budgets (design-spec §1.5).
     period = current_period(db, today)
     until = {"salary": "bis zum Gehalt", "calendar": "bis Monatsende"}.get(period.mode,
                                                                           f"bis {format_day_de(period.end, today)}")
     for b in budget_status(db, today, period):
         if b["state"] == "over":
-            body = (f"{format_eur(b['spent'])} von {format_eur(b['available'])} ausgegeben." if b["available"] > 0 else
-                    f"Durch Überziehungen der Vormonate liegt das Budget schon {format_eur(-b['available'])} im Minus.")
+            body = (f"{_eur_sentence(b['spent'])} von {_eur_sentence(b['available'])} ausgegeben." if b["available"] > 0 else
+                    f"Durch Überziehungen der Vormonate liegt das Budget schon {_eur_sentence(-b['available'])} im Minus.")
             add(f"budget:{b['category_id']}:over", "budget", "warn", "Budget überschritten", body, today, subject=b["name"],
                 category_id=b["category_id"])
         elif b["state"] == "warn":
             if b["projected"] > b["available"] and b["ratio"] < 0.8:
                 title = "Budget wird knapp"
-                body = (f"{format_eur(b['projected'] - b['available'])} über Plan, wenn du so weitermachst. "
-                        f"Noch {format_eur(b['left'])} übrig {_dot(until)}")
+                body = (f"{_eur_sentence(b['projected'] - b['available'])} über Plan, wenn du so weitermachst. "
+                        f"Noch {_eur_sentence(b['left'])} übrig {_dot(until)}")
             else:
                 title = "Budget fast aufgebraucht"
-                body = f"{format_eur(b['spent'])} von {format_eur(b['available'])} ausgegeben, noch {format_eur(b['left'])} übrig."
+                body = (f"{_eur_sentence(b['spent'])} von {_eur_sentence(b['available'])} ausgegeben, "
+                        f"noch {_eur_sentence(b['left'])} übrig.")
             add(f"budget:{b['category_id']}:warn", "budget", "info", title, body, today, subject=b["name"], category_id=b["category_id"])
 
     # Forecast.

@@ -585,8 +585,20 @@ async function openMerchants(c) {
   const period = data?.period && ISO_RE.test(data.period.start || "") && ISO_RE.test(data.period.end || "") ? data.period : r;
   const items = list(data?.items).filter((m) => m && isCents(m.total) && m.total > 0);
   mount(box, items.length
-    ? html`${group(items.map((m) => merchantRow(m, period, c.scope)))}<p class="section-foot">${plural(items.length, "Händler", "Händler")} · zusammen ${eurWhole(items.reduce((sum, m) => sum + m.total, 0))}</p>`
+    ? html`${group(items.map((m) => merchantRow(m, period, c.scope)))}<p class="section-foot">${merchantsFoot(items, r)}</p>`
     : html`<p class="sheet-sub">In diesem Zeitraum gab es keine Ausgaben bei Händlern.</p>`);
+}
+
+/**
+ * Foot of „Alle Händler": the count, and the sum only when it is the period's expenses. The merchant list
+ * holds only spending, while the hero and „Nach Kategorien" net refunds; a different sum would contradict them.
+ */
+export function merchantsFoot(items, r) {
+  const n = plural(items.length, "Händler", "Händler");
+  const sum = items.reduce((total, m) => total + m.total, 0);
+  if (isCents(r?.expenses) && sum === r.expenses) return `${n} · zusammen ${eurWhole(sum)}`;
+  const refunds = list(r?.groups).some((g) => g && isCents(g.total) && g.total < 0);
+  return refunds ? `${n}. Erstattungen sind hier nicht abgezogen.` : n;
 }
 
 function overviewBody(c) {

@@ -122,7 +122,7 @@ REVOKE_LOCKED = ("Zum Beenden der Freigabe braucht Kassensturz dein Passwort. Me
                  "im Enable-Banking-Kontrollzentrum.")
 REVOKE_FAILED = " Du kannst die Freigabe auch beenden, indem du die Application im Enable-Banking-Kontrollzentrum löschst."
 ONLY_NAME_AND_AUTO_SYNC = ("Hier lassen sich nur der Name und „Automatisch abrufen“ ändern. Den Bankzugang richtest du "
-                           "am Mac ein: kassensturz bank")
+                           "am Mac ein.")
 NO_PERIOD = "Kein Zeitraum mit Daten."
 # POST /api/import/csv with an `account_id` of the sample household (api-contract §3.15).
 DEMO_ACCOUNT_REFUSED = ("Beispielkonten nehmen keine echten Umsätze auf. Wähl „Automatisch erkennen“ oder ein "
@@ -145,8 +145,9 @@ RECEIPT_SUBJECT_LIMIT = 120  # a linked receipt's subject: one labelled line of 
 NOTE_LIMIT = 500  # the owner's note on a booking
 # GET /api/security/status `devices_note` (the pinned devices are changed only in the Mac's Terminal).
 DEVICES_ONLY_ON_MAC = "Freigegebene Geräte gibt es nur in der Installation auf deinem Mac."
-DEVICES_NOT_SET_UP = "Noch keine Geräte freigegeben. Am Mac im Terminal: kassensturz setup"
-DEVICES_NONE = "Kein Gerät freigegeben. Hinzufügen am Mac im Terminal: kassensturz geraete hinzufuegen"
+# One calm sentence, never a command: the „Am Mac einstellen“ sheet shows the command in its own block.
+DEVICES_NOT_SET_UP = "Noch keine Geräte zugelassen."
+DEVICES_NONE = "Kein Gerät zugelassen."
 MAILTO_MAX_BODY = 1800
 # „Buchung aufteilen“ (api-contract §3.4).
 SPLIT_MIN, SPLIT_MAX = 2, 10
@@ -961,8 +962,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         return "ok"
 
     STATUS_TEXTS = {
-        "setup": "Am Mac einrichten: kassensturz bank",
-        "auth_needed": "Bitte bei der Bank freigeben.",
+        "setup": "Einmal am Mac einrichten.",
+        "auth_needed": "Lesezugriff bei der Bank erlauben.",
         "error": "Der letzte Abruf ist fehlgeschlagen.",
     }
 

@@ -252,7 +252,7 @@ export function staleText(lastSyncAt, now = new Date()) {
 
 /**
  * Meta line of an attention row (§4.22): how old the bookings are (`last_sync_at`), else the
- * server's fixed German text (`error` / `error_text`, e.g. „Am Mac einrichten: kassensturz bank").
+ * server's fixed German text (`error` / `error_text`, e.g. „Einmal am Mac einrichten.").
  */
 export function attentionMeta(connection, now = new Date()) {
   const c = connection && typeof connection === "object" ? connection : {};
@@ -683,7 +683,7 @@ export async function openTransaction(id, { onChange } = {}) {
           <span class="form-value">${cat ? html`${avatar(cat.key, cat.icon, { size: 29 })}<span>${cat.name}</span>` : html`<span>Kategorie wählen</span>`}${CHEVRON}</span></button>
         <div class="form-row">${last
           ? html`<span class="label">Rest</span><span class="amount" data-split-last></span>`
-          : html`<label for="tx-part-${tx.id}-${i}">Betrag</label><input id="tx-part-${tx.id}-${i}" data-part-amount="${i}" value="${p.text}" inputmode="decimal" placeholder="0,00 €" autocomplete="off" enterkeyhint="next">`}
+          : html`<label for="tx-part-${tx.id}-${i}">Betrag</label><input id="tx-part-${tx.id}-${i}" data-part-amount="${i}" value="${p.text}" inputmode="decimal" placeholder="0,00" autocomplete="off" enterkeyhint="next"><span class="tx-part-unit" aria-hidden="true">€</span>`}
           ${parts.length > 2 ? html`<button type="button" class="btn plain icon tx-part-x" data-part-remove="${i}" aria-label="Teil ${i + 1} entfernen">${icon("close", { size: 16 })}</button>` : ""}</div>
       </div>`;
     };

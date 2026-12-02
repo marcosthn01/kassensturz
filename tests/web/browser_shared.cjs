@@ -371,7 +371,7 @@ const settled = (page, prefix) => page.waitForFunction((p) => {
       out.tableOpen = [...details.querySelectorAll("tbody tr")].map((tr) => tr.textContent.trim());
 
       const rows = shared.attentionRows([
-        { id: 3, name: "DKB <b>x</b>", status_kind: "auth_needed", error: "Bitte bei der Bank freigeben." },
+        { id: 3, name: "DKB <b>x</b>", status_kind: "auth_needed", error: "Lesezugriff bei der Bank erlauben." },
         { id: 4, name: "TR", status_kind: "error", error_text: "Abruf fehlgeschlagen." },
         { id: 5, bank: "Sparkasse", status_kind: "setup" },
         { id: 6, name: "Ok", status_kind: "ok" },
@@ -432,7 +432,7 @@ const settled = (page, prefix) => page.waitForFunction((p) => {
     check("table_rows_lazy", helpers.tableClosed === 0 && helpers.tableOpen.length === 2 && helpers.tableOpen[1].startsWith("Feb."), JSON.stringify(helpers));
     const att = helpers.attention;
     check("attention_rows", att.length === 3 && !helpers.attentionHtml
-      && att[0].title === "DKB <b>x</b>: Freigabe nötig" && att[0].meta === "Bitte bei der Bank freigeben." && att[0].href === "#/konten/verbindungen?login=3"
+      && att[0].title === "DKB <b>x</b>: Freigabe nötig" && att[0].meta === "Lesezugriff bei der Bank erlauben." && att[0].href === "#/konten/verbindungen?login=3"
       && att[1].title === "TR: Abruf fehlgeschlagen" && att[1].meta === "Abruf fehlgeschlagen."
       && att[2].title === "Sparkasse: Einrichtung fehlt" && att.every((a) => a.button === "Ansehen"), JSON.stringify(att));
     check("setting_row_title_whole", !helpers.settingTitle.cut, JSON.stringify(helpers.settingTitle));

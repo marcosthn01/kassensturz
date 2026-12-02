@@ -53,30 +53,34 @@ ORDER = re.compile(r"[A-Za-z0-9/-]{4,40}\Z")
 SETUP_COMMAND = "kassensturz yahoo einrichten"
 STATUS_COMMAND = "kassensturz yahoo status"
 
-# One fixed German sentence per result code of the fetcher (kassensturz_mail/fetch.py CODES).
+# One fixed German sentence per result code of the fetcher (kassensturz_mail/fetch.py CODES). The owner meets the
+# fetcher everywhere under one name, „das Belege-Programm“ (app, self-check, Terminal); a setup sentence names what he
+# sets up, „die E-Mail-Belege“, and never carries the command (that is `command`).
+REDO_SETUP = "Richte die E-Mail-Belege am Mac neu ein."
 TEXTS = {
     "ok": "Der letzte Abruf hat geklappt.",
     "partial": "Der letzte Abruf hat geklappt; weitere Mails holt der nächste Abruf.",
-    "not_configured": "Das App-Passwort für Yahoo fehlt. Richte den Abholer neu ein.",
-    "keychain": "Der Abholer konnte das App-Passwort nicht lesen. Richte den Abholer neu ein.",
-    "secret": "Das App-Passwort des Abholers ist nicht so geschützt, wie es sein soll. Der Abholer hat es deshalb "
-              "nicht benutzt. Richte den Abholer neu ein.",
-    "login_failed": "Yahoo hat die Anmeldung abgelehnt. Wurde das App-Passwort widerrufen? Richte den Abholer mit "
-                    "einem neuen App-Passwort neu ein.",
-    "tls": "Die sichere Verbindung zu Yahoo ist fehlgeschlagen (Zertifikat). Der Abholer hat nichts gesendet.",
+    "not_configured": f"Das App-Passwort für Yahoo fehlt. {REDO_SETUP}",
+    "keychain": f"Das Belege-Programm konnte das App-Passwort nicht lesen. {REDO_SETUP}",
+    "secret": "Das App-Passwort des Belege-Programms ist nicht so geschützt, wie es sein soll. Das Belege-Programm hat "
+              f"es deshalb nicht benutzt. {REDO_SETUP}",
+    "login_failed": "Yahoo hat die Anmeldung abgelehnt. Wurde das App-Passwort widerrufen? Richte die E-Mail-Belege am "
+                    "Mac mit einem neuen App-Passwort neu ein.",
+    "tls": "Die sichere Verbindung zu Yahoo ist fehlgeschlagen (Zertifikat). Das Belege-Programm hat nichts gesendet.",
     "network": "Yahoo war nicht erreichbar. Besteht eine Internetverbindung?",
     "timeout": "Yahoo hat nicht rechtzeitig geantwortet. Der nächste Abruf versucht es wieder.",
-    "not_read_only": "Yahoo hat nicht bestätigt, dass das Postfach nur zum Lesen geöffnet ist. Der Abholer hat "
+    "not_read_only": "Yahoo hat nicht bestätigt, dass das Postfach nur zum Lesen geöffnet ist. Das Belege-Programm hat "
                      "deshalb nichts gelesen.",
     "server": "Yahoo hat unerwartet geantwortet. Der nächste Abruf versucht es wieder.",
-    "senders": "Die Absenderliste des Abholers ist beschädigt. Der Abholer liest nichts, bis sie repariert ist.",
-    "spool_full": "Es warten schon viele Belege darauf, dass Kassensturz sie übernimmt. Der Abholer pausiert so lange.",
-    "spool_unsafe": "Der Ordner für die Belege ist kein normaler eigener Ordner. Der Abholer schreibt dort nichts.",
-    "internal": "Im Abholer ist ein unerwarteter Fehler aufgetreten.",
-    "stuck": "Eine Mail ließ sich zweimal hintereinander nicht fertig lesen. Der Abholer hat sie übersprungen; der "
-             "nächste Abruf macht mit den neueren weiter.",
+    "senders": "Die Absenderliste des Belege-Programms ist beschädigt. Es liest nichts, bis sie repariert ist.",
+    "spool_full": "Es warten schon viele Belege darauf, dass Kassensturz sie übernimmt. Das Belege-Programm pausiert so "
+                  "lange.",
+    "spool_unsafe": "Der Ordner für die Belege ist kein normaler eigener Ordner. Das Belege-Programm schreibt dort nichts.",
+    "internal": "Im Belege-Programm ist ein unerwarteter Fehler aufgetreten.",
+    "stuck": "Eine Mail ließ sich zweimal hintereinander nicht fertig lesen. Das Belege-Programm hat sie übersprungen; "
+             "der nächste Abruf macht mit den neueren weiter.",
 }
-UNKNOWN_TEXT = "Der Abholer hat einen unbekannten Zustand gemeldet."
+UNKNOWN_TEXT = "Das Belege-Programm hat einen unbekannten Zustand gemeldet."
 OK_CODES = ("ok", "partial")
 # Codes that need a new setup rather than a look at the status.
 SETUP_CODES = ("not_configured", "login_failed", "keychain", "secret")

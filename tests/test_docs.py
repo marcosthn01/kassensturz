@@ -109,7 +109,7 @@ TERMINAL_TEXTS = [
     "Deine Yahoo-Adresse",
     "App-Passwort von Yahoo",
     "Die Anmeldung klappt, und Yahoo hat das Postfach nur zum Lesen geöffnet.",
-    "Den Abholer ohne Sandbox einrichten?",
+    "Das Belege-Programm ohne Sandbox einrichten?",
     "Alle Punkte erledigt.",
 ]
 

@@ -175,7 +175,7 @@ overspent budget; „mehr/weniger als üblich" is never red (warning or `--ink-2
   - When a connection needs a login, the gear shows an 8 px dot in `--critical`. Its aria-label becomes „Einstellungen – 1 Bankverbindung braucht eine Anmeldung".
   - The dot is never the only signal: Übersicht and Konten also show an attention row (§4.22).
 - **Plus** sits left of the gear, only where something can be added:
-  - Buchungen: „Buchung hinzufügen" (sheet)
+  - Buchungen: „Buchung von Hand eintragen" (sheet; W19: says that the bank's bookings come by themselves)
   - Verträge: „Vertrag hinzufügen" (sheet)
   - (Konten has no plus: the page already shows the row „Konto verbinden", W19.)
 - At most two buttons per title row.
@@ -330,7 +330,7 @@ Nothing is dropped and nothing is maintained twice.
 | Feature | Surface (0 taps) | One tap away | In Einstellungen |
 |---|---|---|---|
 | Noch frei bis zum Gehalt | Übersicht hero | „Wie rechnet Kassensturz das?" sheet (table) | Berechnung: Zeitraum, Puffer, Rücklage |
-| Kontostand-Prognose | Übersicht › Prognose card (scrubbable) | `#/start/prognose`: full chart, events, „So rechne ich" | – |
+| Kontostand-Prognose | Übersicht › Prognose card (scrubbable) | `#/start/prognose`: full chart, events, „So rechnet Kassensturz" | – |
 | Anstehende Buchungen | Übersicht › „Nächste 7 Tage" (≤ 5) | Prognose › „Bis zum Gehalt fällig" (all); Vertrag › „Demnächst" | – |
 | Kontoübersicht / Gesamtsaldo | Übersicht › „Alltagskonten" row (expands inline) | Konten tab (Wallet strips, Vermögen hero) | Konten (what counts, hide, manual accounts) |
 | Multibanking (DKB, Trade Republic, PSD2, FinTS, CSV, E-Mail, Apple Pay) | Konten (+); attention rows when broken; Einrichten step 1; demo pill | `#/konten/verbinden` assistant; `#/konten/verbindungen` | „Bankverbindungen" row (→ Konten), Apple Pay, Import & Export |
@@ -676,7 +676,7 @@ html { font-size: 106.25%; }
     --data-ink: #e5e5ea;       /* 13.6 on #1c1c1e */
     --data-muted: #48484a;     /* 1.9 – same rule as light */
     --data-track: #3a3a3c;
-    --meter-track: #17395d;    /* fill on it 3.4 */
+    --meter-track: var(--data-track);  /* graphite fill on it 9.0 (W07; as built the dark blocks inherit it) */
     --meter-warn-track: #44371c;
     --meter-over-track: #422224;
     --mat-bar: rgba(18, 18, 20, 0.8);
@@ -746,7 +746,7 @@ html { font-size: 106.25%; }
   --data-ink: #e5e5ea;
   --data-muted: #48484a;
   --data-track: #3a3a3c;
-  --meter-track: #17395d;
+  --meter-track: var(--data-track);
   --meter-warn-track: #44371c;
   --meter-over-track: #422224;
   --mat-bar: rgba(18, 18, 20, 0.8);
@@ -922,7 +922,7 @@ The light-mode contrast WARN **obligates** printed names and amounts beside ever
 | `--critical-text` on `--critical-soft` | 4.6 | 5.0 |
 | Avatar glyph on avatar background (16 % / 55 % mix) | 4.45–7.6 | 5.3–6.0 (4.5–4.9 inside sheets) |
 | `--data-ink` on surface | 11.3 | 13.6 |
-| `--meter-fill` on `--meter-track` | 3.3 | 3.4 |
+| `--meter-fill` on `--meter-track` (graphite on `--data-track`) | 9.0 | 9.0 |
 | Wallet text (`--acct-ink` / `--acct-ink-2`) on the darkest/lightest strip | ≥ 8.6 / ≥ 5.6 | same |
 | `--warning` glyph on a Wallet strip | 5.6 (giro) | same |
 
@@ -1367,7 +1367,7 @@ a.item:active, button.item:active { background: var(--fill-pressed); }
 | Single magnitude series | balance lines (Prognose, Vermögen) | `--chart-line` (blue) line + 10 % area |
 | Emphasis (one mark among context) | Verlauf columns, category 6-period columns | selected `--data-ink` (graphite), others `--data-muted` |
 | One series of named rows | ranked category bars, Unterkategorien | `--data-ink` for every bar, never per-category colours. Identity comes from the tinted avatar and the printed name. |
-| One ratio against a limit | meters | `--meter-fill` blue on `--meter-track`; warning / critical by state; neutral ratio `--data-ink` on `--data-track` |
+| One ratio against a limit | meters | `--meter-fill` graphite (`--data-ink`) on `--meter-track` (`--data-track`), never the tint (W07); warning / critical by state |
 | State | – | status tokens only, with a glyph and a word |
 
 - The tint (`--tint`, `--tint-fill`) is never used for a data mark.
@@ -1573,8 +1573,8 @@ a.item:active, button.item:active { background: var(--fill-pressed); }
 
 **Parts.**
 - `.sheet-grabber`: `width: 36px; height: 5px; border-radius: 3px; background: var(--fill-2); margin: 6px auto 0; border: 0;` Hit area 44 × 24 via `::after`. A tap toggles medium ↔ large.
-- `.sheet-head`: `display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; min-height: 56px; padding: 0 16px;`
-  - `.sheet-title`: `font: var(--t-headline); letter-spacing: var(--ls-headline); margin: 0; max-width: 60vw;` ellipsis.
+- `.sheet-head`: `display: grid; grid-template-columns: minmax(max-content, 1fr) minmax(0, max-content) minmax(max-content, 1fr); align-items: center; gap: 8px; min-height: 56px; padding: 0 16px;` Lead and trail keep their width.
+  - `.sheet-title`: `font: var(--t-headline); letter-spacing: var(--ls-headline); margin: 0; min-width: 0; text-align: center; text-wrap: balance; overflow-wrap: break-word;` Never „…" (W08): a title that does not fit between lead and trail wraps to a second, balanced line, breaking between words.
 - `.sheet-close`: 30 px circle, `background: var(--fill-2); color: var(--ink-2);` with a 12 px ✕ (stroke 2.4). 44 px target. aria-label „Schließen".
 - Header rule:
   - A sheet with unsaved edits shows „Abbrechen" (leading) and „Sichern" or „Fertig" (trailing, strong).
@@ -2018,7 +2018,7 @@ y  59 ┌───────────────────────�
 
   When `days_left === 1`, the extra reads „ · für heute".
 - Explain (permanent): „Miete, Abos und Sparraten bis dahin sind schon abgezogen."
-- Link: „Wie rechnet Kassensturz das?" opens the „So rechne ich" sheet (§5.3).
+- Link: „Wie rechnet Kassensturz das?" opens the „So rechnet Kassensturz" sheet (§5.3).
 
 **4. Prognose card.**
 - A `.card` with a header row link to `#/start/prognose`: „Prognose" (`--t-headline`) + „ · Alltagskonten, 60 Tage" (`--t-subhead` `--ink-2`) + chevron. The link is 44 px tall.
@@ -2079,16 +2079,15 @@ y  59 ┌───────────────────────�
   - avatar, title = category, end = tag („wird knapp" warning / „überschritten" critical)
   - body: dense meter with today tick, plus meta „noch {eur(left)} übrig · {spent} von {available} €"
   - → `#/ausgaben/budgets`
-- Last row (`.no-lead`):
-  - no budget at risk: „Alle {n} Budgets im Plan" with end tag good „im Plan"
-  - otherwise: „{n} weitere Budgets im Plan" with a chevron
+- No budget at risk: one `.no-lead` row „Alle {n} Budgets" („Dein Budget" for one) with meta „zusammen noch {eurWhole(budgets_left)} übrig" and end tag good „im Plan" → `#/ausgaben/budgets`.
+- Budgets at risk and more budgets than rows: no extra row; the section link reads „Alle {n}" (lead decision: the Übersicht stays within 1,950 px and shows only the budgets that need a look).
 
 **9. „Konten".** Link „Alle" → `#/konten`.
 - Row 1 is a disclosure:
   - icon tile `bank`, title „Alltagskonten", end amount `liquid.total`, chevron-down.
   - Expanded: one row per `liquid.accounts` item (name, shared glyph, meta „Girokonto · vor 2 Std.", amount), then „Alle Konten" with a chevron → `#/konten`.
 - Row 2:
-  - `goal_top` present: avatar (goal icon) + title + body meter (dense, blue, tick when there is a deadline) + meta „1.240 von 2.000 € · noch 127 € im Monat" → `#/konten/ziel/{id}`.
+  - `goal_top` present: avatar (goal icon) + title + body meter (dense, graphite, tick when there is a deadline) + meta „1.240 von 2.000 € · 109 € pro Monat bis {Monat}" (W21: never „noch … im Monat") → `#/konten/ziel/{id}`.
   - no goals: row „Sparziel anlegen" (icon tile `target`, title in `--tint`), meta „Urlaub, Umzug, neues Rad – Kassensturz rechnet, wie viel du pro Monat brauchst." → `#/konten/ziel/neu`.
 
 **10. Trust line** (§4.25), from `overview.last_sync_at`.
@@ -2113,9 +2112,9 @@ y  59 ┌───────────────────────�
 
 **Desktop.** Two columns (§2.7). The Prognose card's chart grows to 120 px.
 
-### 5.3 „So rechne ich" sheet and Prognose page (owner: start)
+### 5.3 „So rechnet Kassensturz" sheet and Prognose page (owner: start)
 
-**„So rechne ich" sheet.** Medium, read-only, close circle, title „So rechne ich".
+**„So rechnet Kassensturz" sheet.** Medium, read-only, close circle, title „So rechnet Kassensturz" (W47: the app never speaks as „ich").
 - Lead text (`--t-subhead` `--ink-2`): „‚Noch frei' ist, was auf deinen Alltagskonten übrig bleibt, wenn bis zum Gehalt alle erwarteten Zahlungen gebucht sind."
 - A `.group` of `.form-row` lines. Label on the left, amount on the right in tabular figures. The first column is the label, so this group doubles as the table view of the hero.
 
@@ -2148,15 +2147,15 @@ y  59 ┌───────────────────────�
   - markers: Gehalt, Tiefster Stand, end
   - tooltip with that day's `events`
   - table view: Datum | Stand | Buchungen an dem Tag
-- **Section „So rechne ich":** the same group as the sheet, always visible.
+- **Section „So rechnet Kassensturz":** the same group as the sheet, always visible.
 - **Section „Bis zum Gehalt fällig"** (count on the right): every `forecast.upcoming` event up to `period.end`, as date-lead rows → contract.
 - **Section „Auf Dauer":** a card with one sentence (`--t-body`):
-  - runway date: „Wenn du so weitermachst, reicht dein Geld bis {date} ({relDay})."
-  - `monthly_net ≥ 0`: „Auf Dauer reicht es: Im Schnitt bleiben dir {eurWhole} pro Monat übrig."
-  - otherwise: „Dein Geld reicht über ein Jahr. Im Schnitt gibst du aber {eurWhole} pro Monat mehr aus, als reinkommt."
+  - runway date: „Wenn du so weitermachst, reicht dein Geld bis zum {date} ({relDay})."
+  - `monthly_net ≥ 0`: „Im Schnitt kommt jeden Monat {eurWhole} mehr rein, als rausgeht." (W04: the head already says „Auf Dauer", and „übrig" is only for budgets)
+  - otherwise: „Dein Geld reicht über ein Jahr. Im Schnitt geht aber jeden Monat {eurWhole} mehr raus, als reinkommt."
 - **Last group:** row „Welche Konten zählen?" › → `#/einstellungen/konten`.
 - **Empty** (no liquid account): empty state „Noch keine Prognose", text „Sobald ein Alltagskonto verbunden ist, rechnet Kassensturz hier Tag für Tag voraus.", button [Konto verbinden].
-- **Desktop:** chart height 260. „So rechne ich" and „Bis zum Gehalt fällig" sit side by side at ≥ 1200 px.
+- **Desktop:** chart height 260. „So rechnet Kassensturz" and „Bis zum Gehalt fällig" sit side by side at ≥ 1200 px.
 
 ### 5.4 Hinweise `#/start/hinweise` (owner: start)
 
@@ -2192,7 +2191,7 @@ y  59 ┌───────────────────────�
       ││     Zwischen deinen Konten           ││
 ```
 
-**Header.** Title „Buchungen"; actions: plus „Buchung hinzufügen" → new booking sheet; gear.
+**Header.** Title „Buchungen"; actions: plus „Buchung von Hand eintragen" → new booking sheet; gear.
 
 **Search.**
 - `searchField({name: "q", placeholder: "Händler, Zweck, Notiz oder Betrag"})`.
@@ -2308,7 +2307,7 @@ Foot: primary „{n} Buchungen anzeigen". `n` updates live from `GET /api/transa
 
 #### 5.5.3 New booking sheet
 
-- Title „Buchung hinzufügen", lead „Abbrechen", trail „Sichern" (disabled until amount and account are valid).
+- Title „Buchung von Hand eintragen", lead „Abbrechen", trail „Sichern" (disabled until amount and account are valid).
 - Body:
   - segmented [Ausgabe | Einnahme]
   - `amountInput`
@@ -2763,7 +2762,7 @@ Every row → `#/vertraege/{id}` (price rows with `?focus=preis`).
 - Rows (`a.item` → `#/konten/ziel/{id}`):
   - avatar with `--c: var(--cat-other)` and the goal's icon
   - title, end `--t-subhead` 600 „{progress} %"
-  - body: meter (blue; tick at `expected_now/target` when there is a deadline; state ok; done = full)
+  - body: meter (graphite; tick at `expected_now/target` when there is a deadline; state ok; done = full)
   - meta „{eurWhole(saved)} von {eurWhole(target)} € · {eurWhole(per_month_needed)} pro Monat bis {Monat Jahr}" (not „noch … im Monat", which reads as „still this month"; W21); without a deadline: „· noch {eur} bis zum Ziel"
   - group footer „Der Strich zeigt, wo du heute stehen solltest." (when a goal has a deadline)
   - tag warning „hinkt hinterher" when `status === "behind"`; tag good „Erreicht" when done
@@ -2839,7 +2838,7 @@ Every row → `#/vertraege/{id}` (price rows with `?focus=preis`).
      - `done`: good „Erreicht"
      - `open`: no status
    - extra „ · {progress} % von {eurWhole(target)}"
-   - meter (blue; tick at the expected ratio when there is a deadline)
+   - meter (graphite; tick at the expected ratio when there is a deadline)
    - explain:
      - deadline: „Noch {eurWhole(target−saved)} – etwa {eurWhole(per_month_needed)} pro Monat bis {Monat Jahr}."
      - no deadline: „Noch {eur} bis zum Ziel."
@@ -3546,7 +3545,7 @@ New settings, added to `SETTINGS` in `app.py` with validation in `PATCH /api/set
 **UI.**
 - Verträge row → Rücklage sheet with the list and the switch.
 - Einstellungen › Berechnung switch.
-- „So rechne ich" row (§5.3, §5.10.3).
+- „So rechnet Kassensturz" row (§5.3, §5.10.3).
 
 **Backend.**
 - `GET /api/contracts` adds `reserve: {monthly, items: [{id, name, interval_label, amount, yearly, monthly_share, next_date, group_key, icon}]}`.
@@ -3556,7 +3555,7 @@ New settings, added to `SETTINGS` in `app.py` with validation in `PATCH /api/set
 
 **AC.**
 - Toggling the setting lowers `forecast.free` by exactly `reserve.monthly`.
-- The „So rechne ich" table still sums to `free`.
+- The „So rechnet Kassensturz" table still sums to `free`.
 
 ### 7.11 Kündigungsfrist presets (improve)
 

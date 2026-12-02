@@ -144,7 +144,7 @@ function checkSummary(status) {
 
 // ---------------------------------------------------------------------------- root
 
-// The program version from GET /api/settings (read-only `version`, e.g. "0.1.0"); anything that does not
+// The program version from GET /api/settings (read-only `version`, e.g. "1.0.0"); anything that does not
 // look like a version is left out rather than shown.
 const VERSION = /^\d{1,4}(?:\.\d{1,4}){0,3}(?:[-+][0-9A-Za-z.]{1,20})?$/;
 const versionName = (settings) => (typeof settings?.version === "string" && VERSION.test(settings.version) ? `Kassensturz ${settings.version}` : "Kassensturz");

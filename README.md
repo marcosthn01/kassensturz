@@ -56,7 +56,8 @@ Notfall-Sperre).
 - **Apple Pay sofort sichtbar:** Ein iPhone-Kurzbefehl meldet jede Apple-Pay-Zahlung. Sie zählt sofort als
   „vorgemerkt“ und wird später mit der Buchung der Bank zusammengeführt.
 - **Belege aus deinem Yahoo-Postfach** (freiwillig): Kaufbelege von Amazon, PayPal & Co. ordnet Kassensturz deinen
-  Buchungen zu. Sie holt ein eigener Abholer, der nur lesen kann ([unten](#e-mail-belege-aus-deinem-yahoo-postfach)).
+  Buchungen zu. Sie holt ein eigenes kleines Programm, das Belege-Programm, das nur lesen kann
+  ([unten](#e-mail-belege-aus-deinem-yahoo-postfach)).
 - **Verschlüsselte Sicherungen** schreibt der Mac jeden Tag selbst. Öffnen kann sie nur dein Kassensturz-Passwort.
 
 ## Was Kassensturz nie kann
@@ -71,7 +72,7 @@ Das gilt durch den Aufbau des Programms, nicht durch eine Einstellung:
   **Zugriff auf Kontoinformationen**, nie einen Betrag und nie einen Empfänger.
 - **Keinen Schlüssel speichern, mit dem man Geld bewegen könnte:** keine DKB-PIN, kein Online-Banking-Passwort,
   keine Trade-Republic-PIN oder -Sitzung. Kassensturz selbst bekommt auch kein E-Mail-Passwort: Dein Yahoo-Postfach
-  liest nur ein eigener, abgeschotteter Abholer, und der kann nur lesen (siehe [E-Mail-Belege](#e-mail-belege-aus-deinem-yahoo-postfach)).
+  liest nur das eigene, abgeschottete Belege-Programm, und das kann nur lesen (siehe [E-Mail-Belege](#e-mail-belege-aus-deinem-yahoo-postfach)).
 - **Keinen Bankzugang über das Netz anlegen oder ändern.** Das geht nur am Mac im Terminal (`kassensturz bank`).
 - **Nicht aus dem Internet oder dem WLAN erreichbar sein.** Nur die Geräte, die du am Mac freigibst (normalerweise
   dein iPhone), kommen über Tailscale heran, und auch nur mit deinem Kassensturz-Passwort.
@@ -192,25 +193,26 @@ Kassensturz deinen Buchungen zu. Bei einer PayPal-Zahlung steht dann zum Beispie
 
 So ist es gebaut ([docs/build-plan.md](docs/build-plan.md) §4, [Sicherheitsmodell §3.24](docs/security-model.md)):
 
-- Ein **eigener Abholer** schaut alle 30 Minuten in dein Yahoo-Postfach. Er ist ein getrenntes Programm in einer
-  eigenen Sandbox: Er darf nur mit Yahoo sprechen und nur in seinen Beleg-Ordner schreiben. An deine
-  Kassensturz-Daten kommt er nicht heran.
-- Er **kann nur lesen.** Er öffnet das Postfach nur zum Lesen, sendet keine Mail, löscht und verschiebt nichts und
-  markiert nichts als gelesen. Er liest nur Mails der Absender auf seiner Liste (`kassensturz_mail/senders.txt`) und
+- Ein eigenes kleines Programm, das **Belege-Programm**, schaut alle 30 Minuten in dein Yahoo-Postfach. Es läuft
+  getrennt von Kassensturz in einer eigenen Sandbox: Es darf nur mit Yahoo sprechen und nur in seinen Beleg-Ordner
+  schreiben. An deine Kassensturz-Daten kommt es nicht heran.
+- Es **kann nur lesen.** Es öffnet das Postfach nur zum Lesen, sendet keine Mail, löscht und verschiebt nichts und
+  markiert nichts als gelesen. Es liest nur Mails der Absender auf seiner Liste (`kassensturz_mail/senders.txt`) und
   nur solche, die Yahoo als echt bestätigt hat.
-- Er **speichert nur das Nötigste:** Händler, Betrag, Datum, Bestellnummer, die Absender-Domain (z. B. `amazon.de`)
+- Es **speichert nur das Nötigste:** Händler, Betrag, Datum, Bestellnummer, die Absender-Domain (z. B. `amazon.de`)
   und den Betreff. Nie die ganze Mail, nie deine Adresse.
-- Dafür braucht er ein **App-Passwort von Yahoo** (nicht dein normales Yahoo-Passwort). Du gibst es nur am Mac im
-  Terminal ein: `kassensturz yahoo einrichten`. Es liegt dann im Schlüsselbund deines Macs; nur der Abholer liest es
-  dort. Kassensturz selbst bekommt es nie, und in der App gibt es kein Feld dafür. Wie du das App-Passwort bei Yahoo
-  bekommst, steht Schritt für Schritt in [docs/mac-einrichtung.md](docs/mac-einrichtung.md) (Schritt 18).
-- Ehrlich: Mit dem App-Passwort selbst könnte man bei Yahoo Mails lesen und senden. Der Abholer nutzt es nur zum
-  Lesen. Wer deinen entsperrten Mac in der Hand hat, könnte es aus dem Schlüsselbund holen – wie bei jedem
+- Dafür braucht es ein **App-Passwort von Yahoo** (nicht dein normales Yahoo-Passwort). Du gibst es nur am Mac im
+  Terminal ein: `kassensturz yahoo einrichten`. Es liegt dann in einem eigenen, geschützten Ordner auf deinem Mac,
+  den nur das Belege-Programm lesen darf, nicht im Schlüsselbund. Kassensturz selbst bekommt es nie, und in der App
+  gibt es kein Feld dafür. Wie du das App-Passwort bei Yahoo bekommst, steht Schritt für Schritt in
+  [docs/mac-einrichtung.md](docs/mac-einrichtung.md) (Schritt 18).
+- Ehrlich: Mit dem App-Passwort selbst könnte man bei Yahoo Mails lesen und senden. Das Belege-Programm nutzt es nur
+  zum Lesen. Wer deinen entsperrten Mac in der Hand hat, könnte es aus diesem Ordner holen – wie bei jedem
   Mail-Programm auf dem Mac. Widerrufen kannst du es jederzeit bei Yahoo.
 
 In der App stehen bei einer Buchung unter „Belege aus dem Postfach“ die Absender-Domain und der Betreff, markiert als
 „Betreff (Text des Absenders)“. Kündigt eine Mail eine Preisänderung an und passt der Absender zu einem deiner
-Verträge, öffnet der Hinweis diesen Vertrag. Ob der Abholer läuft, zeigt `kassensturz yahoo status`, die
+Verträge, öffnet der Hinweis diesen Vertrag. Ob das Belege-Programm läuft, zeigt `kassensturz yahoo status`, die
 Selbstprüfung und in der App Konten → Bankverbindungen → „E-Mail-Belege“ (nur der Stand und der Befehl, kein
 Eingabefeld). Entfernen: `kassensturz yahoo entfernen`, danach das App-Passwort bei Yahoo widerrufen.
 
@@ -234,9 +236,9 @@ Kassensturz immer verdeckt ab; beim Tippen erscheint nichts. `kassensturz --help
 | `kassensturz sicherung` | jetzt eine verschlüsselte Sicherung schreiben |
 | `kassensturz wiederherstellen <datei>` | eine Sicherung (`.kbak`) zurückspielen; ersetzt die jetzigen Daten |
 | `kassensturz export [datei] [--jahr 2026]` | alle Umsätze als CSV-Datei, **unverschlüsselt** |
-| `kassensturz yahoo einrichten` | Belege aus deinem Yahoo-Postfach: App-Passwort eingeben (nur hier), Abholer starten |
-| `kassensturz yahoo status` | zeigen, wann der Abholer zuletzt abgerufen hat; `yahoo jetzt` ruft sofort ab |
-| `kassensturz yahoo entfernen` | Abholer, App-Passwort im Schlüsselbund und wartende Belege löschen |
+| `kassensturz yahoo einrichten` | Belege aus deinem Yahoo-Postfach: App-Passwort eingeben (nur hier), Belege-Programm starten |
+| `kassensturz yahoo status` | zeigen, wann das Belege-Programm zuletzt abgerufen hat; `yahoo jetzt` ruft sofort ab |
+| `kassensturz yahoo entfernen` | Belege-Programm, sein App-Passwort und wartende Belege löschen |
 | `kassensturz update` | neue Version holen, prüfen und nach deinem `ja` installieren; `update --zurueck` geht zur vorherigen |
 | `kassensturz alte-kopien` | alte Kassensturz-Kopien suchen und in den Papierkorb legen |
 | `kassensturz deinstallieren` | Kassensturz entfernen; Daten bleiben, außer du tippst `löschen` |
@@ -302,8 +304,8 @@ Die ganze Tabelle steht im [Sicherheitsmodell, Abschnitt 1.5](docs/security-mode
 - Auch die Befehle im Terminal schreiben ihre Meldungen nur ohne IBANs, Schlüssel und Links ins Protokoll
   (`~/Kassensturz-Daten/logs/terminal.log`) und ins Terminal-Fenster.
 - Der laufende Kassensturz spricht ins Internet nur mit Enable Banking und den Mitteilungsdiensten von Apple, Google,
-  Mozilla und Microsoft. Neue Versionen holen nur `install-mac.command` und `update-mac.command` von GitHub. Der
-  Abholer für Yahoo-Belege (falls eingerichtet) spricht nur mit `imap.mail.yahoo.com` und kann dort nur lesen.
+  Mozilla und Microsoft. Neue Versionen holen nur `install-mac.command` und `update-mac.command` von GitHub. Das
+  Belege-Programm für Yahoo (falls eingerichtet) spricht nur mit `imap.mail.yahoo.com` und kann dort nur lesen.
 - Der CSV-Export (`kassensturz export`) ist unverschlüsselt. Lösch die Datei, wenn du sie nicht mehr brauchst.
 
 ## Testversion und Docker (nur Beispieldaten)
@@ -350,8 +352,8 @@ Aufbau:
 - `kassensturz/connectors`: Enable Banking (nur lesen), CSV-Import, Apple Pay, die Bankliste.
 - `kassensturz/api/app.py`: FastAPI. Jeder Endpunkt steht in `docs/api-contract.md`.
 - `kassensturz/web`: die Web-App ohne Build-Schritt, siehe `docs/ui-guide.md` und `docs/design-spec.md`.
-- `kassensturz_mail/`: der Abholer für Yahoo-Belege, ein eigenes Paket in einem eigenen Prozess. `kassensturz/`
-  importiert ihn nie; `tests/test_mail_guard.py` prüft, dass er nur lesen kann.
+- `kassensturz_mail/`: das Belege-Programm für Yahoo, ein eigenes Paket in einem eigenen Prozess. `kassensturz/`
+  importiert es nie; `tests/test_mail_guard.py` prüft, dass es nur lesen kann.
 - Sicherheit: `security.py`, `keychain.py`, `net.py` (der einzige Weg ins Internet), `netgate.py`, `selfcheck.py`,
   `backup.py`, `emergency.py`. Mac-Einrichtung: `setup_mac.py`, `macos.py`, `update_scan.py`, `macos/`.
 - `tests/test_security_model.py` sind die Leitplanken. Sie prüfen auch jede neue Version vor einem Update.

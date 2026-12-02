@@ -1851,7 +1851,7 @@ def test_the_installed_copy_of_this_file_guards_updates(tmp_path):
     for stand_in in (True, False):
         report = update_scan.scan(new, installed)
         update_scan.add_installed_guard_rails(report, installed, new, force_stand_in=stand_in)
-        found = [f for f in report.findings if f.code == "guard_rail" and "Yahoo-Abholer" in f.text]
+        found = [f for f in report.findings if f.code == "guard_rail" and "Belege-Programm" in f.text]
         assert found and all(f.level == update_scan.VERBOTEN for f in found)
     assert update_scan.installed_guard_rails(installed, ROOT, force_stand_in=True, rails=update_scan.MAIL_GUARD_RAILS,
                                              module_name="_mail_guard_probe") == []

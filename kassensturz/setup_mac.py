@@ -1688,16 +1688,16 @@ def mail_sandbox_params(paths: Paths) -> dict:
     home = Path(os.path.realpath(paths.home))
     for key, value in params.items():
         if not os.path.isabs(value) or "\n" in value or "\0" in value:
-            raise SetupError(f"Ungültiger Pfad für die Sandbox des Abholers ({key}).")
+            raise SetupError(f"Ungültiger Pfad für die Sandbox des Belege-Programms ({key}).")
         if key not in ("PYTHON", "VENV_PYTHON") and _is_ancestor_or_same(Path(value), home):
-            raise SetupError(f"Die Sandbox des Abholers würde deinen ganzen Benutzerordner freigeben ({key}). Abgebrochen.")
+            raise SetupError(f"Die Sandbox des Belege-Programms würde deinen ganzen Benutzerordner freigeben ({key}). Abgebrochen.")
     return params
 
 
 def mail_argv(paths: Paths, params: dict, sandbox: bool, action: str) -> list:
     """How the fetcher is started for ``action`` (abholen | pruefen), with or without its sandbox."""
     if action not in ("abholen", "pruefen"):
-        raise SetupError("Unbekannte Aktion des Abholers.")
+        raise SetupError("Unbekannte Aktion des Belege-Programms.")
     tail = [os.fspath(paths.venv_python), "-I", "-B", "-c", MAIL_START, os.fspath(paths.program), action]
     if not sandbox:
         return tail
@@ -1728,7 +1728,7 @@ def build_mail_plist(paths: Paths, params: dict, address: str, sandbox: bool, te
     args = plist.get("ProgramArguments")
     if not isinstance(args, list) or args[0] != macos.SANDBOX_EXEC or values["VENV_PYTHON"] not in args \
             or args[-1] != "abholen":
-        raise SetupError("Die Vorlage für den Abholer ist kaputt.")
+        raise SetupError("Die Vorlage für das Belege-Programm ist kaputt.")
     if not sandbox:
         plist["ProgramArguments"] = args[args.index(values["VENV_PYTHON"]):]
     return plist
@@ -1743,7 +1743,7 @@ def install_mail_agent(ctx: Context, address: str, sandbox: bool) -> bool:
     tools.agent_bootout(MAIL_LABEL)
     result = tools.agent_bootstrap(paths.mail_plist)
     if not result.ok and tools.agent_state(MAIL_LABEL).state != "loaded":
-        ctx.ui.say("Der Hintergrunddienst des Abholers ließ sich nicht starten. " + (result.stderr or "").strip()[:200])
+        ctx.ui.say("Der Hintergrunddienst des Belege-Programms ließ sich nicht starten. " + (result.stderr or "").strip()[:200])
         return False
     return True
 
@@ -1769,8 +1769,8 @@ def mail_settings(paths: Paths) -> Optional[dict]:
     return data if isinstance(data, dict) and data.get("format") == "kassensturz-yahoo" else None
 
 
-MAIL_SECRET_MOVED = ("Abholer für Yahoo-Belege: Das App-Passwort liegt jetzt in einem eigenen Ordner, den nur der "
-                     "Abholer lesen kann – nicht mehr im Schlüsselbund. Gib es dafür bitte einmal neu ein: "
+MAIL_SECRET_MOVED = ("E-Mail-Belege: Das App-Passwort liegt jetzt in einem eigenen Ordner, den nur das "
+                     "Belege-Programm lesen kann – nicht mehr im Schlüsselbund. Gib es dafür bitte einmal neu ein: "
                      "kassensturz yahoo einrichten")
 
 
@@ -1790,9 +1790,9 @@ def refresh_mail_agent(ctx: Context) -> None:
         return
     try:
         if install_mail_agent(ctx, address, settings.get("sandbox") is not False):
-            ctx.ui.say("Abholer für Yahoo-Belege: Hintergrunddienst aktualisiert.")
+            ctx.ui.say("E-Mail-Belege: Hintergrunddienst des Belege-Programms aktualisiert.")
     except SetupError as exc:
-        ctx.ui.say(f"Abholer für Yahoo-Belege: {exc}")
+        ctx.ui.say(f"E-Mail-Belege: {exc}")
     if mail_secret_missing(ctx.paths):
         ctx.ui.say(MAIL_SECRET_MOVED)
 
@@ -1931,7 +1931,7 @@ def remove_mail(ctx: Context, *, quiet: bool = False) -> list:
     tools.agent_bootout(MAIL_LABEL)
     if paths.mail_plist.exists() or paths.mail_plist.is_symlink():
         paths.mail_plist.unlink()
-        lines.append("Hintergrunddienst des Abholers für Yahoo-Belege entfernt.")
+        lines.append("Hintergrunddienst des Belege-Programms für Yahoo entfernt.")
     secret_state = remove_mail_secret_file(paths)
     if secret_state == "deleted":
         lines.append("Das Yahoo-App-Passwort ist gelöscht.")
@@ -1954,7 +1954,7 @@ def remove_mail(ctx: Context, *, quiet: bool = False) -> list:
     if not remove_spool(paths):
         lines.append(f"Der Ordner {paths.spool} ließ sich nicht löschen. Bitte von Hand in den Papierkorb legen.")
     elif had_spool:
-        lines.append("Wartende Belege und der Status des Abholers sind gelöscht.")
+        lines.append("Wartende Belege und der Status des Belege-Programms sind gelöscht.")
     try:
         paths.mail_config.unlink()
     except FileNotFoundError:

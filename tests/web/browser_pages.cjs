@@ -128,7 +128,7 @@ const api = (page, method, path, body) => page.evaluate(async ({ method, path, b
         long: shared.staleText(iso(at(2026, 10, 3)), now),
         future: shared.staleText(iso(at(2026, 12, 5)), now),
         junk: [shared.staleText("gestern", now), shared.staleText(null, now), shared.staleText("2026-13-45T99:99:00Z", now)],
-        metaFallback: shared.attentionMeta({ last_sync_at: null, error: "Am Mac einrichten: kassensturz bank" }, now),
+        metaFallback: shared.attentionMeta({ last_sync_at: null, error: "Einmal am Mac einrichten." }, now),
         metaStale: shared.attentionMeta({ last_sync_at: iso(at(2026, 12, 1)), error: "Fehler" }, now),
         totalServer: shared.budgetTotal({ total: { available: 1000, spent: 400, left: 600, count: 1 }, items: [{ available: 9, spent: 9, nested_in: null }] }),
         totalFallback: shared.budgetTotal({ total: { available: "x" }, items: [
@@ -143,16 +143,22 @@ const api = (page, method, path, body) => page.evaluate(async ({ method, path, b
         nothingUsual: analyse.onlyFixedMore(5000, 0),
         rowFixed: analyse.groupVsTypical({ total: 330000, typical: 165000, variable: 0, typical_variable: 0 }),
         rowFlexible: analyse.groupVsTypical({ total: 20000, typical: 10000, variable: 20000, typical_variable: 10000 }),
+        // „Alle Händler" foot: the sum only when it is the period's expenses (refunds are netted there, not here).
+        footSame: analyse.merchantsFoot([{ total: 150000 }, { total: 59000 }], { expenses: 209000, groups: [{ total: 209000 }] }),
+        footRefund: analyse.merchantsFoot([{ total: 150000 }, { total: 65000 }], { expenses: 209000, groups: [{ total: 215000 }, { total: -5995 }] }),
+        footOther: analyse.merchantsFoot([{ total: 150000 }], { expenses: 209000, groups: [{ total: 209000 }] }),
       };
     }));
     check("stale_text_days", units.three === "Umsätze seit 3 Tagen nicht aktualisiert." && units.one === "Umsätze seit gestern nicht aktualisiert."
       && /^Zuletzt aktualisiert: heute, \d{1,2}:\d{2}\.$/.test(units.today) && units.long === "Umsätze seit dem 3. Okt. nicht aktualisiert.", JSON.stringify(units));
     check("stale_text_fails_closed", units.future === "" && units.junk.every((v) => v === ""), JSON.stringify(units));
-    check("attention_meta_fallback", units.metaFallback === "Am Mac einrichten: kassensturz bank" && units.metaStale === "Umsätze seit 3 Tagen nicht aktualisiert.", JSON.stringify(units));
+    check("attention_meta_fallback", units.metaFallback === "Einmal am Mac einrichten." && units.metaStale === "Umsätze seit 3 Tagen nicht aktualisiert.", JSON.stringify(units));
     check("budget_total_from_server", JSON.stringify(units.totalServer) === JSON.stringify({ available: 1000, spent: 400, left: 600, count: 1 }), JSON.stringify(units.totalServer));
     check("budget_total_without_nested", JSON.stringify(units.totalFallback) === JSON.stringify({ available: 54000, spent: 40000, left: 14000, count: 2 }), JSON.stringify(units.totalFallback));
     check("usual_fixed_only_rule", units.fixedOnly === "mehr als üblich – nur durch feste Kosten" && units.flexibleMore === "50 % mehr als üblich"
       && units.noBaseline === "50 % mehr als üblich" && units.wieUeblich === "wie üblich" && units.nothingUsual === false, JSON.stringify(units));
+    check("ausgaben_merchants_foot_no_contradiction", units.footSame === "2 Händler · zusammen 2.090 €"
+      && units.footRefund === "2 Händler. Erstattungen sind hier nicht abgezogen." && units.footOther === "1 Händler", JSON.stringify(units));
     check("usual_row_rule", units.rowFixed === "1.650 € mehr durch feste Kosten" && units.rowFlexible === "100 € mehr als üblich", JSON.stringify(units));
 
     // ------------------------------------------------------------------ Übersicht: attention meta, gear, salary marker
@@ -161,7 +167,7 @@ const api = (page, method, path, body) => page.evaluate(async ({ method, path, b
     let offOverview = await rewrite(page, "/api/overview", (d) => {
       d.attention = [
         { id: 901, name: "DKB", bank: "DKB", status: "error", status_kind: "error", error: "Der letzte Abruf ist fehlgeschlagen.", last_sync_at: three },
-        { id: 902, name: "Sparkasse", bank: "Sparkasse", status: "new", status_kind: "setup", error: "Am Mac einrichten: kassensturz bank", last_sync_at: null },
+        { id: 902, name: "Sparkasse", bank: "Sparkasse", status: "new", status_kind: "setup", error: "Einmal am Mac einrichten.", last_sync_at: null },
       ];
       const curve = d.forecast?.curve || [];
       for (const p of curve) for (const e of p.events || []) e.is_salary = false;
@@ -180,7 +186,7 @@ const api = (page, method, path, body) => page.evaluate(async ({ method, path, b
     })));
     check("start_attention_meta_from_last_sync", attention.length === 2 && attention[0].title === "DKB: Abruf fehlgeschlagen"
       && attention[0].meta === "Umsätze seit 3 Tagen nicht aktualisiert." && attention[0].href === "#/konten/verbindungen?login=901", JSON.stringify(attention));
-    check("start_attention_meta_fallback", attention[1]?.title === "Sparkasse: Einrichtung fehlt" && attention[1]?.meta === "Am Mac einrichten: kassensturz bank", JSON.stringify(attention));
+    check("start_attention_meta_fallback", attention[1]?.title === "Sparkasse: Einrichtung fehlt" && attention[1]?.meta === "Einmal am Mac einrichten.", JSON.stringify(attention));
     const gear = await page.evaluate(() => document.querySelector("#view [aria-label^='Einstellungen']")?.getAttribute("aria-label") || "");
     check("start_gear_counts_all_attention", gear === "Einstellungen – 2 Bankverbindungen brauchen deine Aufmerksamkeit", gear);
     const startChart = await page.evaluate(async (day) => {

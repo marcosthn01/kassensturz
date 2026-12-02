@@ -985,28 +985,28 @@ def check_mail(env: Env) -> Result:
     declined = bool(config.get("sandbox_declined_at"))
     notes = [info["text"]]
     status = "warn" if info["state"] == "warn" else "ok"
-    fix = "Sieh dir den Abholer am Mac genauer an."
+    fix = "Sieh dir das Belege-Programm am Mac genauer an."
     command = info["command"] if info["command"] in (MAIL_SETUP_COMMAND, MAIL_STATUS_COMMAND) else MAIL_STATUS_COMMAND
     if command == MAIL_SETUP_COMMAND:
-        fix = "Richte den Abholer am Mac neu ein."
+        fix = mail_import.REDO_SETUP
     details = []
     if info["sandbox"] is False:
-        notes.append("Der Abholer läuft ohne Sandbox (die Abschirmung von deinen übrigen Dateien)"
+        notes.append("Das Belege-Programm läuft ohne Sandbox (die Abschirmung von deinen übrigen Dateien)"
                      + (" – deine Entscheidung bei der Einrichtung." if declined else "."))
         status = "warn"
         if not declined:
-            fix, command = "Richte den Abholer am Mac neu ein, damit er abgeschirmt läuft.", MAIL_SETUP_COMMAND
+            fix, command = "Richte die E-Mail-Belege am Mac neu ein, damit das Programm abgeschirmt läuft.", MAIL_SETUP_COMMAND
     if env.terminal:
         from .setup_mac import Paths, mail_secret_missing
 
         problem = _mail_agent_problem(env, declined)
         if problem is not None:
             status = "warn"
-            fix, command = "Richte den Abholer am Mac neu ein.", MAIL_SETUP_COMMAND
+            fix, command = mail_import.REDO_SETUP, MAIL_SETUP_COMMAND
             notes.append({
                 "missing": "Sein Hintergrunddienst fehlt.",
                 "broken": "Sein Hintergrunddienst ist beschädigt.",
-                "unsandboxed": "Sein Hintergrunddienst startet ihn ohne Sandbox (die Abschirmung von deinen übrigen "
+                "unsandboxed": "Sein Hintergrunddienst startet es ohne Sandbox (die Abschirmung von deinen übrigen "
                                "Dateien), obwohl du das nicht so entschieden hast.",
                 "outdated": "Sein Hintergrunddienst ist noch für eine ältere Version eingerichtet und startet nicht.",
             }[problem])
@@ -1016,7 +1016,7 @@ def check_mail(env: Env) -> Result:
             status = "warn"
             fix, command = "Gib das App-Passwort von Yahoo am Mac einmal neu ein.", MAIL_SETUP_COMMAND
             notes.append("Das App-Passwort fehlt in seinem geschützten Ordner. (Ältere Versionen hatten es im "
-                         "Schlüsselbund; dort liest der Abholer es nicht mehr.)")
+                         "Schlüsselbund; dort liest das Belege-Programm es nicht mehr.)")
     return _r("mail", status, " ".join(notes), fix if status != "ok" else "", command if status != "ok" else None,
               " ".join(details))
 

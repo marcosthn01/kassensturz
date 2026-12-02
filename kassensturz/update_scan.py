@@ -101,8 +101,8 @@ SETUP_FILES = {
     "kassensturz/cli_setup.py": "die Einrichtungs-Befehle im Terminal",
 }
 SETUP_PREFIXES = {"macos/": "die Sandbox oder den Hintergrunddienst",
-                  "kassensturz_mail/": "den Abholer für Yahoo-Belege (er liest dein Postfach)"}
-SETUP_FILES["kassensturz/cli_yahoo.py"] = "die Einrichtung des Abholers für Yahoo-Belege"
+                  "kassensturz_mail/": "das Belege-Programm für Yahoo (es liest dein Postfach)"}
+SETUP_FILES["kassensturz/cli_yahoo.py"] = "die Einrichtung des Belege-Programms für Yahoo"
 # The Yahoo receipts fetcher (build plan §4): the only package that may talk IMAP, and only to read.
 MAIL_PACKAGE = "kassensturz_mail"
 MAIL_ONLY_MODULES = frozenset({_j("imap", "lib")})
@@ -414,9 +414,9 @@ def mail_rule_findings(source: str, tree: ast.AST, rel: str = "") -> list:
             for name in names:
                 top = name.split(".")[0]
                 if top in MAIL_NET_MODULES:
-                    out.append(f"Lädt „{name}“ – der Abholer darf nur lesend IMAP sprechen.")
+                    out.append(f"Lädt „{name}“ – das Belege-Programm darf nur lesend IMAP sprechen.")
                 if top == "kassensturz" and not _mail_helper_import(name):
-                    out.append(f"Lädt „{name}“ – der Abholer darf von Kassensturz nur reine Text-Hilfen nutzen.")
+                    out.append(f"Lädt „{name}“ – das Belege-Programm darf von Kassensturz nur reine Text-Hilfen nutzen.")
         if not isinstance(node, ast.Call):
             continue
         func = node.func
@@ -560,7 +560,7 @@ def check_python(entries: dict, report: ScanReport, installed: Optional[dict]) -
             report.add(VERBOTEN, "forbidden_import", f"Lädt „{module}“ – eine Bibliothek für Bank- oder Mail-Zugänge.", rel)
         if not in_mail and MAIL_PACKAGE in tops:
             report.add(VERBOTEN, "imports_mail_fetcher", (
-                "Lädt den Yahoo-Abholer in Kassensturz selbst – er muss ein eigener, abgeschotteter Prozess bleiben."
+                "Lädt das Belege-Programm in Kassensturz selbst – es muss ein eigener, abgeschotteter Prozess bleiben."
             ), rel)
         if in_mail:
             for text in mail_rule_findings(source, tree, rel):
@@ -895,12 +895,12 @@ def add_installed_guard_rails(report: ScanReport, installed_root: os.PathLike, n
                                      module_name="_kassensturz_installed_mail_guard")
     except Exception as exc:  # noqa: BLE001 - a broken check must not look like a pass
         report.add(ACHTUNG, "guard_rails_failed", (
-            f"Die Prüfung des Yahoo-Abholers ({MAIL_GUARD_RAILS}) ließ sich nicht ausführen ({type(exc).__name__}). "
+            f"Die Prüfung des Belege-Programms ({MAIL_GUARD_RAILS}) ließ sich nicht ausführen ({type(exc).__name__}). "
             "Die erste Prüfung oben gilt trotzdem."
         ))
         return
     for item in mail or []:
-        report.add(VERBOTEN, "guard_rail", f"Leitplanken-Test (Yahoo-Abholer): {item}")
+        report.add(VERBOTEN, "guard_rail", f"Leitplanken-Test (Belege-Programm): {item}")
 
 
 class _GermanFormatter(argparse.HelpFormatter):

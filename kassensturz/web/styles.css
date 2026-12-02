@@ -1199,7 +1199,7 @@ table.data tr:last-child td { border-bottom: 0; }
 /* 44 × 44 target: from the sheet's top edge down into the (non-interactive) middle of the title row;
    the lead and trail buttons are positioned later in the tree, so they stay on top where they meet it */
 .sheet-grabber::after { content: ""; position: absolute; left: -4px; right: -4px; top: -6px; bottom: -33px; }
-/* lead and trail keep their width; the title stays centred while it fits and ends in „…" when it does not */
+/* lead and trail keep their width; the title stays centred and wraps to a second line when it does not fit (W08) */
 .sheet-head {
   flex: none; display: grid; grid-template-columns: minmax(max-content, 1fr) minmax(0, max-content) minmax(max-content, 1fr);
   align-items: center; gap: 8px; min-height: 56px; padding: 0 16px; touch-action: none;
@@ -1461,6 +1461,8 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; }
 .tx-split .tx-part + .tx-part { margin-top: 12px; }
 .tx-split .tx-part-add { margin-top: 8px; gap: 6px; }
 .tx-split .tx-part-x { flex: none; margin-right: -8px; }
+/* the amount keeps its „€" once it is filled in, like the Rest row and the budget and goal sheets */
+.tx-split .tx-part-unit { flex: none; margin-left: -8px; font: var(--t-body); letter-spacing: var(--ls-body); color: var(--ink-2); }
 .tx-split-state { margin: 4px 16px 12px; font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--ink-2); }
 .tx-split-state.bad { color: var(--critical-text); }
 .learn-card { margin-top: 12px; font: var(--t-subhead); letter-spacing: var(--ls-subhead); }

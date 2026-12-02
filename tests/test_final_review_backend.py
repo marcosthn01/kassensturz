@@ -44,8 +44,11 @@ def test_the_notice_and_budget_bodies_put_the_answer_first(demo):
     tight = [i for i in items if i["type"] == "budget" and i["title"] == "Budget wird knapp"]
     assert tight
     for item in tight:
-        assert re.match(r"\d{1,3}(\.\d{3})*,\d{2} € über Plan, wenn du so weitermachst\. Noch ", item["body"]), item
-        assert item["body"].endswith("übrig bis zum Gehalt.")
+        # Whole euros like the budget rows (design-spec §1.5): „6 € über Plan … Noch 160 € übrig …“, never cents.
+        assert re.fullmatch(r"(\d{1,3}(\.\d{3})*|weniger als 1) € über Plan, wenn du so weitermachst\. "
+                            r"Noch (\d{1,3}(\.\d{3})*|weniger als 1) € übrig bis zum Gehalt\.", item["body"]), item
+    for item in (i for i in items if i["type"] == "budget"):
+        assert not re.search(r"\d,\d{2}\s?€", item["body"]), item
 
 
 def test_the_review_and_unusual_bodies(demo):
@@ -453,3 +456,62 @@ def test_a_split_moves_spending_between_budgets_and_the_export(demo):
     period = demo.get("/api/analysis/period").json()
     review = demo.get(f"/api/review?month={period['label_month']}").json()
     assert review["expenses"] == period["expenses"]  # the Rückblick counts the same parts
+
+
+# -- Final review, round 2: calm server texts without a command, whole euros, „das Belege-Programm“ --------------
+
+COMMAND_IN_TEXT = re.compile(r"\bkassensturz [a-z]")
+
+
+def test_the_server_texts_the_app_shows_carry_no_command(api):
+    """W03/W06: a sentence or row meta never carries a Terminal command; the web shows it in its own block."""
+    import importlib
+
+    from .test_api import add_eb
+
+    module = importlib.import_module("kassensturz.api.app")
+    assert module.DEVICES_NOT_SET_UP == "Noch keine Geräte zugelassen."
+    assert module.DEVICES_NONE == "Kein Gerät zugelassen."
+    assert module.ONLY_NAME_AND_AUTO_SYNC.endswith("Den Bankzugang richtest du am Mac ein.")
+    incomplete = add_eb(api, checked_at=None)
+    no_consent = add_eb(api)
+    items = {c["id"]: c for c in api.get("/api/connections").json()}
+    assert items[incomplete]["error_text"] == "Einmal am Mac einrichten."
+    assert items[no_consent]["error_text"] == "Lesezugriff bei der Bank erlauben."
+    attention = {a["id"]: a for a in api.get("/api/overview").json()["attention"]}
+    assert attention[incomplete]["error"] == "Einmal am Mac einrichten."
+    refused = api.patch(f"/api/connections/{incomplete}", json={"app_id": "x"}, headers=H)
+    assert refused.status_code == 400 and refused.json()["detail"] == module.ONLY_NAME_AND_AUTO_SYNC
+    shown = [module.DEVICES_NOT_SET_UP, module.DEVICES_NONE, module.ONLY_NAME_AND_AUTO_SYNC,
+             items[incomplete]["error_text"], items[no_consent]["error_text"]]
+    for text in shown:
+        assert not COMMAND_IN_TEXT.search(text) and "freigeben" not in text and "freigegeben" not in text, text
+
+
+def test_the_budget_sentence_uses_whole_euros():
+    from kassensturz.engine import insights
+
+    assert insights._eur_sentence(581) == "6 €"
+    assert insights._eur_sentence(15950) == "160 €"  # half up, like eurWhole
+    assert insights._eur_sentence(149) == "1 €"
+    assert insights._eur_sentence(99) == "weniger als 1 €"
+    assert insights._eur_sentence(1) == "weniger als 1 €"
+    assert insights._eur_sentence(123456) == "1.235 €"
+
+
+def test_the_mail_texts_name_the_belege_programm():
+    """One word for the fetcher everywhere the owner meets it (app, self-check, Terminal): „das Belege-Programm“;
+    a setup sentence says „Richte die E-Mail-Belege am Mac neu ein.“ and never carries the command."""
+    from kassensturz import cli_yahoo, mail_import, selfcheck, update_scan
+
+    texts = list(mail_import.TEXTS.values()) + [mail_import.UNKNOWN_TEXT]
+    for text in texts:
+        assert "Abholer" not in text and not COMMAND_IN_TEXT.search(text), text
+    for code in mail_import.SETUP_CODES:
+        assert "Richte die E-Mail-Belege am Mac" in mail_import.TEXTS[code], code
+    assert mail_import.TEXTS["internal"] == "Im Belege-Programm ist ein unerwarteter Fehler aufgetreten."
+    sources = [cli_yahoo, selfcheck, update_scan, mail_import]
+    for module in sources:
+        source = open(module.__file__, encoding="utf-8").read()
+        # Only the folder name on disk keeps the old word (renaming it would strand an installed app password).
+        assert source.replace("Kassensturz-Abholer", "").count("Abholer") == 0, module.__name__

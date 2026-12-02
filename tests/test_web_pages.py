@@ -54,6 +54,8 @@ EXPECTED = {
     # final review (F-web-B): Sicherheit order, Mac commands only in the shared block, the import picker, the test copy
     "sicherheit_order_notfall_first", "sicherheit_commands_only_in_blocks", "sicherheit_mac_sheet",
     "import_target_without_demo", "import_demo_note", "sicherheit_test_copy_off",
+    # final review round 2: the „Alle Händler" foot never contradicts the hero
+    "ausgaben_merchants_foot_no_contradiction",
 }
 
 

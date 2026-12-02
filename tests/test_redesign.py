@@ -525,8 +525,9 @@ def test_connection_status_kinds(api):
     db.execute("UPDATE connections SET last_sync_at=? WHERE id=?", ("2026-11-29T08:00:00Z", no_consent))
     items = {c["id"]: c for c in api.get("/api/connections").json()}
     assert items[incomplete]["status_kind"] == "setup"
-    assert items[incomplete]["error_text"] == "Am Mac einrichten: kassensturz bank"
+    assert items[incomplete]["error_text"] == "Einmal am Mac einrichten."  # the command only in the command block
     assert items[no_consent]["status_kind"] == "auth_needed"
+    assert items[no_consent]["error_text"] == "Lesezugriff bei der Bank erlauben."
     overview = api.get("/api/overview").json()
     assert {a["id"] for a in overview["attention"]} == {incomplete, no_consent}
     assert set(overview["attention"][0]) == {"id", "name", "bank", "status", "status_kind", "error", "last_sync_at"}

@@ -235,10 +235,10 @@ weiterzumachen (Schritt 7).
 
 ### 18. Belege aus deinem Yahoo-Postfach (etwa 10 Minuten)
 
-Kassensturz ordnet dann Kaufbelege von Amazon, PayPal, Apple & Co. deinen Buchungen zu. Ein eigener Abholer schaut
-dafür alle 30 Minuten in dein Postfach. Er **kann nur lesen**: Er sendet nichts, löscht und verschiebt nichts und
-markiert nichts als gelesen. Er braucht ein **App-Passwort** von Yahoo. Das ist ein zweites Passwort nur für ihn,
-nicht dein normales Yahoo-Passwort, und du kannst es jederzeit wieder löschen.
+Kassensturz ordnet dann Kaufbelege von Amazon, PayPal, Apple & Co. deinen Buchungen zu. Ein eigenes kleines
+Programm, das **Belege-Programm**, schaut dafür alle 30 Minuten in dein Postfach. Es **kann nur lesen**: Es sendet
+nichts, löscht und verschiebt nichts und markiert nichts als gelesen. Es braucht ein **App-Passwort** von Yahoo. Das
+ist ein zweites Passwort nur dafür, nicht dein normales Yahoo-Passwort, und du kannst es jederzeit wieder löschen.
 
 **Tun – das App-Passwort bei Yahoo holen (Mac, Safari):**
 
@@ -260,25 +260,25 @@ nicht dein normales Yahoo-Passwort, und du kannst es jederzeit wieder löschen.
 9. Bei „App-Passwort von Yahoo“: einfügen (⌘ + V), Enter. Es erscheint beim Einfügen nicht; das ist richtig so.
 
 - ✓ „Die Anmeldung klappt, und Yahoo hat das Postfach nur zum Lesen geöffnet.“ Danach „Das App-Passwort liegt jetzt
-  im geschützten Ordner des Abholers.“ und nach höchstens einer Minute der erste Abruf, z. B. „Letzter Abruf: … · 3
-  neue Belege.“
-- Wo das App-Passwort liegt: in einer Datei, die nur der Abholer lesen darf
+  im geschützten Ordner des Belege-Programms.“ und nach höchstens einer Minute der erste Abruf, z. B. „Letzter
+  Abruf: … · 3 neue Belege.“
+- Wo das App-Passwort liegt: in einer Datei, die nur das Belege-Programm lesen darf
   (`~/Library/Application Support/Kassensturz-Abholer/app-passwort`), **nicht** im Schlüsselbund. Kassensturz selbst
-  kommt an diesen Ordner nicht heran, und der Abholer nicht an den Schlüsselbund – so hält keines der beiden
-  Programme beide Geheimnisse. Hattest du den Abholer schon mit einer älteren Version eingerichtet, sagt dir
+  kommt an diesen Ordner nicht heran, und das Belege-Programm nicht an den Schlüsselbund – so hält keines der beiden
+  Programme beide Geheimnisse. Hattest du die E-Mail-Belege schon mit einer älteren Version eingerichtet, sagt dir
   `kassensturz setup` (oder `kassensturz check`), dass du das App-Passwort einmal neu eingeben sollst: einfach
   `kassensturz yahoo einrichten` (ab Punkt 7); das alte im Schlüsselbund wird dabei gelöscht.
 - ✓ Danach das Yahoo-Fenster schließen. Das App-Passwort musst du dir nicht merken und nirgends aufschreiben.
 - ✗ „Yahoo hat die Anmeldung abgelehnt“: Adresse vertippt oder beim Kopieren etwas vergessen. Bei Yahoo ein neues
   App-Passwort generieren (das alte dort löschen) und `kassensturz yahoo einrichten` noch einmal (ab Punkt 7).
-- ✗ „Den Abholer ohne Sandbox einrichten?“: Die Sandbox lässt den Abholer nur mit Yahoo sprechen und nur in seinen
-  Beleg-Ordner schreiben. Sie hat auf deinem Mac nicht geklappt. Mit `nein` passiert nichts; mit `ja` läuft er ohne
-  sie (er kann trotzdem nur lesen), die Selbstprüfung zeigt das gelb an.
+- ✗ „Das Belege-Programm ohne Sandbox einrichten?“: Die Sandbox lässt das Belege-Programm nur mit Yahoo sprechen und
+  nur in seinen Beleg-Ordner schreiben. Sie hat auf deinem Mac nicht geklappt. Mit `nein` passiert nichts; mit `ja`
+  läuft es ohne sie (es kann trotzdem nur lesen), die Selbstprüfung zeigt das gelb an.
 
 **Wichtig:** Das App-Passwort gibst du **nur hier im Terminal** ein. Kassensturz in der App fragt nie danach; es gibt
 dort kein Feld dafür. Fragt dich eine Seite oder eine Mail nach diesem Passwort, ist das Betrug.
 
-**Später:** `kassensturz yahoo status` zeigt, wann der Abholer zuletzt abgerufen hat; `kassensturz yahoo jetzt` ruft
+**Später:** `kassensturz yahoo status` zeigt, wann das Belege-Programm zuletzt abgerufen hat; `kassensturz yahoo jetzt` ruft
 sofort ab. **Entfernen:** `kassensturz yahoo entfernen` (löscht den Hintergrunddienst, die Datei mit dem App-Passwort
 samt Ordner und ein altes App-Passwort im Schlüsselbund, falls noch eins da ist), dann bei Yahoo unter
 Kontosicherheit → App-Passwörter den Eintrag „Kassensturz“ löschen.
@@ -337,8 +337,8 @@ kannst du Schritt 7 einfach wiederholen.
   Schritte 9 und 10.
 - **Passwort vergessen:** am Mac `kassensturz reset-password`. Danach `kassensturz auto-entsperren an`,
   `kassensturz bank --neuer-schluessel` und die Schritte 12 bis 14 mit einer neuen Application.
-- **Yahoo-Belege:** Der Abholer schaut alle 30 Minuten nach, solange der Mac wach ist und du angemeldet bist. Ein
+- **Yahoo-Belege:** Das Belege-Programm schaut alle 30 Minuten nach, solange der Mac wach ist und du angemeldet bist. Ein
   neues App-Passwort (z. B. nach dem Löschen bei Yahoo): `kassensturz yahoo einrichten`.
-- **Entfernen:** `uninstall-mac.command` im Programmordner. Deine Daten bleiben, außer du tippst `löschen`. Der
-  Abholer für Yahoo-Belege und die Datei mit seinem App-Passwort gehen mit; das App-Passwort löschst du dann noch bei
+- **Entfernen:** `uninstall-mac.command` im Programmordner. Deine Daten bleiben, außer du tippst `löschen`. Das
+  Belege-Programm für Yahoo und die Datei mit seinem App-Passwort gehen mit; das App-Passwort löschst du dann noch bei
   Yahoo.

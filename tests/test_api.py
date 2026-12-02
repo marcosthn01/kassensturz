@@ -179,7 +179,8 @@ def test_connection_settings_accept_no_credentials(owner):
                  {"name": "DKB", "redirect_url": "https://evil.example/cb"}, {"pin": "1234"}):
         response = owner.patch(f"/api/connections/{connection_id}", json=body, headers=H)
         assert response.status_code == 400, body
-        assert "kassensturz bank" in response.json()["detail"]
+        # One calm sentence; the command `kassensturz bank` is shown in the app's own command block.
+        assert response.json()["detail"].endswith("Den Bankzugang richtest du am Mac ein.")
     assert owner.patch(f"/api/connections/{connection_id}", json=[1], headers=H).status_code == 400
     assert owner.patch(f"/api/connections/{connection_id}", json={"name": "x" * 61}, headers=H).status_code == 400
     assert owner.patch(f"/api/connections/{connection_id}", json={"auto_sync": "ja"}, headers=H).status_code == 400

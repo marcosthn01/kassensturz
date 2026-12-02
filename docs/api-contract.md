@@ -298,7 +298,7 @@ detail, contract bookings, category report, CSV import answer).
 | `reserve` | int | Rücklage für Jahresverträge subtracted this period: `reserve_monthly` when `reserve_in_free` is on, else 0 |
 | `reserve_monthly` | int | The monthly reserve (same as `GET /api/contracts` → `reserve.monthly`) |
 | `reserve_in_free` | bool | |
-| `free` | int | **Noch frei** = `balance + pending + income_in − fixed_out − buffer − reserve` (the „So rechne ich" table sums to it exactly) |
+| `free` | int | **Noch frei** = `balance + pending + income_in − fixed_out − buffer − reserve` (the „So rechnet Kassensturz" table sums to it exactly) |
 | `per_day` | int | `free / days_left` |
 | `pace` | int | Usual flexible spending per day |
 | `spent_variable` | int | Flexible spending in this period so far |
@@ -422,7 +422,7 @@ Body wording (titles stay fixed; a stored Hinweis gets the new body at the next 
 | Hinweis | Body |
 |---|---|
 | Kündigungsfrist läuft ab | „Bis {13. Dez.} kündigen, sonst verlängert sich der Vertrag." |
-| Budget wird knapp | „{over} über Plan, wenn du so weitermachst. Noch {left} übrig bis zum Gehalt." (calendar mode „… bis Monatsende.", Stichtag mode „… bis {day}.") |
+| Budget wird knapp | „{over} über Plan, wenn du so weitermachst. Noch {left} übrig bis zum Gehalt." (calendar mode „… bis Monatsende.", Stichtag mode „… bis {day}.") Both amounts in whole euros like the budget rows („6 € über Plan … Noch 160 € übrig …"); a positive amount under 1 € reads „weniger als 1 €". The other budget bodies („Budget fast aufgebraucht", „Budget überschritten") use whole euros the same way |
 | Größere Ausgabe | „{amount} für {Kategorie} – sonst meist um {typical, whole euros}." |
 | Dein {Monat} im Rückblick | „Rein {income}, raus {expenses}, gespart {saved}." (whole euros; the words of the Rückblick tiles) plus „Am meisten ging für {Gruppe} drauf." |
 | Doppelt abgebucht? | „Zweimal {amount}, am {d1} und {d2}. Ist eine davon falsch, hol sie bei deiner Bank zurück – bei einer Lastschrift geht das 8 Wochen lang." |
@@ -503,7 +503,7 @@ A job **never asks anything**: there is no prompt, no code, no TAN, and no `/ans
 | `auto_hours` | number\|null | The rhythm of unattended fetches in hours: the setting `sync_hours` (6, 12 or 24), else 6. `null` when automatic fetching is off for all connections (setting `auto_sync: false`); this connection's own `auto_sync` is separate |
 | `created_at` | timestamp | |
 | `needs_authorization` | bool | true (Enable Banking needs a consent) |
-| `setup_complete` | bool | `kassensturz bank` finished on the Mac. When false: show „Am Mac einrichten: kassensturz bank". |
+| `setup_complete` | bool | `kassensturz bank` finished on the Mac. When false: show „Einmal am Mac einrichten." and the command `kassensturz bank` separately in the shared command block, never inside the sentence. |
 | `valid_until` | timestamp\|null | Consent expiry („Freigabe gültig bis …") |
 | `consent_max_days` | int\|null | The longest consent this bank gives Kassensturz, in days: the bank's `maximum_consent_validity` from Enable Banking's bank list, recorded when the last consent was started, capped at the 180 days Kassensturz asks for. `null` until a consent was started with this version, or when the bank list did not say. For the text „gilt höchstens {n} Tage" (fall back to 180 when `null`). Readable while the vault is locked |
 | `renewal_allowed` | bool | Show „Erneuern" **only** when true (no consent, or it ends within 14 days) |
@@ -597,7 +597,7 @@ Every step reports its own result:
 | `wallet` | `rotated` · `failed` | „Apple-Pay-Link erneuert (der alte funktioniert nicht mehr)" |
 | `vault` | `locked` | „Tresor gesperrt" |
 | `keychain` | `deleted` · `absent` · `unavailable` · `failed` | „Schlüssel aus dem Schlüsselbund gelöscht" · „Kein Schlüssel im Schlüsselbund" · (nothing) · „Schlüssel ließ sich nicht löschen" |
-| `remote_lock` | `set` · `failed` | „Kassensturz ist gesperrt. Aufheben nur am Mac: kassensturz entsperren" |
+| `remote_lock` | `set` · `failed` | „Kassensturz auf allen Geräten gesperrt" · „Die Sperre ließ sich nicht setzen"; the command `kassensturz entsperren` comes separately in the shared command block |
 
 `bank_pending` is true exactly when `bank` is `not_revoked`. Afterwards every request gets **423**
 `{blocked: "remote_lock"}` (§1.4). Keep the result in memory to show it; it cannot be fetched again over the network.
@@ -1284,7 +1284,7 @@ reset-password`). There is no download, upload or restore in the app.
 | `auto_unlock_text` | string | | **Read-only.** The German status line for it („An: …", „Aus: …", or that this computer has no keychain), plain German without a command. Show it as is. |
 | `auto_unlock_command` | string\|null | | **Read-only.** The Terminal command that switches it (`"kassensturz auto-entsperren an"` / `"… aus"`), shown as copyable monospace text under `auto_unlock_text`; `null` when there is nothing to switch (no keychain). |
 | `data_dir` | string | | **Read-only.** The data folder as the owner reads it, without the macOS user name (`~/Kassensturz-Daten`; shown ≥ 1000 px) |
-| `version` | string | | **Read-only.** The program version (`"0.1.0"`), for the footer „Kassensturz {version} · …" |
+| `version` | string | | **Read-only.** The program version (`"1.0.0"`), for the footer „Kassensturz {version} · …" |
 
 There is no `wallet_file` any more: the Apple-Pay text file in iCloud Drive is gone (security-model §3.15).
 
@@ -1401,8 +1401,8 @@ the Mac Kassensturz runs on (only when the owner pinned it), `last_seen` the las
 session that still exists (null when unknown, e.g. after logging out). The names are the owner's own device names: show
 them as data. `devices_note`: `null` when the list has devices; else one German sentence to show instead: outside the Mac
 installation (dev, test copy) „Freigegebene Geräte gibt es nur in der Installation auf deinem Mac.", on a Mac without
-pins „Noch keine Geräte freigegeben. Am Mac im Terminal: kassensturz setup", with an empty list „Kein Gerät freigegeben.
-Hinzufügen am Mac im Terminal: kassensturz geraete hinzufuegen".
+pins „Noch keine Geräte zugelassen.", with an empty list „Kein Gerät zugelassen." The sentence never carries a command:
+the „Am Mac einstellen" sheet shows `kassensturz geraete` in its own command block right below it.
 
 On the Mac the check list holds every check below in this order, as of the last run (every 10 minutes; `tailscale`,
 `devices` and `serve` every minute); a check that has not run yet is `unknown` („Noch nicht geprüft."). In dev mode and
@@ -1465,16 +1465,18 @@ count: int|null, imported: int, error: string|null, stale: bool, text: string, c
 | `last_run` | ISO time (UTC) of the fetcher's last run, or `null`. |
 | `count` | Receipts the last run found, or `null` before the first run. |
 | `imported` | Receipts from the mailbox stored in Kassensturz so far. |
-| `error` | A fixed German sentence when the last run failed (e.g. „Yahoo hat die Anmeldung abgelehnt. Wurde das App-Passwort widerrufen? Richte den Abholer mit einem neuen App-Passwort neu ein."), or when the fetcher got stuck on one mail twice in a row and skipped it (`stuck`), else `null`. Never text from Yahoo or a mail. |
+| `error` | A fixed German sentence when the last run failed (e.g. „Yahoo hat die Anmeldung abgelehnt. Wurde das App-Passwort widerrufen? Richte die E-Mail-Belege am Mac mit einem neuen App-Passwort neu ein."), or when the fetcher got stuck on one mail twice in a row and skipped it (`stuck`), else `null`. Never text from Yahoo or a mail. |
 | `stale` | `true` when the fetcher has not run for more than 2 hours (Mac asleep, logged out, agent gone). |
 | `text` | One German line to show as it is, without a command, e.g. „Letzter Abruf: 1. Dez., 10:30 Uhr · 3 neue Belege." or „Nicht eingerichtet (freiwillig)." (the command is `command`). |
 | `command` | The Terminal command to show (copyable, never a button that runs anything): `"kassensturz yahoo einrichten"` when not set up or when the app password was refused, else `"kassensturz yahoo status"`; `null` outside the Mac. |
 
 Page (Konten › Bankverbindungen › „E-Mail-Belege", and the connect assistant's „E-Mail-Belege" row): a status sheet with
 `text`, the masked `address` when set, `error` when present, and `command` as monospace text with the hint
-„Am Mac im Terminal eingeben". Explain in one line: „Ein eigener Abholer liest nur Kaufbelege aus deinem
-Yahoo-Postfach – er kann nur lesen. Das App-Passwort gibst du nur am Mac ein." Never ask for a mail address or a
-password anywhere in the app.
+„Am Mac im Terminal eingeben". Explain in one line: „Ein eigenes kleines Programm liest nur Kaufbelege aus deinem
+Yahoo-Postfach – es kann nur lesen. Das App-Passwort (ein Passwort nur für Kassensturz, das du bei Yahoo erzeugst)
+gibst du nur am Mac ein." Never ask for a mail address or a password anywhere in the app. The server's sentences
+(`text`, `error`, the self-check row `mail`, the Terminal) call the fetcher „das Belege-Programm" and the thing to set
+up again „die E-Mail-Belege" („Richte die E-Mail-Belege am Mac neu ein."); none carries a command.
 
 ---
 
@@ -1541,7 +1543,7 @@ The Rücklage für Jahresverträge covers `bimonthly` … `yearly`.
 | Value | Meaning | Suggested sentence (show `job.error` below it) |
 |---|---|---|
 | `consent` | The bank consent is missing, expired or ended (also HTTP 401/403 on an account call) | „Die Freigabe bei {Bank} muss erneuert werden." → „Erneuern" when `renewal_allowed` |
-| `credentials` | Enable Banking refused or lacks the application key or id (HTTP 401/403 outside a consent) | „Der Bankzugang muss am Mac neu eingerichtet werden: kassensturz bank" |
+| `credentials` | Enable Banking refused or lacks the application key or id (HTTP 401/403 outside a consent) | „Der Bankzugang muss am Mac neu eingerichtet werden." The command `kassensturz bank` comes separately (the web shows it in `commandBlock`), never inside the sentence |
 | `bank_down` | The bank or Enable Banking answers with an error | „{Bank} ist gerade nicht erreichbar. Versuch es später noch einmal." |
 | `rate_limit` | The bank's daily limit for unattended access | „Für heute lässt {Bank} keine weiteren Abrufe zu." |
 | `network` | No connection, timeout, TLS problem | „Keine Verbindung zum Internet. Prüfe dein WLAN oder den Mobilfunk." |
@@ -1556,8 +1558,8 @@ There is no `approval_timeout` and no `unavailable` (those belonged to the remov
 | Value | When | Status line |
 |---|---|---|
 | `running` | a sync job runs | spinner + „Wird aktualisiert …" |
-| `setup` | `kassensturz bank` not finished | „Am Mac einrichten: kassensturz bank" (`error_text`) |
-| `auth_needed` | no valid consent (or the bank ended it) | tag „Freigabe nötig" + „Erneuern" when `renewal_allowed` |
+| `setup` | `kassensturz bank` not finished | „Einmal am Mac einrichten." (`error_text`); the command `kassensturz bank` only in the shared command block |
+| `auth_needed` | no valid consent (or the bank ended it) | tag „Freigabe nötig" + „Erneuern" when `renewal_allowed`; `error_text` „Lesezugriff bei der Bank erlauben." unless `last_error` says more |
 | `error` | the last sync failed | tag „Fehler" + `error_text` |
 | `new` | never synced | „Noch nicht abgerufen" |
 | `ok` | synced | „Aktuell · {agoShort(last_sync_at)} · {n} Konten" |

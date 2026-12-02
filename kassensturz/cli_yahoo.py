@@ -3,9 +3,9 @@
 
     kassensturz yahoo einrichten   Yahoo-Adresse und App-Passwort eingeben (nur hier im Terminal), die
                                    Anmeldung nur lesend prüfen, das Passwort in den eigenen Ordner des
-                                   Abholers legen (nur er darf ihn lesen), den Hintergrunddienst starten
+                                   Belege-Programms legen (nur es darf ihn lesen), den Hintergrunddienst starten
     kassensturz yahoo entfernen    Hintergrunddienst, App-Passwort und wartende Belege löschen
-    kassensturz yahoo status       zeigen, ob und wann der Abholer zuletzt gelaufen ist
+    kassensturz yahoo status       zeigen, ob und wann das Belege-Programm zuletzt gelaufen ist
     kassensturz yahoo jetzt        einmal sofort abrufen
 
 The app password goes only to two places, never in a command line: the fetcher's login test (``python …
@@ -36,9 +36,9 @@ POLL = 3.0
 RESULT_CODES = tuple(mail_import.TEXTS)
 
 INTRO = (
-    "Der Abholer liest Kaufbelege von Shops wie Amazon, PayPal oder Apple aus deinem Yahoo-Postfach, damit "
-    "Kassensturz sie deinen Buchungen zuordnen kann. Er kann nur lesen: Er sendet keine Mail, löscht und verschiebt "
-    "nichts und markiert nichts als gelesen. Er liest nur Mails der Absender auf seiner Liste und speichert davon nur "
+    "Das Belege-Programm liest Kaufbelege von Shops wie Amazon, PayPal oder Apple aus deinem Yahoo-Postfach, damit "
+    "Kassensturz sie deinen Buchungen zuordnen kann. Es kann nur lesen: Es sendet keine Mail, löscht und verschiebt "
+    "nichts und markiert nichts als gelesen. Es liest nur Mails der Absender auf seiner Liste und speichert davon nur "
     "Händler, Betrag, Datum, Bestellnummer und Betreff – nie die ganze Mail."
 )
 HOW_TO = (
@@ -49,15 +49,15 @@ HOW_TO = (
 )
 WHERE = (
     "Das App-Passwort gibst du nur hier im Terminal ein. Es kommt in einen eigenen, geschützten Ordner auf deinem Mac, "
-    "den nur der Abholer lesen darf; Kassensturz selbst kommt nie heran. Widerrufen kannst du es jederzeit bei Yahoo."
+    "den nur das Belege-Programm lesen darf; Kassensturz selbst kommt nie heran. Widerrufen kannst du es jederzeit bei Yahoo."
 )
 REVOKE = (
     "Widerrufe das App-Passwort jetzt auch bei Yahoo: login.yahoo.com → Kontoinformationen → Kontosicherheit → "
     "App-Passwörter → „Kassensturz“ entfernen."
 )
 SANDBOX_WHY = (
-    "Die Sandbox lässt den Abholer nur mit Yahoo sprechen (Anschluss 993) und nur in seinen Beleg-Ordner schreiben; an "
-    "deine Kassensturz-Daten und deine übrigen Dateien kommt er darin nicht heran."
+    "Die Sandbox lässt das Belege-Programm nur mit Yahoo sprechen (Anschluss 993) und nur in seinen Beleg-Ordner "
+    "schreiben; an deine Kassensturz-Daten und deine übrigen Dateien kommt es darin nicht heran."
 )
 
 
@@ -75,14 +75,14 @@ def run(args: Any, config: Any, ctx: Optional[setup_mac.Context] = None) -> int:
     ctx = ctx or setup_mac.default_context()
     action = getattr(args, "aktion", None)
     if getattr(config, "mode", None) != "mac" or ctx.platform != "darwin":
-        ctx.ui.say("Den Abholer für Yahoo-Belege gibt es nur in der Installation auf deinem Mac.")
+        ctx.ui.say("Die E-Mail-Belege aus Yahoo gibt es nur in der Installation auf deinem Mac.")
         return 2
     try:
         same = Path(config.data_dir).resolve() == ctx.paths.data.resolve()
     except OSError:
         same = False
     if not same:
-        ctx.ui.say(f"Der Abholer arbeitet nur mit dem Datenordner {ctx.paths.data}. Ist KASSENSTURZ_DATA gesetzt? "
+        ctx.ui.say(f"Das Belege-Programm arbeitet nur mit dem Datenordner {ctx.paths.data}. Ist KASSENSTURZ_DATA gesetzt? "
                    "Dann im Terminal ohne diese Angabe noch einmal.")
         return 2
     handler = {"einrichten": set_up, "entfernen": remove, "status": show_status, "jetzt": fetch_now}.get(action)
@@ -143,26 +143,26 @@ def login_test(ctx: setup_mac.Context, address: str, password: str) -> tuple:
     try:
         wanted = setup_mac.profile_params(paths.mail_profile.read_text(encoding="utf-8"))
     except OSError:
-        raise setup_mac.SetupError(f"Die Sandbox-Regeln des Abholers fehlen ({paths.mail_profile}). Die Installation "
+        raise setup_mac.SetupError(f"Die Sandbox-Regeln des Belege-Programms fehlen ({paths.mail_profile}). Die Installation "
                                    "ist unvollständig: kassensturz update oder install-mac.command.") from None
     if wanted != set(setup_mac.MAIL_PARAMS) or wanted - set(params):
-        raise setup_mac.SetupError("Die Sandbox-Regeln des Abholers passen nicht zu dieser Einrichtung.")
+        raise setup_mac.SetupError("Die Sandbox-Regeln des Belege-Programms passen nicht zu dieser Einrichtung.")
     ui.say("Ich prüfe die Anmeldung bei Yahoo – nur lesend, ohne etwas zu verändern …")
     if tools.exists(macos.SANDBOX_EXEC):
         code = login_probe(ctx, params, True, address, password)
         if code is not None:
             return code, True, None
-        reason = "Der Abholer ließ sich in seiner Sandbox nicht starten."
+        reason = "Das Belege-Programm ließ sich in seiner Sandbox nicht starten."
     else:
         reason = "Auf diesem Mac gibt es „sandbox-exec“ nicht."
     waiver = setup_mac.sandbox_waiver(paths.home)
     ui.say(reason)
     if waiver:
         ui.say(f"Kassensturz läuft auf diesem Mac schon ohne Sandbox (deine Entscheidung vom "
-               f"{setup_mac.german_date(waiver['since'])}). Der Abholer läuft dann ebenfalls ohne.")
+               f"{setup_mac.german_date(waiver['since'])}). Das Belege-Programm läuft dann ebenfalls ohne.")
     else:
-        ui.say(SANDBOX_WHY + " Ohne sie kann er weiterhin nur lesen; die Selbstprüfung zeigt das dann gelb an.")
-        if not ui.confirm("Den Abholer ohne Sandbox einrichten?", default=False):
+        ui.say(SANDBOX_WHY + " Ohne sie kann es weiterhin nur lesen; die Selbstprüfung zeigt das dann gelb an.")
+        if not ui.confirm("Das Belege-Programm ohne Sandbox einrichten?", default=False):
             ui.say("Abgebrochen. Es wurde nichts gespeichert.")
             return None, False, reason
     return login_probe(ctx, params, False, address, password) or "internal", False, reason
@@ -224,7 +224,7 @@ def set_up(ctx: setup_mac.Context) -> int:
     settings = setup_mac.mail_settings(paths)
     old_address = setup_mac.mail_agent_address(paths)
     if settings is not None:
-        ui.say(f"Der Abholer ist schon eingerichtet ({settings.get('address_masked', '…')}). Du kannst ihn neu "
+        ui.say(f"Das Belege-Programm ist schon eingerichtet ({settings.get('address_masked', '…')}). Du kannst es neu "
                "einrichten, zum Beispiel mit einem neuen App-Passwort.")
         if not ui.confirm("Neu einrichten?", default=False):
             ui.say("Nichts verändert.")
@@ -253,7 +253,7 @@ def set_up(ctx: setup_mac.Context) -> int:
         ui.say(f"Das App-Passwort ließ sich nicht speichern. Liegt an der Stelle {paths.mail_secret_dir} etwas "
                "anderes als ein eigener Ordner? Dann bitte entfernen und noch einmal: kassensturz yahoo einrichten")
         return 1
-    ui.say("Das App-Passwort liegt jetzt im geschützten Ordner des Abholers.")
+    ui.say("Das App-Passwort liegt jetzt im geschützten Ordner des Belege-Programms.")
     # An app password of an older installation in the login keychain is deleted (never read): nothing lingers.
     for item in {old_address, address} - {None}:
         setup_mac.delete_mail_secret(tools, item)
@@ -269,7 +269,7 @@ def set_up(ctx: setup_mac.Context) -> int:
     info = mail_import.status(paths.data, home=paths.home)
     ui.heading("Fertig" if report is not None and info["state"] == "ok" else "Eingerichtet")
     ui.say(info["text"] if report is not None else "Der erste Abruf läuft noch. Schau gleich nach: kassensturz yahoo status")
-    ui.say("Der Abholer schaut alle 30 Minuten nach neuen Belegen, solange der Mac wach ist und du angemeldet bist. "
+    ui.say("Das Belege-Programm schaut alle 30 Minuten nach neuen Belegen, solange der Mac wach ist und du angemeldet bist. "
            "Kassensturz ordnet sie danach deinen Buchungen zu.")
     ui.say("Status: kassensturz yahoo status   Sofort abrufen: kassensturz yahoo jetzt   Entfernen: kassensturz yahoo entfernen")
     return 0 if report is not None and info["state"] == "ok" else 1
@@ -277,8 +277,8 @@ def set_up(ctx: setup_mac.Context) -> int:
 
 def remove(ctx: setup_mac.Context) -> int:
     ui = ctx.ui
-    ui.heading("Abholer für Yahoo-Belege entfernen")
-    if not ui.confirm("Den Abholer entfernen? Sein App-Passwort wird von diesem Mac gelöscht.", default=False):
+    ui.heading("E-Mail-Belege aus Yahoo entfernen")
+    if not ui.confirm("Das Belege-Programm entfernen? Sein App-Passwort wird von diesem Mac gelöscht.", default=False):
         ui.say("Abgebrochen. Nichts verändert.")
         return 1
     for line in setup_mac.remove_mail(ctx):
@@ -301,7 +301,7 @@ def show_status(ctx: setup_mac.Context) -> int:
     ui.say(f"Postfach: {info['address'] or '…'}")
     ui.say("Hintergrunddienst: läuft alle 30 Minuten." if loaded else
            "Hintergrunddienst: nicht geladen. Neu einrichten: kassensturz yahoo einrichten")
-    ui.say({"present": "App-Passwort: liegt im geschützten Ordner des Abholers.",
+    ui.say({"present": "App-Passwort: liegt im geschützten Ordner des Belege-Programms.",
             "absent": "App-Passwort: fehlt. Neu einrichten: kassensturz yahoo einrichten"}[key])
     ui.say("Sandbox: an." if info["sandbox"] else "Sandbox: aus (deine Entscheidung bei der Einrichtung).")
     ui.say(info["text"])
@@ -316,17 +316,17 @@ def fetch_now(ctx: setup_mac.Context) -> int:
     ui, paths, tools = ctx.ui, ctx.paths, ctx.tools
     ui.heading("Yahoo-Belege jetzt abrufen")
     if setup_mac.mail_settings(paths) is None or not paths.mail_plist.is_file():
-        ui.say("Der Abholer ist nicht eingerichtet. Am Mac im Terminal: kassensturz yahoo einrichten")
+        ui.say("Das Belege-Programm ist nicht eingerichtet. Am Mac im Terminal: kassensturz yahoo einrichten")
         return 2
     started = _now()
     result = tools.agent_kickstart(setup_mac.MAIL_LABEL)
     if not result.ok:
-        ui.say("Der Abholer ließ sich nicht starten. Richte ihn neu ein: kassensturz yahoo einrichten")
+        ui.say("Das Belege-Programm ließ sich nicht starten. Richte es neu ein: kassensturz yahoo einrichten")
         return 1
-    ui.say("Der Abholer ruft jetzt ab (höchstens etwa eine Minute) …")
+    ui.say("Das Belege-Programm ruft jetzt ab (höchstens etwa eine Minute) …")
     report = wait_for_run(ctx, started)
     if report is None:
-        ui.say("Noch keine Antwort vom Abholer. Schau gleich nach: kassensturz yahoo status")
+        ui.say("Noch keine Antwort vom Belege-Programm. Schau gleich nach: kassensturz yahoo status")
         return 1
     info = mail_import.status(paths.data, home=paths.home)
     ui.say(info["text"])
