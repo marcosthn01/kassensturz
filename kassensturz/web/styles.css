@@ -821,11 +821,12 @@ a.item:active, button.item:active, label.item:active { background: var(--fill-pr
 .item.setting > .body { flex: 1 0.001 auto; }
 .item.setting > .value { flex: 0 100 auto; min-width: 0; }
 /* When the row is narrow for its text size (about 150 % text and more on a phone), a settings value moves
-   under its title instead of ending in „…" (W13). */
+   under its title instead of ending in „…" (W13); a value laid out as a flex box (a picker with its chevron)
+   starts there too. */
 .group:has(> .item.setting > .value) { container-type: inline-size; }
 @container (max-width: 15rem) {
   .item.setting:has(> .value) { flex-wrap: wrap; row-gap: 0; }
-  .item.setting > .value { order: 5; flex: 1 0 100%; max-width: none; padding-left: 41px; text-align: left; white-space: normal; overflow-wrap: break-word; }
+  .item.setting > .value { order: 5; flex: 1 0 100%; max-width: none; padding-left: 41px; text-align: left; justify-content: flex-start; white-space: normal; overflow-wrap: break-word; }
   .item.setting.no-lead > .value { padding-left: 0; }
 }
 /* Without a value to give way (a lead, a check, a radio, a chevron only), a shrink weight below 1
@@ -1905,7 +1906,7 @@ ol.steps li { margin-bottom: 8px; }
 :root.large-text .item:not(.date-lead):not(.switch-row) > .body { flex: 1 1 0; min-width: 60%; }
 :root.large-text .item:not(.date-lead) > .end { order: 5; flex: 1 0 100%; max-width: none; align-items: flex-start; text-align: left; }
 :root.large-text .item:not(.no-lead):not(.date-lead) > .end { padding-left: 48px; }
-:root.large-text .item > .value { order: 5; flex: 1 0 100%; max-width: none; text-align: left; white-space: normal; }
+:root.large-text .item > .value { order: 5; flex: 1 0 100%; max-width: none; text-align: left; justify-content: flex-start; white-space: normal; }
 :root.large-text .item:not(.no-lead) > .value { padding-left: 48px; }
 /* the 48 px fit a 36 px lead (avatar, monogram) plus the 12 px gap; behind a 29 px icon tile (or small avatar)
    the stacked value lines up with the title at 29 + 12 = 41 px (NEW-02) */

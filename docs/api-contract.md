@@ -450,9 +450,10 @@ that month's salary has not come: then the salary is still expected (`salary_lat
 start. A month without such a booking takes one up to 14 days away whose amount is within ±25 % (a salary that came
 late). A month without either takes its smaller booking of at least a fifth of the level (the one nearest the expected
 day) when the month after confirms the drop, once that month's expected day has come: within ±7 days of it a booking
-within ±25 % of the smaller one, and within ±14 days of it none of half the level or more. So after a lasting drop the
-first reduced month is `salary_late` until the second one comes, and from then on both are the salary; a bonus a week
-before the next salary day confirms nothing while that salary has not come. A month without any of these is skipped.
+within ±25 % of the smaller one, and within ±14 days of it none of half the level or more. So after a lasting drop
+the salary of the first reduced month still counts as missing (`salary_late`) until the second reduced one comes, and
+from then on both are the salary; a bonus a week before the next salary day confirms nothing while that salary has not
+come. A month without any of these is skipped.
 Bookings at the start of the salary that bring less than half of its median are not part of it (an Erstattung of
 150 € a month before the first salary, a first partial month of a third) unless the next salary repeats the amount
 (±25 %) and it brings at least a fifth of the median (Azubi months); a first partial month of half the salary or more

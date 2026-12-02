@@ -739,6 +739,36 @@ const digits = (text) => String(text || "").replace(/[^\d−-]/g, "").replace("�
     check("large_text_value_flush_with_its_title", L.values.length >= 5 && realValues.length > 0 && L.values.every((v) => v.stacked && v.dx >= 0 && v.dx <= 1)
       && ["Symbol mit Wert", "Symbol mit Betrag", "Kleines Bild mit Wert", "Großes Bild mit Wert"].every((t) => L.values.some((v) => v.title === t)), L.values);
 
+    // round 4: the Apple-Pay card pickers (a value with its chevron, laid out as a flex box) start under their title
+    // once they stack, in a narrow row at about 150 % text as at large text, like every other settings row
+    await go(page, "#/einstellungen/applepay", ".vb-pick");
+    const pickers = await page.evaluate(async () => {
+      const textLeft = (el) => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        return Math.min(...[...range.getClientRects()].filter((q) => q.width > 0.5).map((q) => q.left));
+      };
+      const rows = () => [...document.querySelectorAll("#view .vb-pick")].map((item) => {
+        const value = item.querySelector(":scope > .value");
+        const title = item.querySelector(".title");
+        const box = title.getBoundingClientRect();
+        return { title: title.textContent.trim(), stacked: value.getBoundingClientRect().top >= box.bottom - 1, dx: Math.round(textLeft(value) - box.left) };
+      });
+      const at = async (size) => {
+        document.documentElement.style.fontSize = size;
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        return { large: document.documentElement.classList.contains("large-text"), rows: rows() };
+      };
+      const result = { normal: await at(""), narrow: await at("24px"), large: await at("28px"), largest: await at("32px") };
+      document.documentElement.style.fontSize = "";
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      return result;
+    }).then(norm);
+    const flush = (state) => state.rows.length >= 2 && state.rows.every((r) => r.stacked && r.dx >= 0 && r.dx <= 1);
+    check("applepay_picker_flush_with_its_title", !pickers.normal.large && pickers.normal.rows.length >= 2 && pickers.normal.rows.every((r) => !r.stacked)
+      && !pickers.narrow.large && flush(pickers.narrow) && pickers.large.large && flush(pickers.large) && flush(pickers.largest)
+      && pickers.normal.rows.some((r) => r.title === "Alle anderen Karten"), pickers);
+
     // ------------------------------------------------------------------ W23: the welcome example is a picture
     // showWelcome() settles only when the sheet closes: start it without waiting
     await page.evaluate(() => {

@@ -546,5 +546,7 @@ def test_review_round_in_chromium(live_server):
         # round 3: NEW-03 no „teurer" on income, W04b the CSV lead without the bank's name and the inflected step,
         # NEW-02 a stacked value lines up with its title behind a 29 px icon tile
         "income_payments_never_teurer", "csv_step_inflects_the_bank", "large_text_value_flush_with_its_title",
+        # round 4: the Apple-Pay card pickers start under their title once they stack (about 150 % text and more)
+        "applepay_picker_flush_with_its_title",
     }
     assert expected <= set(report["checks"]), expected - set(report["checks"])

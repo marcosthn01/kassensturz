@@ -445,9 +445,9 @@ def _salary_chains(txs: list[dict], today: date) -> Optional[tuple[list[dict], l
     are not part of the salary (`_trim_salary_start`); the salary is the walk with at least two occurrences that brought
     the most money (then: more occurrences, the earlier start). Extra payments, a bonus, an Erstattung, a second
     account's booking or a second part never join or start the salary: they are the other bookings (a smaller amount
-    joins it only as a lasting lower phase, see SALARY_PHASE_MIN_SHARE). None when the payer does not pay monthly (median
-    gap between its booking days up to SALARY_MONTHLY_MIN_GAP days) or no walk has two occurrences: then the plain
-    chains (`_chains`) apply."""
+    joins it only as a lasting lower phase, see SALARY_PHASE_MIN_SHARE). None when the payer does not pay monthly
+    (median gap between its booking days up to SALARY_MONTHLY_MIN_GAP days) or no walk has two occurrences: then the
+    plain chains (`_chains`) apply."""
     ordered = sorted(txs, key=lambda tx: (_day(tx), tx["id"]))
     if not 2 <= len(ordered) <= SALARY_WALK_LIMIT:
         return None
