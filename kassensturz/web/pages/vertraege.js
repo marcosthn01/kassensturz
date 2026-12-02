@@ -438,7 +438,7 @@ async function renderList(view, route, app) {
     ${extras.length ? html`<div class="vt-extras">${group(extras)}</div>` : ""}
     ${urgent.length ? section({ title: "Jetzt wichtig", body: group(urgent, { cls: "vt-now" }), cls: "vt-now-section" }) : ""}
     <div class="vt-controls" id="vt-liste" data-vt-controls>
-      ${segmented({ name: "vt-seg", label: "Welche Verträge", value: state.seg, options: segOptions })}
+      ${segmented({ fit: true, name: "vt-seg", label: "Welche Verträge", value: state.seg, options: segOptions })}
       <div class="vt-tools" data-vt-tools></div>
     </div>
     <div class="vt-results" data-vt-list></div>
@@ -502,7 +502,7 @@ async function renderList(view, route, app) {
       state.filter = "abos";
       state.seg = "out";
       syncQuery();
-      mount($("[data-vt-controls]", view), html`${segmented({ name: "vt-seg", label: "Welche Verträge", value: "out", options: segOptions })}<div class="vt-tools" data-vt-tools></div>`);
+      mount($("[data-vt-controls]", view), html`${segmented({ fit: true, name: "vt-seg", label: "Welche Verträge", value: "out", options: segOptions })}<div class="vt-tools" data-vt-tools></div>`);
       paintTools();
       paintList();
       $("[data-vt-controls]", view)?.scrollIntoView({ block: "start", behavior: reducedMotion() ? "auto" : "smooth" });
@@ -742,6 +742,8 @@ function topBlock(c, back) {
     const rel = relDay(c.next_date);
     when = daysUntil(c.next_date) < 0 ? `Erwartet am ${dateShortDE(c.next_date)}` : `Nächste Zahlung ${rel}`;
   }
+  // When the owner marked it (api-contract §2.9 `cancelled_at`): the day of the mark, not a claim about the letter.
+  else if (isCancelled(c) && validISO(c.cancelled_at)) when = `Als ${c.direction === "in" || isSaving(c) ? "beendet" : "gekündigt"} markiert am ${dateShortDE(c.cancelled_at)}`;
   else if (c.last_date) when = `Zuletzt am ${dateShortDE(c.last_date)}`;
   const meta = [when, text(c.account_name)].filter(Boolean).join(" · ");
   const spoken = `${c.direction === "in" ? "plus " : ""}${eurSpoken(pay)} ${per}`;

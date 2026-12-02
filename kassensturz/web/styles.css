@@ -762,6 +762,9 @@ a.item:active, button.item:active, label.item:active { background: var(--fill-pr
 /* flex-basis auto and a near-zero shrink weight: Chromium cuts a title after shrinking it by 0.03 px */
 .item.setting > .body { flex: 1 0.001 auto; }
 .item.setting > .value { flex: 0 100 auto; min-width: 0; }
+/* Without a value to give way (a lead, a check, a radio, a chevron only), a shrink weight below 1
+   would let the body keep most of its unwrapped width and run out of the row: a long meta must wrap. */
+.item.setting:not(:has(> .value)) > .body { flex: 1 1 auto; }
 .icon-tile {
   width: 29px; height: 29px; flex: none; border-radius: var(--r-icon); display: grid; place-items: center;
   background: var(--glyph); color: #fff;

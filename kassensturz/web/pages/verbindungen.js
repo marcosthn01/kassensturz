@@ -280,7 +280,8 @@ function clearDeepLink(app) {
 
 function listBody(ctx) {
   const items = ctx.connections;
-  const connect = html`<a class="btn ${items.length ? "" : "primary"} block vb-connect" href="#/konten/verbinden">${icon("plus", { size: 17 })}Bank verbinden</a>`;
+  // In a test copy bank connections are off: the way there is shown, but never as the main action.
+  const connect = html`<a class="btn ${items.length || ctx.test ? "" : "primary"} block vb-connect" href="#/konten/verbinden">${icon("plus", { size: 17 })}Bank verbinden</a>`;
   const empty = html`<div class="group vb-empty">${emptyState({
     icon: "bank",
     title: "Noch keine Bankverbindung",

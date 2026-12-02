@@ -241,6 +241,8 @@ const api = (page, method, path, body) => page.evaluate(async ({ method, path, b
     await go(page, "#/ausgaben/kategorie/7", ".hero-delta");
     const category = await text(page, "#view .hero-delta");
     check("kategorie_hero_only_fixed_costs", category === "mehr als üblich – nur durch feste Kosten", category);
+    const categoryExplain = await text(page, "#view .hero-explain");
+    check("kategorie_explain_running", /^Bis heute sind 10 € üblich, im ganzen (Gehaltsmonat|Monat) [\d.]+ €\.$/.test(categoryExplain || ""), categoryExplain);
     await offCategory();
 
     // ------------------------------------------------------------------ Budgets: the sum exactly as the server gives it
@@ -249,8 +251,8 @@ const api = (page, method, path, body) => page.evaluate(async ({ method, path, b
       const main = d.items?.[0];
       if (!main) return d;
       mainName = main.name;
-      d.items.push({ ...main, category_id: 990001, name: "Lieferdienst", key: "lieferdienst", amount: 6000, available: 6000, spent: 3000, left: 3000,
-        ratio: 0.5, state: "ok", nested_in: main.category_id });
+      d.items.push({ ...main, category_id: 990001, name: "Lieferdienst", key: "lieferdienst", amount: 6000, available: 6000, spent: 7000, left: -1000,
+        ratio: 7000 / 6000, state: "over", nested_in: main.category_id });
       d.total = { available: 100000, spent: 25000, left: 75000, count: d.items.length - 1 };
       return d;
     });
@@ -258,9 +260,16 @@ const api = (page, method, path, body) => page.evaluate(async ({ method, path, b
     const budgets = norm(await page.evaluate(() => ({
       hero: document.querySelector("#view .bu-hero .hero-value")?.getAttribute("aria-label"),
       nested: [...document.querySelectorAll("#view .bu-row")].map((r) => r.querySelector(".meta")?.textContent || "").find((m) => /zählt\sbei/.test(m)) || "",
+      pair: (() => {
+        const bar = document.querySelector("#view .bu-pair .mp-row .meter");
+        const fill = bar?.querySelector("span");
+        return bar && fill ? { over: bar.classList.contains("over"), share: fill.getBoundingClientRect().width / bar.getBoundingClientRect().width } : null;
+      })(),
     })));
     check("budgets_hero_total_from_server", /^750,00 Euro|^750 Euro/.test(budgets.hero || ""), JSON.stringify(budgets));
     check("budgets_nested_row_explained", budgets.nested.includes(`zählt bei ${mainName} mit`), JSON.stringify({ ...budgets, mainName }));
+    // One budget over (25 % of the money spent overall): the Geld bar is red like the status line, at its own 25 %.
+    check("budgets_pair_state_from_worst", budgets.pair?.over === true && budgets.pair.share > 0.2 && budgets.pair.share < 0.3, JSON.stringify(budgets));
     await offBudgetPage();
 
     // ------------------------------------------------------------------ Buchungen: the note goes with the new booking
@@ -383,11 +392,35 @@ const api = (page, method, path, body) => page.evaluate(async ({ method, path, b
     await offSettings();
     await offConnections();
 
+    // ------------------------------------------------------------------ Verträge: the segmented control fits its labels
+    await go(page, "#/vertraege", "[data-seg=vt-seg]");
+    const vtSeg = await page.evaluate(() => {
+      const seg = document.querySelector("#view [data-seg=vt-seg]");
+      return { fit: Boolean(seg?.classList.contains("fit")), cut: [...(seg?.querySelectorAll("button") || [])].some((b) => b.scrollWidth > b.clientWidth + 1) };
+    });
+    check("vertraege_segmented_fits", vtSeg.fit && !vtSeg.cut, JSON.stringify(vtSeg));
+    const offContract = await rewrite(page, "/api/contracts/5", (d) => Object.assign(d, { user_state: "cancelled", cancelled_at: "2026-11-20" }));
+    await go(page, "#/vertraege/5", ".vt-meta");
+    const marked = await text(page, "#view .vt-meta");
+    check("vertraege_cancelled_at_shown", /^Als (gekündigt|beendet) markiert am 20\. Nov\./.test(marked || ""), marked);
+    await offContract();
+
     // ------------------------------------------------------------------ Konto: made by hand, and a connection that needs the owner
     const made = await api(page, "POST", "/api/accounts", { name: "Testkasse", type: "cash" });
     await go(page, `#/konten/${Number(made.json?.id)}`, ".wallet-card");
     const institution = await text(page, "#view .wc-inst");
     check("konto_made_by_hand", made.status === 200 && institution === "Von Hand angelegt", JSON.stringify({ made, institution }));
+    await go(page, "#/konten/1", ".kt-conn-row");
+    const demoRow = norm(await page.evaluate(() => {
+      const row = document.querySelector("#view .kt-conn-row");
+      const meta = row?.querySelector(".meta");
+      if (!row || !meta) return null;
+      const r = row.getBoundingClientRect();
+      const m = meta.getBoundingClientRect();
+      return { text: meta.textContent.trim(), inside: m.right <= r.right - 8, lines: Math.round(m.height / parseFloat(getComputedStyle(meta).lineHeight)) };
+    }));
+    check("konto_demo_row_wraps", demoRow?.inside === true && demoRow.lines >= 2 && /Es wird nichts abgerufen\.$/.test(demoRow.text), JSON.stringify(demoRow));
+    await go(page, "#/buchungen", ".tx-row, .empty-state");
     const offAccounts = await rewrite(page, "/api/accounts", (list) => list.map((a) => (a.id === 1 ? { ...a, connection_type: "enablebanking" } : a)));
     const offConn = await rewrite(page, "/api/connections", () => [{ ...connection, id: 1, status: "error", status_kind: "error", error_text: "Der letzte Abruf ist fehlgeschlagen.", last_sync_at: three }]);
     await go(page, "#/konten/1", ".kt-conn-row");
@@ -398,6 +431,20 @@ const api = (page, method, path, body) => page.evaluate(async ({ method, path, b
 
     await collectCsp(page);
     await context.close();
+
+    // ------------------------------------------------------------------ Test copy: bank connections are off there
+    const test = await newPage(browser);
+    await rewrite(test.page, "/api/auth/state", (d) => Object.assign(d, { test_instance: true }));
+    await rewrite(test.page, "/api/onboarding", (d) => Object.assign(d, { test_instance: true }));
+    await login(test.page, "#/konten/verbindungen");
+    await go(test.page, "#/konten/verbindungen", ".vb-connect");
+    const testConnect = await test.page.evaluate(() => ({
+      primary: document.querySelector("#view .vb-connect")?.classList.contains("primary"),
+      note: /In der Testversion sind Bankverbindungen aus/.test(document.querySelector("#view .vb-empty, #view .vb-list")?.textContent || ""),
+    }));
+    check("verbindungen_test_copy_not_primary", testConnect.primary === false, JSON.stringify(testConnect));
+    await collectCsp(test.page);
+    await test.context.close();
   } catch (error) {
     errors.push(`test: ${error && error.stack ? error.stack.split("\n").slice(0, 3).join(" | ") : error}`);
   } finally {

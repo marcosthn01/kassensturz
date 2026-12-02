@@ -229,7 +229,7 @@ export async function render(view, route, app) {
   const f = data?.forecast;
   const liquid = Array.isArray(f?.accounts) ? f.accounts : [];
   if (!f || !liquid.length || !chartPoints(f).length) {
-    mount(view, html`${pageHeader({ title: "Prognose", back })}
+    mount(view, html`${pageHeader({ title: "Prognose", subtitle: "So entwickeln sich deine Alltagskonten, wenn du so weitermachst wie bisher.", back })}
       ${emptyState({
         icon: "trend", title: "Noch keine Prognose",
         text: "Sobald ein Alltagskonto verbunden ist, rechnet Kassensturz hier Tag für Tag voraus.",

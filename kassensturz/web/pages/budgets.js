@@ -134,10 +134,9 @@ function heroBlock(items, total, period) {
     ${hero({ label: "Noch übrig in allen Budgets", cents: left, size: "md", status, id: "bu-hero" })}
     <div class="bu-pair">${meterPair({
       money,
-      // A red „over" bar is always drawn full width (styles.css §4.14), which would contradict
-      // „16 %" next to it. So the pair is red only when all budgets together are over; a single
-      // budget over or getting tight colours it amber (the status line names it).
-      moneyState: money > 1 ? "over" : over || warn ? "warn" : "ok",
+      // State from the worst budget (§5.9.2), like the status line above it. Inside the pair an „over"
+      // bar keeps its own width (styles.css §4.14), so a red bar next to „16 %" is drawn at 16 %.
+      moneyState: money > 1 || over ? "over" : warn ? "warn" : "ok",
       time: clamp01(time),
       moneyText: pct(Math.round(money * 100)),
       timeText: day ? `Tag ${count(day)} von ${count(period.total)}` : "",

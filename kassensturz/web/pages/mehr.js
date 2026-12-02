@@ -858,7 +858,7 @@ async function renderBerechnung(view, route, app) {
       ${block("Noch frei", [row({ title: "Puffer", value: state.buffer ? eur(state.buffer) : "Kein Puffer", action: "ms-buffer", kind: "setting" })],
         { footer: "Betrag, unter den deine Alltagskonten nie fallen sollen. Er wird von ‚Noch frei‘ abgezogen." })}
       ${block("", [switchRow({ name: "reserve_in_free", label: "Rücklage für Jahresverträge abziehen", checked: state.reserve })],
-        { footer: "Zieht jeden Gehaltsmonat die Rücklage aus Verträge von ‚Noch frei‘ ab." })}
+        { footer: "Zieht die monatliche Rücklage für deine Jahresverträge (siehe Verträge) von ‚Noch frei‘ ab." })}
       ${block("Vermögen", [menuRow({ title: "Notgroschen-Ziel", value: monthsText(state.months), action: "ms-months" })],
         { footer: "So viele Monatsausgaben sollen als Rücklage bereitliegen. Üblich sind 3 bis 6." })}
       <div class="ms-block">${head("Sparer-Pauschbetrag")}
@@ -1292,7 +1292,7 @@ async function renderHilfe(view, route) {
       rule(html`<button type="button" class="btn small" data-ms-sample>Tippen</button>`, "Blau heißt: Hier kannst du tippen.", "Knöpfe, Links, Schalter und der aktive Tab sind blau – sonst nichts."),
       rule(tag("good", "im Plan"), "Ein Symbol mit einem Wort zeigt einen Zustand.", "Zum Beispiel ✓ „Reicht bis zum Gehalt“ oder ! „wird knapp“. Nie nur eine Farbe."),
       rule(html`<span class="ms-sample-row"><span>Mehr</span>${CHEVRON}</span>`, "Ein Pfeil › heißt: Dahinter gibt es mehr.", "Eine Zeile ohne Pfeil öffnet ein Fenster über der Seite."),
-    ], { footer: "Ein grauer „−“-Betrag ist Geld, das rausgeht, ein grüner „+“-Betrag Geld, das reinkommt. Rot erscheint nur, wenn ein Konto im Minus ist oder ein Budget überschritten." })}
+    ], { footer: "Ein Betrag mit „−“ ist Geld, das rausgeht, ein grüner mit „+“ Geld, das reinkommt. Graue Beträge zählen nicht mit, etwa Geld zwischen deinen Konten. Rot ist ein Betrag nur, wenn ein Konto im Minus ist oder ein Budget überschritten ist." })}
     ${block("Begriffe", TERMS.map(([term, meaning]) => html`<div class="item no-lead ms-term"><span class="body"><span class="title">${term}</span><span class="meta wrap">${meaning}</span></span></div>`))}
     ${block("Darauf kannst du dich verlassen", [
       row({ lead: iconTile("lock"), title: "Kassensturz kann kein Geld bewegen.", meta: "Es liest deine Konten nur. Kein Auftrag an deine Bank geht von hier aus.", cls: "ms-multi" }),

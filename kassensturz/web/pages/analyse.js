@@ -802,7 +802,11 @@ function categoryHero(c) {
   if (c.never) explain = `In den letzten ${count(c.series.length)} ${words.dat} gab es hier keine ${what}.`;
   else if (!isCents(c.average)) explain = `Für einen Vergleich fehlt noch Verlauf – nach dem ersten vollen ${words.one} geht es los.`;
   else if (c.average === 0) explain = `In den ${words.dat} davor gab es hier keine ${what}.`;
-  else explain = `Üblich: ${eurWhole(c.average)} pro ${words.one}.`;
+  // Running period: the delta compares with „üblich bis heute" (api-contract §3.5 `typical`), so say both
+  // numbers – „7 % mehr als üblich" next to only „Üblich: 567 €" for 128 € would read as a contradiction.
+  else if (period.running && typical !== null && typical > 0 && eurWhole(typical) !== eurWhole(c.average)) {
+    explain = `Bis heute sind ${eurWhole(typical)} üblich, im ganzen ${words.one} ${eurWhole(c.average)}.`;
+  } else explain = `Üblich: ${eurWhole(c.average)} pro ${words.one}.`;
   let delta = typical !== null ? compareDelta(total, typical, { higherIsGood: c.income }) : null;
   // Same rule as the Ausgaben hero: the extra only from contract payments (current_fixed vs typical_variable).
   if (!c.income && delta?.dir === "up" && isCents(data.current_fixed) && onlyFixedMore(total - data.current_fixed, data.typical_variable)) delta = FIXED_ONLY;

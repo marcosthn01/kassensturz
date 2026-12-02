@@ -15,6 +15,10 @@ What the pages make of the server's answers (api-contract §1.5, §2.6, §2.8, �
 - Verbindungen: automatic fetching Aus / 6 / 12 / 24 h (Aus = the global ``auto_sync``); the consent length from
   ``consent_max_days``.
 - Konto: an account made by hand (empty institution) reads „Von Hand angelegt".
+- Polish from the full gate: the Kategorie explain names „üblich bis heute" and the whole period; the Budgets
+  pair takes its state from the worst budget; a settings row without a value wraps a long meta inside the row;
+  the Verträge segmented control fits its labels; a cancelled contract shows when it was marked
+  (``cancelled_at``); in a test copy „Bank verbinden" is not the main action.
 
 The client idle wipe's POST /api/auth/lock is checked in ``tests/web/browser_shell.cjs`` and
 ``tests/web/api.test.mjs`` (tests/test_web_shell.py). Skips without node or Playwright.
@@ -42,6 +46,9 @@ EXPECTED = {
     "verbindungen_rhythm_shows_hours", "verbindungen_rhythm_offers_off", "verbindungen_off_is_global_switch", "verbindungen_consent_max_days",
     "verbindungen_off_shown", "verbindungen_hours_switch_on",
     "konto_made_by_hand", "konto_attention_meta",
+    # integration polish: the Kategorie explain, the budget pair, setting rows that wrap, Verträge at 130 %, the test copy
+    "kategorie_explain_running", "budgets_pair_state_from_worst", "konto_demo_row_wraps", "vertraege_segmented_fits",
+    "verbindungen_test_copy_not_primary", "vertraege_cancelled_at_shown",
 }
 
 

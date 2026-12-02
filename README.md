@@ -25,8 +25,10 @@ Unten am iPhone (auf breiten Bildschirmen links in der Seitenleiste) gibt es fü
 | **Verträge** | Verträge und Abos mit nächstem Termin, Preisverlauf und Kündigungsfrist |
 | **Konten** | Kontostände, Vermögen, Sparziele und die Bankverbindungen |
 
-Das **Zahnrad** oben rechts öffnet die Einstellungen: Konten, Apple Pay, CSV-Import, Kategorien, Mitteilungen und
-„Sicherheit“ (Selbstprüfung, angemeldete Geräte, Notfall-Sperre).
+Das **Zahnrad** oben rechts (auf breiten Bildschirmen „Einstellungen“ in der Seitenleiste) öffnet die Einstellungen:
+Bankverbindungen, Konten, Apple Pay, Import & Export (CSV-Import), Kategorien & Regeln, Berechnung (bis zum Gehalt,
+Kalendermonat oder Stichtag), Mitteilungen, Angaben und „Sicherheit“ (Selbstprüfung, angemeldete Geräte,
+Notfall-Sperre).
 
 ## Was Kassensturz kann
 
@@ -38,7 +40,7 @@ Das **Zahnrad** oben rechts öffnet die Einstellungen: Konten, Apple Pay, CSV-Im
   Depot), Bargeld und andere Banken per CSV-Datei.
 - **Verträge und Abos** erkennt Kassensturz selbst: Miete, Strom, Handy, Streaming, Versicherungen, Sparpläne, auch
   Gehalt und andere regelmäßige Einnahmen. Mit Rhythmus, nächstem Termin, Jahreskosten und Preisverlauf, Warnung bei
-  Preiserhöhungen und ausgebliebenen Zahlungen. Kündigungsfrist eintragen, „Spätestens kündigen bis“ sehen und ein
+  Preiserhöhungen und ausgebliebenen Zahlungen. Kündigungsfrist eintragen, „Spätestens kündigen am …“ sehen und ein
   Kündigungsschreiben als E-Mail-Entwurf erzeugen.
 - **Kategorien:** über 50 Kategorien und ein Händler-Wörterbuch für deutsche Läden und Dienste. Korrigierst du eine
   Buchung, lernt Kassensturz das für alle Buchungen dieses Händlers. Dazu Stichwörter für eigene Sammlungen.
@@ -114,8 +116,8 @@ Ruhezustand, ist Kassensturz nicht erreichbar.
 
 **Hast du Kassensturz schon früher benutzt?** Die Einrichtung stellt deine bisherigen Daten auf die Nur-Lesen-Version
 um. Sie fragt dein bisheriges Passwort, löscht alle gespeicherten Bank- und Mail-Zugangsdaten (Konten und Buchungen
-bleiben), verlangt ein neues Passwort und druckt dir eine persönliche Umstiegs-Liste, zum Beispiel „DKB-Passwort und
-PIN ändern“. Abhaken geht nur am Mac mit `kassensturz umstieg erledigt`.
+bleiben), verlangt ein neues Passwort und druckt dir eine persönliche Umstiegs-Liste, zum Beispiel: im DKB-Banking
+Passwort und PIN ändern. Abhaken geht nur am Mac mit `kassensturz umstieg erledigt`.
 
 ## Konten verbinden
 
@@ -151,8 +153,8 @@ Weitere Fälle:
 **Gemeinschaftskonto:** Es erscheint, wenn die DKB es über Enable Banking liefert (beim Verknüpfen mit auswählen).
 Sonst nimmst du die CSV-Datei. Jede Abbuchung davon zählt voll zu deinen Ausgaben. Überweisungen von deinem Girokonto
 aufs Gemeinschaftskonto zählen nicht doppelt. Einzahlungen deiner Partnerin oder deines Partners zählen als Beitrag
-(Einnahme); trag den Namen unter Einstellungen → Angaben ein. Unter Ausgaben siehst du „Gemeinsam“ und „Privat“
-getrennt.
+(Einnahme); trag den Namen unter Einstellungen → Angaben ein. Unter Ausgaben wählst du oben bei „Alle Konten“
+„Nur Gemeinschaftskonto“ oder „Nur private Konten“, um beides getrennt zu sehen.
 
 **DKB-Visa (Kreditkarte):** liefert die Schnittstelle derzeit nicht, also per CSV-Datei. Die Visa-Debitkarte bucht
 direkt aufs Girokonto, da fehlt nichts.
@@ -289,8 +291,9 @@ Die ganze Tabelle steht im [Sicherheitsmodell, Abschnitt 1.5](docs/security-mode
   Neustart weiter abgerufen wird, kann der Tresor-Schlüssel im Schlüsselbund deines Macs liegen
   (`kassensturz auto-entsperren`). Die Sicherungen hängen nicht davon ab.
 - Am iPhone setzt Face ID dein Passwort ein. Nach 5 Minuten ohne Tippen löscht die App die Anzeige und fragt das
-  Passwort wieder (einstellbar unter Einstellungen → Sicherheit; länger nur mit deinem Passwort). Heikle Schritte
-  (Bankfreigabe, Apple-Pay-Link, neues Gerät für Mitteilungen) brauchen eine frische Passwort-Bestätigung.
+  Passwort wieder (einstellbar unter Einstellungen → Sicherheit → „Automatisch sperren“; länger nur mit deinem
+  Passwort). Im selben Moment sperrt auch der Mac diese Anmeldung. Heikle Schritte (Bankfreigabe, Apple-Pay-Link,
+  neues Gerät für Mitteilungen) brauchen eine frische Passwort-Bestätigung.
 - Volle IBANs zeigt die App nicht, nur `DE…1234`. Texte von Fremden (Verwendungszweck) stehen sichtbar als
   „Text des Absenders“ da.
 - Kassensturz läuft am Mac in einer Sandbox und kommt nicht an deine übrigen Dateien heran. Klappt die Sandbox auf
@@ -347,6 +350,8 @@ Aufbau:
 - `kassensturz/connectors`: Enable Banking (nur lesen), CSV-Import, Apple Pay, die Bankliste.
 - `kassensturz/api/app.py`: FastAPI. Jeder Endpunkt steht in `docs/api-contract.md`.
 - `kassensturz/web`: die Web-App ohne Build-Schritt, siehe `docs/ui-guide.md` und `docs/design-spec.md`.
+- `kassensturz_mail/`: der Abholer für Yahoo-Belege, ein eigenes Paket in einem eigenen Prozess. `kassensturz/`
+  importiert ihn nie; `tests/test_mail_guard.py` prüft, dass er nur lesen kann.
 - Sicherheit: `security.py`, `keychain.py`, `net.py` (der einzige Weg ins Internet), `netgate.py`, `selfcheck.py`,
   `backup.py`, `emergency.py`. Mac-Einrichtung: `setup_mac.py`, `macos.py`, `update_scan.py`, `macos/`.
 - `tests/test_security_model.py` sind die Leitplanken. Sie prüfen auch jede neue Version vor einem Update.

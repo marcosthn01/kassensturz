@@ -103,7 +103,7 @@ weiterzumachen (Schritt 7).
 | „Automatisch weiter abrufen? (ja/nein) [ja]“ | Enter (= ja). Dann ruft Kassensturz auch nach einem Neustart des Macs weiter ab. |
 | „Lokale Schnappschüsse jetzt löschen?“ (nur bei alten Daten) | Enter (= ja), dann dein **Mac-Passwort** (das zum Anmelden am Mac). |
 | „Ohne Sandbox weitermachen?“ (nur wenn die Sandbox nicht klappt) | Im Zweifel `nein`, siehe „Wenn etwas nicht klappt“. |
-| „Ohne Tailnet Lock weitermachen?“ (nur wenn Tailnet Lock aus ist) | Am besten `nein`: Dann zeigt Kassensturz Daten, sobald Tailnet Lock an ist (Schritt 5); sonst musst du nichts tun. Geht Tailnet Lock bei dir nicht: `ja`. Kassensturz merkt sich das, und die Selbstprüfung zeigt es gelb an. |
+| „Ohne Tailnet Lock weitermachen?“ (nur wenn Tailnet Lock aus ist) | Am besten `nein` und Tailnet Lock einschalten (Schritt 5). Die Einrichtung läuft trotzdem zu Ende; Daten zeigt Kassensturz, sobald Tailnet Lock an ist. Geht Tailnet Lock bei dir nicht: `ja`. Kassensturz merkt sich das, und die Selbstprüfung zeigt es gelb an. Schaltest du Tailnet Lock später doch ein, löscht `kassensturz check` diese Entscheidung von selbst. |
 | „Alle Tailscale-Freigaben auf diesem Mac zurücksetzen?“ (nur wenn dort schon etwas freigegeben ist) | `ja`, wenn du auf diesem Mac sonst nichts über Tailscale teilst. |
 
 - ✓ Kurz vor Schluss steht „Kassensturz prüft sich jetzt selbst (bis zu einer Minute) …“. Am Ende steht „== Fertig ==“
@@ -226,8 +226,9 @@ weiterzumachen (Schritt 7).
 
 ### 17. Umstiegs-Liste abhaken (nur wenn du Kassensturz schon benutzt hast)
 
-- **Tun:** `kassensturz umstieg` zeigt die Liste, z. B. „DKB-Passwort und PIN ändern“ oder „alte Sicherungsdateien
-  löschen“. Erledige die Punkte, dann `kassensturz umstieg erledigt`; es fragt jeden Punkt einzeln (ja/nein).
+- **Tun:** `kassensturz umstieg` zeigt die Liste, zum Beispiel: im DKB-Banking Passwort und PIN ändern, alte
+  Sicherungsdateien löschen. Erledige die Punkte, dann `kassensturz umstieg erledigt`; es fragt jeden Punkt einzeln
+  (ja/nein).
 - ✓ „Alle Punkte erledigt.“ Bis dahin ist die Selbstprüfung rot, die App zeigt einen Hinweis und erinnert dich einmal
   pro Woche.
 
@@ -249,7 +250,7 @@ nicht dein normales Yahoo-Passwort, und du kannst es jederzeit wieder löschen.
 6. Yahoo zeigt 16 Buchstaben. **Kopieren** (⌘ + C) und das Fenster offen lassen. Yahoo zeigt sie nur dieses eine Mal.
 
 - ✗ Yahoo bietet kein App-Passwort an: zuerst unter Kontosicherheit die **Bestätigung in zwei Schritten** einschalten,
-  dann noch einmal Schritt 4.
+  dann weiter mit Punkt 4.
 
 **Tun – im Terminal (Mac):**
 
@@ -262,7 +263,7 @@ nicht dein normales Yahoo-Passwort, und du kannst es jederzeit wieder löschen.
   Belege.“
 - ✓ Danach das Yahoo-Fenster schließen. Das App-Passwort musst du dir nicht merken und nirgends aufschreiben.
 - ✗ „Yahoo hat die Anmeldung abgelehnt“: Adresse vertippt oder beim Kopieren etwas vergessen. Bei Yahoo ein neues
-  App-Passwort generieren (das alte dort löschen) und Schritt 7 wiederholen.
+  App-Passwort generieren (das alte dort löschen) und `kassensturz yahoo einrichten` noch einmal (ab Punkt 7).
 - ✗ „Den Abholer ohne Sandbox einrichten?“: Die Sandbox lässt den Abholer nur mit Yahoo sprechen und nur in seinen
   Beleg-Ordner schreiben. Sie hat auf deinem Mac nicht geklappt. Mit `nein` passiert nichts; mit `ja` läuft er ohne
   sie (er kann trotzdem nur lesen), die Selbstprüfung zeigt das gelb an.
