@@ -105,19 +105,22 @@ export function dateDE(iso) {
   return `${d.getDate()}.${d.getMonth() + 1}.${d.getFullYear()}`;
 }
 
-/** "30. Nov" (compat) – new code uses dateShortDE. */
+/** "30. Nov" (compat) – new code uses dateShortDE. No-break spaces: the day stays with its month (W17). */
 export function dateShort(iso) {
   if (!validDate(iso)) return "–";
   const d = parseISO(iso);
   const sameYear = d.getFullYear() === new Date().getFullYear();
-  return `${d.getDate()}. ${MONTHS_SHORT[d.getMonth()]}${sameYear ? "" : " " + d.getFullYear()}`;
+  return `${d.getDate()}.${NBSP}${MONTHS_SHORT[d.getMonth()]}${sameYear ? "" : NBSP + d.getFullYear()}`;
 }
 
-/** "23. Dez.", "4. März", "1. Juni"; "23. Dez. 2025" when not this year. */
+/**
+ * "23. Dez.", "4. März", "1. Juni"; "23. Dez. 2025" when not this year. A no-break space after the day and
+ * before the year, so a date never breaks across two lines (W17).
+ */
 export function dateShortDE(iso) {
   if (!validDate(iso)) return "–";
   const d = parseISO(iso);
-  return (d.getFullYear() === new Date().getFullYear() ? dayMonth : dayMonthYear).format(d);
+  return (d.getFullYear() === new Date().getFullYear() ? dayMonth : dayMonthYear).format(d).replace(/ /g, NBSP);
 }
 
 /** Within ±7 days relative ("heute", "morgen", "übermorgen", "in 3 Tagen", "gestern", "vor 3 Tagen"), else dateShortDE. */

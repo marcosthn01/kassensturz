@@ -36,6 +36,13 @@ log = logging.getLogger("kassensturz.sync")
 CONNECTORS: dict[str, type[Connector]] = {"enablebanking": EnableBankingConnector}
 
 MIN_SYNC_HOURS = 6.0  # PSD2 RTS Art. 36(5): at most four unattended accesses per 24 hours
+# Bank accesses per connection and 24 hours (security-model §3.4), counted from sync_log: every run that contacted the
+# bank. A manual „Aktualisieren“ within 30 minutes of the last successful one does not contact the bank either.
+ACCESSES_PER_DAY = 4
+RECENT_SYNC_MINUTES = 30
+JUST_SYNCED = "Gerade aktualisiert."
+DAILY_LIMIT = "Die Bank erlaubt 4 Abrufe am Tag. Der nächste geht ab {time} Uhr."
+BANK_TYPES = ("enablebanking",)  # connections whose sync contacts a bank
 SYNC_HOURS = (6, 12, 24)  # the rhythms the owner can choose (setting `sync_hours`); null = the connector's own
 SYNC_HOURS_TEXT = "Automatisch abrufen: bitte alle 6, 12 oder 24 Stunden."
 SYNC_STATE_KEYS = ("history_loaded", "session_invalid")  # the only consent-state keys a sync changes
@@ -119,8 +126,9 @@ class SyncService:
     mail_receipts = True  # off on a test copy: it never takes real data (security-model §3.20)
 
     def __init__(self, db: Database, security: Security, jobs: JobManager, data_dir=None,
-                 blocked: Optional[Callable[[], Optional[str]]] = None, backup_dir=None):
+                 blocked: Optional[Callable[[], Optional[str]]] = None, backup_dir=None, test_instance: bool = False):
         self.db = db
+        self.test_instance = test_instance
         self.data_dir = data_dir
         self.backup_dir = backup_dir
         self.security = security
@@ -397,7 +405,45 @@ class SyncService:
         return self.jobs.start(f"{row['name']} aktualisieren", lambda job: self._run(connection_id, job),
                                interactive=interactive, connection_id=connection_id)
 
+    # -- the bank's limit: 4 accesses per 24 hours ---------------------------------------------------------------
+
+    def bank_accesses(self, connection_id: int, now: Optional[datetime] = None) -> list[datetime]:
+        """Start times of the runs of the last 24 hours that contacted the bank (oldest first)."""
+        now = now or datetime.now(timezone.utc)
+        since = (now - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rows = self.db.all("SELECT started_at FROM sync_log WHERE connection_id=? AND started_at>=? "
+                           "AND status NOT IN ('skipped') ORDER BY started_at", (connection_id, since))
+        return [datetime.fromisoformat(r["started_at"].replace("Z", "+00:00")) for r in rows]
+
+    def _limit_text(self, connection_id: int, now: datetime) -> str:
+        accesses = self.bank_accesses(connection_id, now)
+        next_at = (accesses[0] if accesses else now) + timedelta(hours=24)
+        return DAILY_LIMIT.format(time=next_at.astimezone().strftime("%H:%M"))
+
+    def skip_reason(self, connection_id: int, interactive: bool) -> Optional[str]:
+        """Why this run must not contact the bank now (a fixed German sentence), or None."""
+        row = self.db.one("SELECT type FROM connections WHERE id=?", (connection_id,))
+        if row is None or row["type"] not in BANK_TYPES:
+            return None
+        now = datetime.now(timezone.utc)
+        if interactive:
+            last_ok = self.db.scalar("SELECT MAX(finished_at) FROM sync_log WHERE connection_id=? AND status='ok'",
+                                     (connection_id,))
+            if last_ok and datetime.fromisoformat(last_ok.replace("Z", "+00:00")) > now - timedelta(minutes=RECENT_SYNC_MINUTES):
+                return JUST_SYNCED
+        if len(self.bank_accesses(connection_id, now)) >= ACCESSES_PER_DAY:
+            return self._limit_text(connection_id, now)
+        return None
+
     def _run(self, connection_id: int, job: Job) -> dict:
+        reason = self.skip_reason(connection_id, job.interactive)
+        if reason:
+            # No bank call: the job ends at once and the connection keeps its status.
+            now = utcnow()
+            self.db.execute("INSERT INTO sync_log(connection_id, started_at, finished_at, status, message) "
+                            "VALUES(?, ?, ?, 'skipped', ?)", (connection_id, now, now, reason))
+            job.say(reason)
+            return {"buchungen_neu": 0, "text": reason}
         started = utcnow()
         log_id = self.db.execute("INSERT INTO sync_log(connection_id, started_at, status) VALUES(?, ?, 'running')", (connection_id, started)).lastrowid
         ctx: Optional[SyncContext] = None
@@ -415,23 +461,38 @@ class SyncService:
             self.db.execute("UPDATE connections SET status='needs_login', last_error=? WHERE id=?", (message, connection_id))
             self.db.execute("UPDATE sync_log SET finished_at=?, status='needs_user', message=? WHERE id=?", (utcnow(), message, log_id))
             raise
-        except Exception as exc:
+        except EBError as exc:
+            if exc.code != "rate_limit":
+                return self._failed(connection_id, log_id, ctx, exc)
+            # The bank's daily limit (HTTP 429): no error, no pause of the automatic fetch, the fixed sentence.
             if ctx is not None:
-                try:
-                    self._merge_sync_state(connection_id, ctx)
-                except Exception:
-                    log.exception("Zustand der Verbindung %s nicht gespeichert", connection_id)
-            message = friendly_error(exc)
-            if message == UNEXPECTED_SYNC:
-                log.exception("Abruf der Verbindung %s fehlgeschlagen", connection_id)
-            self.db.execute("UPDATE connections SET status='error', last_error=? WHERE id=?", (message[:500], connection_id))
-            self.db.execute("UPDATE sync_log SET finished_at=?, status='error', message=? WHERE id=?", (utcnow(), message[:500], log_id))
-            if isinstance(exc, Cancelled):
-                raise
-            raise JobError(message) from exc
+                self._merge_sync_state(connection_id, ctx)
+            message = self._limit_text(connection_id, datetime.now(timezone.utc))
+            self.db.execute("UPDATE sync_log SET finished_at=?, status='limited', message=? WHERE id=?",
+                            (utcnow(), message, log_id))
+            job.say(message)
+            return {"buchungen_neu": 0, "text": message}
+        except Exception as exc:
+            return self._failed(connection_id, log_id, ctx, exc)
         self.db.execute("UPDATE connections SET status='ok', last_error=NULL, last_sync_at=? WHERE id=?", (utcnow(), connection_id))
         self.db.execute("UPDATE sync_log SET finished_at=?, status='ok', stats=? WHERE id=?", (utcnow(), json.dumps(stats, default=str), log_id))
         return stats
+
+    def _failed(self, connection_id: int, log_id: int, ctx: Optional[SyncContext], exc: Exception) -> dict:
+        """A failed run: the connection shows the fixed German sentence; the job ends with it."""
+        if ctx is not None:
+            try:
+                self._merge_sync_state(connection_id, ctx)
+            except Exception:
+                log.exception("Zustand der Verbindung %s nicht gespeichert", connection_id)
+        message = friendly_error(exc)
+        if message == UNEXPECTED_SYNC:
+            log.error("Abruf der Verbindung %s fehlgeschlagen", connection_id, exc_info=(type(exc), exc, exc.__traceback__))
+        self.db.execute("UPDATE connections SET status='error', last_error=? WHERE id=?", (message[:500], connection_id))
+        self.db.execute("UPDATE sync_log SET finished_at=?, status='error', message=? WHERE id=?", (utcnow(), message[:500], log_id))
+        if isinstance(exc, Cancelled):
+            raise exc
+        raise JobError(message) from exc
 
     # -- scheduler ---------------------------------------------------------------------------
 
@@ -450,8 +511,40 @@ class SyncService:
                 hours = max(hours, 12)
             last = row["last_sync_at"]
             if not last or datetime.fromisoformat(last.replace("Z", "+00:00")) < now - timedelta(hours=hours):
+                if row["type"] in BANK_TYPES and len(self.bank_accesses(row["id"], now)) >= ACCESSES_PER_DAY:
+                    continue  # it would be the 5th access in 24 hours
+                limited = self.db.scalar("SELECT MAX(finished_at) FROM sync_log WHERE connection_id=? AND status='limited'",
+                                         (row["id"],))
+                if limited and datetime.fromisoformat(limited.replace("Z", "+00:00")) > now - timedelta(hours=MIN_SYNC_HOURS):
+                    continue  # the bank said „limit reached“: the next try in the usual rhythm, not every two minutes
                 out.append(row["id"])
         return out
+
+    def daily_demo_reset(self) -> None:
+        """Test copy only: once a day the sample household is loaded afresh (security-model §3.20)."""
+        if not self.test_instance:
+            return
+        today = date.today().isoformat()
+        try:
+            if self.db.get_setting("demo_reset_day") == today:
+                return
+            from .demo import reset_test_instance
+
+            reset_test_instance(self.db)
+            self.db.set_setting("demo_reset_day", today)
+        except Exception:
+            log.exception("Testversion: Beispieldaten nicht neu geladen")
+
+    def daily_checkpoint(self) -> None:
+        """Next to the daily backup: the write-ahead log goes back into the database once a day."""
+        today = date.today().isoformat()
+        try:
+            if self.db.get_setting("last_checkpoint") == today:
+                return
+            self.db.checkpoint()
+            self.db.set_setting("last_checkpoint", today)
+        except Exception:
+            log.exception("Tägliche Datenbankpflege fehlgeschlagen")
 
     def daily_backup(self) -> None:
         """The encrypted daily backup (security-model §3.13). It needs no secret and holds none, so it also
@@ -488,6 +581,8 @@ class SyncService:
                 self.daily_backup()
             return  # blocked mode (also the Notfall-Sperre): no sync, no push, nothing else
         self.daily_backup()
+        self.daily_checkpoint()
+        self.daily_demo_reset()
         try:
             # Ended sessions (30 days) go, with their push devices; after a restart or a key rotation in
             # the Terminal the vault key comes back from the keychain when auto-unlock is on.

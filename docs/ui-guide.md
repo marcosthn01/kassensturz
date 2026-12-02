@@ -120,27 +120,34 @@ Unchanged: `html`, `raw`, `esc`, `mount`, `on(root, type, selector, fn)`, `$`, `
 | `CHEVRON`, `LOGO` | 9 × 15 row chevron (rows that open a page); the app mark on `--tint-fill` |
 | `pageHeader({title, subtitle, actions, settings = true, back, inline, modal, attention})` | navbar + title row + subtitle + demo pill + sentinel (§4.4). `subtitle`: string or `{key, explain, context}` (adaptive). `actions: [{icon, label, href \| action}]` (round buttons, `data-action`). Gear added on root pages; `back: {label, href}` makes a detail page; `modal: true` = Einstellungen root with „Fertig" |
 | `setAttention(count)`, `gearLabel(count)` | gear dot + aria-label for connections that need the owner (Übersicht/Konten call it, or pass `attention` to `pageHeader`). Label: „Einstellungen – 1 Bankverbindung braucht deine Aufmerksamkeit" (fits `auth_needed`, `error` and `setup`) |
-| `hero({label, cents \| whole, size: "lg"\|"md", status: {tone, text, extra}, delta: {dir, good, text}, explain, link: {label, action \| href}, valueLabel, id})` | the one number (§4.5). Cents at half size in `--ink-2`; negative values red; `link.action` → `data-action` |
-| `setHeroExplain(root, text \| null)` | temporary explain text while scrubbing; `null` restores |
-| `section({title, link: {label, href}, count, body, foot, id, cls})` | `.section` with head and footer |
+| `hero({label, cents \| whole, size: "lg"\|"md", status: {tone, text, extra}, delta: {dir, good, text}, explain, link: {label, action \| href}, valueLabel, id})` | the one number (§4.5). Cents at half size in `--ink-2`; negative values red; `link.action` → `data-action`. Screen readers read the spoken value from a hidden span (never an `aria-label` on the `<p>`) |
+| `setHeroExplain(root, text \| null)` | temporary explain text while scrubbing; `null` restores the original nodes (a second line stays) |
+| `section({title, link: {label, href, aria}, count, body, foot, id, cls})` | `.section` with head and footer. `link.aria`: a longer name that **starts with the visible words** („Alle" → „Alle Zahlungen der nächsten 7 Tage", WCAG 2.5.3) |
 | `group(rows, {footer, tag, cls})` | inset grouped list |
+| `groupHead(title, {end, cls, id})` | the head above a group (day heads, categories, buckets) with `end` text at the right; looks like `.group-head` and is a level-3 heading (`role="heading" aria-level="3"`). Every group head is one |
+| `dateField({id, name, label, value, required})` | a date row: the value as German text („2. Dez.") with the native date input laid over it, transparent, so an iPhone in English never shows „12/02/2026"; a tap opens the picker. Use it instead of a bare `<input type="date">` in sheets |
+| `fitMetas(root)` | drops the last „ · " segment of a one-line row meta when less than about three letters of it would show (never a meta that ends in a lone „…"). The shell runs it after every render; call it after you add rows yourself |
+| `submitState(button, {busy, ready})` | the „Sichern" of a sheet form: dimmed while the form is incomplete but still tappable (your `save()` then marks what is missing and focuses the **first** such field); really disabled only while it saves |
+| `hold(control)` → `release()` | while a switch or field saves: it keeps the focus and ignores taps (never `disabled`, which drops the focus onto the page) |
+| `normalizeHeadings(root)` | a group head (level 3) right under the page title becomes level 2, so heading levels have no gaps; the shell runs it after every render and on every sheet |
+| `focusKey(el)`, `refocus(root, key)`, `focusTitle(root)` | keep the focus across a re-render: remember the focused control (id, name, data-*, segment or chip value, aria-label, text), draw, put it back. `app.refresh()` and the booking sheet do it; a page that re-mounts a part of itself can too. `focusTitle` focuses the view's h1 (or a sheet's title) |
 | `row({lead, title, titleGlyph, meta, amount, amountTone, end, endMeta, href, action, data, chevron, kind, value, cls, label})` | `.item`: `<a>` with `href`, `<button data-action>` with `action`, else `<div>`. `amount` = cents (signed, income green) or text; `kind`: `data`\|`setting`\|`plain`\|`danger`; chevron defaults to on for `href` |
 | `avatar(groupKey, icon, {size: 29\|36\|56})` (compat `avatar(g, i, true)`) | tinted category squircle |
 | `monogram("DKB", {size})`, `iconTile(name, {tint, tone})`, `dateTile(iso)`, `statusDot(tone)` | row leads; icon tiles are grey (`tint: true` only for an action row such as Konten › „Konto verbinden") |
 | `tag(tone, text, iconName)` | `good`\|`warning`\|`critical`\|`neutral`\|`shared`, glyph + word |
 | `disclosure({title, lead, meta, amount, body, open, id})` | disclosure row + collapsible body |
-| `segmented({name, options: [{value, label}], value, label, fit})` | emits bubbling `change` CustomEvent (`event.detail.value`) on `[data-seg=name]`; ←/→ work. `fit: true`: the labels shrink (to 11 px at most, like iOS) so the longest one fits its segment instead of ending in „…" (settings cells; the desktop sidebar uses a menu row „Darstellung  Automatisch ⌄" instead); the control must take its width from its container (block, grid cell, stretched flex item). `--seg-fs` caps the size (default 15 px) |
+| `segmented({name, options: [{value, label}], value, label, fit, panel})` | emits bubbling `change` CustomEvent (`event.detail.value`) on `[data-seg=name]`; ←/→ work. A pure choice is a radio group (`role=radio`, `aria-checked`); only a control that switches a panel passes `panel` (the panel's id): then it is a tab list with `aria-controls`, and the page gives the panel `role="tabpanel"` (Verträge). `fit: true`: the labels shrink (to 11 px at most, like iOS) so the longest one fits its segment instead of ending in „…" (settings cells; the desktop sidebar uses a menu row „Darstellung  Automatisch ⌄" instead); the control must take its width from its container (block, grid cell, stretched flex item). `--seg-fs` caps the size (default 15 px) |
 | `chips(items, {name, radio, label, wrap})` | items `{label, value, active, menu, removable}`; radio chips emit `change` on `[data-chips=name]`. A chip's `<span>` label is inline-flex with a 6 px gap (glyph + word). Removable chips (active filters) are calm: fill background, ink text, ✕ in `--ink-2`; the label is `button.chip-main[data-value]` (≥ 44 px wide), the ✕ `button.chip-x[data-remove=value]` (44 × 44) |
 | `menu(anchorEl, [{value, label, checked, danger, separatorBefore}], {label})` | popover → Promise<value \| undefined>. Inside a sheet it lies above the topmost sheet (and below toasts), so it can be used in sheets |
 | `switchRow({name, label, help, checked, disabled})`, `amountInput(name, cents, {label})`, `searchField({name, placeholder, value, cancel})` | form pieces (§4.19); the search field has clear + phone „Abbrechen" built in. The field sits in a `label.search-hit` that is a 44 px target (no band needed around it), the ✕ is 44 × 44 |
-| `sheet(title, content, {detent = "auto", lead, trail, foot, onClose, wide, dismissible, className, ariaLabel})` | → `{element, body, foot, close(value), done, setTitle, setDetent, markClean, markDirty}`. `lead`/`trail` = `{label, action(sheetApi) \| "close", strong, disabled}`; no trail = close circle. With a `lead`, edits make an overlay tap, Escape and a lead without its own action („Abbrechen") ask „Änderungen verwerfen?". Old content keeps working: `[data-close]` closes, `.sheet-actions` is styled. The grabber is a 44 × 44 target (sheet edge into the middle of the title row; lead/trail buttons stay on top); lead and trail keep their width and a long title wraps between words onto a second, balanced line (never „…", also at 130 % text) – pages need no head or grabber rules |
+| `sheet(title, content, {detent = "auto", lead, trail, foot, onClose, wide, dismissible, className, ariaLabel, opener})` | → `{element, body, foot, close(value), done, setTitle, setDetent, markClean, markDirty}`. `"auto"` is medium when the content fits, else as tall as the content needs up to the large size (no empty band above the foot). `opener`: where the focus returns (default: what had the focus, or what had it when `busy()` started). Tab stays inside the sheet (only visible, not inert controls count). When even the title's longest word does not fit between lead and trail (large text), the title takes its own row under them. With the keyboard open the sheet sits on top of it (`--kb`). `lead`/`trail` = `{label, action(sheetApi) \| "close", strong, disabled}`; no trail = close circle. With a `lead`, edits make an overlay tap, Escape and a lead without its own action („Abbrechen") ask „Änderungen verwerfen?". Old content keeps working: `[data-close]` closes, `.sheet-actions` is styled. The grabber is a 44 × 44 target (sheet edge into the middle of the title row; lead/trail buttons stay on top); lead and trail keep their width and a long title wraps between words onto a second, balanced line (never „…", also at 130 % text) – pages need no head or grabber rules |
 | `closeAllSheets({all, silent})` | the shell's: a route change keeps a sheet with `dismissible: false` (the welcome sheet must be answered); `all: true` closes every sheet (wipe, logout); `silent: true` (idle-lock wipe) swallows the events the removal fires, so no „change" handler of an open sheet saves anything |
 | `actionSheet({title, message, actions: [{label, value, danger, bold}], cancel})` | → Promise<value \| undefined>; desktop: centred alert |
 | `confirmDialog(title, text, {confirm, danger})` | → Promise<boolean> (compat) |
-| `toast(message, {error, action: {label, onClick}, timeout})`, `showError(error)` | glass toast, at most 2; a new toast with an action removes every older one with an action (only the newest „Rückgängig" can be tapped) |
-| `busy(button, asyncFn)` | spinner replaces the leading glyph, width locked, `aria-busy` |
+| `toast(message, {error, action: {label, onClick}, timeout})`, `showError(error)` | glass toast, at most 2; a new toast with an action removes every older one with an action (only the newest „Rückgängig" can be tapped). The `role=status` host exists from the start (`ensureToastHost()`); an error is `role=alert`; the timer pauses while the toast is hovered or focused; a toast with an action stays at least 10 s |
+| `busy(button, asyncFn)` | spinner replaces the leading glyph, width locked, `aria-busy`; the button keeps the focus (`aria-disabled`, taps ignored) instead of becoming `disabled` |
 | `copyText(text, {message = "Kopiert.", error = COPY_FAILED})` | clipboard (fallback: `execCommand`) → Promise<boolean>: `true` only when it was copied, never a success toast when it was not. Toasts `message` on success and `error` (an error toast) on failure; `null` leaves the toast to you. Call it from a tap |
-| `emptyState({icon, title, text, action})` | `action` = markup or `{label, href \| action, primary}`; compat positional form |
+| `emptyState({icon, title, text, action, level})` | `action` = markup or `{label, href \| action, primary}`; the title is an `h2` (`level: 3` inside a section); every button of it has the same width; compat positional form |
 | `skeleton("list" \| "hero" \| "start" \| n)` | whole-page shapes; a number = only n rows (inside a page) |
 
 Class rules that pages no longer repeat: `.section-link` is ≥ 44 px wide (short „Alle"); `.item.date-lead`
@@ -149,9 +156,14 @@ first (ellipsis), and the title itself wraps instead of ending in „…". The s
 settings row **without** a `.value` (a lead, a check, a radio or a chevron only) gives its body normal
 flex-shrink (`.item.setting:not(:has(> .value)) > .body { flex: 1 1 auto }`), so a long meta wraps inside
 the row instead of running out of it; with a value, the body keeps its width (shrink weight 0.001) and the
-value gives way. Callout links are underlined only when they are not `.btn`; `.chips` snap at the gutter
-(`scroll-padding-inline`); `.chart-captions` is one left-aligned line; `button.section-link` is a section
-head link that opens a sheet (Ausgaben › „Häufigste Händler" › „Alle"); `.item.current` is gone.
+value gives way. Links inside running text (`.section-foot a`, `p a` that is not a `.btn`) are underlined;
+`.chips` snap at the gutter (`scroll-padding-inline`); `.chart-captions` is one left-aligned caption whose
+parts stay on one line each; `button.section-link` is a section head link that opens a sheet (Ausgaben ›
+„Größte Händler" › „Alle"); `.item.current` is gone. `.item.date-lead` rows put title and amount on the
+first line and the meta across the full width below (two lines rather than „…"). Wrap a „›" that is part
+of a link's text in `<span aria-hidden="true">`. Fields never go below 16 px (iOS would zoom in). At large
+text (1rem ≥ 28 px, `html.large-text`) rows stack (amount on its own line), form rows put the label above
+the field and section heads wrap – pages need no rules of their own for it.
 
 ## 4a. API client, security helpers, jobs and push (F2)
 
@@ -200,7 +212,20 @@ What happens by itself (do not build it again in a page):
 - While someone uses the app without causing requests (reading, scrolling), the shell sends one
   `GET /api/onboarding` with the activity header at most once a minute, so the server's idle timer
   follows real input. Timers never do.
-- When the app goes to the background an opaque cover with the app mark hides the screen.
+- When the app goes to the background (hidden, pagehide, window blur) an opaque cover with the app mark hides
+  the screen; it exists from the start and is only switched on by a class, so the app-switcher picture never
+  catches the page. Focus or visible removes it (after the idle check, which wipes first).
+- A real navigation sets `document.title` to „{h1} – Kassensturz" and moves the focus to the new page's
+  title (or ‹ back on a detail page), unless the tab bar or sidebar keeps it. `app.refresh()` puts the focus
+  back on the control that had it.
+- After 300 ms without content the new view shows a centred spinner (never an empty page). Requests time
+  out (8 s passive, 20 s normal, 120 s uploads and syncs) into the usual offline error, so „Mac nicht
+  erreichbar" shows within about ten seconds. A page module that cannot be loaded shows the offline notice
+  (Mac unreachable), reloads (a new version is on the Mac) or „Diese Seite ließ sich nicht laden." – never
+  „Seite nicht gefunden".
+- Updates: `<meta name="ks-build">` (written by the server, also into `sw.js`'s cache name) is compared with
+  the server's start page on start, after unlock and when the app comes back (at most every 5 minutes): on the
+  lock and login screens Kassensturz reloads, inside the app a toast offers „Neu laden".
 - Blocked screens: `migration`, `remote_lock` (with the Notfall-Sperre result if this device started it),
   `password_change`, `serve_unverified` (retries every 15 s), every self-check id (finding and „Lösung"
   from the server's `detail`), the network gate (empty 403: „Von diesem Gerät nicht erreichbar") and
@@ -236,14 +261,18 @@ import { pushStatus, enablePush, disablePush, pushDevices, confirmPushDevice, re
 | `confirmPushDevice(id)` | „Bestätigen" (this device may show amounts); step-up by itself |
 | `removePushDevice(id)` | „Entfernen" (no step-up) |
 | `sendTestPush()` | „Probe-Mitteilung" → `{sent}` (a locked vault asks for the password by itself) |
-| `PUSH_HELP[status]` | German help text for `needs-install`, `unsupported`, `denied` |
+| `PUSH_HELP[status]` | German help text for `needs-install`, `unsupported`, `denied` (on iOS: „… in den iPhone-Einstellungen: Mitteilungen › Kassensturz › Mitteilungen erlauben.") |
+| `pushNeedsReenable()`, `PUSH_REENABLE_TEXT` | the subscription did not survive a new login while the permission is still granted (in memory only): the Übersicht and Mitteilungen show „Mitteilungen sind nach der neuen Anmeldung aus" with „Wieder einschalten" (calls `enablePush()` in the tap) |
 
 On every start after login or unlock the shell drops a stale subscription (`POST /api/push/check`, key
 comparison) and unregisters every service worker that is not exactly `/sw.js` with scope `/`.
 
 ### `sw.js`
 
-Caches only a fixed list of shell files (never `/api/`, never `pages/`), network first. Push
+Caches only a fixed list of shell files (never `/api/`, never `pages/`), network first with `cache: "no-cache"`;
+after 3,5 s without an answer the cached copy answers and the cache is still updated. The cache name carries the
+build id (`kassensturz-shell-__KS_BUILD__`, written by the server). A `cache: "no-store"` request (the update
+check) is not touched. Push
 notifications show only its own fixed text per `kind` (api-contract §4; unknown → „Neuer Hinweis";
 payload `title`/`body` ignored; `amount_cents` formatted here). A tap opens only `<origin>/#/…`
 (`safeTarget`). Node tests: `tests/web/sw.test.mjs`.
@@ -291,9 +320,16 @@ groupColor(key);                    // "var(--cat-…)"; GROUP_COLORS, OTHER_COL
   surface), at least 24 px for any value above zero.
 - Tooltip labels (`.chart-tip .tip-label`) wrap instead of running out of the 240 px box.
 
-- Compact line (`axis: "none"`): no ticks; the marker labels become one left-aligned caption line under it, in
-  time order and joined by „ · " (no amounts there: „Tiefster Stand am 23. Dez. · Gehalt am 24. Dez.").
-  The threshold is drawn only when the data comes within 10 % of it.
+- Compact line (`axis: "none"`): no ticks and no area fill (a drop does not read as a cliff); the marker labels
+  become one left-aligned caption under it, in time order and joined by „ · ", each part on one line, wrapping
+  between the parts. The one amount it needs goes into the caption: „Tiefster Stand 5.706 € am 23. Dez. ·
+  Gehalt am 24. Dez.". The threshold is drawn only when the data comes within 10 % of it.
+- The chart group carries the name (`ariaLabel`, one sentence; `sentence()` never ends in „Jan.."), the svg is
+  `aria-hidden`; chart texts are `aria-hidden` (the column hit areas carry the words). Detail marker labels
+  never cross the line (they try the other side, above the line's highest point, then the left); the Ø label
+  never touches a column, and on 12 columns says over how many periods it averages („Ø 6 Monate: …").
+- `meter(ratio, state, tick, {label, hidden, …})`: `label` names it; where the row already says the numbers,
+  pass `hidden: true` (the meter is only a picture, nothing is read twice).
 - Pass 6 columns below 1000 px, 12 above (each slot must stay ≥ 44 px wide).
 - Markup: `<div class="card"><figure class="chart-card"><figcaption><span class="chart-title">…</span>
   <span class="chart-sub">…</span></figcaption><div class="chart" id="…"></div>${tableView(…)}</figure></div>`.

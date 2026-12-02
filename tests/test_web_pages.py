@@ -49,7 +49,7 @@ EXPECTED = {
     "verbindungen_off_shown", "verbindungen_hours_switch_on",
     "konto_made_by_hand", "konto_attention_meta",
     # integration polish: the Kategorie explain, the budget pair, setting rows that wrap, Verträge at 130 %, the test copy
-    "kategorie_explain_running", "budgets_pair_state_from_worst", "konto_demo_row_wraps", "vertraege_segmented_fits",
+    "kategorie_explain_running", "budgets_pair_state_from_pace", "konto_demo_row_wraps", "vertraege_segmented_fits",
     "verbindungen_test_copy_not_primary", "vertraege_cancelled_at_shown",
     # final review (F-web-B): Sicherheit order, Mac commands only in the shared block, the import picker, the test copy
     "sicherheit_order_notfall_first", "sicherheit_commands_only_in_blocks", "sicherheit_mac_sheet",

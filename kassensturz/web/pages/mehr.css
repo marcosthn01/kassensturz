@@ -208,5 +208,10 @@
 /* ---------- Mitteilungen: the kinds while this device gets none (W38, like iOS) ---------- */
 .ms-kinds .ms-kinds-note { margin: 8px 16px 0; }
 .ms-kinds.is-off .ms-kind .title, .ms-kinds.is-off .ms-kind .meta { color: var(--ink-3); }
-.ms-kinds.is-off .switch:disabled { opacity: 0.5; }
-.ms-kinds.is-off .switch:checked { background: var(--fill-2); }
+/* a switch that is on but cannot be changed keeps its tint, only fainter (like iOS, W21) */
+.ms-kinds.is-off .switch:disabled { opacity: 0.45; }
+.ms-always .title { font: var(--t-body); letter-spacing: var(--ls-body); white-space: normal; }
+.ms-push-again { display: flex; align-items: center; gap: 10px; margin: 0 0 8px; }
+.ms-push-again > span { min-width: 0; }
+/* Einstellungen › Konten: the footer reads like the Konten tab's, left-aligned (W21) */
+.ms-page .ms-footer-left { margin-top: 20px; text-align: left; }

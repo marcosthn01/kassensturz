@@ -311,6 +311,9 @@ const settled = (page, prefix) => page.waitForFunction((p) => {
         // a long title is never cut: it wraps onto more lines between lead and trail
         wraps: title.scrollWidth <= title.clientWidth + 1 && title.scrollHeight <= title.clientHeight + 1 && t.height > parseFloat(getComputedStyle(title).lineHeight) * 1.5,
         apart: t.left >= l.right - 0.5 && t.right <= tr.left + 0.5,
+        // W13: when even its longest word does not fit between them, the title takes its own row under them
+        stacked: sheetEl.querySelector(".sheet-head").classList.contains("stacked") && t.top >= Math.max(l.bottom, tr.bottom) - 0.5
+          && t.left >= s.left && t.right <= s.right + 0.5 && title.scrollWidth <= title.clientWidth + 1,
       };
     });
     await page.evaluate(() => {
@@ -325,7 +328,7 @@ const settled = (page, prefix) => page.waitForFunction((p) => {
     await page.addStyleTag({ content: "html { font-size: 130% !important; }" });
     await page.waitForTimeout(100);
     h = await head();
-    check("sheet_long_title_text130", h.wraps && h.apart && h.leadHit && h.trailHit, JSON.stringify(h));
+    check("sheet_long_title_text130", ((h.wraps && h.apart) || h.stacked) && h.leadHit && h.trailHit, JSON.stringify(h));
     await page.evaluate(() => {
       document.querySelectorAll("style").forEach((s) => s.textContent.includes("130%") && s.remove());
       window.__s2.close();
@@ -496,7 +499,7 @@ const settled = (page, prefix) => page.waitForFunction((p) => {
       });
     }
     check("booking_sheet_receipts", sheetInfo && sheetInfo.head === "Belege aus dem Postfach" && sheetInfo.label === "Betreff (Text des Absenders)"
-      && sheetInfo.subject === "Ihre Bestellung <img src=x> bei Amazon" && !sheetInfo.img && /^E-Mail von amazon\.de · 20\. Nov\.( 2026)?$/.test(sheetInfo.meta || ""), JSON.stringify(sheetInfo));
+      && sheetInfo.subject === "Ihre Bestellung <img src=x> bei Amazon" && !sheetInfo.img && /^E[-\u2011]Mail von amazon\.de · 20\.[ \u00a0]Nov\.([ \u00a0]2026)?$/.test(sheetInfo.meta || ""), JSON.stringify(sheetInfo));
     await collectCsp(page);
     await context.close();
 
@@ -526,8 +529,11 @@ const settled = (page, prefix) => page.waitForFunction((p) => {
     await login(page, "#/einstellungen");
     await page.addStyleTag({ content: "html { font-size: 160% !important; }" });
     await page.waitForTimeout(200);
-    const cell = await page.evaluate(() => [...document.querySelectorAll('#view [data-seg="ms-theme"] > button')].map((b) => ({ text: b.textContent.trim(), cut: b.scrollWidth > b.clientWidth })));
-    check("settings_theme_not_cut_text160", cell.length === 3 && cell.every((b) => !b.cut), JSON.stringify(cell));
+    // W21: „Darstellung" is one plain menu row in the „App" group, like the sidebar's.
+    const cell = await page.evaluate(() => [...document.querySelectorAll('#view [data-action="ms-theme"]')].map((b) => ({
+      text: b.textContent.replace(/\s+/g, " ").trim(), cut: [...b.querySelectorAll(".title, .value")].some((s) => s.scrollWidth > s.clientWidth + 1),
+    })));
+    check("settings_theme_not_cut_text160", cell.length === 1 && /^Darstellung ?(Automatisch|Hell|Dunkel)$/.test(cell[0].text) && !cell[0].cut, JSON.stringify(cell));
     await collectCsp(page);
     await context.close();
   } catch (error) {

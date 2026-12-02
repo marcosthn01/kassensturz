@@ -479,6 +479,16 @@ class Database:
     def columns(self, table: str) -> set[str]:
         return {row[1] for row in self.conn().execute(f"PRAGMA table_info({table})").fetchall()}
 
+    def checkpoint(self) -> None:
+        """Once a day: write the write-ahead log back into the database file and empty it, and let SQLite refresh
+        its query statistics (`PRAGMA optimize`)."""
+        con = self.conn()
+        if getattr(self._local, "in_tx", False):
+            return
+        if not self._memory_uri:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        con.execute("PRAGMA optimize")
+
     def vacuum(self) -> None:
         """Rebuild the file so deleted data is gone from it, then empty the write-ahead log."""
         con = self.conn()

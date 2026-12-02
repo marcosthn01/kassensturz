@@ -19,8 +19,9 @@
 
 import { api, ApiError } from "../lib/api.js";
 import {
-  $, actionSheet, amountInput, avatar, busy, CHEVRON, chips, copyText, dateField, dateTile, disclosure, emptyState, group, groupHead, hero, html,
-  icon, iconTile, menu, mount, on, pageHeader, row, section, segmented, sheet, showError, skeleton, switchRow, tag, toast,
+  $, actionSheet, amountInput, avatar, busy, CHEVRON, chips, copyText, dateField, dateTile, disclosure, emptyState, group, groupHead, hero,
+  hold, html, icon, iconTile, menu, mount, on, pageHeader, row, section, segmented, sheet, showError, skeleton, submitState, switchRow, tag,
+  toast,
 } from "../lib/dom.js";
 import {
   centsToInput, dateShortDE, eur, eurParts, eurSpoken, eurWhole, INTERVALS, isoDate, MONTHS, parseEuro, parseISO, relDay, relativeDays,
@@ -558,7 +559,7 @@ async function openReserve({ reserveMonthly, reserveItems }) {
   const input = $("input[name=reserve_in_free]", s.element);
   input?.addEventListener("change", async () => {
     const wanted = input.checked;
-    input.disabled = true;
+    const release = hold(input);
     try {
       await api.patch("/api/settings", { reserve_in_free: wanted });
       toast(wanted ? "Wird ab jetzt von ‚Noch frei‘ abgezogen." : "Wird nicht mehr von ‚Noch frei‘ abgezogen.");
@@ -566,7 +567,7 @@ async function openReserve({ reserveMonthly, reserveItems }) {
       input.checked = !wanted;
       if (!error?.cancelled) showError(error);
     } finally {
-      input.disabled = false;
+      release();
     }
   });
 }
@@ -624,7 +625,7 @@ function addContractFromBooking(booking, onSaved) {
   let saving = false;
   const valid = () => Boolean(name.value.trim() && validISO(date.value));
   const refresh = () => {
-    if (saveButton) saveButton.disabled = saving || !valid();
+    submitState(saveButton, { busy: saving, ready: valid() });
   };
   root.addEventListener("submit", (event) => event.preventDefault());
   root.addEventListener("input", refresh);
@@ -642,7 +643,11 @@ function addContractFromBooking(booking, onSaved) {
   });
 
   async function save() {
-    if (saving || !valid()) return;
+    if (saving) return;
+    if (!valid()) {
+      (name.value.trim() ? date : name).focus(); // the first field that is not right (W12)
+      return;
+    }
     saving = true;
     refresh();
     const body = {
@@ -719,7 +724,7 @@ export async function addContract(app, { fromTransaction = null, onSaved = null 
     detent: "large",
     className: "vt-sheet",
     lead: { label: "Abbrechen" },
-    trail: { label: "Sichern", strong: true, disabled: true, action: () => save() },
+    trail: { label: "Sichern", strong: true, action: () => save() },
   });
 
   const root = $("[data-vt-add]", s.element);
@@ -738,7 +743,7 @@ export async function addContract(app, { fromTransaction = null, onSaved = null 
   };
   const valid = () => Boolean(amountCents() && name.value.trim() && validISO(date.value));
   const refresh = () => {
-    if (saveButton) saveButton.disabled = saving || !valid();
+    submitState(saveButton, { busy: saving, ready: valid() });
   };
   const showAmountError = (show) => {
     errorLine.hidden = !show;
@@ -793,8 +798,9 @@ export async function addContract(app, { fromTransaction = null, onSaved = null 
   async function save() {
     if (saving) return;
     if (!valid()) {
+      // The first field that is not right gets the focus (W12).
       showAmountError(!amountCents());
-      (amountCents() ? name : amount).focus();
+      (!amountCents() ? amount : !name.value.trim() ? name : date).focus();
       return;
     }
     saving = true;
@@ -954,8 +960,9 @@ function noticeSection(c, uid) {
     ${groupHead(question, { cls: "vt-question", id: `vt-question-${uid}` })}
     <div class="group vt-presets" role="radiogroup" aria-labelledby="vt-question-${uid}">${PRESETS.map(radio)}</div>
     <div class="form-group vt-notice-fields" data-vt-fields ${fields ? "" : "hidden"}>
-      <div class="form-row" data-vt-term-row ${TERM_PRESETS.includes(preset) ? "" : "hidden"}>
-        <label for="vt-term-${uid}" data-vt-term-label>${termLabel(preset)}</label><input type="date" id="vt-term-${uid}" name="term_end" value="${term}"></div>
+      <div class="form-row date-row" data-vt-term-row ${TERM_PRESETS.includes(preset) ? "" : "hidden"}>
+        <label for="vt-term-${uid}" data-vt-term-label>${termLabel(preset)}</label>
+        <span class="date-field"><span class="date-text" aria-hidden="true">${term ? dateShortDE(term) : "Datum wählen"}</span><input type="date" class="date-native" id="vt-term-${uid}" name="term_end" value="${term}"></span></div>
       <div class="form-row" data-vt-days-row ${preset === "custom" ? "" : "hidden"}>
         <label for="vt-days-${uid}">Frist in Tagen</label><input type="number" id="vt-days-${uid}" name="cancel_notice_days" inputmode="numeric" min="1" max="730" step="1" placeholder="z. B. 30" value="${preset === "custom" && Number(c.cancel_notice_days) > 0 ? Number(c.cancel_notice_days) : ""}" enterkeyhint="done"></div>
       <div class="item no-lead vt-computed" data-vt-computed ${computed ? "" : "hidden"}>${computedMarkup(computed)}</div>
@@ -1041,11 +1048,11 @@ function detailsSection(c, uid) {
       <div class="form-row"><span class="label">Konto</span><span class="form-value">${text(c.account_name, "Kein bestimmtes Konto")}</span></div>
       <div class="form-row"><span class="label">Rhythmus</span><span class="form-value">${c.interval_label}</span></div>
       ${c.direction === "out" && !isSaving(c) ? html`
-        <div class="form-row"><label for="vt-demail-${uid}">Anbieter-E-Mail</label><input type="email" id="vt-demail-${uid}" name="provider_email" inputmode="email" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="254" placeholder="Optional" value="${text(c.provider_email)}" enterkeyhint="done" aria-describedby="vt-demail-error-${uid}"></div>
+        <div class="form-row"><label for="vt-demail-${uid}">Anbieter-E‑Mail</label><input type="email" id="vt-demail-${uid}" name="provider_email" inputmode="email" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="254" placeholder="Optional" value="${text(c.provider_email)}" enterkeyhint="done" aria-describedby="vt-demail-error-${uid}"></div>
         <div class="form-row vt-stack"><label for="vt-daddr-${uid}">Anbieter-Adresse</label><textarea id="vt-daddr-${uid}" name="provider_address" rows="${rowsFor(c.provider_address)}" maxlength="300" placeholder="Optional, für das Kündigungsschreiben">${text(c.provider_address)}</textarea></div>` : ""}
       <div class="form-row vt-stack"><label for="vt-dnote-${uid}">Notiz</label><textarea id="vt-dnote-${uid}" name="note" rows="${rowsFor(c.note, 2)}" maxlength="500" placeholder="Optional">${typeof c.note === "string" ? c.note : ""}</textarea></div>
     </div>
-    <p class="field-error" id="vt-demail-error-${uid}" data-vt-email-error hidden>${icon("exclamation-circle", { size: 13 })}<span>Bitte eine gültige E-Mail-Adresse eingeben, z. B. kuendigung@anbieter.de.</span></p>`,
+    <p class="field-error" id="vt-demail-error-${uid}" data-vt-email-error hidden>${icon("exclamation-circle", { size: 13 })}<span>Bitte eine gültige E‑Mail-Adresse eingeben, z. B. kuendigung@anbieter.de.</span></p>`,
   });
 }
 
@@ -1424,11 +1431,11 @@ async function openLetter({ c, view, app, later, alive, registerOff, price = fal
 
   const s = sheet("Kündigungsschreiben", html`<form class="vt-letter" data-vt-letter novalidate>
       <div class="form-group">
-        <div class="form-row"><label for="vt-to-${id}">An</label><input type="email" id="vt-to-${id}" name="to" inputmode="email" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="254" placeholder="E-Mail des Anbieters" value="${saved.to}" enterkeyhint="done" aria-describedby="vt-to-error-${id}"></div>
+        <div class="form-row"><label for="vt-to-${id}">An</label><input type="email" id="vt-to-${id}" name="to" inputmode="email" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="254" placeholder="E‑Mail des Anbieters" value="${saved.to}" enterkeyhint="done" aria-describedby="vt-to-error-${id}"></div>
         <div class="form-row vt-stack"><label for="vt-addr-${id}">Anschrift des Anbieters</label><textarea id="vt-addr-${id}" name="address" rows="${rowsFor(c.provider_address)}" maxlength="300" placeholder="Straße, PLZ und Ort (optional)">${text(c.provider_address)}</textarea></div>
       </div>
-      <p class="field-error" id="vt-to-error-${id}" data-vt-to-error hidden>${icon("exclamation-circle", { size: 13 })}<span>Bitte eine gültige E-Mail-Adresse eingeben, z. B. kuendigung@anbieter.de.</span></p>
-      <p class="section-foot">E-Mail und Anschrift des Anbieters merkt sich Kassensturz für diesen Vertrag.</p>
+      <p class="field-error" id="vt-to-error-${id}" data-vt-to-error hidden>${icon("exclamation-circle", { size: 13 })}<span>Bitte eine gültige E‑Mail-Adresse eingeben, z. B. kuendigung@anbieter.de.</span></p>
+      <p class="section-foot">E‑Mail und Anschrift des Anbieters merkt sich Kassensturz für diesen Vertrag.</p>
       ${recent ? html`<div class="group vt-gap">${switchRow({ name: "vt-price", label: "Wegen der Preiserhöhung kündigen", checked: usePrice })}</div>` : ""}
       ${groupHead("Vorschau", { cls: "vt-preview-head" })}
       <div class="card vt-preview" role="region" aria-label="Vorschau des Kündigungsschreibens" data-vt-preview>${previewMarkup(letter.text)}</div>
@@ -1438,7 +1445,7 @@ async function openLetter({ c, view, app, later, alive, registerOff, price = fal
     detent: "large",
     className: "vt-sheet vt-letter-sheet",
     foot: html`<button type="button" class="btn primary block" data-vt-mail disabled aria-describedby="vt-mail-hint-${id}">${icon("mail")}<span>In Mail öffnen</span></button>
-      <p class="vt-mail-hint" id="vt-mail-hint-${id}" data-vt-mail-hint>Trag oben die E-Mail-Adresse des Anbieters ein.</p>
+      <p class="vt-mail-hint" id="vt-mail-hint-${id}" data-vt-mail-hint>Trag oben die E‑Mail-Adresse des Anbieters ein.</p>
       ${canShare ? html`<button type="button" class="btn block" data-vt-share>${icon("share")}<span>Teilen …</span></button>` : ""}
       <button type="button" class="btn plain" data-vt-copy>Text kopieren</button>`,
     onClose: () => {
@@ -1603,14 +1610,14 @@ async function openLetter({ c, view, app, later, alive, registerOff, price = fal
     await busy(button, async () => {
       const ok = await flush();
       if (!ok || letter.to !== to) {
-        if (ok) toast("Die E-Mail-Adresse konnte nicht gespeichert werden.", { error: true });
+        if (ok) toast("Die E‑Mail-Adresse konnte nicht gespeichert werden.", { error: true });
         return;
       }
       const link = letter.text.length <= MAILTO_MAX ? checkedMailto(letter.mailto, to) : null;
       if (link) {
         go(link);
       } else {
-        await copyText(letter.text, { message: "Text kopiert – füge ihn in die E-Mail ein.", error: "Kopieren hat nicht geklappt. Kopiere den Text aus der Vorschau." });
+        await copyText(letter.text, { message: "Text kopiert – füge ihn in die E‑Mail ein.", error: "Kopieren hat nicht geklappt. Kopiere den Text aus der Vorschau." });
         go(`mailto:${addressPart(to)}?subject=${encodeURIComponent(letter.subject)}`);
       }
       askWhenBack();

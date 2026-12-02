@@ -89,7 +89,7 @@
 .wallet-card p { margin: 0; }
 .wallet-card .wc-top { display: flex; align-items: center; gap: 8px; min-width: 0; font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--acct-ink-2); }
 .wallet-card .wc-top svg { width: 17px; height: 17px; flex: none; color: var(--acct-ink); }
-.wallet-card .wc-inst { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.wallet-card .wc-inst { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; color: var(--acct-ink-2); }
 .wallet-card .wc-tag { margin-left: auto; flex: none; background: color-mix(in srgb, var(--acct-ink) 16%, transparent); color: var(--acct-ink); }
 .wallet-card .wc-name { margin-top: 6px; font: var(--t-title2); letter-spacing: var(--ls-title2); overflow-wrap: anywhere; hyphens: auto; -webkit-hyphens: auto; }
 .wallet-card .wc-balance {
@@ -125,8 +125,18 @@
 .kt-detail .kt-gain.up { color: var(--good-text); }
 .kt-detail .kt-gain.down { color: var(--critical-text); }
 /* W30: ISIN as a small third line, the gain („seit Kauf") as its own line under it */
-.kt-detail .kt-position .meta.kt-isin { font: var(--t-caption); font-family: var(--font-mono); letter-spacing: 0; color: var(--ink-3); }
-.kt-detail .kt-position .body > .kt-gain { display: flex; margin-top: 2px; white-space: normal; }
+/* the ISIN behind „Details", in the system font (W20); the summary is a 44 px target that adds no height */
+.kt-detail .kt-isin { margin-top: 2px; }
+.kt-detail .kt-isin > summary {
+  display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; margin: -10px 0 -12px; cursor: pointer; list-style: none;
+  font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--tint);
+}
+.kt-detail .kt-isin > summary::-webkit-details-marker { display: none; }
+.kt-detail .kt-isin-text { display: block; font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--ink-2); -webkit-user-select: all; user-select: all; }
+/* the arrow sits on the gain's first line; „· +15,6 %" never breaks away (W20) */
+.kt-detail .kt-position .body > .kt-gain { display: flex; align-items: flex-start; margin-top: 2px; white-space: normal; }
+.kt-detail .kt-position .body > .kt-gain > svg { margin-top: calc((1.333em - 13px) / 2); }
+.kt-detail .kt-gain .nowrap { white-space: nowrap; }
 .kt-detail .kt-no-alarm { margin-top: 8px; }
 .kt-detail .kt-quiet .meta { color: var(--ink-2); }
 .kt-detail .kt-last .form-row input { text-align: right; }
@@ -180,3 +190,6 @@
 .kt-goal-sheet .kt-month-pick { flex: 1; display: flex; justify-content: flex-end; gap: 2px; min-width: 0; }
 .kt-goal-sheet .kt-month-pick select { flex: 0 1 auto; width: auto; min-width: 0; color: var(--ink); cursor: pointer; }
 .kt-goal-sheet .kt-month-pick select:focus-visible { outline: 3px solid var(--focus); outline-offset: -2px; border-radius: 8px; }
+
+/* „Nicht auf einem Konto (selbst eingetragen)": the value wraps beside its title instead of ending in „…" (W20) */
+.item.kt-where-own > .value { white-space: normal; max-width: 60%; overflow-wrap: break-word; }

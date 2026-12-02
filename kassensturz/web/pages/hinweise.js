@@ -7,7 +7,7 @@
 // `url` is used only when it is an in-app route (`#/…`); anything else opens nothing.
 
 import { api } from "../lib/api.js";
-import { emptyState, group, html, icon, iconTile, mount, on, pageHeader, row, section, sheet, showError, skeleton, toast } from "../lib/dom.js";
+import { emptyState, group, groupHead, html, icon, iconTile, mount, on, pageHeader, row, section, sheet, showError, skeleton, toast } from "../lib/dom.js";
 import { parseISO, todayISO } from "../lib/format.js";
 import { errorNotice } from "./prognose.js";
 
@@ -44,7 +44,9 @@ export function validHint(item) {
  * inList: on the Hinweise page a row without its own target opens the full text in a sheet.
  */
 export function hintRow(item, { inList = false } = {}) {
-  const severity = SEVERITIES.has(item.severity) ? item.severity : "info";
+  let severity = SEVERITIES.has(item.severity) ? item.severity : "info";
+  // A budget that runs short is a warning like the others: the amber tile (W18).
+  if (item.kind === "budget" && severity === "info") severity = "warn";
   const glyph = KIND_ICONS[item.kind] || "info";
   const subject = typeof item.subject === "string" ? item.subject.trim() : "";
   const target = hintTarget(item.url);
@@ -114,7 +116,19 @@ export function wireHints(root, { items = [], onChange } = {}) {
       if (!error?.cancelled) showError(error);
       return;
     }
-    await collapse(button.closest("[data-hint]"));
+    // The focused ✕ goes with its row: the focus moves to the next Hinweis, else the one before, else the
+    // heading of the list (W10), so it never falls back to the page.
+    const wrap = button.closest("[data-hint]");
+    const sibling = wrap?.nextElementSibling?.matches?.("[data-hint]") ? wrap.nextElementSibling
+      : wrap?.previousElementSibling?.matches?.("[data-hint]") ? wrap.previousElementSibling : null;
+    const next = sibling?.querySelector(".item.hint")
+      || wrap?.closest(".section")?.querySelector(".section-head h2")
+      || wrap?.closest(".hn-list, .page")?.querySelector("h1");
+    await collapse(wrap);
+    if (next?.isConnected) {
+      if (/^H[12]$/.test(next.tagName) && !next.hasAttribute("tabindex")) next.setAttribute("tabindex", "-1");
+      next.focus({ preventScroll: true });
+    }
     toast("Ausgeblendet", {
       action: {
         label: "Rückgängig",
@@ -155,7 +169,7 @@ export async function render(view, route, app) {
   const fresh = list.filter((item) => /^\d{4}-\d{2}-\d{2}/.test(item.date || "") && ageDays(item.date) <= 7);
   const older = list.filter((item) => !fresh.includes(item));
   const block = (title, rows) => (rows.length
-    ? html`<div class="group-head"><span>${title}</span></div>${group(rows.map((item) => hintRow(item, { inList: true })), { cls: "hints" })}`
+    ? html`${groupHead(title)}${group(rows.map((item) => hintRow(item, { inList: true })), { cls: "hints" })}`
     : "");
 
   mount(view, html`

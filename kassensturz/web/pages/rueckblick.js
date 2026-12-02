@@ -93,7 +93,7 @@ function changesSection(d) {
     ...raised.map((c) => row({
       title: c.name || "Vertrag",
       meta: `+${eur(Math.abs(c.per_month_diff))} im Monat${c.date ? ` · seit ${dateShortDE(c.date)}` : ""}`,
-      end: tag("warning", "teurer"),
+      end: tag("warning", "teurer", "arrow-up-right"),
       href: `#/vertraege/${Number(c.id)}`,
       cls: "an-wrap",
     })),

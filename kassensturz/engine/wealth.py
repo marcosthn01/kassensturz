@@ -169,7 +169,8 @@ def tr_holdings(db: Database, cash_account_id: int) -> dict:
         else:
             continue
         at = str(trade.get("at") or row["booking_date"])
-        price = _dec(trade.get("price")) or (amount / 100 / shares)
+        gross = _dec(abs(int(trade["gross"]))) if isinstance(trade.get("gross"), int) else None
+        price = _dec(trade.get("price")) or ((gross or amount) / 100 / shares)
         if at >= entry["at"]:
             entry["price"], entry["at"] = price, at
         entry["name"] = str(trade.get("name") or entry["name"])[:80]
@@ -178,13 +179,12 @@ def tr_holdings(db: Database, cash_account_id: int) -> dict:
         return {"account_id": None, "positions": 0, "warnings": []}
     depot = ensure_account(db, connection_id=None, external_id=TR_DEPOT_ID, name="Trade Republic Depot",
                            institution="Trade Republic", type="depot")
-    keep, total = [], 0
+    keep, total, missing, priced = [], 0, 0, []
     with db.transaction():
         for isin, entry in sorted(book.items()):
             qty = entry["qty"].quantize(Decimal("0.000001"))
             if qty < 0:
-                warnings.append(f"Für {entry['name']} fehlen ältere Käufe in den importierten Dateien; "
-                                "exportiere den Zeitraum ab dem ersten Kauf.")
+                missing += 1  # a sale without its purchase in the files: no name in the sentence (§3.23)
                 continue
             if qty == 0:
                 continue
@@ -202,9 +202,14 @@ def tr_holdings(db: Database, cash_account_id: int) -> dict:
                      price=excluded.price, value_cents=excluded.value_cents, cost_cents=excluded.cost_cents,
                      updated_at=excluded.updated_at""",
                 (depot, isin, entry["name"], float(qty), float(price), value, cost, price_time(entry["at"], latest)))
+            priced.append(price_time(entry["at"], latest)[:10])
         marks = ",".join("?" for _ in keep) or "''"
         db.execute(f"DELETE FROM positions WHERE account_id=? AND isin NOT IN ({marks})", (depot, *keep))
-    set_balance(db, depot, total, latest or date.today().isoformat())
+    if missing:
+        warnings.append(("Für 1 Wertpapier fehlen" if missing == 1 else f"Für {missing} Wertpapiere fehlen")
+                        + " ältere Käufe in den importierten Dateien; exportiere den Zeitraum ab dem ersten Kauf.")
+    # The depot's „Stand“ is the day of the prices it is valued with, not the newest trade (a rejected one included).
+    set_balance(db, depot, total, max(priced) if priced else (latest or date.today().isoformat()))
     return {"account_id": depot, "positions": len(keep), "warnings": warnings}
 
 

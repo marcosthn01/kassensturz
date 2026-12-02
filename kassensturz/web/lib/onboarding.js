@@ -8,7 +8,6 @@
 
 import { api } from "./api.js";
 import { html, icon, LOGO, mount, sheet, shellState, hero, tag } from "./dom.js";
-import { dateShortDE, isoDate } from "./format.js";
 
 const SEEN_KEY = "ks-intro-seen";
 
@@ -53,9 +52,10 @@ function homeScreenContent() {
     <h2 id="homescreen-title">Auf den Home-Bildschirm</h2>
     <p>Dann startet Kassensturz wie eine App und kann dir Mitteilungen schicken.</p>
     <ol class="group" aria-label="So geht es">
-      <li class="item"><span class="step-no" aria-hidden="true">1</span><span class="body"><span class="title">Tippe unten auf ${icon("share", { size: 17 })} Teilen.</span></span></li>
-      <li class="item"><span class="step-no" aria-hidden="true">2</span><span class="body"><span class="title">Wähle ‚Zum Home-Bildschirm‘.</span></span></li>
-      <li class="item"><span class="step-no" aria-hidden="true">3</span><span class="body"><span class="title">Tippe ‚Hinzufügen‘.</span></span></li>
+      <li class="item"><span class="step-no" aria-hidden="true">1</span><span class="body"><span class="title">Tippe unten auf <span class="hs-glyph" aria-hidden="true">${icon("dots", { size: 17 })}</span><span class="sr-only">die drei Punkte</span> (oder direkt auf <span class="hs-glyph" aria-hidden="true">${icon("share", { size: 17 })}</span> Teilen).</span></span></li>
+      <li class="item"><span class="step-no" aria-hidden="true">2</span><span class="body"><span class="title">Tippe auf ‚Teilen‘.</span></span></li>
+      <li class="item"><span class="step-no" aria-hidden="true">3</span><span class="body"><span class="title">Wähle ‚Zum Home-Bildschirm‘.</span></span></li>
+      <li class="item"><span class="step-no" aria-hidden="true">4</span><span class="body"><span class="title">Lass den Schalter ‚Als Web-App‘ an und tippe ‚Hinzufügen‘.</span></span></li>
     </ol>
     <p class="foot-note">Danach öffnest du Kassensturz über das neue Symbol und meldest dich dort einmal an.</p>
   </div>`;
@@ -74,19 +74,20 @@ export function showHomeScreenHelp() {
 }
 
 function welcomeContent(testInstance = false) {
-  const salaryDay = new Date();
-  salaryDay.setDate(salaryDay.getDate() + 23);
+  // The example is a picture of the hero, never a balance: a round amount that appears nowhere else, no
+  // date, hidden from screen readers, which read one sentence instead (W23).
   return html`<div class="welcome">
     <span class="welcome-icon" aria-hidden="true">${LOGO}</span>
     <h1 id="welcome-title">Willkommen bei Kassensturz</h1>
-    <div class="card example" aria-label="Beispiel">
+    <p class="sr-only">Beispiel: So zeigt Kassensturz, was bis zum Gehalt frei ist.</p>
+    <div class="card example" aria-hidden="true">
       ${tag("neutral", "Beispiel", null)}
       ${hero({
         id: "welcome-hero",
         size: "md",
-        label: `Noch frei bis zum Gehalt am ${dateShortDE(isoDate(salaryDay))}`,
-        whole: "1.240 €",
-        valueLabel: "1.240 Euro",
+        label: "Noch frei bis zum Gehalt",
+        whole: "1.000 €",
+        valueLabel: "1.000 Euro",
         status: { tone: "good", text: "Reicht bis zum Gehalt" },
       })}
     </div>

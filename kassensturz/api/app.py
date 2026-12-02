@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import ipaddress
@@ -16,17 +17,17 @@ from contextlib import asynccontextmanager
 from functools import partial
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import quote
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.datastructures import MutableHeaders
 import anyio
-from fastapi.staticfiles import StaticFiles
 
 from .. import __version__ as PROGRAM_VERSION
+from .static import WebBundle, WebFiles
 from .. import backup as backup_module
 from .. import emergency, push, security_migration, selfcheck, tailnet
 from .. import keychain as keychain_module
@@ -101,6 +102,10 @@ MAX_AUTH_BODY = 4096
 MAX_JSON_BODY = 256 * 1024
 MAX_WALLET_BODY = 20 * 1024
 MAX_CSV_BODY = 20 * 1024 * 1024 + 64 * 1024  # the file plus its multipart envelope
+MAX_CSV_ROWS = 50_000
+CSV_TOO_MANY_ROWS = "Die Datei hat mehr als 50.000 Buchungen. Exportiere einen kürzeren Zeitraum."
+TR_WHOLE_PERIOD = ("Exportiere den ganzen Zeitraum: Diese Datei reicht nicht bis zur ältesten Buchung zurück, der Kontostand "
+                   "wird aus allen Buchungen berechnet.")
 # Answered even in blocked mode: the CLI's liveness check and the reason for the phone's screen.
 UNBLOCKED_PATHS = ("/api/health", "/api/auth/state")
 BLOCKED_TEXTS = {
@@ -318,6 +323,8 @@ class SecurityHeaders:
                     headers["Strict-Transport-Security"] = HSTS
                 if path.startswith("/api/"):
                     headers["Cache-Control"] = "no-store"
+                elif "cache-control" not in headers:
+                    headers["Cache-Control"] = "no-cache"  # static files: always revalidate (ETag)
             await send(message)
 
         await self.app(scope, receive, send_with_headers)
@@ -327,14 +334,10 @@ class StepUpRequired(Exception):
     """A sensitive action without a password confirmation in the last 120 seconds."""
 
 
-class WebFiles(StaticFiles):
-    """The web app's files. Unknown /api/ paths get a JSON 404 instead of a static-file answer."""
-
-    async def __call__(self, scope, receive, send):
-        if scope["type"] == "http" and scope.get("path", "").startswith("/api/"):
-            await JSONResponse({"detail": "Nicht gefunden."}, status_code=404)(scope, receive, send)
-            return
-        await super().__call__(scope, receive, send)
+async def run_blocking(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Database, CSV and pipeline work of an `async` handler runs in a worker thread, so the event loop keeps
+    answering other requests (a parallel GET /api/auth/state stays fast during an import)."""
+    return await anyio.to_thread.run_sync(partial(fn, *args, **kwargs))
 
 
 def host_allowed(host_header: str, extra: set[str]) -> bool:
@@ -396,7 +399,7 @@ class AppState:
         self.security.on_failed_logins = self._alert_failed_logins
         self.jobs = JobManager()
         self.sync = SyncService(db, self.security, self.jobs, config.data_dir, blocked=self.blocked_reason,
-                                backup_dir=config.backups)
+                                backup_dir=config.backups, test_instance=bool(config.test_instance))
         self.sync.mail_receipts = getattr(config, "mode", None) != "test-instance"
         # Self-check (security-model §4.7): in mac mode its failures put the server into blocked mode.
         self.checks = checks if checks is not None else selfcheck.SelfCheckService(
@@ -470,6 +473,11 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     @app.exception_handler(ValueError)
     async def value_error(_request: Request, exc: ValueError):
         return JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @app.exception_handler(OverflowError)
+    async def overflow_error(_request: Request, _exc: OverflowError):
+        # An id beyond SQLite's integers (≥ 2^63) cannot exist.
+        return JSONResponse({"detail": "Nicht gefunden."}, status_code=404)
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_request: Request, _exc: RequestValidationError):
@@ -551,6 +559,19 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     def body_of(data: Any) -> dict:
         return data if isinstance(data, dict) else {}
 
+    heavy_limiters: dict[int, anyio.CapacityLimiter] = {}
+
+    async def heavy(fn: Callable[..., Any], *args: Any) -> Any:
+        """The expensive reports (Ausgaben, Kategorie, Budgets, Rückblick) one after the other in one worker thread:
+        the Ausgaben page's parallel requests then do not fight over the interpreter, and other requests stay quick."""
+        loop = id(asyncio.get_running_loop())
+        limiter = heavy_limiters.get(loop)
+        if limiter is None:
+            if len(heavy_limiters) > 8:
+                heavy_limiters.clear()
+            limiter = heavy_limiters[loop] = anyio.CapacityLimiter(1)
+        return await anyio.to_thread.run_sync(partial(fn, *args), limiter=limiter)
+
     async def json_object(request: Request) -> dict:
         """The request's JSON object; anything else is a 400 with a fixed text."""
         try:
@@ -586,11 +607,36 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         return None
 
     def client_of(request: Request) -> str:
-        """The throttle key: the pinned device (not rotatable), else the connecting address."""
+        """The throttle key: the pinned device (not rotatable), else the connecting address. A test copy behind its
+        hosting service's proxy: the rightmost X-Forwarded-For entry that is not a proxy of its own (Render appends
+        the real client on the right; the entries on the left are whatever the visitor sent)."""
         device = pinned_device(request)
         if device is not None:
             return "device:" + device["stable_id"]
+        if state.config.test_instance:
+            forwarded = [part.strip() for part in request.headers.get("x-forwarded-for", "").split(",") if part.strip()]
+            for entry in reversed(forwarded):
+                if not trusted_proxy(entry):
+                    return "xff:" + entry[:64]
         return request.client.host if request.client else "unknown"
+
+    def trusted_proxy(entry: str) -> bool:
+        """An address of the hosting service's own proxies (a private network, or KASSENSTURZ_TRUSTED_PROXIES)."""
+        try:
+            address = ipaddress.ip_address(entry.strip("[]"))
+        except ValueError:
+            return False
+        if address.is_private or address.is_loopback:
+            return True
+        for item in str(state.config.trusted_proxies or "").split(","):
+            item = item.strip()
+            if item and item != "*":
+                try:
+                    if address in ipaddress.ip_network(item, strict=False):
+                        return True
+                except ValueError:
+                    continue
+        return False
 
     def device_name(request: Request) -> Optional[str]:
         device = pinned_device(request)
@@ -882,6 +928,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         out = {key: row.get(key) for key in ACCOUNT_FIELDS}
         for key in ("include_liquid", "include_networth", "hidden", "shared", "demo"):
             out[key] = int(bool(out[key]))
+        # A name never carries a full IBAN (older imports named accounts after their file), at most 60 characters.
+        out["name"] = mask_ibans_in_text(out.get("name") or "")[:60]
         # Kontowecker in effect: the account's own threshold, else the global one; None = off.
         own = out["low_balance_cents"]
         effective = own if own is not None else low_balance_default
@@ -1080,6 +1128,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     @app.post("/api/accounts")
     async def create_account(request: Request):
         data = await json_object(request)
+        return await run_blocking(create_account_work, request, data)
+
+    def create_account_work(request: Request, data: dict):
         name = str(data.get("name") or "").strip()
         if not name:
             raise ValueError("Bitte einen Namen angeben.")
@@ -1110,6 +1161,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     @app.patch("/api/accounts/{account_id}")
     async def update_account(account_id: int, request: Request):
         data = await json_object(request)
+        return await run_blocking(update_account_work, account_id, request, data)
+
+    def update_account_work(account_id: int, request: Request, data: dict):
         account = db.one("SELECT connection_id FROM accounts WHERE id=?", (account_id,))
         if account is None:
             raise HTTPException(404, "Konto nicht gefunden.")
@@ -1224,12 +1278,23 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         if q.strip():
             term = q.strip()
             amount = parse_amount(term) if re.fullmatch(r"[-+]?\d+([.,]\d{1,2})?\s*€?", term) else None
-            if amount is not None:
+            # Only the texts as every answer shows them: IBANs masked (security-model §3.23), so the search can never
+            # reveal a digit the app hides. % and _ are searched literally.
+            like = "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            # (An IBAN has two digits after its country code: texts without two digits in a row need no masking.)
+            text = " OR ".join(f"(CASE WHEN t.{column} GLOB '*[0-9][0-9]*' THEN ks_mask_ibans(t.{column}) "
+                               f"ELSE t.{column} END) LIKE ? ESCAPE '\\'"
+                               for column in ("merchant", "counterparty", "purpose", "note", "tags"))
+            if amount is not None and not term.isdigit():
                 where.append("ABS(t.amount_cents)=?")
                 params.append(abs(amount))
+            elif amount is not None:
+                # A whole number: the amount, or the text (the last four digits of an IBAN: „2051“ finds „DE…2051“).
+                where.append(f"(ABS(t.amount_cents)=? OR {text})")
+                params.append(abs(amount))
+                params.extend([like] * 5)
             else:
-                like = f"%{term}%"
-                where.append("(t.merchant LIKE ? OR t.counterparty LIKE ? OR t.purpose LIKE ? OR t.note LIKE ? OR t.tags LIKE ?)")
+                where.append(f"({text})")
                 params.extend([like] * 5)
         sql_where = " AND ".join(where)
         total = db.one(f"SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN t.excluded=0 AND t.is_transfer=0 "
@@ -1303,6 +1368,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     @app.patch("/api/transactions/{tx_id}")
     async def update_transaction(tx_id: int, request: Request):
         data = await json_object(request)
+        return await run_blocking(update_transaction_work, tx_id, request, data)
+
+    def update_transaction_work(tx_id: int, request: Request, data: dict):
         tx = db.one("SELECT * FROM transactions WHERE id=?", (tx_id,))
         if tx is None:
             raise HTTPException(404, "Buchung nicht gefunden.")
@@ -1357,12 +1425,16 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             if data.get("learn"):
                 tx = db.one("SELECT * FROM transactions WHERE id=?", (tx_id,))
                 changed_others = categorize.learn_from_correction(db, tx, category_id)
-        refresh(db)
+        if set(data) - {"note", "tags"}:
+            refresh(db)  # a note or Stichwörter change no evaluation: nothing downstream reads them
         return {"ok": True, "changed_others": changed_others}
 
     @app.post("/api/transactions")
     async def create_transaction(request: Request):
         data = await json_object(request)
+        return await run_blocking(create_transaction_work, request, data)
+
+    def create_transaction_work(request: Request, data: dict):
         account_id = _id(data.get("account_id"), "Bitte ein Konto wählen.")
         if not db.scalar("SELECT 1 FROM accounts WHERE id=?", (account_id,)):
             raise ValueError("Bitte ein Konto wählen.")
@@ -1424,6 +1496,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     @app.put("/api/transactions/{tx_id}/split")
     async def split_transaction(tx_id: int, request: Request):
         data = await json_object(request)
+        return await run_blocking(split_transaction_work, tx_id, request, data)
+
+    def split_transaction_work(tx_id: int, request: Request, data: dict):
         tx = db.one("SELECT id, amount_cents, is_transfer, status FROM transactions WHERE id=?", (tx_id,))
         if tx is None:
             raise HTTPException(404, "Buchung nicht gefunden.")
@@ -1500,7 +1575,10 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         return offset, periods[-offset], periods
 
     @app.get("/api/analysis/period")
-    def analysis_period(offset: int = 0, month: str = "", accounts: str = ""):
+    async def analysis_period(offset: int = 0, month: str = "", accounts: str = ""):
+        return await heavy(analysis_period_work, offset, month, accounts)
+
+    def analysis_period_work(offset: int = 0, month: str = "", accounts: str = ""):
         today = date.today()
         _offset, period, periods = selected_period(offset, month, today)
         return reports.period_report(db, period, account_ids(accounts), today, periods)
@@ -1513,7 +1591,10 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         return {"offset": resolved, **reports.merchant_ranking(db, period, account_ids(accounts), today)}
 
     @app.get("/api/analysis/trend")
-    def analysis_trend(months: int = 12, accounts: str = "", end: str = "", by: str = "", end_offset: int = 0):
+    async def analysis_trend(months: int = 12, accounts: str = "", end: str = "", by: str = "", end_offset: int = 0):
+        return await heavy(analysis_trend_work, months, accounts, end, by, end_offset)
+
+    def analysis_trend_work(months: int = 12, accounts: str = "", end: str = "", by: str = "", end_offset: int = 0):
         if by == "period":
             if end_offset > 0:
                 raise HTTPException(404, NO_PERIOD)
@@ -1525,7 +1606,11 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         return analysis.trend(db, end or date.today().strftime("%Y-%m"), max(1, min(months, 36)), account_ids(accounts))
 
     @app.get("/api/analysis/category/{category_id}")
-    def analysis_category(category_id: int, months: int = 12, accounts: str = "", end: str = "", by: str = "",
+    async def analysis_category(category_id: int, months: int = 12, accounts: str = "", end: str = "", by: str = "",
+                          offset: int = 0):
+        return await heavy(analysis_category_work, category_id, months, accounts, end, by, offset)
+
+    def analysis_category_work(category_id: int, months: int = 12, accounts: str = "", end: str = "", by: str = "",
                           offset: int = 0):
         cats = Categories.load(db)
         if category_id not in cats.by_id:
@@ -1550,7 +1635,10 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         return report
 
     @app.get("/api/review")
-    def review(month: str = ""):
+    async def review(month: str = ""):
+        return await heavy(review_work, month)
+
+    def review_work(month: str = ""):
         if not MONTH.fullmatch(month or ""):
             raise HTTPException(400, "Bitte den Monat als JJJJ-MM angeben.")
         result = reports.review_report(db, month, date.today())
@@ -1662,6 +1750,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     @app.patch("/api/contracts/{contract_id}")
     async def update_contract(contract_id: int, request: Request):
         data = await json_object(request)
+        return await run_blocking(update_contract_work, contract_id, request, data)
+
+    def update_contract_work(contract_id: int, request: Request, data: dict):
         row = db.one("SELECT * FROM contracts WHERE id=?", (contract_id,))
         if row is None:
             raise HTTPException(404, "Vertrag nicht gefunden.")
@@ -1815,6 +1906,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     @app.post("/api/contracts")
     async def create_contract(request: Request):
         data = await json_object(request)
+        return await run_blocking(create_contract_work, request, data)
+
+    def create_contract_work(request: Request, data: dict):
         if "from_transaction" in data:
             return contract_from_booking(data)
         cents = parse_amount(str(data.get("amount") or ""))
@@ -1909,7 +2003,10 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     # -- budgets -----------------------------------------------------------------------------
 
     @app.get("/api/budgets")
-    def list_budgets(offset: int = 0):
+    async def list_budgets(offset: int = 0):
+        return await heavy(list_budgets_work, offset)
+
+    def list_budgets_work(offset: int = 0):
         today = date.today()
         period = period_at(db, offset, today)
         if period is None:
@@ -1928,6 +2025,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     @app.put("/api/budgets/{category_id}")
     async def put_budget(category_id: int, request: Request):
         data = await json_object(request)
+        return await run_blocking(put_budget_work, category_id, request, data)
+
+    def put_budget_work(category_id: int, request: Request, data: dict):
         cents = data["amount_cents"] if isinstance(data.get("amount_cents"), int) and not isinstance(data.get("amount_cents"), bool) \
             else parse_amount(str(data.get("amount") or ""))
         if not cents or cents <= 0 or cents > MAX_CENTS:
@@ -1959,11 +2059,17 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
                                for p in result["positions"]]
         result["emergency"] = emergency_fund(db, today)
         # Kapitalerträge vs. Sparer-Pauschbetrag (design-spec §7.14).
+        # Booked bookings of the year in „Kapitalerträge“ and its sub-categories, split parts counted as parts (a split
+        # booking counts only its Kapitalertrag part). Realised gains from sales are not included (not reliably
+        # computable from the exports).
         cats = Categories.load(db)
-        result["capital_income_ytd"] = int(db.scalar(
-            """SELECT COALESCE(SUM(t.amount_cents), 0) FROM transactions t JOIN accounts a ON a.id=t.account_id
-               WHERE t.category_id=? AND t.excluded=0 AND t.is_transfer=0 AND a.hidden=0 AND t.booking_date BETWEEN ? AND ?""",
-            (cats.id("kapitalertrag"), f"{today.year}-01-01", today.isoformat())) or 0)
+        root = cats.id("kapitalertrag")
+        capital = {root} | {row["id"] for row in cats.rows if row["parent_id"] == root}
+        hidden = {row["id"] for row in db.all("SELECT id FROM accounts WHERE hidden=1")}
+        result["capital_income_ytd"] = sum(
+            tx["amount_cents"] for tx in analysis.load_transactions(db, date(today.year, 1, 1), today, parts=True)
+            if tx["status"] == "booked" and tx["category_id"] in capital and not tx["is_transfer"]
+            and tx["account_id"] not in hidden)
         result["capital_income_year"] = today.year
         result["saver_allowance"] = setting("saver_allowance_cents")
         return result
@@ -2004,6 +2110,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     @app.post("/api/goals")
     async def create_goal(request: Request):
         data = await json_object(request)
+        return await run_blocking(create_goal_work, request, data)
+
+    def create_goal_work(request: Request, data: dict):
         goal_id = goals.create_goal(db, data, date.today())
         refresh_insights(db)
         return goals.get_goal(db, goal_id, date.today())
@@ -2011,6 +2120,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     @app.patch("/api/goals/{goal_id}")
     async def update_goal(goal_id: int, request: Request):
         data = await json_object(request)
+        return await run_blocking(update_goal_work, goal_id, request, data)
+
+    def update_goal_work(goal_id: int, request: Request, data: dict):
         try:
             goals.update_goal(db, goal_id, data, date.today())
         except LookupError:
@@ -2072,6 +2184,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     @app.post("/api/categories")
     async def create_category(request: Request):
         data = await json_object(request)
+        return await run_blocking(create_category_work, request, data)
+
+    def create_category_work(request: Request, data: dict):
         parent = db.one("SELECT * FROM categories WHERE id=? AND parent_id IS NULL",
                         (_optional_id(data.get("parent_id"), "Bitte Hauptkategorie und Namen angeben.") or 0,))
         name = str(data.get("name") or "").strip()
@@ -2086,6 +2201,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     @app.patch("/api/categories/{category_id}")
     async def rename_category(category_id: int, request: Request):
         data = await json_object(request)
+        return await run_blocking(rename_category_work, category_id, request, data)
+
+    def rename_category_work(category_id: int, request: Request, data: dict):
         name = str(data.get("name") or "").strip()
         if not name:
             raise ValueError("Bitte einen Namen angeben.")
@@ -2120,6 +2238,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     @app.post("/api/rules")
     async def create_rule(request: Request):
         data = await json_object(request)
+        return await run_blocking(create_rule_work, request, data)
+
+    def create_rule_work(request: Request, data: dict):
         pattern = str(data.get("pattern") or "").strip()
         category_id = _optional_id(data.get("category_id"), "Bitte Suchtext und Kategorie angeben.") or 0
         amount_sign = data.get("amount_sign") or 0
@@ -2164,6 +2285,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     async def update_connection(connection_id: int, request: Request):
         # Only the name and automatic syncing; a credential is never accepted over the network.
         data = await json_object(request)
+        return await run_blocking(update_connection_work, connection_id, request, data)
+
+    def update_connection_work(connection_id: int, request: Request, data: dict):
         if set(data) - {"name", "auto_sync"}:
             raise HTTPException(400, ONLY_NAME_AND_AUTO_SYNC)
         if "name" in data:
@@ -2267,9 +2391,15 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         data = await file.read()
         if len(data) > 20 * 1024 * 1024:
             raise ValueError("Die Datei ist zu groß.")
-        parsed = parse_csv(data, file.filename or "")
+        return await run_blocking(import_csv_file, data, account_id)
+
+    def import_csv_file(data: bytes, account_id: Optional[int]) -> dict:
+        parsed = parse_csv(data)
+        if len(parsed.transactions) > MAX_CSV_ROWS:
+            raise ValueError(CSV_TOO_MANY_ROWS)
         if not parsed.transactions:
             raise ValueError(" ".join(parsed.warnings) or "Keine Buchungen gefunden.")
+        created = False
         if account_id:
             target = db.one("SELECT demo FROM accounts WHERE id=?", (account_id,))
             if target is None:
@@ -2279,44 +2409,78 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
                 raise ValueError(DEMO_ACCOUNT_REFUSED)
         else:
             # The automatic recognition only ever picks a real account, never one of the sample household.
-            row = None
-            if parsed.iban:
-                row = db.one("SELECT id FROM accounts WHERE iban=? AND demo=0", (normalize_iban(parsed.iban),))
-            if row is None and parsed.card:
-                row = db.one("SELECT id FROM accounts WHERE (external_id=? OR name LIKE ?) AND demo=0",
-                             (f"csv:{parsed.card}", f"%{parsed.card[-4:]}%"))
-            if row is None and parsed.format == "traderepublic":
-                row = db.one("SELECT id FROM accounts WHERE institution='Trade Republic' AND type='giro' AND demo=0 LIMIT 1")
-            if row is None:
-                name = parsed.name or parsed.label
-                if parsed.iban and parsed.iban[-4:] not in name:
-                    name = f"{name} ··{parsed.iban[-4:]}"
-                elif parsed.card and parsed.card[-4:].isdigit() and parsed.card[-4:] not in name:
-                    name = f"{name} ··{parsed.card[-4:]}"
-                institution = "DKB" if parsed.format.startswith("dkb") else ("Trade Republic" if parsed.format == "traderepublic" else "Import")
-                if institution == "DKB" and not name.lower().startswith("dkb"):
-                    name = f"DKB {name}"
-                account_id = ensure_account(db, connection_id=None, external_id=f"csv:{parsed.iban or parsed.card or name}", name=name,
-                                            institution=institution, type=parsed.account_type, iban=parsed.iban)
-            else:
-                account_id = row["id"]
+            account_id = csv_target_account(parsed)
+            if account_id is None:
+                account_id, created = csv_new_account(parsed), True
+        before_oldest = db.scalar("SELECT MIN(booking_date) FROM transactions WHERE account_id=? AND status='booked'",
+                                  (account_id,))
         result = upsert_transactions(db, account_id, parsed.transactions, "csv")
-        account = db.one("SELECT balance_date FROM accounts WHERE id=?", (account_id,))
-        if parsed.balance_cents is not None and (not account["balance_date"] or (parsed.balance_date or "") >= account["balance_date"]):
-            set_balance(db, account_id, parsed.balance_cents, parsed.balance_date or date.today().isoformat())
-        elif account["balance_date"] is None:
-            set_balance(db, account_id, sum(t["amount_cents"] for t in parsed.transactions if t.get("status", "booked") == "booked"), date.today().isoformat())
+        if parsed.shared:
+            db.execute("UPDATE accounts SET shared=1 WHERE id=?", (account_id,))
+        account = db.one("SELECT balance_date, connection_id FROM accounts WHERE id=?", (account_id,))
         warnings = list(parsed.warnings)
         depot = None
         if parsed.format == "traderepublic":
+            # The export is the whole history: the cash balance is the sum of every booked cash booking, dated by the
+            # newest one. An export that does not reach back to the oldest booking makes that sum too small.
+            total, newest, oldest = db.one(
+                "SELECT COALESCE(SUM(amount_cents), 0) AS total, MAX(booking_date) AS newest, MIN(booking_date) AS oldest "
+                "FROM transactions WHERE account_id=? AND status='booked'", (account_id,)).values()
+            if newest and account["connection_id"] is None:
+                set_balance(db, account_id, int(total), newest)
+            file_oldest = min((t["booking_date"] for t in parsed.transactions), default=None)
+            if before_oldest and file_oldest and file_oldest > before_oldest:
+                warnings.append(TR_WHOLE_PERIOD)
             # Depot holdings from the whole imported trade history of this account (security-model §3.1).
             holdings = tr_holdings(db, account_id)
             depot = holdings["account_id"]
             warnings += holdings["warnings"]
+        elif parsed.balance_cents is not None and parsed.balance_date and account["connection_id"] is None \
+                and (not account["balance_date"] or parsed.balance_date >= account["balance_date"]):
+            # Only a balance the file really holds, dated by the file (never today); a newer stored one stays.
+            set_balance(db, account_id, parsed.balance_cents, parsed.balance_date)
         stats = refresh(db)
-        return {"format": parsed.label, "account_id": account_id, **result,
+        return {"format": parsed.label, "account_id": account_id, "created": created, **result,
                 "warnings": [mask_ibans_in_text(w) for w in warnings],
                 "contracts": stats["contracts"]["contracts"], "depot_account_id": depot}
+
+    def csv_target_account(parsed) -> Optional[int]:
+        """The real account an export belongs to: by its own IBAN; a credit card by type and the card's last four
+        digits; Trade Republic as its one account; a file without IBAN by the account remembered for its bank."""
+        row = None
+        if parsed.iban:
+            row = db.one("SELECT id FROM accounts WHERE iban=? AND demo=0 ORDER BY id LIMIT 1", (normalize_iban(parsed.iban),))
+        if row is None and parsed.account_type == "credit" and parsed.card_last4:
+            row = db.one("""SELECT id FROM accounts WHERE type='credit' AND demo=0 AND connection_id IS NULL
+                            AND (external_id=? OR (external_id LIKE 'csv:%' AND substr(external_id, -4)=?)) ORDER BY id LIMIT 1""",
+                         (f"csv:card:{parsed.card_last4}", parsed.card_last4))
+        if row is None and parsed.format == "traderepublic":
+            row = db.one("SELECT id FROM accounts WHERE institution='Trade Republic' AND type='giro' AND demo=0 ORDER BY id LIMIT 1")
+        if row is None and not parsed.iban and parsed.account_type != "credit" and parsed.format != "traderepublic":
+            row = db.one("SELECT id FROM accounts WHERE connection_id IS NULL AND external_id=? AND demo=0",
+                         (f"csv:bank:{parsed.bank or 'unbekannt'}",))
+        return row["id"] if row else None
+
+    def csv_new_account(parsed) -> int:
+        """A new account for an export. Its name never comes from the file name and never holds an IBAN."""
+        bank = parsed.bank or ""
+        if parsed.format == "traderepublic":
+            name, external = "Trade Republic Konto", "csv:Trade Republic Konto"
+        elif parsed.account_type == "credit":
+            last4 = parsed.card_last4 or ""
+            name = f"{bank} Kreditkarte ··{last4}".strip() if last4 else f"{bank} Kreditkarte".strip()
+            external = f"csv:card:{last4}" if last4 else "csv:card"
+        elif parsed.iban:
+            name = f"{bank} Konto ··{parsed.iban[-4:]}" if bank else f"Importiertes Konto ··{parsed.iban[-4:]}"
+            if parsed.account_type == "savings":
+                name = name.replace("Konto", "Tagesgeld", 1)
+            external = f"csv:{normalize_iban(parsed.iban)}"
+        else:
+            name = f"{bank} Konto" if bank else "Importiertes Konto"
+            external = f"csv:bank:{bank or 'unbekannt'}"
+        name = mask_ibans_in_text(" ".join(name.split()))[:60]
+        return ensure_account(db, connection_id=None, external_id=external, name=name, institution=bank or "Import",
+                              type=parsed.account_type, iban=parsed.iban, shared=parsed.shared)
 
     # No export over the network (security-model §3.13): the CSV export is `kassensturz export` in the
     # Terminal, backups are written encrypted on the Mac. The app shows only their status.
@@ -2478,6 +2642,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     @app.patch("/api/settings")
     async def patch_settings(request: Request):
         data = await json_object(request)
+        return await run_blocking(patch_settings_work, request, data)
+
+    def patch_settings_work(request: Request, data: dict):
         if "auto_unlock" in data:
             raise HTTPException(400, AUTO_UNLOCK_IN_TERMINAL)
         unknown = [key for key in data if key not in SETTINGS and key not in SETTINGS_EXTRA]
@@ -2606,6 +2773,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     @app.patch("/api/wallet")
     async def patch_wallet(request: Request):
         data = await json_object(request)
+        return await run_blocking(patch_wallet_work, request, data)
+
+    def patch_wallet_work(request: Request, data: dict):
         if set(data) - {"mapping", "default_account"}:
             # The iCloud text file is gone (security-model §3.15); a path is never set over the network.
             raise HTTPException(400, "Dieses Feld lässt sich hier nicht ändern.")
@@ -2627,6 +2797,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         raw = await request.body()
         if len(raw) > 20000:
             return JSONResponse({"detail": "Zu groß."}, status_code=413)
+        return await run_blocking(wallet_hook_work, raw)
+
+    def wallet_hook_work(raw: bytes):
         result = wallet.ingest(db, raw)
         if result is None:
             return JSONResponse({"detail": "Kein Betrag erkannt."}, status_code=422)
@@ -2643,6 +2816,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.post("/api/demo/remove")
     def demo_remove():
+        if state.config.test_instance:
+            # The sample household is shared by every visitor of the test copy (security-model §3.20).
+            raise HTTPException(403, "In der Testversion bleiben die Beispieldaten für alle Besucher.")
         remove_demo(db)
         return {"ok": True}
 
@@ -2651,16 +2827,11 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         return refresh(db, full=True)
 
     # -- static web app ----------------------------------------------------------------------
+    # From memory: `/` is index.html; index.html and sw.js carry the build id; every file says no-cache (the phone
+    # revalidates with the ETag) and text files over 1 KB go out gzip-compressed when the client accepts it.
 
-    @app.get("/", include_in_schema=False)
-    def index():
-        return FileResponse(WEB_DIR / "index.html", headers={"Cache-Control": "no-cache"})
-
-    @app.get("/sw.js", include_in_schema=False)
-    def service_worker():
-        return FileResponse(WEB_DIR / "sw.js", media_type="text/javascript", headers={"Cache-Control": "no-cache"})
-
-    app.mount("/", WebFiles(directory=WEB_DIR), name="web")
+    app.state.web = WebBundle(WEB_DIR, PROGRAM_VERSION)
+    app.mount("/", WebFiles(app.state.web), name="web")
     return app
 
 

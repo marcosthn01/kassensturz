@@ -15,6 +15,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import sys
+from datetime import date
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -224,7 +225,14 @@ def prepare_hosted(config: Config) -> list[str]:
         if password and not security.is_set_up():
             security.set_password(password, policy=False)
             done.append("Passwort aus KASSENSTURZ_INITIAL_PASSWORD gesetzt")
-        if demo and not db.scalar("SELECT 1 FROM accounts LIMIT 1"):
+        if demo and config.test_instance and not db.scalar("SELECT 1 FROM accounts WHERE demo=0 LIMIT 1"):
+            # A test copy starts every time with the plain sample household: nothing a visitor planted stays.
+            from .demo import reset_test_instance
+
+            reset_test_instance(db)
+            db.set_setting("demo_reset_day", date.today().isoformat())
+            done.append("Beispieldaten geladen")
+        elif demo and not db.scalar("SELECT 1 FROM accounts LIMIT 1"):
             from .demo import load_demo
 
             load_demo(db)

@@ -49,16 +49,28 @@ export function budgetTotal(data) {
 
 /**
  * The words of one budget, the same on every page (whole euros in sentences, design-spec §1.5):
- * budgetWords({available, spent, left}) → {left, leftText: „noch 122 € übrig" | „33 € drüber",
+ * budgetWords({available, spent, left, carry}) → {left, leftText: „noch 122 € übrig" | „33 € drüber",
  * ofText: „487 von 650 €", meta: „noch 122 € übrig · 487 von 650 €"}.
+ * A refund never shows more left than the budget: „übrig" stops at the budget and the refund goes into
+ * the meta („60 € erstattet"). A budget the past periods' overspending used up (available 0 with a
+ * negative carry, B05) says so instead of „von 0 €" (W18).
  */
 export function budgetWords(b) {
   const available = isInt(b?.available) ? b.available : 0;
   const spent = isInt(b?.spent) ? b.spent : 0;
-  const left = isInt(b?.left) ? b.left : available - spent;
+  const raw = isInt(b?.left) ? b.left : available - spent;
+  const refund = spent < 0 ? -spent : 0;
+  const left = available >= 0 ? Math.min(raw, available) : raw;
+  const usedUp = available === 0 && isInt(b?.carry) && b.carry < 0;
+  if (usedUp) {
+    const leftText = spent > 0 ? `${eurWhole(spent)} drüber` : "nichts übrig";
+    const ofText = "Durch die Vormonate schon aufgebraucht";
+    return { left: Math.min(0, -Math.max(0, spent)), leftText, ofText, meta: spent > 0 ? `${ofText} · ${eurWhole(spent)} ausgegeben` : ofText, refund, usedUp };
+  }
   const leftText = left >= 0 ? `noch ${eurWhole(left)} übrig` : `${eurWhole(-left)} drüber`;
   const ofText = `${eurWhole(Math.max(0, spent)).replace(/\s?€$/, "")} von ${eurWhole(available)}`;
-  return { left, leftText, ofText, meta: `${leftText} · ${ofText}` };
+  const meta = `${leftText} · ${ofText}${refund ? ` · ${eurWhole(refund)} erstattet` : ""}`;
+  return { left, leftText, ofText, meta, refund, usedUp };
 }
 
 // The short word of a bank for a row meta („DKB", „TR"); a name that does not shorten is left out rather
@@ -138,7 +150,7 @@ export function txListByDay(items, { showAccount = false } = {}) {
   }
   return html`${[...days.entries()].map(([day, txs]) => {
     const sum = txs.filter((t) => !t.is_transfer && !t.excluded).reduce((s, t) => s + t.amount_cents, 0);
-    return html`<div class="group-head day-head" role="heading" aria-level="3"><span>${dayHead(day)}</span><span>${sum ? eur(sum, { sign: true }) : ""}</span></div>
+    return html`<div class="group-head day-head" role="heading" aria-level="2"><span>${dayHead(day)}</span><span>${sum ? eur(sum, { sign: true }) : ""}</span></div>
       <div class="group list">${txs.map((tx) => txRow(tx, { showAccount }))}</div>`;
   })}`;
 }
@@ -177,7 +189,7 @@ export async function pickCategory({ title = "Kategorie wählen", current = null
     <div class="pick-search">${searchField({ name: "category-search", placeholder: "Kategorie suchen", cancel: false })}</div>
     <div class="pick-list" data-groups>${visible.map((g) => html`
       <div data-pick-group>
-        <div class="group-head">${g.name}</div>
+        <div class="group-head" role="heading" aria-level="3">${g.name}</div>
         <div class="group">${pickGroups && validId(g.id) ? pickRow(g.id, "Ganze Kategorie", `${g.name} ganze kategorie`, g, "pick-whole") : ""}${(g.children || []).map((c) => pickRow(c.id, c.name, `${c.name} ${g.name}`, g))}</div>
       </div>`)}
       <p class="pick-none" hidden>Keine passende Kategorie.</p>
@@ -326,7 +338,7 @@ function receiptGroup(emails) {
       const domain = typeof e.sender_domain === "string" ? e.sender_domain.trim() : "";
       const date = typeof e.date === "string" && ISO_DATE.test(e.date) ? dateShortDE(e.date) : "";
       // The source first, so the receipt never reads like the bank's text below it.
-      const meta = [domain ? `E-Mail von ${domain}` : "E-Mail", date].filter(Boolean).join(" · ");
+      const meta = [domain ? `E‑Mail von ${domain}` : "E‑Mail", date].filter(Boolean).join(" · ");
       const kind = Object.prototype.hasOwnProperty.call(RECEIPT_KINDS, e.kind) ? RECEIPT_KINDS[e.kind] : "Beleg";
       return html`<div class="item receipt-row">
         ${iconTile("receipt")}

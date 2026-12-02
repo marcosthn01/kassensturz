@@ -8,13 +8,20 @@ from typing import Optional
 from ..db import Database
 from .categorize import normalize_and_categorize
 from .insights import refresh_insights
+from .locks import PIPELINE_LOCK
 from .matching import match_emails, match_wallet
 from .recurring import detect_contracts
 from .transfers import detect_transfers
 
 
 def refresh(db: Database, today: Optional[date] = None, *, full: bool = False) -> dict:
-    """Categorise, pair transfers, link receipts, detect contracts, update the feed."""
+    """Categorise, pair transfers, link receipts, detect contracts, update the feed. Never two runs at once
+    (`PIPELINE_LOCK`, shared by the requests and the bank syncs)."""
+    with PIPELINE_LOCK:
+        return _refresh(db, today, full=full)
+
+
+def _refresh(db: Database, today: Optional[date] = None, *, full: bool = False) -> dict:
     today = today or date.today()
     stats = {"categorized": normalize_and_categorize(db, only_new=not full)}
     stats["transfers"] = detect_transfers(db)

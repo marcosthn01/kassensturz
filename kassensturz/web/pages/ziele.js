@@ -78,7 +78,7 @@ export function goalRow(goal) {
     ${avatar("", goalIcon(goal.icon))}
     <span class="body">
       <span class="kt-head"><span class="title">${goal.name || "Sparziel"}</span>${end}</span>
-      ${meter(done ? 1 : progressOf(goal), "ok", tickOf(goal), { dense: true, valuetext: `${wholeNumber(saved)} von ${eurWhole(goal.target)}` })}
+      ${meter(done ? 1 : progressOf(goal), "ok", tickOf(goal), { dense: true, hidden: true })}
       <span class="meta wrap">${meta.join(" · ")}</span>
     </span>
     ${CHEVRON}
@@ -134,7 +134,7 @@ export function openGoalSheet(goal, { onSaved, onClose } = {}) {
     ${err("month", "Bitte einen Monat ab jetzt wählen.")}
 
     <p class="kt-label">Wo liegt das Geld?</p>
-    ${segmented({ name: `kt-where-${uid}`, label: "Wo liegt das Geld?", value: st.mode, options: [{ value: "konto", label: "Auf einem Konto" }, { value: "selbst", label: "Selbst eintragen" }] })}
+    ${segmented({ fit: true, name: `kt-where-${uid}`, label: "Wo liegt das Geld?", value: st.mode, options: [{ value: "konto", label: "Auf einem Konto" }, { value: "selbst", label: "Selbst eintragen" }] })}
     <div class="kt-where" data-where="konto" ${st.mode === "konto" ? "" : "hidden"}>
       <div class="form-group"><button type="button" class="form-row as-button" data-pick-account aria-describedby="kt-g-account-err-${uid}">
         <span class="label">Konto</span><span class="form-value"><span data-account-name>${st.accountName || "Wählen"}</span>
@@ -406,7 +406,7 @@ function placeMeter(view, goal) {
   const tick = tickOf(goal);
   const box = document.createElement("div");
   box.className = "kt-hero-meter";
-  mount(box, meter(goal.status === "done" ? 1 : progressOf(goal), "ok", tick, { valuetext: `${wholeNumber(saved)} von ${eurWhole(goal.target)} gespart` }));
+  mount(box, meter(goal.status === "done" ? 1 : progressOf(goal), "ok", tick, { label: "Gespart", valuetext: `${wholeNumber(saved)} von ${eurWhole(goal.target)} gespart` }));
   anchor.after(box);
   const explain = heroEl.querySelector(".hero-explain");
   if (tick !== null && explain) {
@@ -420,7 +420,7 @@ function placeMeter(view, goal) {
 function factsGroup(goal) {
   const where = goal.account_id && idOk(goal.account_id) && goal.account_name
     ? row({ title: "Wo liegt das Geld", value: goal.account_name, href: `#/konten/${Number(goal.account_id)}`, kind: "setting" })
-    : row({ title: "Wo liegt das Geld", value: "Selbst eingetragen", kind: "setting" });
+    : row({ title: "Wo liegt das Geld", value: "Nicht auf einem Konto (selbst eingetragen)", kind: "setting", cls: "kt-where-own" });
   return group([
     where,
     row({ title: "Bis wann", value: goal.deadline_month ? monthLabel(goal.deadline_month) : "Ohne Datum", kind: "setting" }),

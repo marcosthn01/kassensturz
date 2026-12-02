@@ -66,25 +66,41 @@ def record_wallet_event(db: Database, *, merchant: str, amount_cents: int, card:
     return {"event_id": event_id, "transaction_id": tx_id, "account_id": account_id}
 
 
+# An event the bank has not delivered within this many days is given up: never looked at again.
+GIVE_UP_DAYS = PENDING_EXPIRY_DAYS + 8
+
+
 def match_wallet(db: Database, today: Optional[date] = None) -> int:
+    """Link Apple Pay events to their bank bookings. A booking of the same amount (a day before to 8 days after)
+    is the one when it names the shop (the first five letters of its name), or — without a name that matches — when
+    it is the only booking of that amount within a day of the payment. Events older than 22 days are given up."""
     today = today or date.today()
     matched = 0
-    events = db.all("SELECT * FROM wallet_events WHERE tx_id IS NULL ORDER BY ts")
+    cutoff = (today - timedelta(days=GIVE_UP_DAYS)).isoformat()
+    events = db.all("SELECT * FROM wallet_events WHERE tx_id IS NULL AND ts>=? ORDER BY ts", (cutoff,))
+    stale = db.all("SELECT id, pending_tx_id FROM wallet_events WHERE tx_id IS NULL AND pending_tx_id IS NOT NULL AND ts<?",
+                   (cutoff,))
     used = {row["tx_id"] for row in db.all("SELECT tx_id FROM wallet_events WHERE tx_id IS NOT NULL")}
     with db.transaction():
+        for event in stale:
+            # Given up long ago (the server was off when it expired): its pending booking stops counting now.
+            db.execute("DELETE FROM transactions WHERE id=? AND source='wallet'", (event["pending_tx_id"],))
+            db.execute("UPDATE wallet_events SET pending_tx_id=NULL WHERE id=?", (event["id"],))
         for event in events:
             day = to_date(event["ts"])
             candidates = db.all(
-                """SELECT id, booking_date, merchant_key, counterparty FROM transactions
+                """SELECT id, booking_date, merchant, merchant_key, counterparty FROM transactions
                    WHERE amount_cents=? AND source<>'wallet' AND booking_date BETWEEN ? AND ?
-                   ORDER BY ABS(julianday(booking_date) - julianday(?))""",
+                   ORDER BY ABS(julianday(booking_date) - julianday(?)), id""",
                 (event["amount_cents"], (day - timedelta(days=1)).isoformat(), (day + timedelta(days=8)).isoformat(), day.isoformat()),
             )
-            wanted = alnum_key(event["merchant"])[:5]
             candidates = [c for c in candidates if c["id"] not in used]
-            candidates.sort(key=lambda c: 0 if wanted and wanted in alnum_key(c["counterparty"]) else 1)
-            if candidates:
-                tx_id = candidates[0]["id"]
+            wanted = alnum_key(event["merchant"])[:5]
+            named = [c for c in candidates if wanted and (wanted in alnum_key(c["counterparty"]) or wanted in alnum_key(c["merchant"]))]
+            near = [c for c in candidates if abs((to_date(c["booking_date"]) - day).days) <= 1]
+            choice = named[0] if named else (near[0] if len(near) == 1 else None)
+            if choice is not None:
+                tx_id = choice["id"]
                 used.add(tx_id)
                 db.execute("UPDATE wallet_events SET tx_id=? WHERE id=?", (tx_id, event["id"]))
                 if event["pending_tx_id"]:

@@ -246,8 +246,8 @@ function openPushDeniedSheet() {
 /** The subscription did not survive the new login: one calm row at the top with „Wieder einschalten" (W06). */
 function pushNotice() {
   if (!pushNeedsReenable()) return "";
-  return html`<div class="callout st-push-notice" role="status">${icon("bell")}<div><div class="title">${PUSH_REENABLE_TEXT}</div></div>
-    <button type="button" class="btn small" data-push-again>Wieder einschalten</button></div>`;
+  return html`<div class="callout st-push-notice" role="status">${icon("bell")}<div><div class="title">${PUSH_REENABLE_TEXT}</div>
+    <button type="button" class="btn small st-push-again" data-push-again>Wieder einschalten</button></div></div>`;
 }
 
 // ---------------------------------------------------------------------------- Gehalt sheet (§5.2)
@@ -343,8 +343,8 @@ function budgetsSection(data, f) {
   const rows = risk.map((b) => {
     const spent = Number(b.spent) || 0;
     const ratio = b.available > 0 ? spent / b.available : 1;
-    // Whole euros in sentences (§1.5), the same words as Ausgaben and Budgets.
-    const { leftText, meta } = budgetWords(b);
+    // Whole euros in sentences (§1.5), the same words as Ausgaben and Budgets; the meter is only a picture of them.
+    const { meta } = budgetWords(b);
     const over = b.state === "over";
     // The state tag sits on the title line, so the meter and its text get the full width.
     return html`<a class="item st-budget" href="#/ausgaben/budgets">

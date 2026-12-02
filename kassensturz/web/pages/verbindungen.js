@@ -14,7 +14,7 @@
 
 import { api, confirmPassword } from "../lib/api.js";
 import {
-  actionSheet, amountInput, busy, copyText, emptyState, group, html, icon, iconTile, menu, monogram, mount, on, pageHeader, row,
+  actionSheet, amountInput, busy, copyText, emptyState, group, hold, html, icon, iconTile, menu, monogram, mount, on, pageHeader, row,
   searchField, sheet, showError, skeleton, switchRow, tag, toast,
 } from "../lib/dom.js";
 import { ACCOUNT_TYPES, agoShort, centsToInput, dateShortDE, eur, isoDate, parseEuro, relDay } from "../lib/format.js";
@@ -75,7 +75,8 @@ function steps(items) {
     <span class="vb-num" aria-hidden="true">${i + 1}</span><span class="body"><span class="vb-step-text">${body}</span></span></li>`)}</ol>`;
 }
 
-const groupHead = (title) => html`<div class="group-head"><span>${title}</span></div>`;
+// „E‑Mail" with a non-breaking hyphen (U+2011): it never breaks after the „E" (W17).
+const groupHead = (title) => html`<div class="group-head" role="heading" aria-level="3"><span>${String(title).replace(/E-Mail/g, "E\u2011Mail")}</span></div>`;
 const heroGlyph = (name) => html`<span class="avatar lg monogram vb-glyph" aria-hidden="true">${icon(name)}</span>`;
 
 function retryBlock(message, error) {
@@ -392,7 +393,7 @@ function consentFoot(c, k) {
   if (!k.until) return `Ohne Freigabe kann Kassensturz nichts abrufen. Sie gilt höchstens ${consentDays(c)} Tage, und Kassensturz kann damit nur lesen.`;
   if (k.expired) return "Die Freigabe ist abgelaufen. Erneuere sie, damit Kassensturz wieder abrufen kann.";
   if (k.renewable) return `Die Freigabe endet ${onDay(k.until)}. Erneuere sie, damit Kassensturz weiter abrufen kann.`;
-  return `Erneuern kannst du sie ab ${dateShortDE(isoDate(k.renewFrom))}. Zu einem anderen Zeitpunkt bittet dich Kassensturz nie um eine Freigabe.`;
+  return `Erneuern kannst du sie ab ${dateShortDE(isoDate(k.renewFrom)).replace(/\.$/, "")}. Zu einem anderen Zeitpunkt bittet dich Kassensturz nie um eine Freigabe.`;
 }
 
 function manageBody(c, ctx) {
@@ -476,7 +477,7 @@ function openManage(c, ctx, { fromLink = false } = {}) {
   on(s.element, "click", "[data-action=remove]", () => removeConnection(current(), ctx, s));
   on(s.element, "change", "input[name=auto_sync]", async (_e, input) => {
     const wanted = input.checked;
-    input.disabled = true;
+    const release = hold(input);
     try {
       await api.patch(`/api/connections/${Number(id)}`, { auto_sync: wanted });
       toast(wanted ? "Automatischer Abruf ist an." : "Automatischer Abruf ist aus.");
@@ -485,7 +486,7 @@ function openManage(c, ctx, { fromLink = false } = {}) {
       input.checked = !wanted;
       if (!error?.cancelled) showError(error);
     } finally {
-      input.disabled = false;
+      release();
     }
   });
 }
@@ -802,7 +803,7 @@ function assistantList(banks, ctx) {
     <p class="vb-none" data-none hidden>Keine Bank gefunden. Umsätze jeder Bank kannst du als CSV-Datei importieren.</p>
     <div data-ways>${groupHead("Weitere Wege")}
     ${group([
-      row({ lead: iconTile("mail"), title: "E-Mail-Belege", meta: "Kaufbelege aus deinem Yahoo-Postfach", action: "step-mail" }),
+      row({ lead: iconTile("mail"), title: "E‑Mail-Belege", meta: "Kaufbelege aus deinem Yahoo-Postfach", action: "step-mail" }),
       row({ lead: iconTile("wallet"), title: "Apple Pay", meta: "Kartenzahlungen sofort sehen", href: "#/einstellungen/applepay" }),
       row({ lead: iconTile("upload"), title: "CSV-Datei", meta: "Umsätze aus dem Online-Banking", href: "#/einstellungen/import" }),
       row({ lead: iconTile("banknote"), title: "Bargeld", meta: "ein Konto, das du selbst führst", action: "step-cash" }),
@@ -930,7 +931,7 @@ function openAssistant(ctx, { bankKey = null } = {}) {
 
   async function showMail() {
     setLead(true);
-    s.setTitle("E-Mail-Belege");
+    s.setTitle("E‑Mail-Belege");
     let m = ctx.mail;
     try {
       m = await api.get("/api/mail/status");

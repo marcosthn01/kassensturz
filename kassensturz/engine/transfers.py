@@ -71,38 +71,52 @@ def detect_transfers(db: Database) -> int:
         by_amount.setdefault(tx["amount_cents"], []).append(tx)
 
     result: dict[int, tuple[int, int | None, int | None]] = {}
-    signals = {
-        tx["id"]: _signal(tx, own_ibans, owner, institution_words[tx["account_id"]], neutral_ids) for tx in txs
-    }
+    signals: dict[int, int] = {}
+
+    def signal(tx: dict) -> int:
+        """Computed only for bookings that have a counterpart (the text work is the expensive part)."""
+        value = signals.get(tx["id"])
+        if value is None:
+            value = signals[tx["id"]] = _signal(tx, own_ibans, owner, institution_words[tx["account_id"]], neutral_ids)
+        return value
+
+    def names_own_iban(tx: dict) -> bool:
+        iban = normalize_iban(tx["counterparty_iban"])
+        return bool(iban and own_ibans.get(iban) not in (None, tx["account_id"]))
+
     for tx in txs:
-        if tx["id"] in result or tx["category_src"] == "user" or signals[tx["id"]] == 0 or tx["amount_cents"] == 0:
+        tx["_day"] = to_date(tx["booking_date"])
+    for tx in txs:
+        if tx["id"] in result or tx["category_src"] == "user" or tx["amount_cents"] == 0:
             continue
-        day = to_date(tx["booking_date"])
+        day = tx["_day"]
+        candidates = [other for other in by_amount.get(-tx["amount_cents"], [])
+                      if other["id"] not in result and other["account_id"] != tx["account_id"]
+                      and other["category_src"] != "user" and abs((other["_day"] - day).days) <= MAX_DAYS]
+        if not candidates:
+            if names_own_iban(tx):  # names an own IBAN: a transfer even without the other side
+                result[tx["id"]] = (1, None, own_ibans[normalize_iban(tx["counterparty_iban"])])
+            continue
+        if signal(tx) == 0:
+            continue
         best = None
-        for other in by_amount.get(-tx["amount_cents"], []):
-            if other["id"] in result or other["account_id"] == tx["account_id"] or other["category_src"] == "user":
-                continue
-            gap = abs((to_date(other["booking_date"]) - day).days)
-            if gap > MAX_DAYS:
-                continue
+        for other in candidates:
+            gap = abs((other["_day"] - day).days)
             mine = normalize_iban(accounts[tx["account_id"]]["iban"])
             theirs = normalize_iban(accounts[other["account_id"]]["iban"])
             tx_cp, other_cp = normalize_iban(tx["counterparty_iban"]), normalize_iban(other["counterparty_iban"])
             if (tx_cp and theirs and tx_cp != theirs) or (other_cp and mine and other_cp != mine):
                 # A named counter account that is not the other side: e.g. the partner paying into the joint account.
                 continue
-            cross = bool(
-                (mine and normalize_iban(other["counterparty_iban"]) == mine)
-                or (theirs and normalize_iban(tx["counterparty_iban"]) == theirs)
-            )
-            score = (cross, signals[other["id"]] > 0, -gap)
+            cross = bool((mine and other_cp == mine) or (theirs and tx_cp == theirs))
+            score = (cross, signal(other) > 0, -gap)
             if best is None or score > best[0]:
                 best = (score, other)
         if best is not None:
             other = best[1]
             result[tx["id"]] = (1, other["id"], other["account_id"])
             result[other["id"]] = (1, tx["id"], tx["account_id"])
-        elif signals[tx["id"]] == 2:
+        elif signal(tx) == 2:
             result[tx["id"]] = (1, None, own_ibans[normalize_iban(tx["counterparty_iban"])])
 
     umbuchung_id = categories.id("umbuchung")

@@ -57,6 +57,9 @@ MIN_PASSWORD_LENGTH = 12
 MAX_PASSWORD_LENGTH = 1024
 FAILURE_WINDOW = 15 * 60
 GLOBAL_FAILURE_CAP = 60  # failed attempts per 15 minutes over all devices
+# Each client counts with at most this many failures towards the global cap: one visitor alone cannot lock out the
+# others (he is blocked himself after 5).
+GLOBAL_SHARE_PER_CLIENT = 5
 FAILURE_ALERT = 10  # this many within 15 minutes: the push "failed_logins" (once per window)
 SESSION_MAX = 30 * 24 * 3600  # then a full login
 IDLE_LOCK_MINUTES = 5
@@ -317,9 +320,10 @@ class Throttle:
         now = time.time()
         with self._lock:
             self._global = [t for t in self._global if now - t < FAILURE_WINDOW]
-            self._global.append(now)
             entry = self._clients.setdefault(client, {"count": 0, "last": now, "blocked_until": 0.0})
             entry["count"] += 1
+            if entry["count"] <= GLOBAL_SHARE_PER_CLIENT:
+                self._global.append(now)
             entry["last"] = now
             if entry["count"] >= 5:
                 entry["blocked_until"] = now + min(30 * 2 ** (entry["count"] - 5), 900)

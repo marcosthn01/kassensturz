@@ -403,8 +403,8 @@ def tight_amount(spent: int, projected: int) -> Optional[int]:
 
 
 def tighten_budgets(db: Database, today: date) -> None:
-    """Fit the two „wird knapp“ budgets of the sample household to its spending on the day it is loaded, so the
-    warning look shows on any day of the period (api-contract §3.13). Lebensmittel (with carry-over) and Shopping
+    """Fit two budgets of the sample household close to its spending on the day it is loaded (never over; under the
+    calm „wird knapp“ rule of api-contract §2.8 they usually read calm, §3.13). Lebensmittel (with carry-over) and Shopping
     keep their fixed amounts."""
     from .engine.budgets import budget_status
 
@@ -476,3 +476,32 @@ def remove_demo(db: Database) -> None:
         if db.get_setting("owner_name") == OWNER:
             db.execute("DELETE FROM settings WHERE key='owner_name'")
     refresh(db, full=True)
+
+
+def reset_test_instance(db: Database, today: Optional[date] = None) -> dict:
+    """Test copy only (security-model §3.20, no visitor can affect another): back to the plain sample household.
+    Everything a visitor may have written goes — Sparziele, budgets, contracts, own rules and categories, renamed
+    categories, names in the settings, Hinweise — and the sample household is loaded afresh. Never on the Mac."""
+    from .engine.taxonomy import TAXONOMY, seed_categories
+
+    if db.scalar("SELECT 1 FROM accounts WHERE demo=0 LIMIT 1"):
+        return {}  # real accounts: a test copy refuses to start with them anyway; never touch them
+    with db.transaction():
+        for table in ("goals", "budgets", "wallet_events", "emails", "insights"):
+            db.execute(f"DELETE FROM {table}")
+        db.execute("DELETE FROM rules WHERE source='user'")
+        db.execute("DELETE FROM settings WHERE key IN ('demo_budgets', 'demo_goals', 'owner_name', 'partner_name', "
+                   "'wallet_cards', 'low_balance_since', 'low_balance_cents')")
+    with db.transaction():
+        # Only sample accounts are here (checked above): all of them go, with every booking a visitor added.
+        db.execute("DELETE FROM accounts")
+        db.execute("DELETE FROM connections WHERE type='demo'")
+        db.execute("DELETE FROM contracts")
+        db.execute("UPDATE transactions SET category_id=NULL WHERE category_id IN (SELECT id FROM categories WHERE builtin=0)")
+        db.execute("DELETE FROM categories WHERE builtin=0")
+        for group_key, group_name, _kind, _icon, children in TAXONOMY:
+            db.execute("UPDATE categories SET name=? WHERE key=? AND builtin=1", (group_name, group_key))
+            for key, name in children:
+                db.execute("UPDATE categories SET name=? WHERE key=? AND builtin=1", (name, key))
+    seed_categories(db)
+    return load_demo(db, today)

@@ -22,9 +22,9 @@
 .st-shared-line { display: block; margin-top: 2px; }
 
 /* Mitteilungen went off with the new login: one calm row with „Wieder einschalten" (W06) */
-.st-push-notice { margin-top: 16px; align-items: center; }
+.st-push-notice { margin-top: 16px; }
 .st-push-notice > div { flex: 1 1 auto; min-width: 0; }
-.st-push-notice > .btn { flex: none; }
+.st-push-notice .st-push-again { margin-top: 10px; }
 .st-steps { margin: 0 0 12px; padding-left: 1.4em; font: var(--t-body); letter-spacing: var(--ls-body); color: var(--ink); }
 .st-steps li + li { margin-top: 8px; }
 

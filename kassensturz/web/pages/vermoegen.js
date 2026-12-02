@@ -13,7 +13,7 @@
 import { api } from "../lib/api.js";
 import { lineChart, meter, tableView } from "../lib/charts.js";
 import {
-  avatar, busy, emptyState, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section, sheet, showError, skeleton, tag, toast,
+  avatar, busy, emptyState, group, groupHead, hero, html, icon, iconTile, mount, on, pageHeader, row, section, sheet, showError, skeleton, tag, toast,
 } from "../lib/dom.js";
 import { ACCOUNT_TYPES, agoShort, dateShortDE, eur, eurWhole, isoDate, parseEuro, relDay, todayISO } from "../lib/format.js";
 import { attentionRows, needsAttention } from "../lib/shared.js";
@@ -204,18 +204,19 @@ function drawChart(view, points) {
 
 function strip(a, index) {
   const state = accountState(a);
-  return html`<a class="wallet-strip" role="listitem" href="#/konten/${Number(a.id)}" style="--acct: ${accountColor(a)}; z-index: ${index + 1}">
+  // The list item wraps the link, so the strip keeps its link role (W12).
+  return html`<div class="wallet-item" role="listitem" style="z-index: ${index + 1}"><a class="wallet-strip" href="#/konten/${Number(a.id)}" style="--acct: ${accountColor(a)}">
     <span class="ws-top">${icon(accountGlyph(a))}<span class="ws-name">${a.name || "Konto"}</span><span class="ws-balance">${eur(a.balance_cents)}</span></span>
     <span class="ws-sub">${state.problem
       ? html`${icon("triangle", { size: 13, cls: "warn-glyph" })}<span>${state.problem}</span>`
       : html`<span class="ws-sub-text">${state.text}</span>`}</span>
-  </a>`;
+  </a></div>`;
 }
 
 function bucket(title, accounts, total) {
   if (!accounts.length) return "";
   const sum = accounts.reduce((s, a) => s + (isCents(a.balance_cents) ? a.balance_cents : 0), 0);
-  return html`<div class="group-head kt-bucket-head"><span>${title}</span><span>${eur(sum)}</span></div>
+  return html`${groupHead(title, { end: eur(sum), cls: "kt-bucket-head" })}
     <div class="wallet" role="list" aria-label="${title}">${accounts.slice(0, 6).map(strip)}</div>
     ${accounts.length > 6 ? html`<div class="kt-more">${group([row({ title: `Alle ${total} Konten`, href: "#/einstellungen/konten", kind: "setting" })])}</div>` : ""}`;
 }
@@ -223,7 +224,7 @@ function bucket(title, accounts, total) {
 /** Hidden accounts and those that count nowhere: plain rows, so their settings stay reachable. */
 function otherAccounts(items) {
   if (!items.length) return "";
-  return html`<div class="group-head"><span>Weitere Konten</span></div>
+  return html`${groupHead("Weitere Konten")}
     ${group(items.map((a) => row({
       lead: iconTile(accountGlyph(a)),
       title: a.name || "Konto",
@@ -292,7 +293,7 @@ function goalsSection(goals, failed) {
   }
   return html`<section class="section kt-goals" aria-labelledby="kt-goals-title">
     <div class="section-head"><h2 id="kt-goals-title">Sparziele</h2>
-      <button type="button" class="section-link kt-new" data-goal-new aria-label="Neues Sparziel">${icon("plus", { size: 17, stroke: 2.2 })}<span>Neu</span></button></div>
+      <button type="button" class="section-link kt-new" data-goal-new aria-label="Neu: Sparziel">${icon("plus", { size: 17, stroke: 2.2 })}<span>Neu</span></button></div>
     ${group(rows, { cls: "kt-goal-list" })}
     ${active.length && active.some((g) => g.deadline_month && g.status !== "done") ? html`<p class="section-foot">Der Strich zeigt, wo du heute stehen solltest.</p>` : ""}
   </section>`;
@@ -326,7 +327,7 @@ function emergencyRow(e) {
   const meta = `${eurWhole(reserves)} decken ${monthsText(months)} deiner üblichen Ausgaben${target ? ` · Ziel ${monthsText(target)}` : ""}`;
   return html`<div class="item no-lead kt-reserve"><span class="body">
     <span class="kt-head"><span class="title">Notgroschen</span>${tag(enough ? "good" : "warning", `reicht ${monthsText(months)}`)}</span>
-    ${target ? meter(Math.min(1, months / target), enough ? "ok" : "warn", null, { valuetext: `reicht ${monthsText(months)}, Ziel ${monthsText(target)}` }) : ""}
+    ${target ? meter(Math.min(1, months / target), enough ? "ok" : "warn", null, { hidden: true }) : ""}
     <span class="meta wrap">${meta}</span>
   </span></div>`;
 }
@@ -338,8 +339,9 @@ function capitalRow(w) {
   const over = allowance > 0 && ytd > allowance;
   return html`<div class="item no-lead kt-reserve"><span class="body">
     <span class="kt-head"><span class="title">Kapitalerträge ${year}</span>${over ? tag("warning", "über dem Sparer-Pauschbetrag") : html`<span class="kt-head-value">${eurWhole(ytd)}</span>`}</span>
-    ${allowance ? meter(Math.max(0, ytd) / allowance, "neutral", null, { valuetext: `${eurWhole(ytd)} von ${eurWhole(allowance)}` }) : ""}
+    ${allowance ? meter(Math.max(0, ytd) / allowance, "neutral", null, { hidden: true }) : ""}
     <span class="meta wrap">${allowance ? `${eurWhole(ytd)} von ${eurWhole(allowance)} steuerfrei (Sparer-Pauschbetrag)` : `${eurWhole(ytd)} Zinsen und Dividenden`}</span>
+    ${allowance ? html`<span class="meta wrap kt-capital-note">Ohne Gewinne aus Verkäufen und ohne Vorabpauschale.</span>` : ""}
   </span></div>`;
 }
 
@@ -347,8 +349,8 @@ function reservesSection(w) {
   return html`<section class="section kt-reserves" aria-labelledby="kt-reserves-title">
     <div class="section-head"><h2 id="kt-reserves-title">Rücklagen</h2></div>
     ${group([emergencyRow(w.emergency), capitalRow(w)])}
-    <p class="section-foot">Notgroschen = Alltagskonten und Rücklagen geteilt durch deine üblichen Ausgaben pro Monat.
-      Ziel und Sparer-Pauschbetrag stellst du unter <a href="#/einstellungen/berechnung">Einstellungen › Berechnung</a> ein.</p>
+    <p class="section-foot">Der Notgroschen zeigt, wie viele Monate deine Alltagskonten und Rücklagen deine üblichen Ausgaben decken.
+      Ziel und Sparer-Pauschbetrag stellst du unter <a href="#/einstellungen/berechnung">Einstellungen <span aria-hidden="true">›</span> Berechnung</a> ein.</p>
   </section>`;
 }
 
@@ -357,13 +359,14 @@ function reservesSection(w) {
 function emptyBlock(state) {
   const action = state.test_instance
     ? html`<button type="button" class="btn primary" data-demo>Erst mit Beispieldaten ansehen</button>`
-    : html`<a class="btn primary" href="#/konten/verbinden">Konto verbinden</a>`;
+    : html`<a class="btn primary" href="#/konten/verbinden">Konto verbinden</a>
+      <a class="btn plain" href="#/einstellungen/import">Oder eine CSV-Datei importieren</a>`;
   return html`<div class="kt-empty">${emptyState({
     icon: "wallet",
     title: "Noch keine Konten",
     text: state.test_instance
       ? "In der Testversion probierst du Kassensturz mit Beispieldaten aus. Bankverbindungen sind hier aus."
-      : "Einmal am Mac einrichten – Kassensturz kann nur lesen. Trade Republic und andere Banken kommen per CSV-Datei dazu.",
+      : "Deine Bank verbindest du einmal am Mac – Kassensturz kann dort nur lesen. Trade Republic und andere Banken kommen per CSV-Datei dazu.",
     action,
   })}</div>`;
 }

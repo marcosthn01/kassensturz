@@ -16,6 +16,9 @@
 
 const CACHE = "kassensturz-shell-__KS_BUILD__";
 const NETWORK_WAIT_MS = 3500;
+// A request the Mac never answers is given up after this long, so hanging connections do not pile up
+// (a browser opens only a few per host) and the worker is not kept alive for minutes.
+const NETWORK_GIVE_UP_MS = 15000;
 const SHELL = Object.freeze([
   "/", "/styles.css", "/app.js", "/manifest.webmanifest",
   "/lib/api.js", "/lib/charts.js", "/lib/dom.js", "/lib/format.js", "/lib/jobs.js",
@@ -145,7 +148,10 @@ function fromCache(path) {
 function networkFirst(event, path) {
   let store = Promise.resolve();
   const url = new URL(path, self.location.origin).href;
-  const network = fetch(new Request(url, { cache: "no-cache", credentials: "same-origin" })).then((response) => {
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const giveUp = controller ? setTimeout(() => controller.abort(), NETWORK_GIVE_UP_MS) : null;
+  const network = fetch(new Request(url, { cache: "no-cache", credentials: "same-origin", signal: controller?.signal })).then((response) => {
+    clearTimeout(giveUp);
     if (response.ok && response.type === "basic" && !response.redirected) {
       const copy = response.clone();
       store = caches.open(CACHE).then((cache) => cache.put(path, copy)).catch(() => {});
@@ -153,7 +159,7 @@ function networkFirst(event, path) {
     return response;
   });
   // Registered now, while the event is still being handled: the worker stays alive until the cache is written.
-  event.waitUntil(network.then(() => store, () => {}));
+  event.waitUntil(network.then(() => store, () => clearTimeout(giveUp)));
   const WAITED = {};
   let timer = null;
   const wait = new Promise((resolve) => {
@@ -240,5 +246,5 @@ if (typeof ServiceWorkerGlobalScope !== "undefined" && self instanceof ServiceWo
 }
 
 if (typeof module === "object" && module && module.exports) {
-  module.exports = { CACHE, SHELL, TITLE, TEXTS, NETWORK_WAIT_MS, formatAmount, notificationFor, safeTarget, cacheable };
+  module.exports = { CACHE, SHELL, TITLE, TEXTS, NETWORK_WAIT_MS, NETWORK_GIVE_UP_MS, formatAmount, notificationFor, safeTarget, cacheable };
 }

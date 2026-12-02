@@ -14,11 +14,11 @@
 // - Step-up and the vault password are asked for by lib/api.js; protective actions (Abmelden,
 //   Überall abmelden, Notfall-Sperre) use the helpers of lib/api.js, which wipe the device.
 
-import { emergencyStepItems, setTheme, themeValue } from "../app.js";
+import { emergencyStepItems, setTheme, THEME_LABELS, themeValue } from "../app.js";
 import { api, emergencyLock, endSession, logout, logoutEverywhere, qs } from "../lib/api.js";
 import {
-  $, actionSheet, avatar, busy, CHEVRON, chips, copyText, disclosure, emptyState, group, html, icon, iconTile, menu, mount, on,
-  pageHeader, raw, row, segmented, sheet, showError, skeleton, statusDot, switchRow, tag, toast,
+  $, actionSheet, avatar, busy, CHEVRON, chips, copyText, disclosure, emptyState, group, hold, html, icon, iconTile, menu, mount, on,
+  pageHeader, raw, row, segmented, sheet, showError, skeleton, statusDot, submitState, switchRow, tag, toast,
 } from "../lib/dom.js";
 import { ACCOUNT_TYPES, agoShort, centsToInput, dateShortDE, eur, isoDate, maskIban, parseEuro, timeHM } from "../lib/format.js";
 import { showWelcome } from "../lib/onboarding.js";
@@ -170,7 +170,7 @@ async function renderRoot(view, route, app) {
       const kinds = new Set(attention.map((c) => c.status_kind));
       const word = kinds.has("error") ? "Fehler" : kinds.has("auth_needed") ? "Freigabe nötig" : "Am Mac einrichten";
       bankTag = tag("warning", attention.length > 1 ? `${count(attention.length)} · ${word}` : word);
-    } else bankValue = connections.length ? `${count(connections.length)} aktiv` : "Keine";
+    } else bankValue = connections.length ? `${count(connections.length)} aktiv` : "Noch keine";
   }
   const accountValue = Array.isArray(accounts) ? count(accounts.filter((a) => !flag(a?.hidden)).length) : "";
   const walletValue = wallet && typeof wallet === "object" ? (wallet.has_link === true ? "An" : "Aus") : "";
@@ -200,16 +200,12 @@ async function renderRoot(view, route, app) {
       row({ lead: iconTile("tag"), title: "Kategorien & Regeln", href: "#/einstellungen/kategorien", kind: "setting" }),
       row({ lead: iconTile("calendar"), title: "Berechnung", value: settings ? periodValue(settings.period_mode) : "", href: "#/einstellungen/berechnung", kind: "setting" }),
     ])}
-    ${block("Mitteilungen", [
+    ${block("App", [
       row({ lead: iconTile("bell"), title: "Mitteilungen", value: pushValue, href: "#/einstellungen/mitteilungen", kind: "setting" }),
-    ])}
-    <div class="ms-block ms-theme-block">${head("Darstellung")}
-      <div class="group ms-seg-cell">${segmented({ fit: true, name: "ms-theme", label: "Darstellung", value: themeValue(), options: [{ value: "auto", label: "Automatisch" }, { value: "light", label: "Hell" }, { value: "dark", label: "Dunkel" }] })}</div>
-    </div>
-    ${block("Über dich", [
+      menuRow({ lead: iconTile("sun"), title: "Darstellung", value: THEME_LABELS[themeValue()], action: "ms-theme" }),
       row({ lead: iconTile("shared"), title: "Angaben", value: owner, href: "#/einstellungen/angaben", kind: "setting" }),
     ])}
-    ${block("Hilfe", [
+    ${block("", [
       row({ lead: iconTile("info"), title: "So funktioniert Kassensturz", href: "#/einstellungen/hilfe", kind: "setting" }),
     ])}
     ${block("", [
@@ -221,8 +217,15 @@ async function renderRoot(view, route, app) {
     ])}</div>
     ${foot(`${versionName(settings)} · Deine Daten liegen nur ${state.test_instance || security?.mode === "test-instance" ? "in dieser Testversion" : "auf deinem Mac"}. Die App lädt nichts von fremden Servern.`, "ms-footer")}`);
 
-  const seg = $('[data-seg="ms-theme"]', view);
-  seg?.addEventListener("change", (event) => setTheme(event.detail?.value));
+  // „Darstellung  Automatisch ⌄": one menu row like the sidebar's (W21).
+  on(view, "click", "[data-action=ms-theme]", async (_event, button) => {
+    const now = themeValue();
+    const picked = await menu(button, Object.entries(THEME_LABELS).map(([value, label]) => ({ value, label, checked: value === now })), { label: "Darstellung" });
+    if (picked === undefined || !view.isConnected) return;
+    setTheme(picked);
+    const value = button.querySelector(".value");
+    if (value) value.textContent = THEME_LABELS[themeValue()];
+  });
 
   on(view, "click", "[data-action=ms-logout]", async (_event, button) => {
     const ok = await actionSheet({
@@ -286,7 +289,7 @@ async function renderKonten(view, route, app) {
       ${reserves.length ? block("Rücklagen & Depots", reserves.map(accountRow), { footer: "Rücklagen und Depots zählen nur zum Vermögen." }) : ""}
       ${hidden.length ? block("Ausgeblendet", hidden.map(accountRow), { footer: "Ausgeblendete Konten zählen nirgends mit. Ihre Buchungen bleiben gespeichert." }) : ""}
       ${addButton}
-      ${foot("Geld, das zwischen deinen Konten wandert, zählt weder als Einnahme noch als Ausgabe.", "ms-footer")}`
+      ${foot("Geld, das zwischen deinen Konten wandert, zählt weder als Ausgabe noch als Einnahme.", "ms-footer-left")}`
     : html`<div class="ms-block">${emptyState({ icon: "bank", title: "Noch keine Konten", text: "Verbinde deine Bank unter Konten oder lege hier ein Konto von Hand an, zum Beispiel für Bargeld.", action: { label: "Konto von Hand anlegen", action: "ms-new-account" } })}</div>`}`);
 
   on(view, "click", "[data-action=ms-new-account]", () => newAccountSheet(app));
@@ -314,7 +317,7 @@ function newAccountSheet(app) {
     </form>`, {
     detent: "auto",
     lead: { label: "Abbrechen" },
-    trail: { label: "Sichern", strong: true, disabled: true, action: () => save() },
+    trail: { label: "Sichern", strong: true, action: () => save() },
   });
   const root = $("[data-ms-account]", s.element);
   const name = $("input[name=name]", root);
@@ -330,7 +333,7 @@ function newAccountSheet(app) {
     return value !== null && Math.abs(value) <= MAX_CENTS ? value : null;
   };
   const sync = () => {
-    if (saveButton) saveButton.disabled = saving || !name.value.trim();
+    submitState(saveButton, { busy: saving, ready: Boolean(name.value.trim()) });
   };
   const showErr = (show) => {
     err.hidden = !show;
@@ -457,11 +460,12 @@ async function renderKategorien(view, route, app) {
 
   mount(view, html`
     ${header(route, "Kategorien & Regeln", subtitle())}
-    <div class="ms-tabs">${segmented({ name: "ms-kr", label: "Ansicht", value: tab, options: [{ value: "kategorien", label: "Kategorien" }, { value: "regeln", label: rules.length ? `Regeln ${count(rules.length)}` : "Regeln" }] })}</div>
-    <div data-ms-body></div>`);
+    <div class="ms-tabs">${segmented({ fit: true, name: "ms-kr", label: "Ansicht", value: tab, panel: "ms-kr-panel", options: [{ value: "kategorien", label: "Kategorien" }, { value: "regeln", label: rules.length ? `Regeln ${count(rules.length)}` : "Regeln" }] })}</div>
+    <div data-ms-body id="ms-kr-panel" role="tabpanel" aria-label="${tab === "regeln" ? "Regeln" : "Kategorien"}"></div>`);
   const body = $("[data-ms-body]", view);
   const paint = () => {
     mount(body, tab === "regeln" ? rulesView() : categoriesView());
+    body.setAttribute("aria-label", tab === "regeln" ? "Regeln" : "Kategorien");
     const sub = $(".subtitle", view);
     if (sub) sub.textContent = subtitle();
     const ruleTab = $('[data-seg="ms-kr"] > button[data-value="regeln"]', view);
@@ -537,7 +541,7 @@ function subCategorySheet({ parent, category = null, onSaved }) {
     </form>`, {
     detent: "auto",
     lead: { label: "Abbrechen" },
-    trail: { label: "Sichern", strong: true, disabled: true, action: () => save() },
+    trail: { label: "Sichern", strong: true, action: () => save() },
   });
   const root = $("[data-ms-cat]", s.element);
   const input = $("input[name=name]", root);
@@ -545,7 +549,7 @@ function subCategorySheet({ parent, category = null, onSaved }) {
   let saving = false;
   const sync = () => {
     const value = input.value.trim();
-    if (saveButton) saveButton.disabled = saving || !value || (editing && value === category.name);
+    submitState(saveButton, { busy: saving, ready: Boolean(value) && !(editing && value === category.name) });
   };
   root.addEventListener("submit", (event) => event.preventDefault());
   input.addEventListener("input", sync);
@@ -558,7 +562,9 @@ function subCategorySheet({ parent, category = null, onSaved }) {
 
   async function save() {
     const name = input.value.trim().slice(0, 40);
-    if (saving || !name || (editing && name === category.name)) return;
+    if (saving) return;
+    if (!name) return input.focus(); // the first field that is not right (W12)
+    if (editing && name === category.name) return s.close();
     saving = true;
     sync();
     try {
@@ -618,7 +624,7 @@ function ruleSheet({ info, onSaved }) {
     </form>`, {
     detent: "auto",
     lead: { label: "Abbrechen" },
-    trail: { label: "Sichern", strong: true, disabled: true, action: () => save() },
+    trail: { label: "Sichern", strong: true, action: () => save() },
     onClose: () => clearTimeout(previewTimer),
   });
   const root = $("[data-ms-rule]", s.element);
@@ -628,7 +634,7 @@ function ruleSheet({ info, onSaved }) {
   const help = preview.textContent;
   let saving = false;
   const sync = () => {
-    if (saveButton) saveButton.disabled = saving || !input.value.trim() || !form.categoryId;
+    submitState(saveButton, { busy: saving, ready: Boolean(input.value.trim() && form.categoryId) });
   };
   root.addEventListener("submit", (event) => event.preventDefault());
   input.addEventListener("input", () => {
@@ -672,7 +678,9 @@ function ruleSheet({ info, onSaved }) {
 
   async function save() {
     const pattern = input.value.trim().slice(0, 100);
-    if (saving || !pattern || !form.categoryId) return;
+    if (saving) return;
+    if (!pattern) return input.focus(); // the first field that is not right (W12)
+    if (!form.categoryId) return s.element.querySelector("[data-ms-pick], .form-row.as-button")?.focus();
     saving = true;
     sync();
     try {
@@ -710,6 +718,13 @@ async function renderImport(view, route, app) {
   const year = new Date().getFullYear();
   const targetName = () => accounts.find((a) => a.id === target)?.name || "Automatisch erkennen";
 
+  // One row per task (W21): each opens a sheet with its one Terminal command and „So geht das am Mac".
+  // The tasks stay Terminal-only: nothing here exports, restores or downloads anything.
+  const tasks = {};
+  const taskRow = (key, { icon: glyph, title, meta, tone = "", lead, command }) => {
+    tasks[key] = { title, lead, command };
+    return row({ lead: iconTile(glyph, { tone }), title, meta, action: "ms-mac-task", data: { task: key }, kind: "setting", cls: "ms-multi" });
+  };
   const backupRows = [];
   if (backup && typeof backup === "object") {
     // `text` as the server wrote it; the command comes as `command` (api-contract §3.15) and goes into the
@@ -721,7 +736,12 @@ async function renderImport(view, route, app) {
       meta: withoutCommand(backup.text) || "Kein Stand verfügbar.",
       cls: "ms-multi",
     }));
-    if (command) backupRows.push(cmdItem(command, "Einmal am Mac – aus Sicherheitsgründen geht das nur dort."));
+    if (command) {
+      backupRows.push(taskRow("backup", {
+        icon: "plus", title: "Sicherung einrichten", meta: "Einmal am Mac",
+        lead: "Einmal am Mac einrichten – aus Sicherheitsgründen geht das nur dort. Danach sichert Kassensturz jeden Tag von selbst.", command,
+      }));
+    }
     if (Number(backup.old_password_count) > 0) {
       backupRows.push(row({ lead: iconTile("lock", { tone: "warning" }), title: "Mit altem Passwort", meta: `${plural(Number(backup.old_password_count), "Sicherung öffnet", "Sicherungen öffnen")} nur dein früheres Passwort.`, cls: "ms-multi" }));
     }
@@ -733,11 +753,18 @@ async function renderImport(view, route, app) {
     ? [...backupRows, row({ lead: iconTile("download"), title: "Buchungen exportieren", meta: "Exportieren gibt es nur in deinem Kassensturz am Mac.", cls: "ms-multi" })]
     : [
       ...backupRows,
-      row({ lead: iconTile("download"), title: "Buchungen exportieren", meta: withoutCommand(backup?.export_text) || "Alle Buchungen als CSV-Datei.", cls: "ms-multi" }),
-      cmdItem(exportCommand, "Exportieren geht nur am Mac – so kann niemand mit deinem Handy alle Umsätze auf einmal herunterladen."),
-      cmdItem(`${exportCommand} --jahr ${year}`, "Nur ein Jahr, zum Beispiel für die Steuer:", { help: false }),
-      row({ lead: iconTile("refresh"), title: "Sicherung zurückspielen", meta: "Das ersetzt die jetzigen Daten.", cls: "ms-multi" }),
-      cmdItem("kassensturz wiederherstellen", "Nur am Mac: Befehl einfügen, ein Leerzeichen tippen, die Sicherungsdatei ins Terminal-Fenster ziehen, Enter."),
+      taskRow("export", {
+        icon: "download", title: "Buchungen exportieren", meta: withoutCommand(backup?.export_text) || "Alle Buchungen als CSV-Datei.",
+        lead: "Exportieren geht nur am Mac – so kann niemand mit deinem Handy alle Umsätze auf einmal herunterladen.", command: exportCommand,
+      }),
+      taskRow("export-year", {
+        icon: "calendar", title: `Ein Jahr exportieren`, meta: "Zum Beispiel für die Steuer.",
+        lead: `Nur die Buchungen von ${year} als CSV-Datei, am Mac.`, command: macCommand(`${exportCommand} --jahr ${year}`) ? `${exportCommand} --jahr ${year}` : exportCommand,
+      }),
+      taskRow("restore", {
+        icon: "refresh", title: "Sicherung zurückspielen", meta: "Das ersetzt die jetzigen Daten.",
+        lead: "Nur am Mac: Befehl einfügen, ein Leerzeichen tippen, die Sicherungsdatei ins Terminal-Fenster ziehen, Enter.", command: "kassensturz wiederherstellen",
+      }),
     ];
   const importFoot = test
     ? "In der Testversion lassen sich keine Kontoauszüge einlesen. Deine echten Umsätze importierst du in Kassensturz auf deinem Mac."
@@ -758,6 +785,12 @@ async function renderImport(view, route, app) {
     ${block("Sichern und Exportieren", macRows, {
       footer: test ? "" : "Exportierte CSV-Dateien sind nicht verschlüsselt. In der App gibt es keinen Export und keinen Download der Sicherung.",
     })}`);
+
+  on(view, "click", "[data-action=ms-mac-task]", (_event, button) => {
+    const task = tasks[button.dataset.task];
+    if (!task) return;
+    sheet(task.title, html`<p class="sheet-sub">${task.lead}</p>${commandBlock(task.command, { lead: "" })}`, { detent: "auto", className: "ms-task-sheet" });
+  });
 
   const results = $("[data-ms-results]", view);
   const input = $("[data-ms-file]", view);
@@ -893,7 +926,7 @@ async function renderBerechnung(view, route, app) {
     if (focus) $(focus, content)?.focus({ preventScroll: true });
     $('[data-seg="ms-saver"]', content)?.addEventListener("change", (event) => {
       const value = Number(event.detail?.value) === 200000 ? 200000 : 100000;
-      save({ saver_allowance_cents: value }, () => (state.saver = value), "[data-seg=ms-saver] [aria-selected=true]");
+      save({ saver_allowance_cents: value }, () => (state.saver = value), "[data-seg=ms-saver] [aria-checked=true]");
     });
   };
 
@@ -1028,7 +1061,7 @@ async function renderAngaben(view, route) {
     const value = input.value.split(/\s+/).filter(Boolean).join(" ").slice(0, 80);
     input.value = value;
     if (value === saved[key]) return;
-    input.disabled = true;
+    const release = hold(input);
     try {
       await api.patch("/api/settings", { [key]: value });
       saved[key] = value;
@@ -1038,7 +1071,7 @@ async function renderAngaben(view, route) {
       input.value = saved[key];
       if (!error?.cancelled) showError(error);
     } finally {
-      input.disabled = false;
+      release();
     }
   });
   return null;
@@ -1085,7 +1118,7 @@ function checkRow(c) {
   const word = neutral ? "Nichts zu tun" : { ok: "In Ordnung", warn: "Zum Ansehen", fail: "Problem", unknown: "Unklar" }[state];
   const detailsId = `ms-details-${++seq}`;
   // „So geht das am Mac" and „Details" share one line: the page stays short (W02).
-  const links = [command ? macHelpButton() : "", details ? html`<button type="button" class="btn plain ms-details-btn" data-ms-details aria-expanded="false" aria-controls="${detailsId}">Details</button>` : ""];
+  const links = [command ? macHelpButton() : "", details ? html`<button type="button" class="btn plain ms-details-btn" data-ms-details aria-expanded="false" aria-controls="${detailsId}" aria-label="Details zu ${c.title}">Details</button>` : ""];
   return html`<div class="item ms-check" role="listitem">${checkDot(state, neutral)}<span class="body">
       <span class="title">${c.title}<span class="sr-only">: ${word}</span></span>
       ${detail ? html`<span class="meta wrap ms-detail">${detail}</span>` : ""}
@@ -1384,13 +1417,13 @@ const TERMS = [
 ];
 
 async function renderHilfe(view, route) {
-  const rule = (sample, title, meta) => html`<div class="item ms-rule"><span class="ms-sample">${sample}</span><span class="body"><span class="title">${title}</span><span class="meta wrap">${meta}</span></span></div>`;
+  const rule = (sample, title, meta) => html`<div class="item ms-rule"><span class="ms-sample">${sample}</span><span class="body"><span class="title">${title}</span>${meta ? html`<span class="meta wrap">${meta}</span>` : ""}</span></div>`;
   mount(view, html`
     ${header(route, "So funktioniert Kassensturz", "Drei Regeln und die wichtigsten Begriffe. Mehr musst du nicht wissen.")}
     ${block("Die drei Regeln", [
-      rule(html`<button type="button" class="btn small" data-ms-sample>Tippen</button>`, "Blau heißt: Hier kannst du tippen.", "Knöpfe, Links, Schalter und der aktive Tab sind blau. In Diagrammen zeigt Blau nur Werte."),
+      rule(html`<button type="button" class="btn small" data-ms-sample>Tippen</button>`, "Blaue Schrift und blaue Knöpfe kannst du tippen.", "Knöpfe, Links, Schalter und der aktive Tab sind blau. In Diagrammen zeigt Blau nur Werte."),
       rule(tag("good", "im Plan"), "Ein Symbol mit einem Wort zeigt einen Zustand.", "Zum Beispiel ✓ „Reicht bis zum Gehalt“ oder ! „wird knapp“. Nie nur eine Farbe."),
-      rule(html`<span class="ms-sample-row"><span>Mehr</span>${CHEVRON}</span>`, "Ein Pfeil › heißt: Dahinter gibt es mehr.", "Eine Zeile ohne Pfeil öffnet ein Fenster über der Seite."),
+      rule(html`<span class="ms-sample-row"><span>Mehr</span>${CHEVRON}</span>`, "Ein Pfeil › öffnet eine neue Seite.", ""),
     ], { footer: "Ein Betrag mit „−“ ist Geld, das rausgeht, ein grüner mit „+“ Geld, das reinkommt. Graue Beträge zählen nicht mit, etwa Geld zwischen deinen Konten. Rot ist ein Betrag nur, wenn ein Konto im Minus ist oder ein Budget überschritten ist." })}
     ${block("Begriffe", TERMS.map(([term, meaning]) => html`<div class="item no-lead ms-term"><span class="body"><span class="title">${term}</span><span class="meta wrap">${meaning}</span></span></div>`))}
     ${block("Darauf kannst du dich verlassen", [

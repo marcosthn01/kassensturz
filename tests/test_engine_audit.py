@@ -218,6 +218,20 @@ def test_refresh_without_news_writes_nothing(newdb):
     before = con.total_changes
     recurring.detect_contracts(db, today)
     assert con.total_changes == before
+    refresh(db, today)                                   # the whole evaluation: no row written either
+    assert con.total_changes == before
+
+
+def test_the_new_indexes_are_used(newdb):
+    db = newdb()
+    plan = " ".join(str(tuple(r)) for r in db.conn().execute("EXPLAIN QUERY PLAN SELECT id FROM wallet_events WHERE tx_id=?", (1,)))
+    assert "idx_wallet_tx" in plan
+    plan = " ".join(str(tuple(r)) for r in db.conn().execute("EXPLAIN QUERY PLAN SELECT id FROM wallet_events WHERE pending_tx_id=?", (1,)))
+    assert "idx_wallet_pending" in plan
+    plan = " ".join(str(tuple(r)) for r in db.conn().execute(
+        "EXPLAIN QUERY PLAN SELECT id FROM transactions WHERE account_id=? AND status<>'booked'", (1,)))
+    assert "idx_tx_pending" in plan or "idx_tx_account_date" in plan
+    assert db.conn().execute("PRAGMA journal_size_limit").fetchone()[0] == 4194304
 
 
 # -- salary periods (B02) --------------------------------------------------------------------------------------

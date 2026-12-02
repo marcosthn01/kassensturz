@@ -489,3 +489,216 @@ def test_a_session_id_from_enable_banking_must_look_like_one():
     with pytest.raises(eb.EBError):
         connector.complete_authorization("code-1")
     assert "session_id" not in connector.state
+
+
+# ---------------------------------------------------------------- bank exports of other banks (B09, B11)
+
+ING = ("Umsatzanzeige;Datei erstellt am: 01.12.2026 10:00\n;Letztes Update: aktuell\n\nIBAN;DE12 5001 0517 0123 4567 89\n"
+       "Kontoname;Girokonto\nBank;ING\nKunde;Max Mustermann\nZeitraum;01.11.2026 - 30.11.2026\nSaldo;1.234,56;EUR\n\n"
+       "Sortierung;Datum absteigend\n\nIn der CSV-Datei finden Sie alle bereits gebuchten Umsätze.\n\n"
+       "Buchung;Wertstellungsdatum;Auftraggeber/Empfänger;Buchungstext;Verwendungszweck;Saldo;Währung;Betrag;Währung\n")
+SPARKASSE = (
+    '"Auftragskonto";"Buchungstag";"Valutadatum";"Buchungstext";"Verwendungszweck";"Glaeubiger ID";"Mandatsreferenz";'
+    '"Kundenreferenz (End-to-End)";"Sammlerreferenz";"Lastschrift Ursprungsbetrag";"Auslagenersatz Ruecklastschrift";'
+    '"Beguenstigter/Zahlungspflichtiger";"Kontonummer/IBAN";"BIC (SWIFT-Code)";"Betrag";"Waehrung";"Info"\n'
+    '"DE12500500000012345678";"28.11.26";"28.11.26";"FOLGELASTSCHRIFT";"Netflix Monthly";"NL44ZZZ123456780000";"NFLX-1";'
+    '"E2E-1";"";"";"";"Netflix International B.V.";"NL12ABNA0123456789";"ABNANL2A";"-15,99";"EUR";"Umsatz gebucht"\n'
+    '"DE12500500000012345678";"01.12.26";"01.12.26";"KARTENZAHLUNG";"REWE SAGT DANKE";"";"";"";"";"";"";"REWE";"";"";'
+    '"-5,00";"EUR";"Umsatz vorgemerkt"\n')
+COMDIRECT = (
+    ';\n"Umsätze Girokonto";"Zeitraum: 30 Tage";\n"Neuer Kontostand";"1.234,56 EUR";\n\n"Girokonto";\n'
+    '"Buchungstag";"Wertstellung (Valuta)";"Vorgang";"Buchungstext";"Umsatz in EUR";\n'
+    '"offen";"--";"Visa-Umsatz";" AMAZON EU 123";"-9,99";\n'
+    '"28.11.2026";"28.11.2026";"Lastschrift / Belastung";"Auftraggeber: REWE Markt GmbH Buchungstext: REWE SAGT DANKE 12345 Ref. 3X2C12345";"-23,45";\n'
+    '"27.11.2026";"27.11.2026";"Übertrag / Überweisung";"Auftraggeber: Muster GmbH Buchungstext: Gehalt 11/2026 Ref. 9Z2";"2.950,00";\n'
+    '\n"Visa-Karte (Kreditkarte)";\n"Buchungstag";"Umsatztag";"Vorgang";"Referenz";"Buchungstext";"Umsatz in EUR";\n'
+    '"29.11.2026";"27.11.2026";"Visa-Umsatz";"12345678901234567";" SHELL 4711 HAMBURG";"-60,00";\n'
+    '\n"Depot";\n"Buchungstag";"Geschäftstag";"Stück / Nom.";"Bezeichnung";"WKN";"Währung";"Ausführungskurs";"Umsatz in EUR";\n'
+    '"15.11.2026";"13.11.2026";"10";"ISHS CORE MSCI WORLD";"A0RPWH";"EUR";"95,10";"-951,00";\n\n"Alter Kontostand";"3.000,00 EUR";\n')
+N26_OLD = ('"Date","Payee","Account number","Transaction type","Payment reference","Amount (EUR)","Amount (Foreign Currency)",'
+           '"Type Foreign Currency","Exchange Rate"\n"2026-11-28","REWE","","MasterCard Payment","","-23.45","","",""\n'
+           '"2026-11-27","Muster GmbH","DE75512108001245126199","Income","Lohn, November","2950.0","","",""\n')
+N26_NEW = ('"Booking Date","Value Date","Partner Name","Partner Iban",Type,"Payment Reference","Account Name","Amount (EUR)",'
+           '"Original Amount","Original Currency","Exchange Rate"\n2026-11-28,2026-11-28,REWE,,Presentment,-,"Main Account",-23.45,,,\n'
+           '2026-11-27,2026-11-27,"Muster GmbH",DE75512108001245126199,Credit Transfer,"Lohn, November","Main Account",2950.00,,,\n'
+           '2026-11-26,2026-11-26,"Flug, Hotel & Co",,Presentment,-,"Main Account",-1234.5,-1300.00,USD,1.05\n')
+VOLKSBANK_OLD = (
+    '"Volksbank Musterstadt eG"\n\n"Umsatzanzeige"\n\n"BLZ:";"12345678";;"Datum:";"01.12.2026"\n"Konto:";"1234567";;"Uhrzeit:";"10:00:00"\n\n'
+    '"Buchungstag";"Valuta";"Auftraggeber/Zahlungsempfänger";"Empfänger/Zahlungspflichtiger";"Konto-Nr.";"IBAN";"BLZ";"BIC";'
+    '"Vorgang/Verwendungszweck";"Kundenreferenz";"Währung";"Umsatz";" "\n'
+    '"28.11.2026";"28.11.2026";"Max Mustermann";"REWE Markt GmbH";"";"DE12500105170648489890";"";"INGDDEFFXXX";"Lastschrift Einkauf";"";"EUR";"23,45";"S"\n'
+    '"27.11.2026";"27.11.2026";"Max Mustermann";"Muster GmbH";"";"DE75512108001245126199";"";"";"Gutschrift Lohn";"";"EUR";"2.950,00";"H"\n')
+VOLKSBANK_NEW = (
+    "Bezeichnung Auftragskonto;IBAN Auftragskonto;BIC Auftragskonto;Bankname Auftragskonto;Buchungstag;Valutadatum;"
+    "Name Zahlungsbeteiligter;IBAN Zahlungsbeteiligter;BIC (SWIFT-Code) Zahlungsbeteiligter;Buchungstext;Verwendungszweck;"
+    "Betrag;Waehrung;Saldo nach Buchung;Bemerkung;Kategorie;Steuerrelevant;Glaeubiger ID;Mandatsreferenz\n"
+    "Girokonto;DE11600501010001234567;SOLADEST600;Volksbank;28.11.2026;28.11.2026;REWE Markt GmbH;DE12500105170648489890;"
+    "INGDDEFFXXX;Lastschrift;Einkauf;-23,45;EUR;1.234,56;;;;;\n"
+    "Girokonto;DE11600501010001234567;SOLADEST600;Volksbank;27.11.2026;27.11.2026;Muster GmbH;DE75512108001245126199;;"
+    "Gutschrift;Lohn;2.950,00;EUR;1.258,01;;;;;\n")
+POSTBANK = (
+    "Umsatzliste;Girokonto;IBAN;DE11100100100123456789\n\nZeitraum;01.11.2026 - 30.11.2026\nKontostand;1.234,56 €\n\n"
+    "Buchungstag;Wert;Umsatzart;Begünstigter / Auftraggeber;Verwendungszweck;IBAN / Kontonummer;BIC;Kunden-Referenz;"
+    "Mandats-Referenz ;Gläubiger ID;Fremde Gebühren;Betrag;Abweichender Empfänger;Anzahl der Aufträge;Anzahl der Schecks;Soll;Haben;Währung\n"
+    "28.11.2026;28.11.2026;Lastschrift;REWE Markt GmbH;Einkauf;DE12500105170648489890;INGDDEFFXXX;;M-9;DE11ZZZ00000000001;;-23,45 €;;;;-23,45 €;;EUR\n")
+COMMERZBANK = ("Buchungstag;Wertstellung;Umsatzart;Buchungstext;Betrag;Währung;Auftraggeberkonto;Bankleitzahl Auftraggeberkonto;"
+               "IBAN Auftraggeberkonto;Kategorie\n"
+               "28.11.2026;28.11.2026;Lastschrift;REWE Markt GmbH Einkauf End-to-End-Ref.: 123;-23,45;EUR;1234567;50040000;"
+               "DE11500400000123456700;Lebensmittel\n")
+DKB_HEAD = ('"Buchungsdatum";"Wertstellung";"Status";"Zahlungspflichtige*r";"Zahlungsempfänger*in";"Verwendungszweck";'
+            '"Umsatztyp";"IBAN";"Betrag (€)";"Gläubiger-ID";"Mandatsreferenz";"Kundenreferenz"\n')
+DKB_ROW = '"28.11.26";"28.11.26";"Gebucht";"Max Mustermann";"REWE Markt GmbH";"VISA Debitkartenumsatz";"Ausgang";"DE12500105170648489890";"-23,45 €";"";"";""\n'
+DKB_VISA_OLD = ('"Kreditkarte:";"4930********1234 Kreditkarte";\n\n"Von:";"01.01.2022";\n"Bis:";"31.01.2022";\n"Saldo:";"-123.45 EUR";\n'
+                '"Datum:";"31.01.2022";\n\n"Umsatz abgerechnet und nicht im Saldo enthalten";"Wertstellung";"Belegdatum";"Beschreibung";'
+                '"Betrag (EUR)";"Ursprünglicher Betrag";\n"Ja";"30.01.2022";"29.01.2022";"REWE SAGT DANKE";"-12,34";"";\n')
+
+
+def _brief(parsed):
+    return [(t["booking_date"], t["amount_cents"], t["counterparty"], t["purpose"], t.get("status", "booked")) for t in parsed.transactions]
+
+
+def test_ing_export():
+    parsed = parse_csv((ING + "28.11.2026;28.11.2026;REWE Markt GmbH;Lastschrift;Einkauf vom 27.11, Filiale 12, Danke;1.234,56;EUR;-23,45;EUR\n").encode("cp1252"))
+    assert (parsed.bank, parsed.iban, parsed.balance_cents, parsed.balance_date) == ("ING", "DE12500105170123456789", 123456, "2026-12-01")
+    assert _brief(parsed) == [("2026-11-28", -2345, "REWE Markt GmbH", "Einkauf vom 27.11, Filiale 12, Danke", "booked")]
+
+
+def test_an_unbalanced_quote_swallows_no_rows():
+    rows = ('28.11.2026;28.11.2026;"Bio" Markt;Lastschrift;Einkauf;1.234,56;EUR;-23,45;EUR\n'
+            '27.11.2026;27.11.2026;Kiosk;Lastschrift;"Danke für Ihren Einkauf;1.258,01;EUR;-5,00;EUR\n'
+            '26.11.2026;26.11.2026;Muster GmbH;Gutschrift;Lohn;1.263,01;EUR;2.950,00;EUR\n'
+            '25.11.2026;25.11.2026;Miete;Dauerauftrag;Miete;-1.686,99;EUR;-950,00;EUR\n')
+    parsed = parse_csv((ING + rows).encode("utf-8"))
+    assert [t["amount_cents"] for t in parsed.transactions] == [-2345, -500, 295000, -95000]
+    assert parsed.transactions[0]["counterparty"] == '"Bio" Markt' and parsed.warnings == []
+
+
+def test_sparkasse_camt_export():
+    parsed = parse_csv(SPARKASSE.encode("cp1252"))
+    assert (parsed.bank, parsed.iban, parsed.balance_cents) == ("Sparkasse", "DE12500500000012345678", None)
+    netflix, rewe = parsed.transactions
+    assert (netflix["counterparty"], netflix["counterparty_iban"], netflix["creditor_id"], netflix["mandate_ref"], netflix["e2e_ref"]) == (
+        "Netflix International B.V.", "NL12ABNA0123456789", "NL44ZZZ123456780000", "NFLX-1", "E2E-1")
+    assert netflix["status"] == "booked" and rewe["status"] == "pending" and rewe["amount_cents"] == -500
+
+
+def test_comdirect_export_takes_only_the_girokonto():
+    parsed = parse_csv(COMDIRECT.encode("cp1252"))
+    assert parsed.bank == "comdirect" and parsed.balance_cents == 123456 and parsed.balance_date == "2026-11-28"
+    assert sorted(_brief(parsed)) == [
+        ("2026-11-27", 295000, "Muster GmbH", "Gehalt 11/2026 Ref. 9Z2", "booked"),
+        ("2026-11-28", -2345, "REWE Markt GmbH", "REWE SAGT DANKE 12345 Ref. 3X2C12345", "booked"),
+        ("2026-11-28", -999, "", "AMAZON EU 123", "pending")]
+    assert parsed.warnings == ["Aus dieser Datei wurde nur das Girokonto übernommen, nicht: Kreditkarte, Depot. Exportiere sie einzeln."]
+
+
+@pytest.mark.parametrize("text", [N26_OLD, N26_NEW])
+def test_n26_exports(text):
+    parsed = parse_csv(text.encode("utf-8"))
+    assert parsed.bank == "N26" and parsed.balance_cents is None
+    rewe, salary = parsed.transactions[:2]
+    assert (rewe["amount_cents"], rewe["counterparty"], rewe["purpose"]) == (-2345, "REWE", "")
+    assert (salary["amount_cents"], salary["counterparty"], salary["purpose"], salary["counterparty_iban"]) == (
+        295000, "Muster GmbH", "Lohn, November", "DE75512108001245126199")
+    if text is N26_NEW:
+        assert parsed.transactions[2]["amount_cents"] == -123450 and parsed.transactions[2]["counterparty"] == "Flug, Hotel & Co"
+
+
+def test_volksbank_exports():
+    old = parse_csv(VOLKSBANK_OLD.encode("cp1252"))
+    assert old.bank == "Volksbank" and old.balance_cents is None
+    assert _brief(old) == [("2026-11-28", -2345, "REWE Markt GmbH", "Lastschrift Einkauf", "booked"),
+                           ("2026-11-27", 295000, "Muster GmbH", "Gutschrift Lohn", "booked")]
+    new = parse_csv(VOLKSBANK_NEW.encode("utf-8"))
+    assert (new.bank, new.iban, new.balance_cents, new.balance_date) == ("Volksbank", "DE11600501010001234567", 123456, "2026-11-28")
+    assert [t["counterparty_iban"] for t in new.transactions] == ["DE12500105170648489890", "DE75512108001245126199"]
+    assert new.transactions[0]["counterparty"] == "REWE Markt GmbH"
+
+
+def test_postbank_and_commerzbank_exports():
+    post = parse_csv(POSTBANK.encode("utf-8"))
+    assert (post.bank, post.iban, post.balance_cents, post.balance_date) == ("Postbank", "DE11100100100123456789", 123456, "2026-11-30")
+    [tx] = post.transactions
+    assert (tx["amount_cents"], tx["counterparty"], tx["purpose"], tx["mandate_ref"], tx["creditor_id"]) == (
+        -2345, "REWE Markt GmbH", "Einkauf", "M-9", "DE11ZZZ00000000001")
+    commerz = parse_csv(COMMERZBANK.encode("cp1252"))
+    assert commerz.bank == "Commerzbank" and commerz.iban == "DE11500400000123456700"
+    [tx] = commerz.transactions
+    assert tx["counterparty"] == "" and tx["counterparty_iban"] is None and tx["amount_cents"] == -2345  # never the own account
+
+
+def test_dkb_variants_of_the_preamble():
+    three = parse_csv(('"Girokonto";"Girokonto";"DE02120300000012345678"\n""\n"Kontostand vom 30.11.2026:";"5.000,01 €"\n""\n'
+                       + DKB_HEAD + DKB_ROW).encode("utf-8"))
+    assert three.iban == "DE02120300000012345678" and three.bank == "DKB" and not three.shared
+    joint = parse_csv(('"Gemeinschaftskonto";"DE02120300000012345678"\n""\n"Kontostand vom 30.11.2026:";"5.000,01 €"\n""\n'
+                       + DKB_HEAD + DKB_ROW).encode("utf-8"))
+    assert joint.shared is True
+    space = parse_csv(('"Girokonto";"DE02120300000012345678"\n""\n' + DKB_HEAD.replace("Gläubiger-ID", "Gläubiger ID")
+                       + DKB_ROW.replace('"";"";""\n', '"DE11ZZZ1";"M-1";""\n')).encode("utf-8"))
+    assert space.transactions[0]["creditor_id"] == "DE11ZZZ1" and space.transactions[0]["mandate_ref"] == "M-1"
+    visa = parse_csv(DKB_VISA_OLD.encode("cp1252"))
+    assert (visa.card_last4, visa.balance_cents, visa.balance_date, visa.account_type) == ("1234", -12345, "2022-01-31", "credit")
+    new_visa = parse_csv(DKB_VISA.encode("utf-8"))
+    assert new_visa.card_last4 == "1234" and new_visa.balance_date == "2024-12-07"
+
+
+def test_line_endings_and_utf16():
+    text = '"Girokonto";"DE02120300000012345678"\n""\n' + DKB_HEAD + DKB_ROW
+    for data in (text.replace("\n", "\r").encode("utf-8"), text.replace("\n", "\r\n").encode("utf-8"), text.encode("utf-16"),
+                 text.replace("VISA Debitkartenumsatz", "VISA\rDebitkartenumsatz").encode("utf-8")):
+        parsed = parse_csv(data)
+        assert [t["amount_cents"] for t in parsed.transactions] == [-2345] and parsed.warnings == []
+
+
+def test_unreadable_files_get_one_friendly_sentence():
+    for data in (bytes(range(256)) * 40, b"PK\x03\x04" + bytes(4000)):
+        with pytest.raises(ValueError, match="keine lesbare CSV-Datei"):
+            parse_csv(data)
+    with pytest.raises(ValueError, match="keine Beträge"):
+        parse_csv("Datum;Betrag;Empfänger\n01.12.2026;01.12.2026;REWE\n02.12.2026;02.12.2026;Kiosk\n".encode())
+    huge = parse_csv(("Datum;Betrag;Empfänger;Verwendungszweck\n01.12.2026;-1,00;REWE;" + "x" * 50000 + "\n").encode())
+    assert len(huge.transactions[0]["purpose"]) == 2000
+
+
+def test_a_row_that_cannot_be_read_is_reported():
+    head = '"Girokonto";"DE02120300000012345678"\n""\n' + DKB_HEAD
+    broken = DKB_ROW.replace("VISA Debitkartenumsatz", 'Gruss"')
+    parsed = parse_csv((head + broken + DKB_ROW.replace("28.11.26", "27.11.26")).encode("utf-8"))
+    assert any("konnte nicht gelesen werden" in w or "konnten nicht gelesen werden" in w for w in parsed.warnings)
+    assert [t["booking_date"] for t in parsed.transactions] == ["2026-11-27"]
+
+
+def test_trade_republic_cash_is_amount_plus_fee_plus_tax():
+    head = ("datetime,date,account_type,category,type,asset_class,name,symbol,shares,price,amount,fee,tax,currency,original_amount,"
+            "original_currency,fx_rate,description,transaction_id,counterparty_name,counterparty_iban,payment_reference,mcc_code\n")
+    rows = ("2026-11-03T10:00:00.000Z,2026-11-03,DEFAULT,TRADING,BUY,STOCK,Apple,US0378331005,2,150.00,-300.00,-1.00,,EUR,,,,,t1,,,,\n"
+            "2026-11-10T10:00:00.000Z,2026-11-10,DEFAULT,TRADING,SELL,STOCK,Apple,US0378331005,1,200.00,200.00,-1.00,-13.19,EUR,,,,,t2,,,,\n"
+            "2026-11-15T10:00:00.000Z,2026-11-15,DEFAULT,CORPORATE_ACTION,DIVIDEND,STOCK,Apple,US0378331005,1,,10.00,,-2.64,EUR,,,,,t3,,,,\n"
+            "2026-11-30T10:00:00.000Z,2026-11-30,DEFAULT,CASH,INTEREST_PAYMENT,,,,,,3.20,,-0.84,EUR,,,,Zinsen,t5,,,,\n"
+            "2026-11-30T11:00:00.000Z,2026-11-30,DEFAULT,CORPORATE_ACTION,SPLIT,STOCK,Apple,US0378331005,3,,0,,,EUR,,,,,t6,,,,\n")
+    parsed = parse_csv((head + rows).encode())
+    by_uid = {t["uid"]: t["amount_cents"] for t in parsed.transactions}
+    assert by_uid == {"t1": -30100, "t2": 18581, "t3": 736, "t5": 236}
+    buy = next(t for t in parsed.transactions if t["uid"] == "t1")["raw"]["tr"]
+    assert (buy["gross"], buy["fee"], buy["tax"]) == (-30000, -100, 0)
+    assert parsed.warnings == ["1 Wertpapier-Buchung(en) ohne Geldbetrag (z. B. ein Aktiensplit, ein Geschenk oder ein Übertrag) "
+                               "zählen nicht zum Depotbestand. Prüfe die Stückzahl im Depot."]
+    comma = head.replace(",", ";") + ("2026-11-20T10:00:00Z;2026-11-20;DEFAULT;CASH;CARD_TRANSACTION;;;;;;-12,50;;;EUR;;;;REWE;t9;REWE;;;\n")
+    assert [t["amount_cents"] for t in parse_csv(comma.encode()).transactions] == [-1250]
+
+
+@pytest.mark.parametrize("name, count", [("dkb", 6), ("generic", 1), ("tr", 2)])
+def test_hostile_exports_lose_no_rows(name, count):
+    rows = {
+        "dkb": ('"Konto";"Girokonto DE77120300004444555566"\n""\n' + DKB_HEAD + "".join(
+            f'"2{d}.11.26";"2{d}.11.26";"Gebucht";"Max";"<img src=x onerror=1>{d}";"Monat\r\nZeile2\tTab \x00\x07\x1b[31m ""x""";"Ausgang";"";"-1{d},00";"";"";""\n'
+            for d in range(6))),
+        "generic": "Datum;Betrag;Empfänger;Verwendungszweck\n01.12.2026;-9,99;<img src=x>Shop;<details open>\n",
+        "tr": ("datetime,date,account_type,category,type,asset_class,name,symbol,shares,price,amount,fee,tax,currency,original_amount,"
+               "original_currency,fx_rate,description,transaction_id,counterparty_name,counterparty_iban,payment_reference,mcc_code\n"
+               '2026-11-03T10:00:00Z,2026-11-03,DEFAULT,TRADING,BUY,ETF,"<b>ETF</b>",IE00B4L5Y983,1,80,-80.00,,,EUR,,,,,h1,,,,\n'
+               '2026-11-04T10:00:00Z,2026-11-04,DEFAULT,TRADING,SELL,ETF,"<b>Ghost</b>",US0378331005,1,80,80.00,,,EUR,,,,,h2,,,,\n'),
+    }[name]
+    parsed = parse_csv(rows.encode("utf-8"))
+    assert len(parsed.transactions) == count and not any("nicht gelesen" in w for w in parsed.warnings)

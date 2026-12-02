@@ -11,10 +11,12 @@
 // - Kontowecker for all Alltagskonten.
 
 import { api } from "../lib/api.js";
-import { $, actionSheet, amountInput, busy, chips, group, html, icon, iconTile, mount, on, row, sheet, showError, switchRow, tag, toast } from "../lib/dom.js";
+import { $, actionSheet, amountInput, busy, chips, group, hold, html, icon, iconTile, mount, on, row, sheet, showError, switchRow, tag, toast } from "../lib/dom.js";
 import { agoShort, eurWhole, parseEuro } from "../lib/format.js";
 import { showHomeScreenHelp } from "../lib/onboarding.js";
-import { confirmPushDevice, disablePush, enablePush, PUSH_HELP, pushDevices, pushStatus, removePushDevice, sendTestPush } from "../lib/push.js";
+import {
+  confirmPushDevice, disablePush, enablePush, PUSH_HELP, PUSH_REENABLE_TEXT, pushDevices, pushNeedsReenable, pushStatus, removePushDevice, sendTestPush,
+} from "../lib/push.js";
 import { block, foot, head, header } from "./mehr.js";
 
 export const css = "mehr";
@@ -45,7 +47,7 @@ const KINDS = [
     ["overdue", "Nicht abgebucht", "Wenn eine erwartete Zahlung ausbleibt."],
     ["notice", "Kündigungsfrist", "Kurz bevor du spätestens kündigen musst."],
   ]],
-  ["Rückblicke", [
+  ["Rückblicke & Ziele", [
     ["review", "Monatsrückblick", "Zu Beginn jedes Gehaltsmonats."],
     ["weekend", "Fürs Wochenende", "Freitags: wie viel fürs Wochenende frei ist."],
     ["budget", "Budgets", "Wenn ein Budget überschritten ist."],
@@ -53,6 +55,11 @@ const KINDS = [
   ]],
 ];
 const KIND_SET = new Set(KINDS.flatMap(([, rows]) => rows.map(([kind]) => kind)));
+// The security kinds: always on, because they protect (security-model §3.11). Shown, never switchable (W21).
+const ALWAYS_ON = [
+  "Bankfreigabe läuft ab", "Unbekannte Lastschrift", "Mini-Überweisung mit Text", "Viele Fehlversuche bei der Anmeldung",
+  "Sicherheitsprüfung braucht dich", "Neues Gerät für Mitteilungen",
+];
 const HOSTS = [[/(^|\.)push\.apple\.com$/, "Apple"], [/(^|\.)googleapis\.com$/, "Google"], [/(^|\.)mozilla\.com$/, "Mozilla"], [/(^|\.)windows\.com$/, "Microsoft"]];
 const hostName = (host) => HOSTS.find(([re]) => re.test(text(host)))?.[1] || "";
 const isIOS = () => /iphone|ipad/i.test(navigator.userAgent || "") || (/Macintosh/.test(navigator.userAgent || "") && navigator.maxTouchPoints > 1);
@@ -79,7 +86,9 @@ export async function render(view, route, app) {
     <div class="ms-kinds" data-ms-kinds>
       <p class="section-foot ms-kinds-note" data-ms-kinds-note hidden>Gilt, sobald Mitteilungen auf diesem Gerät an sind.</p>
       ${KINDS.map(([title, rows], index) => block(title, rows.map(([kind, label, sample]) => kindRow(kind, label, sample, state.types[kind] === true)),
-        index === KINDS.length - 1 ? { footer: "Gilt für alle Geräte mit Mitteilungen. Immer an, weil sie dich schützen: Bankfreigabe läuft ab, unbekannte Lastschrift, Mini-Überweisung mit Text, viele Fehlversuche bei der Anmeldung, Sicherheitsprüfung und ein neues Gerät für Mitteilungen." } : {}))}
+        index === KINDS.length - 1 ? { footer: "Gilt für alle Geräte mit Mitteilungen." } : {}))}
+      ${block("Immer an", ALWAYS_ON.map((label) => html`<div class="item no-lead ms-always"><span class="body"><span class="title">${label}</span></span></div>`),
+        { footer: "Diese Mitteilungen schützen dich. Deshalb lassen sie sich nicht ausschalten.", cls: "ms-always-block" })}
     </div>
     <div data-ms-alarm></div>
     <div data-ms-privacy></div>
@@ -101,7 +110,10 @@ export async function render(view, route, app) {
     const rows = [switchRow({ name: "ms-push", label: "Mitteilungen auf diesem Gerät", checked: state.status === "on", disabled: !canSwitch })];
     if (state.status === "needs-install") rows.push(row({ lead: iconTile("share"), title: "So geht’s", action: "ms-homescreen", kind: "setting" }));
     if (state.status === "on") rows.push(row({ title: "Probe-Mitteilung senden", action: "ms-test", kind: "setting", cls: "ms-tint" }));
-    mount(deviceSlot, html`<div class="ms-block">${head("Dieses Gerät")}${group(rows, { footer: help })}
+    // After a new login the old subscription went away: the same sentence as on the Übersicht (W06).
+    const again = pushNeedsReenable() && state.status !== "on"
+      ? html`<p class="callout ms-push-again" role="status">${icon("bell")}<span>${PUSH_REENABLE_TEXT}. Schalte sie hier wieder ein.</span></p>` : "";
+    mount(deviceSlot, html`<div class="ms-block">${head("Dieses Gerät")}${again}${group(rows, { footer: help })}
       ${isIOS() || state.status === "needs-install" ? foot("Tipp fürs iPhone: Einstellungen › Mitteilungen › Kassensturz › Vorschauen zeigen: „Wenn entsperrt“. Dann sieht auf dem gesperrten Bildschirm niemand etwas.", "ms-foot-more") : ""}</div>`);
     paintKinds();
   };
@@ -159,12 +171,17 @@ export async function render(view, route, app) {
   on(view, "change", "input[name=ms-push]", (_event, input) => {
     const wanted = input.checked;
     const work = wanted ? enablePush() : disablePush();
-    input.disabled = true;
+    hold(input);
     work.then(() => {
       toast(wanted ? "Mitteilungen sind auf diesem Gerät an." : "Mitteilungen sind auf diesem Gerät aus.");
     }, (error) => {
       if (!error?.cancelled) showError(error);
-    }).finally(() => reloadDevices());
+    }).finally(async () => {
+      const focused = document.activeElement === input;
+      await reloadDevices();
+      // The device block is drawn again: the focus goes back to its switch (W10).
+      if (focused || document.activeElement === document.body) $("input[name=ms-push]", view)?.focus({ preventScroll: true });
+    });
   });
   on(view, "click", "[data-action=ms-homescreen]", () => showHomeScreenHelp());
   on(view, "click", "[data-action=ms-test]", (_event, button) => busy(button, async () => {
@@ -182,7 +199,7 @@ export async function render(view, route, app) {
     const kind = input.dataset.kind;
     if (!KIND_SET.has(kind)) return;
     const value = input.checked;
-    input.disabled = true;
+    const release = hold(input);
     try {
       await api.patch("/api/settings", { push_types: { [kind]: value } });
       state.types[kind] = value;
@@ -190,6 +207,7 @@ export async function render(view, route, app) {
       input.checked = !value;
       if (!error?.cancelled) showError(error);
     } finally {
+      release();
       input.disabled = state.status !== "on";
     }
   });
@@ -197,7 +215,7 @@ export async function render(view, route, app) {
   // Amounts: on needs step-up (lib/api.js asks); off never does.
   on(view, "change", "input[name=ms-amounts]", async (_event, input) => {
     const value = input.checked;
-    input.disabled = true;
+    const release = hold(input);
     try {
       await api.patch("/api/settings", { push_details: value }, { confirmText: "Beträge auf dem Sperrbildschirm bestätigst du mit deinem Passwort." });
       state.amounts = value;
@@ -206,7 +224,7 @@ export async function render(view, route, app) {
       input.checked = !value;
       if (!error?.cancelled) showError(error);
     } finally {
-      input.disabled = false;
+      release();
     }
   });
 

@@ -284,8 +284,8 @@ function overviewHero(c) {
   // Running period (api-contract §3.5): flexible spending is compared „bis zum gleichen Tag", contract
   // payments by whole periods, so rent paid a day earlier than last time is never „11-mal so viel".
   // (the long rule, Verträge nach ganzen Gehaltsmonaten, stands in Hilfe › Begriffe › „üblich")
-  else if (r.running) explain = `Üblich = Schnitt der letzten ${n} ${c.words.many} bis zum gleichen Tag.`;
-  else explain = `Üblich = Schnitt der ${n} ${c.words.many} davor.`;
+  else if (r.running) explain = `Üblich heißt: so viel wie im Schnitt der letzten ${n} ${c.words.many} bis zum gleichen Tag.`;
+  else explain = `Üblich heißt: so viel wie im Schnitt der ${n} ${c.words.many} davor.`;
   const variable = isCents(r.variable) ? r.variable : isCents(r.expenses) && isCents(r.fixed) ? r.expenses - r.fixed : null;
   const delta = n >= 2 ? spendDelta(r.expenses, r.typical_spent, variable, r.typical_variable) : null;
   return hero({
@@ -414,11 +414,11 @@ function budgetRiskRow(b, tick) {
   const spent = isCents(b.spent) ? b.spent : 0;
   const over = b.state === "over";
   const ratio = b.available > 0 ? Math.max(0, spent) / b.available : 1;
-  const { leftText, ofText, meta } = budgetWords(b);
+  const { meta } = budgetWords(b);
   return html`<a class="item an-budget" href="#/ausgaben/budgets">
     ${avatar(b.group_key, b.icon)}
     <span class="body"><span class="an-line"><span class="title">${b.name || "Budget"}</span>${over ? tag("critical", "überschritten") : tag("warning", "wird knapp")}</span>
-      ${meter(ratio, over ? "over" : "warn", tick, { dense: true, valuetext: `${ofText}, ${leftText}` })}
+      ${meter(ratio, over ? "over" : "warn", tick, { dense: true, hidden: true })}
       <span class="meta">${meta}</span></span>
     ${CHEVRON}</a>`;
 }
@@ -519,7 +519,7 @@ function splitSection(c) {
     body: html`<div class="group an-split">
       <div class="an-split-head">
         <p class="an-sentence">${percent} deiner Ausgaben sind feste Kosten.</p>
-        ${meter(ratio, "neutral", null, { valuetext: `${percent} feste Kosten` })}
+        ${meter(ratio, "neutral", null, { hidden: true })}
       </div>
       ${row({ title: `Feste Kosten${so}`, amount: eurWhole(r.fixed), href: "#/vertraege", kind: "setting" })}
       ${row({ title: `Flexible Ausgaben${so}`, amount: eurWhole(variable), kind: "setting" })}
@@ -552,7 +552,7 @@ function merchantsSection(c) {
   if (!items.length) return "";
   // „Alle" opens every merchant of the period in a sheet (GET /api/analysis/merchants, W33).
   return html`<section class="section an-merchants">
-    <div class="section-head"><h2>Häufigste Händler</h2><button type="button" class="section-link" data-an-merchants aria-haspopup="dialog">Alle</button></div>
+    <div class="section-head"><h2>Größte Händler</h2><button type="button" class="section-link" data-an-merchants aria-haspopup="dialog" aria-label="Alle Händler">Alle</button></div>
     ${group(items.map((m) => merchantRow(m, r, c.scope)))}
   </section>`;
 }
@@ -712,7 +712,7 @@ async function renderOverview(view, route, app) {
         icon: "chart",
         title: "Noch keine Ausgaben",
         text: test ? "Sobald Buchungen da sind, siehst du hier, wofür dein Geld draufgeht."
-          : "Einmal am Mac einrichten – Kassensturz kann nur lesen. Danach siehst du hier, wofür dein Geld draufgeht.",
+          : "Deine Bank verbindest du einmal am Mac – Kassensturz kann dort nur lesen. Danach siehst du hier, wofür dein Geld draufgeht.",
         action: test ? { label: "Beispieldaten laden", action: "demo", primary: true } : { label: "Konto verbinden", href: "#/konten/verbinden", primary: true },
       })}</div>`);
   }
@@ -755,7 +755,11 @@ async function renderOverview(view, route, app) {
     const selected = rows.findIndex((t) => t.offset === c.p);
     // Ø = „üblich" for the shown period: the server's average of the ≤ 6 whole periods before it,
     // so phone (6 columns) and desktop (12) show the same number; else the chart's complete periods.
-    const average = c.history && isCents(c.r.avg_expenses) && c.r.avg_expenses > 0 ? c.r.avg_expenses : completeAverage(rows);
+    const serverAverage = c.history && isCents(c.r.avg_expenses) && c.r.avg_expenses > 0;
+    const average = serverAverage ? c.r.avg_expenses : completeAverage(rows);
+    // On 12 columns the line is the average of only 6 of them: its label says so (W15).
+    const span = Math.min(6, Number(c.r.history_periods) || 6);
+    const avgLabel = serverAverage && rows.length > span ? `Ø ${span} ${c.words.many}: ${eurWhole(average)}` : `Ø ${eurWhole(average)}`;
     columnChart(el, {
       data: rows.map((t) => ({
         label: t.label_short || monthName(t.label_month, { year: false }).slice(0, 3),
@@ -765,7 +769,7 @@ async function renderOverview(view, route, app) {
         running: Boolean(t.running),
       })),
       selected: selected >= 0 ? selected : null,
-      average: isCents(average) ? { value: average, label: `Ø ${eurWhole(average)}` } : null,
+      average: isCents(average) ? { value: average, label: avgLabel } : null,
       height: 160,
       ariaLabel: trendAria(rows, selected, average, c.words, "Ausgaben"),
       onSelect: (i) => {
@@ -826,7 +830,11 @@ async function renderOverview(view, route, app) {
     const scope = validScope(value, accountList);
     if (scope === state.scope) return;
     state.scope = scope;
-    load();
+    await load();
+    // Say the new scope and its total in the live region (W10): „Nur Gemeinschaftskonto: 1.234 € ausgegeben".
+    const live = view.querySelector("[data-an-live]");
+    const total = ui.current?.r?.expenses;
+    if (live && life.live() && isCents(total)) live.textContent = `${scopeSentence(state.scope, accountList) || "Alle Konten"}: ${eurWhole(total)} ausgegeben`;
   });
   on(view, "click", "[data-an-merchants]", () => {
     if (ui.current) openMerchants(ui.current);
@@ -920,7 +928,7 @@ function categoryBudget(c) {
     return html`<div class="an-cat-budget">
       <div class="group"><a class="item no-lead an-budget" href="#/ausgaben/budgets?edit=${Number(cat.id)}">
         <span class="body"><span class="an-line"><span class="title">Budget: ${leftText}</span>${stateTag}</span>
-          ${meter(ratio, state, tick, { dense: true, valuetext: `${wholeNumber(b.spent)} von ${eurWhole(b.available)}, ${leftText}` })}
+          ${meter(ratio, state, tick, { dense: true, hidden: true })}
           <span class="meta">${wholeNumber(b.spent)} von ${eurWhole(b.available)} in diesem ${words.one}</span></span>
         ${CHEVRON}</a></div>
       ${tick !== null ? html`<p class="section-foot">Der Strich zeigt, wo du heute stehen dürftest.</p>` : ""}
@@ -981,7 +989,7 @@ function categoryMerchants(c) {
   const items = list(c.data.merchants).filter((m) => m && isCents(m.total) && m.total > 0).slice(0, 5);
   if (!items.length) return "";
   return section({
-    title: "Häufigste Händler",
+    title: "Größte Händler",
     body: group(items.map((m) => row({
       title: m.name || "Unbekannt",
       meta: plural(Number(m.count) || 0, "Buchung", "Buchungen"),
@@ -1072,7 +1080,7 @@ async function renderCategory(view, route, app) {
       <div class="an-empty">${emptyState({
         icon: "chart",
         title: "Noch keine Ausgaben",
-        text: "Einmal am Mac einrichten – Kassensturz kann nur lesen. Danach siehst du hier, wofür dein Geld draufgeht.",
+        text: "Deine Bank verbindest du einmal am Mac – Kassensturz kann dort nur lesen. Danach siehst du hier, wofür dein Geld draufgeht.",
         action: { label: "Konto verbinden", href: "#/konten/verbinden", primary: true },
       })}</div>`);
   }

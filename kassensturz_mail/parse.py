@@ -97,6 +97,12 @@ def one_line(text: str, limit: int) -> str:
     return subject_text(text, limit)
 
 
+# Raw From/Subject headers beyond these limits are never decoded (security-model: hostile input stays cheap).
+MAX_HEADER_CHARS = 2048
+MAX_ENCODED_WORDS = 20
+ENCODED_WORD = re.compile(r"=\?[^?\s]{1,40}\?[bBqQ]\?")
+
+
 def sender_address(message: Message) -> Optional[str]:
     """The one sender address, lower-case; None for no or several From headers or addresses."""
     values = message.get_all("From") or []
@@ -185,12 +191,25 @@ def order_number(subject: str, text: str) -> Optional[str]:
     return None
 
 
+def oversized_header(message: Message) -> bool:
+    """A From or Subject header longer than 2 KB or with more than 20 encoded words: no receipt has one, and
+    decoding it costs time (a hostile mail). Checked on the raw header, before any MIME decoding."""
+    for name in ("From", "Subject"):
+        for value in message.get_all(name) or []:
+            text = str(value)
+            if len(text) > MAX_HEADER_CHARS or len(ENCODED_WORD.findall(text, 0, MAX_HEADER_CHARS + 1)) > MAX_ENCODED_WORDS:
+                return True
+    return False
+
+
 def parse_message(raw: bytes, senders: tuple, *, today: Optional[date] = None, fallback_id: str = "") -> Union[Receipt, Skipped]:
     """One raw mail (bytes as Yahoo sent them) → a :class:`Receipt`, or :class:`Skipped` with the reason."""
     today = today or datetime.now().date()
     if len(MULTIPART.findall(raw)) > MAX_NESTING:
         return Skipped("not_receipt")  # nested deeper than any receipt: never handed to the MIME parser
     message = email.message_from_bytes(raw, policy=email.policy.compat32)
+    if oversized_header(message):
+        return Skipped("sender")
     address = sender_address(message)
     domain = address_domain(address) if address else None
     if domain is None:

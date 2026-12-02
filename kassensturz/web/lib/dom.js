@@ -347,7 +347,7 @@ function gearButton(cls) {
 /** Demo pill (§4.23); on the test instance a non-interactive span. */
 export function demoPill() {
   if (shellState.test_instance) return html`<span class="demo-pill static">${icon("sparkle", { size: 16 })}<span>Testversion mit Beispieldaten</span></span>`;
-  return html`<a class="demo-pill" href="#/konten/verbinden">${icon("sparkle", { size: 16 })}<span>Beispieldaten · Eigene Konten verbinden ›</span></a>`;
+  return html`<a class="demo-pill" href="#/konten/verbinden">${icon("sparkle", { size: 16 })}<span>Beispieldaten · Eigene Konten verbinden <span aria-hidden="true">›</span></span></a>`;
 }
 
 /**
@@ -452,6 +452,25 @@ export function section({ title, link, count, body, foot, id, cls = "" } = {}) {
  */
 export function groupHead(title, { end = null, cls = "", id = "" } = {}) {
   return html`<div class="group-head ${cls}" role="heading" aria-level="3" ${id ? html`id="${id}"` : ""}><span>${title}</span>${end !== null && end !== undefined && end !== "" ? html`<span>${end}</span>` : ""}</div>`;
+}
+
+/**
+ * Heading levels without gaps (W11): a group head (level 3) that comes after the page title with no level-2
+ * heading in between becomes level 2. The shell runs it after every render, sheets on open.
+ */
+export function normalizeHeadings(root) {
+  if (!root) return;
+  let last = 0;
+  for (const el of root.querySelectorAll("h1, h2, h3, h4, [role=heading][aria-level]")) {
+    if (el.closest("[hidden], [aria-hidden=true]")) continue;
+    const level = /^H\d$/.test(el.tagName) ? Number(el.tagName[1]) : Number(el.getAttribute("aria-level")) || 2;
+    if (el.getAttribute("role") === "heading" && last && level > last + 1) {
+      el.setAttribute("aria-level", String(last + 1));
+      last += 1;
+      continue;
+    }
+    last = level;
+  }
 }
 
 /** group(rows, {footer, tag = "div", cls}) – an inset grouped list. */
@@ -798,7 +817,8 @@ export function menu(anchorEl, items = [], { label = "" } = {}) {
       anchorEl?.setAttribute?.("aria-expanded", "false");
       pop.classList.remove("is-open");
       setTimeout(() => pop.remove(), 160);
-      if (anchorEl?.isConnected && value === undefined) anchorEl.focus?.({ preventScroll: true });
+      // The focus goes back to the button that opened the menu, also after a pick (W10).
+      if (anchorEl?.isConnected) anchorEl.focus?.({ preventScroll: true });
       resolve(value);
     };
     const dismiss = () => finish(undefined);
@@ -1000,6 +1020,8 @@ export function sheet(title, content, options = {}) {
   // Where the focus returns: the opener given, else what had the focus (or what had it when busy() started).
   const focused = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
   const opener = options.opener instanceof Element ? options.opener : focused || (busyFocus?.isConnected ? busyFocus : null);
+  // When the page draws its rows again while the sheet is open, the focus finds the new copy of the opener.
+  const openerKey = opener ? focusKey(opener) : null;
   const overlay = document.createElement("div");
   overlay.className = "overlay";
   overlay.style.zIndex = String(50 + openSheets.length * 2);
@@ -1072,6 +1094,7 @@ export function sheet(title, content, options = {}) {
       setTimeout(finish, ms);
     }
     if (!instant && opener && opener.isConnected && typeof opener.focus === "function") opener.focus({ preventScroll: true });
+    else if (!instant && openerKey && !openSheets.length) refocus(document.getElementById("view") || document.body, { ...openerKey, sheet: null });
     try {
       onClose?.(value);
     } finally {
@@ -1157,6 +1180,8 @@ export function sheet(title, content, options = {}) {
   });
 
   enableDrag(api, element, dismissible, requestClose);
+  fitSheetHead(element);
+  normalizeHeadings(element);
 
   // Focus: the field marked autofocus, the first field on desktop, else the dialog itself
   // (on phones a focused field opens the keyboard over a sheet that was only opened to read).
@@ -1169,6 +1194,37 @@ export function sheet(title, content, options = {}) {
 
   openSheets.push(api);
   return api;
+}
+
+let measureCanvas = null;
+
+/**
+ * The sheet title takes its own row under „Abbrechen" and „Sichern" when its longest word does not fit
+ * between them (large text sizes, W13): a title is never broken inside a word. Rechecked on resize.
+ */
+function fitSheetHead(element) {
+  const head = element.querySelector(".sheet-head");
+  const title = head?.querySelector(".sheet-title");
+  if (!head || !title) return;
+  const check = () => {
+    const words = (title.textContent || "").split(/\s+/).filter(Boolean);
+    if (!words.length) return head.classList.remove("stacked");
+    measureCanvas ||= document.createElement("canvas");
+    const ctx = measureCanvas.getContext("2d");
+    if (!ctx) return;
+    const style = getComputedStyle(title);
+    ctx.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+    const longest = Math.max(...words.map((word) => ctx.measureText(word).width));
+    // The buttons' own widths (their grid cells stretch to share the free space).
+    const width = (slot) => Math.max(0, ...[...(head.querySelector(slot)?.children || [])].map((el) => el.getBoundingClientRect().width));
+    const lead = width(".sheet-lead");
+    const trail = width(".sheet-trail");
+    const padding = parseFloat(getComputedStyle(head).paddingLeft) + parseFloat(getComputedStyle(head).paddingRight);
+    const room = head.clientWidth - padding - 2 * Math.max(lead, trail) - 16;
+    head.classList.toggle("stacked", longest > room);
+  };
+  check();
+  if ("ResizeObserver" in window) new ResizeObserver(check).observe(head);
 }
 
 /** [P1] drag the grabber or head: down to close, up to grow (phones only). */
@@ -1274,6 +1330,34 @@ export function confirmDialog(title, text, { confirm = "OK", danger = false } = 
 }
 
 // ---------------------------------------------------------------------------- busy, copy
+
+/**
+ * The „Sichern" of a sheet form (W12): dimmed while the form is incomplete, but still tappable – a tap then
+ * marks what is missing and focuses the first such field (the page's save() does that). Only while it saves
+ * is it really disabled. submitState(button, {busy, ready})
+ */
+export function submitState(button, { busy: saving = false, ready = true } = {}) {
+  if (!button) return;
+  button.disabled = Boolean(saving);
+  button.classList.toggle("is-incomplete", !ready);
+}
+
+/**
+ * While a switch or field saves, it keeps the focus and ignores taps – instead of `disabled`, which would
+ * drop the focus onto the page (W10). → release()
+ */
+export function hold(control) {
+  if (!control) return () => {};
+  const block = (event) => event.preventDefault();
+  control.addEventListener("click", block, true);
+  control.setAttribute("aria-busy", "true");
+  control.classList.add("is-held");
+  return () => {
+    control.removeEventListener("click", block, true);
+    control.removeAttribute("aria-busy");
+    control.classList.remove("is-held");
+  };
+}
 
 /** While busy, taps on the button do nothing (it stays focusable, W11). */
 function swallowClick(event) {

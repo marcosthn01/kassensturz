@@ -149,7 +149,8 @@ const json = (status, body) => ({ status, contentType: "application/json", body:
     const scopes = await page.evaluate(async () => (await navigator.serviceWorker.getRegistrations()).map((r) => [r.scope, (r.active || r.waiting || r.installing)?.scriptURL]));
     check("foreign_service_worker_removed", Array.isArray(foreign) && foreign.length >= 2 && scopes.length === 1 && scopes[0][0] === `${base}/` && scopes[0][1] === `${base}/sw.js`, JSON.stringify({ foreign, scopes }));
     const cacheNames = await page.evaluate(() => caches.keys());
-    check("only_the_shell_cache", cacheNames.every((n) => n === "kassensturz-shell-v3"), JSON.stringify(cacheNames));
+    // The cache name carries the build id (sw.js „kassensturz-shell-__KS_BUILD__", written by the server, W05).
+    check("only_the_shell_cache", cacheNames.length <= 1 && cacheNames.every((n) => /^kassensturz-shell-[A-Za-z0-9._-]+$/.test(n)), JSON.stringify(cacheNames));
     const cached = await page.evaluate(async () => {
       const cache = await caches.open("kassensturz-shell-v3");
       return (await cache.keys()).map((r) => new URL(r.url).pathname);
@@ -187,16 +188,40 @@ const json = (status, body) => ({ status, contentType: "application/json", body:
       Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
       document.dispatchEvent(new Event("visibilitychange"));
     });
+    // The cover exists from the start and is only shown by a class (W08): nothing is built at that moment.
     const covered = await page.evaluate(() => {
       const cover = document.querySelector(".privacy-cover");
-      return Boolean(cover) && getComputedStyle(cover).position === "fixed" && Number(getComputedStyle(cover).zIndex) > 1000000;
+      const style = cover && getComputedStyle(cover);
+      return Boolean(cover) && style.position === "fixed" && Number(style.zIndex) > 1000000 && style.display !== "none";
     });
     check("privacy_cover_when_hidden", covered);
     await page.evaluate(() => {
       Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
       document.dispatchEvent(new Event("visibilitychange"));
     });
-    check("privacy_cover_removed_when_back", !(await page.$(".privacy-cover")) && (await page.$("#view")) !== null);
+    const coverShown = () => page.evaluate(() => {
+      const cover = document.querySelector(".privacy-cover");
+      return Boolean(cover) && getComputedStyle(cover).display !== "none";
+    });
+    check("privacy_cover_removed_when_back", !(await coverShown()) && (await page.$("#view")) !== null);
+    // A window blur (app switcher, Notification Center) shows it in the same frame, focus hides it; no
+    // element is created at that moment and nothing is wiped.
+    const blurred = await page.evaluate(() => {
+      const before = document.querySelectorAll(".privacy-cover").length;
+      let added = 0;
+      const watcher = new MutationObserver((records) => records.forEach((r) => (added += r.addedNodes.length)));
+      watcher.observe(document.body, { childList: true });
+      window.dispatchEvent(new Event("blur"));
+      const shown = getComputedStyle(document.querySelector(".privacy-cover")).display !== "none";
+      const records = watcher.takeRecords();
+      records.forEach((r) => (added += r.addedNodes.length));
+      watcher.disconnect();
+      const view = Boolean(document.getElementById("view"));
+      window.dispatchEvent(new Event("focus"));
+      const hidden = getComputedStyle(document.querySelector(".privacy-cover")).display === "none";
+      return { before, shown, added, view, hidden, count: document.querySelectorAll(".privacy-cover").length };
+    });
+    check("privacy_cover_on_blur_same_frame", blurred.before === 1 && blurred.shown && blurred.added === 0 && blurred.view && blurred.hidden && blurred.count === 1, JSON.stringify(blurred));
 
     await page.clock.fastForward("04:30");
     check("no_lock_before_the_time", (await page.$("[data-screen=lock]")) === null && (await page.$("#view")) !== null);
@@ -250,7 +275,7 @@ const json = (status, body) => ({ status, contentType: "application/json", body:
       Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
       document.dispatchEvent(new Event("visibilitychange"));
     });
-    const resumed = await page.evaluate(() => ({ lock: Boolean(document.querySelector("[data-screen=lock]")), view: document.querySelectorAll("#view, .page").length, cover: Boolean(document.querySelector(".privacy-cover")) }));
+    const resumed = await page.evaluate(() => ({ lock: Boolean(document.querySelector("[data-screen=lock]")), view: document.querySelectorAll("#view, .page").length, cover: getComputedStyle(document.querySelector(".privacy-cover")).display !== "none" }));
     check("resume_after_idle_shows_lock", resumed.lock && resumed.view === 0 && !resumed.cover, JSON.stringify(resumed));
     await collectCsp(page);
     await context.close();
@@ -275,6 +300,58 @@ const json = (status, body) => ({ status, contentType: "application/json", body:
     }));
     check("logout_wipes_storage", wiped.theme === null && wiped.session === 0, JSON.stringify(wiped));
     check("logout_ends_the_session", wiped.state.logged_in === false, JSON.stringify(wiped.state));
+    await collectCsp(page);
+    await context.close();
+
+    // 5. navigation: title and focus per route, focus kept across a refresh (W10)
+    ({ context, page } = await newPage(browser));
+    await login(page);
+    const titles = [];
+    titles.push(await page.title());
+    await page.click(".tabbar a[data-nav=vertraege]");
+    await page.waitForFunction(() => /^Verträge – Kassensturz$/.test(document.title), null, { timeout: 8000 }).catch(() => {});
+    const afterTab = await page.evaluate(() => ({ title: document.title, active: document.activeElement?.closest?.(".tabbar") ? "tabbar" : document.activeElement?.tagName }));
+    titles.push(afterTab.title);
+    check("navigation_tab_keeps_focus_and_sets_title", afterTab.title === "Verträge – Kassensturz" && afterTab.active === "tabbar", JSON.stringify(afterTab));
+    await page.click("#view .vt-list-group a.item");
+    await page.waitForSelector("#view .navbar.detail .back-btn", { timeout: 8000 }).catch(() => {});
+    await page.waitForTimeout(500);
+    const afterRow = await page.evaluate(() => ({ title: document.title, active: document.activeElement?.matches?.(".back-btn") ? "back" : `${document.activeElement?.tagName}.${document.activeElement?.className}` }));
+    check("navigation_row_focuses_back_button", afterRow.active === "back" && / – Kassensturz$/.test(afterRow.title) && afterRow.title !== afterTab.title, JSON.stringify(afterRow));
+    await page.evaluate(() => { location.hash = "#/einstellungen"; });
+    await page.waitForSelector("#view [data-action=ms-theme]", { timeout: 8000 }).catch(() => {});
+    await page.waitForTimeout(400);
+    const refreshed = await page.evaluate(async () => {
+      document.querySelector("#view [data-action=ms-theme]")?.focus();
+      const { app } = await import("/app.js");
+      await app.refresh();
+      await new Promise((r) => setTimeout(r, 300));
+      const active = document.activeElement;
+      return { action: active?.getAttribute?.("data-action") || active?.tagName, fresh: active?.isConnected, title: document.title };
+    });
+    check("refresh_keeps_the_focused_control", refreshed.action === "ms-theme" && refreshed.fresh, JSON.stringify(refreshed));
+    check("title_follows_the_page", refreshed.title === "Einstellungen – Kassensturz", JSON.stringify(refreshed));
+
+    // a page module that cannot be loaded: never „Seite nicht gefunden" (W05)
+    // (a module no other page imports, and not loaded before in this tab)
+    await page.route("**/pages/mitteilungen.js", (route) => route.abort());
+    await page.evaluate(() => { location.hash = "#/einstellungen/mitteilungen"; });
+    await page.waitForFunction(() => /ließ sich nicht laden|Keine Verbindung/.test(document.getElementById("view")?.innerText || ""), null, { timeout: 15000 }).catch(() => {});
+    const failed = await page.evaluate(() => document.getElementById("view")?.innerText || "");
+    check("module_failure_is_no_404", /Diese Seite ließ sich nicht laden\./.test(failed) && !/Seite nicht gefunden/.test(failed) && /Neu laden/.test(failed), failed.slice(0, 200));
+    await page.unroute("**/pages/mitteilungen.js");
+
+    // a slow page module: after 300 ms a centred spinner, never an empty view (W05)
+    await page.route("**/pages/rueckblick.js", async (route) => {
+      await new Promise((r) => setTimeout(r, 1500));
+      await route.continue();
+    });
+    await page.evaluate(() => { location.hash = "#/ausgaben/rueckblick/2026-11"; });
+    await page.waitForTimeout(800);
+    const pending = await page.evaluate(() => ({ spinner: Boolean(document.querySelector("#view [data-view-loading] .spinner")), text: (document.getElementById("view")?.innerText || "").trim().length }));
+    check("slow_page_shows_a_spinner", pending.spinner, JSON.stringify(pending));
+    await page.waitForSelector("#view h1", { timeout: 10000 }).catch(() => {});
+    check("spinner_goes_when_the_page_is_there", !(await page.$("#view [data-view-loading]")));
     await collectCsp(page);
     await context.close();
   } catch (error) {

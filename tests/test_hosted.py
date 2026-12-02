@@ -301,3 +301,71 @@ def test_compose_dockerfile_and_render_are_demo_only():
     assert "KASSENSTURZ_TEST_INSTANCE=1" in dockerfile
     render = (root / "render.yaml").read_text()
     assert "KASSENSTURZ_TEST_INSTANCE" in render and "48484" not in render
+
+
+def test_rotating_forwarded_addresses_do_not_escape_the_throttle(test_client, monkeypatch):
+    """Render appends the real client on the right; the left entries are the visitor's own (B18)."""
+    from kassensturz import security
+
+    monkeypatch.setattr(security, "_scrypt", lambda password, salt, n=None: __import__("hashlib").scrypt(
+        password.encode("utf-8"), salt=salt, n=2**10, r=8, p=1, dklen=32))
+    answers = []
+    for i in range(12):
+        response = test_client.post("/api/auth/login", json={"password": f"falsch-{i}"},
+                                    headers={"X-Kassensturz": "1", "X-Forwarded-For": f"81.2.69.{i}, 10.1.2.3, 93.184.216.34, 10.0.0.5"})
+        answers.append(response.json().get("detail", ""))
+    assert any("Zu viele Fehlversuche" in a for a in answers[5:])
+    # Another visitor (another rightmost address) is not locked out by the first one.
+    other = test_client.post("/api/auth/login", json={"password": "falsch"},
+                             headers={"X-Kassensturz": "1", "X-Forwarded-For": "93.184.216.99"})
+    assert "Zu viele Fehlversuche" not in other.json().get("detail", "")
+
+
+def test_one_client_cannot_fill_the_global_cap():
+    from kassensturz.security import GLOBAL_FAILURE_CAP, Throttle
+
+    throttle = Throttle()
+    for _ in range(GLOBAL_FAILURE_CAP * 2):
+        throttle.failed("mallory")
+    throttle.check("someone-else")  # raises when the global cap were full
+
+
+def test_the_sample_data_stays_on_a_test_copy(test_client):
+    ks = test_client.app.state.ks
+    if not ks.security.is_set_up():
+        ks.security.set_password("kassensturz-demo", policy=False)
+    assert test_client.post("/api/auth/login", json={"password": "kassensturz-demo"}, headers={"X-Kassensturz": "1"}).status_code == 200
+    response = test_client.post("/api/demo/remove", headers={"X-Kassensturz": "1"})
+    assert response.status_code == 403
+    assert response.json()["detail"] == "In der Testversion bleiben die Beispieldaten für alle Besucher."
+
+
+def test_the_test_copy_reloads_the_sample_household_every_day(tmp_path):
+    from kassensturz.demo import load_demo
+    from kassensturz.engine.taxonomy import seed_categories
+    from kassensturz.jobs import JobManager
+    from kassensturz.sync import SyncService
+
+    db = Database(":memory:")
+    seed_categories(db)
+    load_demo(db)
+    giro = db.scalar("SELECT id FROM accounts WHERE demo=1 ORDER BY id LIMIT 1")
+    db.execute("UPDATE accounts SET name='Ruf 0800 an' WHERE id=?", (giro,))
+    db.execute("INSERT INTO goals(name, target_cents, created_at) VALUES('<b>Hotline</b>', 100, 'x')")
+    db.execute("UPDATE categories SET name='Gewinnspiel' WHERE key='miete'")
+    db.set_setting("owner_name", "Mallory")
+    service = SyncService(db, Security(db), JobManager(), tmp_path, test_instance=True)
+    service.daily_demo_reset()
+    names = {r["name"] for r in db.all("SELECT name FROM accounts")}
+    assert "Ruf 0800 an" not in names and "DKB Girokonto" in names
+    assert not db.scalar("SELECT 1 FROM goals WHERE name LIKE '%Hotline%'")
+    assert db.scalar("SELECT name FROM categories WHERE key='miete'") == "Miete"
+    assert db.get_setting("owner_name") != "Mallory"
+    db.execute("UPDATE accounts SET name='wieder' WHERE demo=1")
+    service.daily_demo_reset()                      # once a day only
+    assert db.scalar("SELECT 1 FROM accounts WHERE name='wieder'")
+    mac = SyncService(db, Security(db), JobManager(), tmp_path)
+    db.set_setting("demo_reset_day", "2000-01-01")
+    mac.daily_demo_reset()                          # never outside a test copy
+    assert db.scalar("SELECT 1 FROM accounts WHERE name='wieder'")
+    db.close()

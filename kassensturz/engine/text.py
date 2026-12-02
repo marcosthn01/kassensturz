@@ -20,7 +20,11 @@ def squash(text: Optional[str]) -> str:
 
 def fold(text: Optional[str]) -> str:
     """Lowercase ASCII form for matching: umlauts transliterated, accents removed."""
-    text = (text or "").translate(_UMLAUTS)
+    if not text:
+        return ""
+    if text.isascii():
+        return _WS.sub(" ", text.lower()).strip()  # the same result, without the Unicode work
+    text = text.translate(_UMLAUTS)
     text = unicodedata.normalize("NFKD", text)
     text = "".join(ch for ch in text if not unicodedata.combining(ch))
     return _WS.sub(" ", text.lower()).strip()

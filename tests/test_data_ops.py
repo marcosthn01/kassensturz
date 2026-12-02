@@ -212,8 +212,11 @@ def test_trades_keep_their_security_details():
     parsed = parse_csv(TR_FILE.encode())
     assert parsed.format == "traderepublic" and parsed.trades == 5
     by_uid = {t["uid"]: t for t in parsed.transactions}
-    assert by_uid["t1"]["raw"]["tr"] == {"isin": "IE00B4L5Y983", "name": "MSCI World", "shares": "10", "price": "80.00",
-                                         "side": "buy", "at": "2026-01-05T10:00:00Z"}
+    trade = by_uid["t1"]["raw"]["tr"]
+    assert trade == {"isin": "IE00B4L5Y983", "name": "MSCI World", "shares": "10", "price": "80.00", "side": "buy",
+                     "at": "2026-01-05T10:00:00Z", "gross": trade["gross"], "fee": trade["fee"], "tax": trade["tax"]}
+    # The cash booking is what moved on the account: amount + fee + tax (the fee always a cost).
+    assert by_uid["t1"]["amount_cents"] == trade["gross"] + trade["fee"] + trade["tax"] and trade["fee"] <= 0
     assert by_uid["t3"]["raw"]["tr"]["side"] == "sell"
     assert "raw" not in by_uid["t5"]  # a dividend is no trade, even with a share count
     assert "raw" not in by_uid["t7"]

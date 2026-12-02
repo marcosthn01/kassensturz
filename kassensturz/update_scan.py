@@ -85,9 +85,22 @@ PYPI = "https://pypi.org/simple"
 RISKY_MODULES = frozenset({
     "socket", "ssl", "http", "urllib", "urllib3", "requests", "httpx", "aiohttp", "ftplib", "telnetlib",
     "xmlrpc", "subprocess", "ctypes", "cffi", "marshal", "pickle", "importlib", "runpy", "code", "codeop",
-    "zipimport", "webbrowser", "multiprocessing", "pty", "asyncio.subprocess",
+    "zipimport", "webbrowser", "multiprocessing", "pty", "asyncio.subprocess", "pkgutil", "pydoc",
 })
 RISKY_CALLS = frozenset({"exec", "eval", "compile", "__import__"})
+# Calls that load a module by a name computed at run time (the import rules above cannot see which one).
+DYNAMIC_IMPORT_CALLS = frozenset({"import_module", "__import__"})  # dynamic only with a non-literal name
+DYNAMIC_RESOLVE_CALLS = frozenset({"resolve_name", "locate", "run_module", "run_path"})  # pkgutil, pydoc, runpy
+# The program's own top-level packages. Any other top-level module the code imports must be the standard library or a
+# package from uv.lock: the server runs with the program folder on its import path, so a folder shipped next to
+# kassensturz/ (e.g. "vendor/") would be importable without ever going through the lockfile's checksums.
+OWN_PACKAGES = frozenset({"kassensturz", "kassensturz_mail"})
+# Distribution names (uv.lock) whose import name is not the normalized name.
+IMPORT_ALIASES = {"attrs": "attr", "pyyaml": "yaml", "pillow": "PIL", "beautifulsoup4": "bs4", "python-dateutil": "dateutil",
+                  "pyjwt": "jwt", "opentelemetry-api": "opentelemetry", "python-multipart": "multipart"}
+# Finder and macOS write these into any folder the owner opens; they are never part of the program (and never
+# imported). The installed program folder may contain them without counting as changed.
+FINDER_NAMES = frozenset({".DS_Store", ".localized", "Icon\r"})
 # Files whose change the owner must see (setup scripts, sandbox, the scanner itself).
 SETUP_FILES = {
     "install-mac.command": "das Installationsprogramm",
@@ -99,6 +112,9 @@ SETUP_FILES = {
     "kassensturz/macos.py": "die Aufrufe von macOS- und Tailscale-Werkzeugen",
     "kassensturz/update_scan.py": "diese Update-Prüfung selbst",
     "kassensturz/cli_setup.py": "die Einrichtungs-Befehle im Terminal",
+    # The next update is checked by these (security model §3.17): a change to them changes that check.
+    "tests/test_security_model.py": "die Leitplanken-Tests",
+    "tests/test_mail_guard.py": "die Leitplanken-Tests",
 }
 SETUP_PREFIXES = {"macos/": "die Sandbox oder den Hintergrunddienst",
                   "kassensturz_mail/": "das Belege-Programm für Yahoo (es liest dein Postfach)"}
@@ -219,6 +235,7 @@ class ScanReport:
     changed: list = field(default_factory=list)
     new_version: Optional[str] = None
     installed_version: Optional[str] = None
+    first_install: bool = False  # install-mac.command: the new version checked itself (nothing installed yet)
 
     def add(self, level: str, code: str, text: str, path: str = "") -> None:
         finding = Finding(level, code, text, path)
@@ -256,14 +273,24 @@ class ScanReport:
             title += f" {self.new_version}"
         if self.installed_version:
             title += f" (installiert: {self.installed_version})"
-        lines += [title, "Geprüft hat deine installierte Version. Von der neuen Version lief dabei nichts.", ""]
+        if self.first_install:
+            how = ("Erste Installation: die neue Version wurde vor dem Start auf Verbotenes geprüft (mit ihrem eigenen "
+                   "Prüfer, ohne etwas von ihr auszuführen).")
+        else:
+            how = "Geprüft hat deine installierte Version. Von der neuen Version lief dabei nichts."
+        lines += [title, how, ""]
         forbidden = self.of(VERBOTEN)
         attention = self.of(ACHTUNG)
         if forbidden:
-            lines.append(f"ERGEBNIS: ABGELEHNT. Die neue Version enthält, was Kassensturz nie enthalten darf ({len(forbidden)}):")
-            lines += [f"  - {_where(f)}{f.text}" for f in forbidden[:40]]
-            if len(forbidden) > 40:
-                lines.append(f"  … und {len(forbidden) - 40} weitere.")
+            grouped, details = _refusal_lines(forbidden)
+            lines.append(f"ERGEBNIS: ABGELEHNT. Die neue Version enthält, was Kassensturz nie enthalten darf "
+                         f"({_count(len(grouped))}):")
+            lines += [f"  - {line}" for line in grouped[:40]]
+            if len(grouped) > 40:
+                lines.append(f"  … und {len(grouped) - 40} weitere.")
+            if details:
+                lines.append("Details (Leitplanken-Tests): " + "; ".join(details[:20])
+                             + (f"; … und {len(details) - 20} weitere" if len(details) > 20 else "") + ".")
             lines.append("")
         if attention:
             lines.append(f"BITTE GENAU ANSEHEN ({len(attention)}):")
@@ -282,6 +309,38 @@ class ScanReport:
 
 def _where(finding: Finding) -> str:
     return f"{finding.path}: " if finding.path else ""
+
+
+GUARD_RAIL_PATH = re.compile(r"^([A-Za-z0-9_.\-/]+\.[A-Za-z0-9]+): ")
+
+
+def _count(files: int) -> str:
+    return "1 Stelle" if files == 1 else f"{files} Stellen"
+
+
+def _refusal_lines(forbidden: list) -> tuple:
+    """The refused findings as one German line per file (each problem once), plus the raw lines of the guard-rail
+    tests, which say the same thing in their own (English) words: those go into one „Details“ line."""
+    texts: dict = {}
+    details: list = []
+    for finding in forbidden:
+        if finding.code == "guard_rail":
+            raw = finding.text.split(": ", 1)[1] if finding.text.startswith("Leitplanken-Test") else finding.text
+            details.append(raw)
+            match = GUARD_RAIL_PATH.match(raw)
+            path = match.group(1) if match else ""
+            texts.setdefault(path, [])  # a file only the tests name still gets its own line below
+            continue
+        bucket = texts.setdefault(finding.path, [])
+        if finding.text not in bucket:
+            bucket.append(finding.text)
+    lines = []
+    for path, items in texts.items():
+        if not items:
+            items = ["Die Leitplanken-Tests deiner installierten Version schlagen hier an (siehe Details)."]
+        sentence = " ".join(t if t.endswith((".", ")", "“")) else t + "." for t in items)
+        lines.append(f"{path}: {sentence}" if path else sentence)
+    return lines, list(dict.fromkeys(details))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -344,7 +403,7 @@ def walk(root: Path, installed: bool, report: Optional[ScanReport] = None) -> di
         for name in sorted(filenames):
             full = base / name
             rel = full.relative_to(root).as_posix()
-            if installed and (name.endswith(BYTECODE_SUFFIXES) or "__pycache__" in rel.split("/")):
+            if installed and (name.endswith(BYTECODE_SUFFIXES) or "__pycache__" in rel.split("/") or is_finder_file(name)):
                 continue
             try:
                 info = full.lstat()
@@ -359,6 +418,11 @@ def walk(root: Path, installed: bool, report: Optional[ScanReport] = None) -> di
             else:
                 entries[rel] = Entry(rel, "other", full)
     return entries
+
+
+def is_finder_file(name: str) -> bool:
+    """.DS_Store, ._name (AppleDouble), Icon<CR>, .localized: written by Finder, never part of the program."""
+    return name in FINDER_NAMES or name.startswith("._")
 
 
 def _sha256(path: Path) -> str:
@@ -388,9 +452,58 @@ def _read_bytes(entry: Entry) -> Optional[bytes]:
 
 
 def _in_scope_code(rel: str) -> bool:
-    """Python that can run on the Mac: the package, the Yahoo fetcher, root scripts, macos/. Not tests/ or docs/."""
-    parts = rel.split("/")
-    return rel.endswith(".py") and (parts[0] in ("kassensturz", MAIL_PACKAGE, "macos") or len(parts) == 1)
+    """Python that can run on the Mac: every .py file of the tree except the tests. The server runs with the program
+    folder on its import path, so code in any folder (also a new one next to kassensturz/) is importable."""
+    return rel.endswith(".py") and rel.split("/")[0] != "tests"
+
+
+def lock_import_names(root: Path) -> Optional[set]:
+    """Top-level import names of the packages in ``root/uv.lock`` (normalized distribution names, plus known aliases).
+    None when the lockfile cannot be read (check_lock refuses that tree anyway)."""
+    if tomllib is None:
+        return None
+    try:
+        with open(root / "uv.lock", "rb") as handle:
+            data = tomllib.load(handle)
+    except (OSError, ValueError):
+        return None
+    names: set = set()
+    for item in data.get("package") or []:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            continue
+        dist = normalize_package(item["name"])
+        module = dist.replace("-", "_")
+        names.add(module)
+        if module.startswith("python_"):
+            names.add(module[len("python_"):])
+        if dist in IMPORT_ALIASES:
+            names.add(IMPORT_ALIASES[dist])
+    return names
+
+
+def _standard_library() -> Optional[frozenset]:
+    names = getattr(sys, "stdlib_module_names", None)
+    return frozenset(names) if names else None
+
+
+def dynamic_imports(tree: ast.AST, tops: set) -> int:
+    """How many places load a module by a name the scan cannot read: importlib.import_module()/__import__() with a
+    computed name, pkgutil.resolve_name(), pydoc.locate(), runpy.run_module()/run_path()."""
+    count = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        attr = func.attr if isinstance(func, ast.Attribute) else None
+        name = attr or (func.id if isinstance(func, ast.Name) else "")
+        first = node.args[0] if node.args else None
+        literal = isinstance(first, ast.Constant) and isinstance(first.value, str)
+        if name in DYNAMIC_IMPORT_CALLS and not literal:
+            count += 1
+        elif attr in DYNAMIC_RESOLVE_CALLS or (attr is None and name in DYNAMIC_RESOLVE_CALLS
+                                                 and (name != "locate" or "pydoc" in tops)):
+            count += 1
+    return count
 
 
 def mail_rule_findings(source: str, tree: ast.AST, rel: str = "") -> list:
@@ -529,16 +642,21 @@ def python_imports(tree: ast.AST) -> tuple:
             name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
             if name in RISKY_CALLS:
                 calls.add(name)
-            if name in ("__import__", "import_module") and node.args:
+            if name in ("__import__", "import_module", "resolve_name", "locate", "run_module", "find_spec") and node.args:
                 arg = node.args[0]
-                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                    full.add(arg.value)
-                    tops.add(arg.value.split(".")[0])
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.strip():
+                    module = arg.value.split(":", 1)[0].strip()  # resolve_name("pkg.mod:attr")
+                    full.add(module)
+                    tops.add(module.split(".")[0])
     return tops, full, calls
 
 
-def check_python(entries: dict, report: ScanReport, installed: Optional[dict]) -> None:
+def check_python(entries: dict, report: ScanReport, installed: Optional[dict],
+                 allowed_tops: Optional[set] = None) -> None:
+    """The code rules on every Python file outside tests/. ``allowed_tops``: the import names of the new version's
+    locked packages (None: not readable, the unknown-import rule is skipped; the lockfile rules refuse that tree)."""
     old_imports = _imports_by_file(installed) if installed is not None else None
+    stdlib = _standard_library()
     for rel, entry in entries.items():
         if entry.kind != "file" or not _in_scope_code(rel):
             continue
@@ -567,19 +685,28 @@ def check_python(entries: dict, report: ScanReport, installed: Optional[dict]) -
                 report.add(VERBOTEN, "mail_write", text, rel)
         if rel.startswith("kassensturz/") and "tests" in tops:
             report.add(VERBOTEN, "imports_tests", "Programmcode lädt Testcode, der nicht geprüft wird.", rel)
+        if stdlib is not None and allowed_tops is not None:
+            for module in sorted(tops - stdlib - OWN_PACKAGES - allowed_tops - FORBIDDEN_MODULES):
+                report.add(VERBOTEN, "unknown_import", (
+                    f"Lädt „{module}“ – weder Python selbst noch ein geprüftes Paket aus uv.lock. So käme ungeprüfter "
+                    "Code ins Programm."), rel)
         for token in FORBIDDEN_TOKENS:
             if token in source:
                 report.add(VERBOTEN, "forbidden_token", f"Enthält „{token}“ (Zahlungs- oder Abfrage-Code).", rel)
         if EPC_QR.search(source):
             report.add(VERBOTEN, "forbidden_token", "Enthält einen Überweisungs-QR-Code.", rel)
         if old_imports is not None:
-            before_tops, before_full, before_calls = old_imports.get(rel, (set(), set(), set()))
+            before_tops, before_full, before_calls, before_dynamic = old_imports.get(rel, (set(), set(), set(), 0))
             risky_now = {m for m in full | tops if m in RISKY_MODULES or m.split(".")[0] in RISKY_MODULES}
             risky_before = {m for m in before_full | before_tops if m in RISKY_MODULES or m.split(".")[0] in RISKY_MODULES}
             for module in sorted({m.split(".")[0] for m in risky_now} - {m.split(".")[0] for m in risky_before}):
                 report.add(ACHTUNG, "new_risky_import", f"Neu: nutzt „{module}“ (Netzwerk oder Ausführen von Code).", rel)
             for call in sorted(calls - before_calls):
                 report.add(ACHTUNG, "new_risky_call", f"Neu: ruft „{call}()“ auf (führt Text als Code aus).", rel)
+            if dynamic_imports(tree, tops) > before_dynamic:
+                report.add(ACHTUNG, "new_dynamic_import", (
+                    "Neu: lädt ein Modul über einen erst beim Start berechneten Namen. Welches, kann die Prüfung nicht "
+                    "sehen."), rel)
 
 
 def _imports_by_file(entries: dict) -> dict:
@@ -591,10 +718,33 @@ def _imports_by_file(entries: dict) -> dict:
         if raw is None:
             continue
         try:
-            result[rel] = python_imports(ast.parse(raw, filename=rel))
+            tree = ast.parse(raw, filename=rel)
         except (SyntaxError, ValueError):
             continue
+        tops, full, calls = python_imports(tree)
+        result[rel] = (tops, full, calls, dynamic_imports(tree, tops))
     return result
+
+
+def check_new_top_level(new: dict, installed: dict, report: ScanReport) -> None:
+    """A folder or Python file next to kassensturz/ that the installed version does not have: importable by the
+    server (the program folder is on its import path), so the owner decides."""
+    before = {rel.split("/")[0] for rel in installed}
+    seen: set = set()
+    for rel, entry in sorted(new.items()):
+        top = rel.split("/")[0]
+        if top in before or top in seen or is_finder_file(top):
+            continue
+        if "/" in rel:
+            seen.add(top)
+            report.add(ACHTUNG, "new_top_level", (
+                f"Neuer Ordner „{top}/“ neben dem Programm. Code darin könnte Kassensturz laden; hast du so etwas nicht "
+                "erwartet: nicht installieren."), top + "/")
+        elif top.endswith(".py"):
+            seen.add(top)
+            report.add(ACHTUNG, "new_top_level", (
+                "Neue Python-Datei im Programmordner. Kassensturz könnte sie laden; hast du so etwas nicht erwartet: "
+                "nicht installieren."), top)
 
 
 def check_web(entries: dict, report: ScanReport) -> None:
@@ -616,13 +766,14 @@ def check_web(entries: dict, report: ScanReport) -> None:
 
 
 def hosts_in(entries: dict) -> dict:
-    """Internet host names mentioned in program files → first file that mentions them."""
+    """Internet host names mentioned in program files → first file that mentions them. Every text file counts
+    (scripts, the sandbox profile, the LaunchAgent, the code), except the tests and the documentation."""
     found: dict = {}
     for rel, entry in entries.items():
-        if entry.kind != "file" or not rel.startswith(("kassensturz/", MAIL_PACKAGE + "/")) or not rel.endswith(TEXT_SUFFIXES):
+        if entry.kind != "file" or rel.split("/")[0] in ("tests", "docs"):
             continue
         raw = _read_bytes(entry)
-        if raw is None:
+        if raw is None or b"\0" in raw[:8192]:  # too big, or not text (an icon)
             continue
         for match in URL_HOST.finditer(raw.decode("utf-8", errors="replace")):
             found.setdefault(match.group(1).lower(), rel)
@@ -807,12 +958,13 @@ def scan(new_root: os.PathLike, installed_root: Optional[os.PathLike] = None,
     new_entries = walk(new_path, installed=False, report=report)
     old_entries = walk(old_path, installed=True) if old_path is not None and old_path.is_dir() else None
     check_structure(new_entries, report, new_path)
-    check_python(new_entries, report, old_entries)
+    check_python(new_entries, report, old_entries, lock_import_names(new_path))
     check_web(new_entries, report)
     check_pyproject(new_path, old_path, report)
     check_lock(new_path, old_path, report)
     if old_entries is not None:
         check_hosts(new_entries, old_entries, report)
+        check_new_top_level(new_entries, old_entries, report)
         compare_files(new_entries, old_entries, report)
     return report
 
@@ -939,6 +1091,7 @@ def main(argv: Optional[list] = None) -> int:
         add_installed_guard_rails(report, args.installiert, args.neu)
     if args.nur_verboten:
         report.findings = report.of(VERBOTEN)
+        report.first_install = not args.installiert
     print(report.to_json() if args.json else report.summary(), end="" if not args.json else "\n")
     return report.exit_code
 

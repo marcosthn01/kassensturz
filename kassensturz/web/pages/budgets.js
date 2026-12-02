@@ -16,11 +16,11 @@
 import { api, ApiError } from "../lib/api.js";
 import { meter, meterPair } from "../lib/charts.js";
 import {
-  $, actionSheet, amountInput, avatar, busy, emptyState, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section,
-  sheet, showError, skeleton, switchRow, tag, toast,
+  $, actionSheet, amountInput, avatar, busy, emptyState, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section, sheet,
+  showError, skeleton, submitState, switchRow, tag, toast,
 } from "../lib/dom.js";
 import { eur, eurWhole, parseEuro, pct, periodLabel } from "../lib/format.js";
-import { budgetTotal, categories, pickCategory } from "../lib/shared.js";
+import { budgetTotal, budgetWords, categories, pickCategory } from "../lib/shared.js";
 
 export const css = "budgets";
 export const shell = 2;
@@ -35,8 +35,6 @@ const idOk = (value) => /^\d{1,9}$/.test(String(value ?? ""));
 const list = (value) => (Array.isArray(value) ? value : []);
 const clamp01 = (value) => Math.max(0, Math.min(1, isCents(value) ? value : 0));
 const count = (n) => Number(n).toLocaleString("de-DE");
-/** „487" – whole euros without the sign, for „487 von 650 €". */
-const wholeNumber = (cents) => eurWhole(cents).replace(/\s?€$/, "");
 const reducedMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 /** No-break spaces inside one phrase, so a narrow row breaks only between phrases. */
 const keep = (text) => String(text).replace(/ /g, "\u00a0");
@@ -129,14 +127,16 @@ function heroBlock(items, total, period) {
   else status = { tone: "good", text: "Du liegst im Plan" };
   const money = available > 0 ? Math.max(0, spent) / available : spent > 0 ? 1 : 0;
   const time = period.total ? (period.elapsed ?? period.total) / period.total : 1;
+  // The „Geld" bar follows the overall pace (W18): graphite while Geld ≤ Zeit, amber when the money goes
+  // faster than the time, red past the whole budget – not the colour of the worst single budget.
+  const paceState = money > 1 ? "over" : money > clamp01(time) + 0.005 ? "warn" : "neutral";
   const day = period.total ? Math.max(1, period.elapsed ?? period.total) : null;
   return html`<div class="bu-hero">
     ${hero({ label: "Noch übrig in allen Budgets", cents: left, size: "md", status, id: "bu-hero" })}
     <div class="bu-pair">${meterPair({
       money,
-      // State from the worst budget (§5.9.2), like the status line above it. Inside the pair an „over"
-      // bar keeps its own width (styles.css §4.14), so a red bar next to „16 %" is drawn at 16 %.
-      moneyState: money > 1 || over ? "over" : warn ? "warn" : "ok",
+      // Inside the pair an „over" bar keeps its own width (styles.css §4.14).
+      moneyState: paceState,
       time: clamp01(time),
       moneyText: pct(Math.round(money * 100)),
       timeText: day ? `Tag ${count(day)} von ${count(period.total)}` : "",
@@ -147,18 +147,14 @@ function heroBlock(items, total, period) {
 
 // ---------------------------------------------------------------------------- Deine Budgets (§5.9.3)
 
-function leftText(b) {
-  return b.left >= 0 ? `noch ${eurWhole(b.left)}` : `${eurWhole(-b.left)} drüber`;
-}
-
 function budgetRow(b, tick, items = [], w = words(null)) {
   const ratio = b.available > 0 ? Math.max(0, b.spent) / b.available : b.spent > 0 ? 1 : 0;
-  const end = b.state === "over" ? tag("critical", "überschritten") : b.state === "warn" ? tag("warning", "wird knapp") : html`<span class="bu-left">${leftText(b)}</span>`;
+  // One row layout on every page (W18): the state tag at the end (nothing while it is in the plan), the
+  // meta starts with the shared budget words „noch 122 € übrig · 168 von 290 €".
+  const end = b.state === "over" ? tag("critical", "überschritten") : b.state === "warn" ? tag("warning", "wird knapp") : "";
+  const words0 = budgetWords(b);
   // Each part stays on one line („31,11 € pro Tag"); the lines may only break at the dots.
-  const meta = [];
-  if (b.state !== "ok") meta.push(leftText(b));
-  meta.push(`${wholeNumber(Math.max(0, b.spent))} von ${eurWhole(b.available)}`);
-  if (b.spent < 0) meta.push(`${eurWhole(-b.spent)} erstattet`);
+  const meta = words0.meta.split(" · ");
   if (b.per_day > 0) meta.push(`${eur(b.per_day)} pro Tag`);
   // The carried rest in plain words: what came from the last period, or what was overspent there.
   // (only the amount is kept together: the sentence may break, a whole line must never end in „…")
@@ -169,14 +165,13 @@ function budgetRow(b, tick, items = [], w = words(null)) {
   const main = b.nested_in !== null ? items.find((x) => x.id === b.nested_in) : null;
   if (main) meta.push(`zählt bei ${main.name} mit`);
   const metaText = meta.map((part) => (part.length > 24 ? part : keep(part))).join(" · ");
-  const spoken = `${wholeNumber(Math.max(0, b.spent))} von ${eurWhole(b.available)} ausgegeben, ${b.left >= 0 ? `noch ${eurWhole(b.left)} übrig` : `${eurWhole(-b.left)} drüber`}`;
-  const stateWord = b.state === "over" ? "überschritten. " : b.state === "warn" ? "wird knapp. " : "";
-  return html`<button type="button" class="item bu-row" data-action="bu-edit" data-cat="${b.id}" aria-label="${b.name}: ${stateWord}${spoken}. Bearbeiten">
+  // The row's own words are its name (title first, WCAG 2.5.3); „bearbeiten" is said, not shown.
+  return html`<button type="button" class="item bu-row" data-action="bu-edit" data-cat="${b.id}">
     ${avatar(b.group_key, b.icon)}
     <span class="body">
       <span class="bu-line"><span class="title">${b.name}</span>${end}</span>
-      ${meter(ratio, b.state, tick, { dense: true, valuetext: spoken })}
-      <span class="meta">${metaText}</span>
+      ${meter(ratio, b.state, tick, { dense: true, hidden: true })}
+      <span class="meta">${metaText}</span><span class="sr-only">, bearbeiten</span>
     </span>
   </button>`;
 }
@@ -206,11 +201,11 @@ function emptyBlock() {
 function suggestionRow(s, w) {
   const meta = [s.average !== null ? keep(`üblich ${eurWhole(s.average)}`) : "", `${keep(`Vorschlag ${eurWhole(s.suggested)}`)} ${w.per}`].filter(Boolean).join(" · ");
   return html`<div class="item bu-sg" data-sg="${s.id}">
-    <button type="button" class="bu-sg-main" data-action="bu-custom" data-cat="${s.id}" aria-label="${s.name}: eigenen Betrag festlegen">
+    <button type="button" class="bu-sg-main" data-action="bu-custom" data-cat="${s.id}">
       ${avatar(s.group_key, s.icon)}
-      <span class="body"><span class="title">${s.name}</span><span class="meta">${meta}</span></span>
+      <span class="body"><span class="title">${s.name}</span><span class="meta">${meta}</span><span class="sr-only">, eigenen Betrag festlegen</span></span>
     </button>
-    <button type="button" class="btn small bu-adopt" data-action="bu-adopt" data-cat="${s.id}" aria-label="Budget für ${s.name} festlegen: ${eurWhole(s.suggested)}">Als Budget</button>
+    <button type="button" class="btn small bu-adopt" data-action="bu-adopt" data-cat="${s.id}" aria-label="Als Budget: ${s.name}, ${eurWhole(s.suggested)}">Als Budget</button>
   </div>`;
 }
 
@@ -219,7 +214,7 @@ function suggestionsSection(suggestions, w) {
   return section({
     title: "Vorschläge",
     body: group(suggestions.map((s) => suggestionRow(s, w)), { cls: "bu-sgs" }),
-    foot: `Üblich = Schnitt deiner letzten 6 ${w.many}. „Als Budget“ legt es mit dem Vorschlag an.`,
+    foot: `Üblich heißt: so viel wie im Schnitt deiner letzten 6 ${w.many}. „Als Budget“ legt das Budget mit dem Vorschlag an.`,
     id: "bu-suggestions",
   });
 }
@@ -528,7 +523,7 @@ export async function render(view, route, app) {
       return value && value > 0 && value <= MAX_CENTS ? value : null;
     };
     const refreshButton = () => {
-      if (saveButton) saveButton.disabled = saving || !cents();
+      submitState(saveButton, { busy: saving, ready: Boolean(cents()) });
     };
     const showAmountError = (show) => {
       errorLine.hidden = !show;

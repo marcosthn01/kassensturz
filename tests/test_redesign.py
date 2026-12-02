@@ -463,6 +463,13 @@ def test_the_bank_list(api):
             assert method["available"] is None or isinstance(method["available"], str)
     assert [b["key"] for b in api.get("/api/banks?q=SPARK").json()["items"]] == ["sparkasse"]
     assert api.get("/api/banks?q=xyz").json()["items"] == []
+    # Enable Banking is set up only for the DKB (build-plan §1.7): every other bank offers its CSV export.
+    ing = api.get("/api/banks?q=ing").json()["items"]
+    assert [b["key"] for b in ing] == ["ing"]
+    assert [(m["type"], m["recommended"]) for m in ing[0]["methods"]] == [("csv", True)]
+    assert ing[0]["recommended"] == "csv" and ing[0]["needs_setup"] is False
+    for key in ("sparkasse", "comdirect", "n26", "volksbank", "commerzbank", "postbank", "deutschebank", "consorsbank"):
+        assert [m["type"] for m in by_key[key]["methods"]] == ["csv"], key
 
 
 def test_the_bank_list_on_the_test_instance_and_after_setup():
@@ -472,8 +479,9 @@ def test_the_bank_list_on_the_test_instance_and_after_setup():
     dkb_ready = [{"id": 4, "type": "enablebanking", "bank": "DKB", "setup_complete": True}]
     items = {b["key"]: b for b in bank_list(connections=dkb_ready)["items"]}
     assert items["dkb"]["needs_setup"] is False and items["dkb"]["connection_ids"] == [4]
-    assert items["sparkasse"]["needs_setup"] is True
-    assert items["sparkasse"]["methods"][0]["setup_command"] == "kassensturz bank --weitere"
+    assert items["sparkasse"]["needs_setup"] is False and [m["type"] for m in items["sparkasse"]["methods"]] == ["csv"]
+    two = [{"id": 4, "type": "enablebanking", "bank": "DKB", "setup_complete": False}]
+    assert bank_list(connections=two)["items"][0]["methods"][0]["setup_command"] == "kassensturz bank --weitere"
 
 
 def test_job_error_kinds_come_from_fixed_texts():
@@ -630,8 +638,8 @@ def test_every_insight_has_a_route(demo):
                             "VALUES('enablebanking', 'DKB', '{\"app_id\": \"a\", \"bank\": \"DKB\"}', ?, 'ok', '2026-11-01')",
                             ((TODAY + timedelta(days=5)).isoformat() + "T00:00:00+00:00",)).lastrowid
     db.execute("UPDATE goals SET saved_cents=target_cents")
-    freizeit = db.scalar("SELECT id FROM categories WHERE key='freizeit'")
-    assert demo.put(f"/api/budgets/{freizeit}", json={"amount_cents": 5000}, headers=H).status_code == 200  # overspent
+    shopping = db.scalar("SELECT id FROM categories WHERE key='shopping'")
+    assert demo.put(f"/api/budgets/{shopping}", json={"amount_cents": 5000}, headers=H).status_code == 200  # overspent
     demo.post("/api/refresh", headers=H)
     items = demo.get("/api/insights").json()
     kinds = {i["kind"] for i in items}
@@ -1513,3 +1521,17 @@ def test_the_saver_allowance_round_trip_and_a_bad_stored_value(api):
     ks_db(api).set_setting("saver_allowance_cents", 123456)  # from an older version: the default is reported
     assert api.get("/api/settings").json()["saver_allowance_cents"] == 100000
     assert api.get("/api/wealth").json()["saver_allowance"] == 100000
+
+
+def test_capital_income_counts_split_parts(demo):
+    """A split dividend counts only its Kapitalertrag part (B07)."""
+    db = ks_db(demo)
+    before = demo.get("/api/wealth").json()["capital_income_ytd"]
+    capital = db.scalar("SELECT id FROM categories WHERE key='kapitalertrag'")
+    other = db.scalar("SELECT id FROM categories WHERE key='sonstige_einnahmen'")
+    tx = db.one("""SELECT id, amount_cents FROM transactions WHERE category_id=? AND status='booked' AND amount_cents>=200
+                   AND booking_date>='2026-01-01' ORDER BY id LIMIT 1""", (capital,))
+    part = tx["amount_cents"] // 2
+    body = {"parts": [{"category_id": other, "amount_cents": tx["amount_cents"] - part}, {"category_id": capital, "amount_cents": part}]}
+    assert demo.put(f"/api/transactions/{tx['id']}/split", json=body, headers=H).status_code == 200
+    assert demo.get("/api/wealth").json()["capital_income_ytd"] == before - (tx["amount_cents"] - part)

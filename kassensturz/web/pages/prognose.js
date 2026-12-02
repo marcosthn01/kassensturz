@@ -40,7 +40,8 @@ export function salaryLate(f) {
 
 /** The explain line of both heroes while the salary is late (W01). */
 export function lateSentence(expected) {
-  return `Erwartet war es am ${dateShortDE(expected)}. Kassensturz rechnet bis dahin mit der nächsten Woche.`;
+  // „am 30. Nov." ends the sentence with the month's own dot (never „Nov..", W15).
+  return `${sentence(`Erwartet war es am ${dateShortDE(expected)}`)} Kassensturz rechnet bis dahin mit der nächsten Woche.`;
 }
 
 /** „heute" … „in 7 Tagen" within a week (past or future), else "" (a date tile shows the date, W17). */
@@ -323,7 +324,7 @@ export async function render(view, route, app) {
       subtitle: { key: "prognose", explain: "So entwickeln sich deine Alltagskonten, wenn du so weitermachst wie bisher.", context: `Alltagskonten · ${n} ${n === 1 ? "Konto" : "Konten"}` },
     })}
     ${hero({ id: "pg-hero", size: "md", ...heroSpec, status: heroStatus(f, words) })}
-    <div class="pg-range">${segmented({ name: "pg-range", label: "Zeitraum der Prognose", value: rangeValue, options: RANGES.map((d) => ({ value: d, label: `${d} Tage` })) })}</div>
+    <div class="pg-range">${segmented({ fit: true, name: "pg-range", label: "Zeitraum der Prognose", value: rangeValue, options: RANGES.map((d) => ({ value: d, label: `${d} Tage` })) })}</div>
     <div class="card pg-chart-card">
       <figure class="chart-card">
         <figcaption><span class="chart-title">Kontostand Alltagskonten</span><span class="chart-sub">ab heute, Tag für Tag</span></figcaption>

@@ -14,19 +14,20 @@ TERMINAL_COMMAND = "kassensturz bank"
 TERMINAL_COMMAND_MORE = "kassensturz bank --weitere"
 TEST_INSTANCE_OFF = "In der Testversion aus. Echte Konten verbindest du in Kassensturz auf deinem Mac."
 
-# key, name, monogram, products, popular, csv format hint, Enable Banking available
+# key, name, monogram, products, popular, csv format hint, Enable Banking available. Enable Banking is set up only
+# for the DKB (build-plan §1.7; `kassensturz bank` creates DKB connections only): every other bank is CSV only.
 BANKS: tuple[tuple[str, str, str, str, bool, str, bool], ...] = (
     ("dkb", "DKB", "DKB", "Girokonto, Kreditkarte, Tagesgeld", True, "dkb", True),
     ("traderepublic", "Trade Republic", "TR", "Konto und Depot", True, "traderepublic", False),
-    ("sparkasse", "Sparkasse", "S", "", False, "generic", True),
-    ("ing", "ING", "ING", "", False, "generic", True),
-    ("comdirect", "comdirect", "c", "", False, "generic", True),
-    ("n26", "N26", "N26", "", False, "generic", True),
-    ("volksbank", "Volksbank", "VB", "", False, "generic", True),
-    ("commerzbank", "Commerzbank", "CB", "", False, "generic", True),
-    ("postbank", "Postbank", "PB", "", False, "generic", True),
-    ("deutschebank", "Deutsche Bank", "DB", "", False, "generic", True),
-    ("consorsbank", "Consorsbank", "CS", "", False, "generic", True),
+    ("sparkasse", "Sparkasse", "S", "", False, "generic", False),
+    ("ing", "ING", "ING", "", False, "generic", False),
+    ("comdirect", "comdirect", "c", "", False, "generic", False),
+    ("n26", "N26", "N26", "", False, "generic", False),
+    ("volksbank", "Volksbank", "VB", "", False, "generic", False),
+    ("commerzbank", "Commerzbank", "CB", "", False, "generic", False),
+    ("postbank", "Postbank", "PB", "", False, "generic", False),
+    ("deutschebank", "Deutsche Bank", "DB", "", False, "generic", False),
+    ("consorsbank", "Consorsbank", "CS", "", False, "generic", False),
 )
 
 

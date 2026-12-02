@@ -20,6 +20,8 @@
 /* three labels with counts: less side padding so „Ausgaben 14" fits at 390 px */
 .vt-controls .segmented button { padding: 0 4px; }
 .vt-count { font-weight: 400; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+/* on the white thumb of the chosen segment the count takes the label's ink (W14) */
+.segmented [aria-selected="true"] .vt-count, .segmented [aria-checked="true"] .vt-count { color: var(--ink); }
 .vt-tools { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; margin-top: 10px; min-width: 0; }
 .vt-tools > .chips { margin: 0; padding: 0; flex: 0 1 auto; min-width: 0; overflow: visible; -webkit-mask-image: none; mask-image: none; }
 .vt-sort { flex: none; margin-left: auto; }
@@ -161,3 +163,6 @@
 /* „Kündigung": only visible rows get a separator, and only below another visible row (W19) */
 .vt-notice-fields > *::before { display: none; }
 .vt-notice-fields > :not([hidden]) ~ :not([hidden])::before { display: block; }
+/* large text (W13): contract titles may take four lines before „…" */
+:root.large-text .vt-page .vt-list-group .item .title, :root.large-text .vt-page .vt-now .item .title { -webkit-line-clamp: 4; line-clamp: 4; }
+:root.large-text .vt-add .form-row select.vt-select { text-align: left; text-align-last: left; }

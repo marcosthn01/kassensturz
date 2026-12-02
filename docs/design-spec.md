@@ -306,7 +306,7 @@ Unknown routes show the empty state „Seite nicht gefunden" with the button „
 
 | Page | Grid | Left column | Right column |
 |---|---|---|---|
-| Übersicht | `7fr 5fr`, gap 24 | hero, Prognose, Nächste 7 Tage | Hinweise, Einrichten, Budgets, Konten, trust line |
+| Übersicht | `7fr 5fr`, gap 24 | hero, Prognose, Nächste 7 Tage, Konten (moved here at ≥ 1000 px, so both columns end at about the same height, W16) | Hinweise, Einrichten, Budgets, trust line |
 | Ausgaben (≥ 1200 px) | `1fr 380px` | hero, tiles, Nach Kategorien | Budgets, Verlauf (12 periods), Feste Kosten, Einnahmen, Händler |
 | Konten (≥ 1200 px) | `1fr 380px` | hero, chart, Wallet | Sparziele, Rücklagen, Verbindungen |
 
@@ -2012,29 +2012,38 @@ y  59 ┌───────────────────────�
 
   | Status | Tone | Text | Extra |
   |---|---|---|---|
-  | `ok` | good | „Reicht bis zum Gehalt" (calendar: „Reicht bis Monatsende"; Stichtag: „Reicht bis zum 14. Dez.") | „ · etwa {eurWhole(per_day)} pro Tag" |
+  | `ok` | good | „Reicht bis zum Gehalt" (calendar: „Reicht bis Monatsende"; Stichtag: „Reicht bis zum 14. Dez.") | „ · du kannst etwa {eurWhole(per_day)} pro Tag ausgeben" |
   | `tight` | warning | „Wenig Spielraum" | the same per-day extra |
   | `short` | critical | „Es fehlen {eurWhole(shortfall)}" | none |
 
-  When `days_left === 1`, the extra reads „ · für heute".
-- Explain (permanent): „Miete, Abos und Sparraten bis dahin sind schon abgezogen."
+  When `days_left === 1`, the extra reads „ · du kannst heute noch {eurWhole(per_day)} ausgeben".
+- **Salary late** (`forecast.salary_late = {expected}`, not null; W01): label „Noch frei – dein Gehalt ist noch nicht da",
+  status warning „Gehalt noch nicht da" (with the per-day extra; `short` stays critical), explain „Erwartet war es am
+  {dateShortDE(expected)}. Kassensturz rechnet bis dahin mit der nächsten Woche." No „bis zum Gehalt am …" anywhere on the
+  Übersicht or the Prognose, the chart has no salary marker or caption. With `salary_late` null nothing changes.
+- Explain (permanent): „Miete, Abos und Sparraten sind abgezogen." When an included Alltagskonto is shared
+  (`liquid.accounts[].shared`), a second line „inkl. Gemeinschaftskonto ({eurWhole(balance)})" (W16); excluding it stays the
+  „Zählt zu Alltagskonten" switch of the account.
 - Link: „Wie rechnet Kassensturz das?" opens the „So rechnet Kassensturz" sheet (§5.3).
 
 **4. Prognose card.**
 - A `.card` with a header row link to `#/start/prognose`: „Prognose" (`--t-headline`) + „ · Alltagskonten, 60 Tage" (`--t-subhead` `--ink-2`) + chevron. The link is 44 px tall.
-- `lineChart` compact over `forecast.curve[0..60]`, height 96, `axis: "none"`.
-- Markers:
-  - the first salary event in the window → caption „Gehalt {date}"
-  - `period_lowest` → caption „Tiefster Stand {eurWhole} · {date}"
+- `lineChart` compact over `forecast.curve[0..60]`, height 84 (120 at ≥ 1000 px), `axis: "none"`: the line without an area
+  fill, so a drop after the salary never reads as a cliff (W15).
+- Markers, one caption in time order, each part on one line, wrapping between the parts:
+  - the first salary event in the window → „Gehalt am {date}"
+  - `period_lowest` → „Tiefster Stand {eurWhole(balance)} am {date}" (the one amount of the card)
 - `onScrub` rewrites the hero explain line (§4.13). `onTap` navigates to the Prognose.
-- aria-label: „Prognose: tiefster Stand {…} am {…}, Gehalt am {…}."
+- aria-label (on the chart group; the svg is hidden): „Prognose: tiefster Stand {…} am {…}, Gehalt am {…}." – no
+  „Antippen …" hint, the card link opens the Prognose.
 - The card is hidden when there is no liquid account balance.
 
 **5. „Nächste 7 Tage".** (Not „Nächste 7 Tage": `upcoming_week` lists the next 7 days from today, W47.)
 - Section with the link „Alle" → `#/start/prognose`.
 - One `.item.date-lead` row per `overview.upcoming_week` item (≤ 5):
-  - title = name
-  - meta = „{relDay} · {category}" (salary rows: „{relDay} · Gehalt")
+  - title = name; the amount on the title's line
+  - meta = „{relDay} · {category}" (salary rows: „{relDay} · Gehalt") across the full width under title and amount,
+    two lines rather than „…" (W17); the day only as „heute" … „in 7 Tagen", never the date again (the tile shows it)
   - amount signed; income uses `.pos`
   - chevron → `#/vertraege/{contract_id}`
 - With no items: one `.no-lead` row in `--ink-2`, „In den nächsten 7 Tagen wird nichts Festes abgebucht."
@@ -3161,8 +3170,10 @@ Onboarding is one welcome sheet, plus things that stay on screen: the demo pill,
 1. App icon, 64 px, radius 14, centred, 24 px from the top.
 2. „Willkommen bei Kassensturz" in `--t-title1`, centred.
 3. **Live example card.** A `.card` in `--surface-sheet-row` containing the real `hero()` component at `size: "md"`:
-   - label „Noch frei bis zum Gehalt am 24. Dez." (date = today + 23 days)
-   - value „1.240 €"
+   - label „Noch frei bis zum Gehalt" (no date)
+   - value „1.000 €" (a round amount that appears nowhere else, W23)
+   - the card is `aria-hidden="true"`; screen readers read one sentence instead: „Beispiel: So zeigt Kassensturz, was
+     bis zum Gehalt frei ist."
    - status good „Reicht bis zum Gehalt"
    - a `.tag.neutral` „Beispiel" in the top-right corner
    - This is the real component, not an image, so the user recognises it later.
@@ -3192,10 +3203,13 @@ Onboarding is one welcome sheet, plus things that stay on screen: the demo pill,
 1. The `share` glyph, 28 px in `--tint`, inside a 64 px `--tint-soft` circle.
 2. `--t-title1` „Auf den Home-Bildschirm".
 3. `--t-body` `--ink-2`: „Dann startet Kassensturz wie eine App und kann dir Mitteilungen schicken."
-4. A group of 3 numbered rows. The lead is a 28 px circle with the number in `--t-headline`:
-   - „Tippe unten auf [share glyph 17] Teilen."
+4. A group of 4 numbered rows, for both Safari layouts (the compact one with the ••• button and the one with the share
+   button in the bar, W23). The lead is a 28 px circle with the number in `--t-headline`:
+   - „Tippe unten auf [••• glyph 17] (oder direkt auf [share glyph 17] Teilen)."
+   - „Tippe auf ‚Teilen'."
    - „Wähle ‚Zum Home-Bildschirm'."
-   - „Tippe ‚Hinzufügen'."
+   - „Lass den Schalter ‚Als Web-App' an und tippe ‚Hinzufügen'." (never the phrase „…-App öffnen": the prompt scan
+     in tests/test_security_model.py reserves it for the consent sheet)
 5. Footnote: „Danach öffnest du Kassensturz über das neue Symbol und meldest dich dort einmal an."
 6. Foot:
    - primary „Mache ich jetzt": closes; the flags are set; no navigation
@@ -3206,7 +3220,7 @@ The order „install first, then connect" is deliberate. On iOS the installed we
 ### 6.3 Demo mode
 
 - **Demo pill** on every root tab (§4.23). The old big banner is removed.
-- **Trust line** reads „Beispieldaten".
+- **Trust line:** none on the Übersicht – the demo pill at the top already says „Beispieldaten" (say it once, W48).
 - **„Einrichten"** shows with step 1 open.
 - **Removing demo data:**
   - Einstellungen › „Beispieldaten entfernen", or

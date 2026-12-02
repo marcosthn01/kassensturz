@@ -2029,3 +2029,29 @@ def test_member_messages_of_listed_platforms_are_not_receipts(sender, subject):
 
     raw = make_mail(sender, subject, "Gesamt 49,99 €\nBestellnummer 12-34567-89012")
     assert parse.parse_message(raw, _senders(), today=TODAY) == parse.Skipped("not_receipt")
+
+
+@pytest.mark.parametrize("header", ["From", "Subject"])
+def test_huge_or_heavily_encoded_headers_are_skipped_fast(header):
+    """A From or Subject header over 2 KB or with more than 20 encoded words is never MIME-decoded."""
+    import time
+
+    from kassensturz_mail import parse
+
+    plain = make_mail("bestellbestaetigung@amazon.de", "Deine Bestellung", "Gesamtbetrag: 23,98 €")
+    assert isinstance(parse.parse_message(plain, _senders(), today=TODAY), parse.Receipt)
+
+    def with_header(value: bytes) -> bytes:  # the raw bytes, never through a MIME encoder
+        lines = plain.split(b"\n")
+        at = next(i for i, line in enumerate(lines) if line.startswith(header.encode() + b":"))
+        return b"\n".join(lines[:at] + [header.encode() + b": " + value] + lines[at + 1:])
+
+    words = b" ".join(b"=?utf-8?q?a?=" for _ in range(80000))
+    value = words + b" <bestellbestaetigung@amazon.de>" if header == "From" else words
+    raw = with_header(value)
+    start = time.perf_counter()
+    assert parse.parse_message(raw, _senders(), today=TODAY) == parse.Skipped("sender")
+    assert time.perf_counter() - start < 0.1
+    few = b" ".join(b"=?utf-8?q?a?=" for _ in range(21))
+    value = few + b" <bestellbestaetigung@amazon.de>" if header == "From" else few
+    assert parse.parse_message(with_header(value), _senders(), today=TODAY) == parse.Skipped("sender")

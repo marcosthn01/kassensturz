@@ -169,7 +169,7 @@ function worker({ respond = null } = {}) {
     if (respond) return respond(url, () => new Response(`body of ${url}`));
     return new Response(`body of ${url}`);
   };
-  vm.runInNewContext(SOURCE, { self, ServiceWorkerGlobalScope, URL, Request, caches, fetch, console, setTimeout, clearTimeout, Promise });
+  vm.runInNewContext(SOURCE, { self, ServiceWorkerGlobalScope, URL, Request, AbortController, caches, fetch, console, setTimeout, clearTimeout, Promise });
   const dispatch = (type, event) => {
     const waits = [];
     const full = { waitUntil: (p) => waits.push(p), ...event };
@@ -258,6 +258,7 @@ test("the cache name carries the build id the server writes into sw.js and index
   const index = readFileSync(new URL("../../kassensturz/web/index.html", import.meta.url), "utf8");
   assert.match(index, /<meta name="ks-build" content="__KS_BUILD__">/);
   assert.equal(sw.NETWORK_WAIT_MS, 3500);
+  assert.equal(sw.NETWORK_GIVE_UP_MS, 15000);
 });
 
 test("fetch: shell files are revalidated (no-cache); the update check (no-store) is not touched", async () => {

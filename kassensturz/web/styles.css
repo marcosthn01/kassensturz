@@ -89,7 +89,8 @@ html { font-size: 106.25%; }
   --cat-versicherungen: var(--series-8);
   --cat-other: #8e8e93;        /* gesundheit, finanzen, bildung, familie, geschenke, bargeld, sonstiges, einnahmen, umbuchungen, ohne */
   --avatar-bg-mix: 16%;        /* avatar background = category mixed into its surface */
-  --avatar-fg-mix: 55%;        /* avatar glyph = category mixed into --ink: 4.45–7.6 on its background */
+  --avatar-fg-mix: 55%;
+  --monogram-fg-mix: 55%;      /* bank monograms (tint) on their tinted square */        /* avatar glyph = category mixed into --ink: 4.45–7.6 on its background */
 
   /* ---------- accounts: Wallet strips (white text >= 8.6, secondary >= 5.6) ---------- */
   --acct-giro: #17407a;
@@ -99,7 +100,7 @@ html { font-size: 106.25%; }
   --acct-card: #2c2c2e;
   --acct-cash: #48484d;
   --acct-ink: #ffffff;
-  --acct-ink-2: #d1d1d6;
+  --acct-ink-2: #ebebf0;                 /* >= 4.5 on every account colour under the sheen (W14) */
   --acct-sheen: linear-gradient(135deg, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0) 55%);
   --acct-ring: inset 0 0 0 0.5px rgba(255, 255, 255, 0.08);
 
@@ -119,6 +120,7 @@ html { font-size: 106.25%; }
   --meter-fill: var(--data-ink);  /* "im Plan" */
   --meter-track: var(--data-track);
   --meter-warn-track: #fef1d5;
+  --meter-warn-fill: #b07800;     /* amber fill >= 3:1 on its track (W14) */
   --meter-over-track: #fbe8e8;
   --meter-tick: var(--ink);
 
@@ -145,7 +147,7 @@ html { font-size: 106.25%; }
   --fs-tab: min(0.647rem, 13px);                 /* 11 px; tab labels never outgrow the bar */
   --t-hero: 700 var(--fs-hero)/1.07 var(--font);
   --t-hero-md: 700 var(--fs-hero-md)/1.08 var(--font);
-  --t-large: 700 2rem/1.206 var(--font);         /* 34/41 large title */
+  --t-large: 700 min(2rem, 9vw)/1.206 var(--font);   /* 34/41 large title; capped at large text sizes (W13) */
   --t-title1: 700 1.647rem/1.214 var(--font);    /* 28/34 */
   --t-title2: 700 1.294rem/1.273 var(--font);    /* 22/28 */
   --t-title3: 600 1.176rem/1.25 var(--font);     /* 20/25 */
@@ -253,7 +255,7 @@ html { font-size: 106.25%; }
     --tint-fill: #0071e3;
     --tint-fill-pressed: #0062c4;
     --tint-soft: #12263d;
-    --tint-tab: #2997ff;
+    --tint-tab: #5ab0ff;       /* >= 4.5 on #3a3a3c behind the glass (W14) */
     --tab-inactive: #aeaeb2;
     --focus: #2997ff;
     --money-in: #30d158;       /* 8.4 #1c1c1e · 6.9 #2c2c2e */
@@ -275,6 +277,7 @@ html { font-size: 106.25%; }
     --series-other: #636366;
     --avatar-bg-mix: 22%;
     --avatar-fg-mix: 65%;      /* 5.3–6.0 on #1c1c1e · 4.5–4.9 on #2c2c2e */
+    --monogram-fg-mix: 50%;      /* the tint needs more ink in dark: >= 4.5 also on #2c2c2e (W14) */
     --acct-card: #3a3a3c;
     --acct-ring: inset 0 0 0 0.5px rgba(255, 255, 255, 0.14);
     --chart-grid: #38383a;
@@ -284,6 +287,7 @@ html { font-size: 106.25%; }
     --data-track: #3a3a3c;
     --data-soft: #8e8e93;      /* 5.2 on #1c1c1e */
     --meter-warn-track: #44371c;
+    --meter-warn-fill: var(--warning);
     --meter-over-track: #422224;
     --mat-bar: rgba(18, 18, 20, 0.8);
     --mat-glass: rgba(28, 28, 30, 0.88);
@@ -323,7 +327,7 @@ html { font-size: 106.25%; }
   --tint-fill: #0071e3;
   --tint-fill-pressed: #0062c4;
   --tint-soft: #12263d;
-  --tint-tab: #2997ff;
+  --tint-tab: #5ab0ff;       /* >= 4.5 on #3a3a3c behind the glass (W14) */
   --tab-inactive: #aeaeb2;
   --focus: #2997ff;
   --money-in: #30d158;
@@ -345,6 +349,7 @@ html { font-size: 106.25%; }
   --series-other: #636366;
   --avatar-bg-mix: 22%;
   --avatar-fg-mix: 65%;
+  --monogram-fg-mix: 50%;      /* the tint needs more ink in dark: >= 4.5 also on #2c2c2e (W14) */
   --acct-card: #3a3a3c;
   --acct-ring: inset 0 0 0 0.5px rgba(255, 255, 255, 0.14);
   --chart-grid: #38383a;
@@ -354,6 +359,7 @@ html { font-size: 106.25%; }
   --data-track: #3a3a3c;
   --data-soft: #8e8e93;
   --meter-warn-track: #44371c;
+  --meter-warn-fill: var(--warning);
   --meter-over-track: #422224;
   --mat-bar: rgba(18, 18, 20, 0.8);
   --mat-glass: rgba(28, 28, 30, 0.88);
@@ -457,6 +463,8 @@ button, input, select, textarea { font: inherit; color: inherit; letter-spacing:
 input, select, textarea { font-size: max(16px, 1rem); }
 button { cursor: pointer; -webkit-touch-callout: none; }
 a { color: var(--tint); text-decoration: none; }
+/* a link inside running text is underlined, so it is not told apart by colour alone (WCAG 1.4.1, W12) */
+.section-foot a, p a:not(.btn):not(.demo-pill):not(.card-link):not(.hero-link) { text-decoration: underline; text-underline-offset: 2px; }
 /* No link preview or „Kopieren" callout on a long press of chrome; no text selection on bars and titles (W07).
    Text people copy stays selectable: IBANs and codes (.mono), the letter preview, notes. */
 a, .tabbar, .wallet-strip { -webkit-touch-callout: none; }
@@ -600,7 +608,9 @@ svg.chev.down { width: 15px; height: 9px; transition: transform var(--dur-base) 
   position: fixed; top: 0; left: 0; right: 0; z-index: var(--z-navbar);
   height: calc(var(--safe-top) + var(--navbar-h));
   padding: var(--safe-top) max(var(--gutter), var(--safe-right)) 0 max(var(--gutter), var(--safe-left));
-  display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 8px;
+  /* the sides keep at least their own width (‹ Verträge, the buttons); the compact title takes what is left
+     and ends in „…" before it would touch them */
+  display: grid; grid-template-columns: minmax(max-content, 1fr) minmax(0, auto) minmax(max-content, 1fr); align-items: center; gap: 8px;
   opacity: 0; pointer-events: none;
   transition: opacity var(--dur-fast), background-color var(--dur-fast), box-shadow var(--dur-fast);
 }
@@ -810,6 +820,14 @@ a.item:active, button.item:active, label.item:active { background: var(--fill-pr
 /* flex-basis auto and a near-zero shrink weight: Chromium cuts a title after shrinking it by 0.03 px */
 .item.setting > .body { flex: 1 0.001 auto; }
 .item.setting > .value { flex: 0 100 auto; min-width: 0; }
+/* When the row is narrow for its text size (about 150 % text and more on a phone), a settings value moves
+   under its title instead of ending in „…" (W13). */
+.group:has(> .item.setting > .value) { container-type: inline-size; }
+@container (max-width: 15rem) {
+  .item.setting:has(> .value) { flex-wrap: wrap; row-gap: 0; }
+  .item.setting > .value { order: 5; flex: 1 0 100%; max-width: none; padding-left: 41px; text-align: left; white-space: normal; overflow-wrap: break-word; }
+  .item.setting.no-lead > .value { padding-left: 0; }
+}
 /* Without a value to give way (a lead, a check, a radio, a chevron only), a shrink weight below 1
    would let the body keep most of its unwrapped width and run out of the row: a long meta must wrap. */
 .item.setting:not(:has(> .value)) > .body { flex: 1 1 auto; }
@@ -859,7 +877,7 @@ a.item:active, button.item:active, label.item:active { background: var(--fill-pr
 .avatar[data-group="freizeit"] { --c: var(--cat-freizeit); }
 .avatar[data-group="reisen"] { --c: var(--cat-reisen); }
 .avatar[data-group="versicherungen"] { --c: var(--cat-versicherungen); }
-.avatar.monogram { --c: var(--tint-fill); font: var(--t-footnote); font-weight: 700; letter-spacing: 0; }
+.avatar.monogram { --c: var(--tint-fill); font: var(--t-footnote); font-weight: 700; letter-spacing: 0; color: color-mix(in srgb, var(--c) var(--monogram-fg-mix), var(--ink)); }
 .avatar.monogram.lg { font: var(--t-headline); font-weight: 700; }
 @supports not (background: color-mix(in srgb, red 50%, blue)) {
   .avatar, .sheet .avatar { background: var(--fill); color: var(--ink-2); }
@@ -901,12 +919,14 @@ a.item:active, button.item:active, label.item:active { background: var(--fill-pr
 /* ---------------- 4.11 buttons ---------------- */
 .btn {
   position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 8px;
-  min-height: 44px; padding: 0 20px; border: 0; border-radius: var(--r-pill); cursor: pointer;
-  font: var(--t-headline); letter-spacing: var(--ls-headline); text-decoration: none; white-space: nowrap;
+  min-height: 44px; padding: 10px 20px; border: 0; border-radius: var(--r-pill); cursor: pointer;
+  font: var(--t-headline); letter-spacing: var(--ls-headline); text-decoration: none; white-space: normal; text-align: center;
   background: var(--tint-soft); color: var(--tint);
   transition: transform var(--dur-press), background var(--dur-press), opacity var(--dur-fast);
 }
 .btn:active { transform: scale(var(--press-scale)); }
+/* a filled or tinted button is 50 px and wraps its label at large text sizes instead of cutting it (W13) */
+.btn:not(.plain):not(.ghost):not(.small):not(.icon):not(.danger) { min-height: 50px; }
 .btn.primary { background: var(--tint-fill); color: #fff; min-height: 50px; padding: 0 24px; }
 .btn.primary:active { background: var(--tint-fill-pressed); }
 .btn.block { width: 100%; min-height: 50px; }
@@ -921,6 +941,8 @@ a.item:active, button.item:active, label.item:active { background: var(--fill-pr
 .btn.icon::after { content: ""; position: absolute; inset: -4px; border-radius: 50%; }
 .btn.ghost.icon, .btn.plain.icon { background: none; color: var(--glyph); }
 .btn:disabled, .btn[aria-disabled="true"] { opacity: 0.4; pointer-events: none; }
+/* a „Sichern" whose form is not complete yet: dimmed, still tappable (it then shows what is missing, W12) */
+.btn.is-incomplete { opacity: 0.4; }
 .btn.loading { opacity: 1; }
 .btn[aria-busy="true"] { pointer-events: none; }
 .btn svg { width: 20px; height: 20px; }
@@ -1038,7 +1060,8 @@ p .linklike, .text .linklike, .small .linklike { min-height: 0; display: inline;
 .menu-item + .menu-item::before { content: ""; position: absolute; top: 0; left: 0; right: 0; border-top: 0.5px solid var(--separator); }
 .menu-item .menu-check { position: absolute; left: 14px; width: 16px; height: 16px; color: var(--tint); }
 .menu-item.danger { color: var(--critical-text); }
-.menu-item:active, .menu-item:focus-visible { background: var(--fill-pressed); outline: none; }
+.menu-item:active { background: var(--fill-pressed); outline: none; }
+.menu-item:focus-visible { background: var(--fill-pressed); outline: 3px solid var(--focus); outline-offset: -3px; }
 .menu-sep { height: 8px; background: var(--fill); }
 @media (hover: hover) { .menu-item:hover { background: var(--fill-pressed); } }
 
@@ -1129,7 +1152,7 @@ table.data tr:last-child td { border-bottom: 0; }
 .meter { position: relative; height: 8px; border-radius: 4px; background: var(--meter-track); overflow: visible; }
 .meter > span { position: absolute; inset: 0 auto 0 0; border-radius: 4px; background: var(--meter-fill); max-width: 100%; }
 .meter.warn { background: var(--meter-warn-track); }
-.meter.warn > span { background: var(--warning); }
+.meter.warn > span { background: var(--meter-warn-fill, var(--warning)); }
 .meter.over { background: var(--meter-over-track); }
 .meter.over > span { background: var(--critical); }
 .meter.over:not(.mp-row > .meter) > span { width: 100% !important; }
@@ -1184,9 +1207,12 @@ table.data tr:last-child td { border-bottom: 0; }
 .empty-icon, .empty > svg.icon { width: 64px; height: 64px; border-radius: 50%; background: var(--fill); color: var(--ink-2); display: grid; place-items: center; flex: none; margin-bottom: 4px; }
 .empty > svg.icon { padding: 18px; }
 .empty-icon svg { width: 28px; height: 28px; }
-.empty h3 { font: var(--t-title3); font-weight: 700; letter-spacing: var(--ls-title3); margin: 0; }
+.empty h2, .empty h3 { font: var(--t-title3); font-weight: 700; letter-spacing: var(--ls-title3); margin: 0; }
 .empty p { font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); max-width: 32ch; margin: 0; }
 .empty-action, .empty .empty-actions, .empty .row { margin-top: 8px; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+/* every button of an empty state has the same width (W21) */
+.empty-action { align-items: stretch; width: min(100%, 20rem); }
+.empty-action > .btn, .empty-action > div > .btn { width: 100%; }
 .skeleton { background: var(--fill); border-radius: 6px; display: block; }
 .skeleton-page { padding-top: 8px; }
 /* the view went on screen before the page had drawn anything (W05): a calm spinner, never an empty view */
@@ -1247,7 +1273,13 @@ table.data tr:last-child td { border-bottom: 0; }
 /* 44 × 44 target: from the sheet's top edge down into the (non-interactive) middle of the title row;
    the lead and trail buttons are positioned later in the tree, so they stay on top where they meet it */
 .sheet-grabber::after { content: ""; position: absolute; left: -4px; right: -4px; top: -6px; bottom: -33px; }
-/* lead and trail keep their width; the title stays centred and wraps to a second line when it does not fit (W08) */
+/* lead and trail keep their width; the title stays centred and wraps to a second line when it does not fit (W08).
+   When even its longest word does not fit between them, dom.js sets .stacked: the title takes its own row (W13). */
+.sheet-head.stacked { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-areas: "lead trail" "title title"; row-gap: 0; padding-bottom: 8px; }
+.sheet-head.stacked > .sheet-title { min-width: 0; }
+.sheet-head.stacked > .sheet-lead { grid-area: lead; }
+.sheet-head.stacked > .sheet-trail { grid-area: trail; }
+.sheet-head.stacked > .sheet-title { grid-area: title; }
 .sheet-head {
   flex: none; display: grid; grid-template-columns: minmax(max-content, 1fr) minmax(0, max-content) minmax(max-content, 1fr);
   align-items: center; gap: 8px; min-height: 56px; padding: 0 16px; touch-action: none;
@@ -1350,6 +1382,11 @@ table.data tr:last-child td { border-bottom: 0; }
 .form-row.total::before { border-top: 1px solid var(--separator-strong) !important; left: 16px !important; }
 .form-row .num, .form-row .amount { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .form-row:focus-within { background: none; }
+/* a visible ring on the row of a focused field (the fields themselves draw none, W14) */
+.form-row:has(:focus-visible), .form-row.as-button:focus-visible, .bk-amount:has(.amount-input:focus-visible), .vt-amount-in:has(.amount-input:focus-visible),
+.ms-amount:has(.amount-input:focus-visible), .bu-amount:has(.amount-input:focus-visible) {
+  outline: 3px solid var(--focus); outline-offset: -3px; border-radius: inherit;
+}
 .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 16px; min-width: 0; }
 .field > span, .field > label, .field > .label { font: var(--t-footnote); font-weight: 600; letter-spacing: var(--ls-footnote); color: var(--ink-2); }
 .field .help, .help { font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--ink-2); }
@@ -1444,7 +1481,8 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; }
   background: var(--acct-sheen), var(--acct); color: var(--acct-ink);
   box-shadow: var(--shadow-wallet), var(--acct-ring); text-decoration: none; transition: transform var(--dur-press);
 }
-.wallet-strip + .wallet-strip { margin-top: -8px; }
+.wallet-item { position: relative; display: flex; flex-direction: column; }
+.wallet-strip + .wallet-strip, .wallet-item + .wallet-item { margin-top: -8px; }
 .wallet-strip:active { transform: scale(0.98); }
 .wallet-strip:focus-visible { outline-offset: 2px; }
 .ws-top { display: flex; align-items: flex-start; gap: 8px; font: var(--t-headline); letter-spacing: var(--ls-headline); min-width: 0; }
@@ -1705,11 +1743,12 @@ ul.gate-steps, .gate-steps { text-align: left; margin: 0 0 20px; }
   display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 4px 4px 4px 12px;
   border-radius: var(--r-sm); background: var(--fill);
 }
-/* wraps only between words, never inside „--jahr" or „auto-entsperren" */
+/* one line; a long command scrolls inside its chip (W21), never broken inside „--jahr" or „auto-entsperren" */
 .cmd-text {
   flex: 1 1 auto; min-width: 0; color: var(--ink); font: var(--t-footnote); font-family: var(--font-mono); letter-spacing: 0;
-  white-space: normal; word-break: normal; overflow-wrap: break-word; hyphens: manual; user-select: all; -webkit-user-select: all;
+  white-space: nowrap; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; user-select: all; -webkit-user-select: all;
 }
+.cmd-text::-webkit-scrollbar { display: none; }
 .cmd-word { white-space: nowrap; }
 .cmd-copy { flex: none; }
 .btn.plain.cmd-help { align-self: flex-start; min-height: 44px; margin: 2px 0 0 -8px; font: var(--t-subhead); letter-spacing: var(--ls-subhead); }
@@ -1858,3 +1897,31 @@ ol.steps li { margin-bottom: 8px; }
   .status-dot, .check-circle.done, .switch:checked { forced-color-adjust: none; }
   .chart .series-line, .chart .col.sel { stroke: Highlight; }
 }
+
+/* ---------------- large text (W13): 1rem ≥ 28 px, set by app.js as html.large-text ---------------- */
+/* Rows stack: title and meta take the full width, the amount gets its own line under them. */
+:root.large-text .item:not(.date-lead):not(.switch-row) { flex-wrap: wrap; row-gap: 2px; }
+:root.large-text .item:not(.date-lead):not(.switch-row) > .body { flex: 1 1 0; min-width: 60%; }
+:root.large-text .item:not(.date-lead) > .end { order: 5; flex: 1 0 100%; max-width: none; align-items: flex-start; text-align: left; }
+:root.large-text .item:not(.no-lead):not(.date-lead) > .end { padding-left: 48px; }
+:root.large-text .item > .value { order: 5; flex: 1 0 100%; max-width: none; text-align: left; white-space: normal; }
+:root.large-text .item:not(.no-lead) > .value { padding-left: 48px; }
+:root.large-text .item > .btn.small, :root.large-text .item.is-next > .btn { order: 6; margin-left: 40px; }
+:root.large-text .item .title, :root.large-text .item .meta { white-space: normal; overflow-wrap: break-word; }
+:root.large-text .item.date-lead { grid-template-columns: max-content minmax(0, 1fr); grid-template-areas: "lead title" "lead meta" "lead end"; }
+:root.large-text .item.date-lead:has(> svg.chev) { grid-template-columns: max-content minmax(0, 1fr) max-content; grid-template-areas: "lead title chev" "lead meta chev" "lead end chev"; }
+:root.large-text .item.date-lead > .end { justify-self: start; align-items: flex-start; }
+:root.large-text .section-head { flex-wrap: wrap; }
+/* a form row: the label above its field */
+:root.large-text .form-row:not(.total) { flex-direction: column; align-items: stretch; gap: 2px; padding-top: 8px; padding-bottom: 8px; }
+:root.large-text .form-row > label, :root.large-text .form-row > .label { min-width: 0; }
+:root.large-text .form-row input:not([type="checkbox"]):not([type="radio"]), :root.large-text .form-row select, :root.large-text .form-row textarea,
+:root.large-text .form-row .form-value { text-align: left; justify-content: flex-start; margin-left: 0; }
+:root.large-text .form-row .date-field { justify-content: flex-start; }
+:root.large-text .hero-value { white-space: normal; overflow-wrap: anywhere; }
+:root.large-text .hint .subject { white-space: normal; overflow-wrap: break-word; }
+/* a Wallet strip: the name takes the width, the balance its own line */
+:root.large-text .ws-top { flex-wrap: wrap; }
+:root.large-text .ws-name { flex: 1 1 0; min-width: 60%; -webkit-line-clamp: unset; line-clamp: none; display: block; }
+:root.large-text .ws-balance { flex: 1 0 100%; margin-left: 28px; }
+:root.large-text .chart-captions > .cap { white-space: normal; }

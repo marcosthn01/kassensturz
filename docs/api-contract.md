@@ -27,7 +27,14 @@ types), the error codes, and the push kinds.
   „Überall abmelden" and other visitors' sessions (§3.1), the duplicate Hinweis link and the answer-first Hinweis
   bodies (§2.10), demo-safe CSV import and demo removal (§3.13, §3.15), the verbatim merchant rename (§3.4), the
   6-period budget suggestions (§3.6), the group name „Sparen & eigene Konten" (§2.3) and the masked `address` of the
-  mail status (§3.20).
+  mail status (§3.20). **Backend fixes (round 1)** added: label months by the salary's own month, periods back to the
+  first booking and the late salary (`salary_late`, §2.1, §2.6), `usual_rest` and the status rule (§2.6), the pending
+  match of expected contract bookings (§2.6), the budget amount history, full carry and calm „wird knapp" (§2.8, §3.6),
+  calendar-month notice deadlines and the preset `min_term` (§3.8), split parts in `capital_income_ytd` (§3.10), the
+  CSV target account rules, bank layouts, `created` and the balance rules (§3.15), the bank list without Enable Banking
+  for other banks (§3.12), the 4-accesses-a-day budget of a bank connection (§2.12), the IBAN-masked search (§3.4),
+  `Cache-Control: no-cache`, the build id and gzip of the web files (§1.1), the 403 of `POST /api/demo/remove` on a
+  test copy (§3.13), Apple Pay matching (§3.18) and the 404 for impossible ids (§1.3).
 - Ground truth is `kassensturz/api/app.py`; the shapes here are covered by tests
   (`tests/test_redesign.py`, `tests/test_api.py`).
 - Precedence: `docs/build-plan.md` > `docs/security-model.md` > `docs/design-spec.md`. Every place where
@@ -46,7 +53,9 @@ types), the error codes, and the push kinds.
 | CSRF | **Every request that is not `GET`/`HEAD`** under `/api/` (except `/api/hooks/…`) must carry `X-Kassensturz: 1`. If the browser sends an `Origin` header, it must be exactly our origin (mac mode: `https://<pinned host>`; elsewhere the page's own origin). Otherwise: **403** `{"detail": "Ungültige Anfrage."}`. Never send `Origin` yourself; `fetch` does it. |
 | Activity | Send `X-Kassensturz-Activity: 1` **only on requests the user started** (a tap, a page opened by the user, a form sent). **Never** on `/api/jobs*`, `/api/auth/state`, polling, timers, auto-refresh or prefetch. Only these requests restart the idle timer (§1.5). The server ignores the header on `/api/jobs*`, `/api/auth/state` and `/api/health`. |
 | Session | Cookie `ks_session` (dev mode, test instance) or `__Host-ks_session` (mac mode: `Secure; HttpOnly; Path=/; SameSite=Strict`, no `Domain`), `Max-Age` 30 days. The client never reads or sets it. Every `/api/` path except `/api/auth/*`, `/api/health`, `/api/eb/callback`, `/api/hooks/*` and `/api/emergency/bank` needs it. Missing, ended or older than 30 days: **401** `{"detail": "Bitte anmelden.", "login": true}`. |
-| Caching | All `/api/` responses carry `Cache-Control: no-store`. The service worker must never cache `/api/`. |
+| Caching | All `/api/` responses carry `Cache-Control: no-store`. The service worker must never cache `/api/`. Every other response (the web files, `/`, `/sw.js`) carries `Cache-Control: no-cache` and an `ETag`: the browser revalidates (304) instead of running old files after an update. |
+| Build id | `GET /` (index.html) and `GET /sw.js` are served with the placeholder `__KS_BUILD__` replaced by the build id (`{version}-{first 10 hex of sha256 over every file under web/, sorted path + bytes}`), in `<meta name="ks-build" content="__KS_BUILD__">` and `const CACHE = "kassensturz-shell-__KS_BUILD__"`. A new version therefore installs a new service worker and cache on the next start. |
+| Compression | Web text files (js, css, html, webmanifest, svg) over 1 KB are sent gzip-compressed when the request accepts gzip (`Vary: Accept-Encoding`). `/api/` answers are never compressed. |
 | Body caps | Checked before the body is read: `/api/auth/*` and `/api/emergency*` 4 KB, `/api/hooks/*` 20 KB, `/api/import/csv` 20 MB + 64 KB, everything else 256 KB. Over the cap: **413** `{"detail": "Die Anfrage ist zu groß."}`. |
 | Unknown paths | Any unknown `/api/…` path or method: **404** `{"detail": "Nicht gefunden."}` (after the login check: without a session it is 401). |
 | Network gate (Mac) | On the real installation every request — pages, static files, `/api/…` — is answered only when it comes through `tailscale serve` from a **pinned device of the owner** (security-model §3.5). Anything else gets **403 with an empty body** (no JSON, no `detail`): show „Kassensturz ist von diesem Gerät aus nicht erreichbar." The client cannot do anything about it; the owner adds the device on the Mac (`kassensturz geraete hinzufuegen`). |
@@ -76,7 +85,7 @@ Every error body is a JSON object with a German `detail` string, plus the extra 
 | 401 | Wrong password (`/api/auth/*`, `/api/emergency/bank`) or throttled („Zu viele Fehlversuche …") | `{detail}` (no `login`, no `locked`) |
 | 403 | Missing `X-Kassensturz` header or a foreign `Origin`; an action the test instance refuses; a password endpoint (Terminal only) | `{detail}` |
 | 403 | **Step-up** needed: the last password entry is older than 120 s | `{detail: "Bitte bestätige das mit deinem Passwort.", step_up: true}` → confirm, retry once (§1.5) |
-| 404 | Unknown id, or no period with data | `{detail}` (e.g. `"Kein Zeitraum mit Daten."`) |
+| 404 | Unknown id, or no period with data; an id beyond SQLite's integers (≥ 2^63) answers `{detail: "Nicht gefunden."}` | `{detail}` (e.g. `"Kein Zeitraum mit Daten."`) |
 | 409 | Bank consent renewal outside its window | `{detail, renewal_allowed: false}` |
 | 409 | The owner must act first (e.g. give a bank consent) | `{detail}` |
 | 413 | Body over its cap | `{detail: "Die Anfrage ist zu groß."}` |
@@ -348,16 +357,16 @@ creditor id and mandate reference), within ±20 % of the amount and inside the c
 |---|---|---|
 | `category_id` | int | |
 | `key`, `name`, `icon`, `group_key` | string | |
-| `amount` | int | Budget per period |
+| `amount` | int | Budget per period: the amount valid at the period's start (a changed amount applies from the period it was changed in; earlier periods keep theirs) |
 | `rollover` | bool | Rest in den nächsten Gehaltsmonat übertragen |
-| `carry` | int | Carried over from earlier periods (negative = overspent before) |
-| `available` | int | `amount + carry` |
+| `carry` | int | Carried over from every earlier period since the budget began (negative = overspent before). Each period adds its own amount minus its spending; the running carry never goes below minus one period's amount, so `available` is never negative |
+| `available` | int | `amount + carry` (≥ 0) |
 | `spent` | int | In this period |
 | `left` | int | `available − spent` |
-| `projected` | int | Spent + usual spending for the days left |
+| `projected` | int | Spent + the usual spending outside contracts per day (last 90 days, bookings of a contract left out) × days left + the contract payments of the category still expected in the period |
 | `per_day` | int | What may still be spent per remaining day (0 for a past period or when nothing is left) |
 | `ratio` | number | `spent / available` |
-| `state` | `ok`\|`warn`\|`over` | `over` when `spent > available`; else `warn` („wird knapp") when `ratio ≥ 0.8` or `projected > available`; else `ok` |
+| `state` | `ok`\|`warn`\|`over` | `over` when `spent > available`; else `warn` when `ratio ≥ 0.8` („fast aufgebraucht") or when the projection is clearly over („wird knapp": `projected > available × 1.10` and `projected − available ≥ 20 €`, and in the first 7 days of a period only when more than half of `available` is already spent); else `ok` |
 | `nested_in` | int\|null | A sub-category budget whose main category has a budget too: that main category's id (its budget already contains this spending and amount). `null` for a budget that stands on its own. **Leave nested budgets out of every sum** (or use `GET /api/budgets` → `total`). |
 
 ### 2.9 Contract
@@ -488,7 +497,7 @@ pushed once with the always-on kind `consent_expiry` (§4) and disappears by its
 | `title` | string | „DKB aktualisieren" |
 | `status` | `running`\|`done`\|`error`\|`needs_user`\|`cancelled` | |
 | `log` | string[] | Last ≤ 8 progress lines („Lade DKB Girokonto ··5678 …") |
-| `result` | object\|null | When done: counts (`buchungen_neu`, `konten`, `auswertung`) |
+| `result` | object\|null | When done: counts (`buchungen_neu`, `konten`, `auswertung`). When the run did not contact the bank (the bank allows 4 accesses per 24 hours, security-model §3.4): `{buchungen_neu: 0, text}` with the fixed sentence „Gerade aktualisiert." or „Die Bank erlaubt 4 Abrufe am Tag. Der nächste geht ab {HH:MM} Uhr." (also the last `log` line); the job is `done` and the connection keeps its status |
 | `error` | string\|null | Always a fixed German sentence; show it as is |
 | `error_kind` | string\|null | §5.4; null while running or when done |
 | `attempts_left` | null | Always null (no read-only connector reports login attempts) |
@@ -719,7 +728,7 @@ Query (all optional):
 
 | Param | Meaning |
 |---|---|
-| `q` | Text search (merchant, counterparty, purpose, note, tags), or an amount (`49,99`) to match the absolute amount |
+| `q` | Text search (merchant, counterparty, purpose, note, tags), or an amount (`49,99`) to match the absolute amount; a whole number (`2051`) matches the amount or the text. The text search sees the texts **as every answer shows them, IBANs masked** („DE…2051", security-model §3.23): searching for the digits of a masked IBAN finds nothing, its last four digits do. `%` and `_` are searched literally |
 | `account` | Comma-separated account ids, or `shared` (Gemeinschaftskonten) / `private` |
 | `category` | Category id; a main category includes its sub-categories |
 | `start`, `end` | Date range (booking date) |
@@ -934,6 +943,8 @@ the history is shorter; `suggested` rounded up to 10 €) are always for now.
 
 #### `PUT /api/budgets/{category_id}`
 Body `{amount_cents: int > 0}` or `{amount: amount text}`, plus `rollover?: bool`. Creates or replaces. → `{ok: true}`.
+A changed amount is stored in the budget's amount history (table `budget_amounts`, migration 9) valid from the
+current period's start: the running period and later ones use it, past periods keep the amount they had.
 Errors 400 `"Bitte einen Betrag angeben."`, 404 unknown category.
 
 #### `DELETE /api/budgets/{category_id}`
@@ -1078,7 +1089,7 @@ changes immediately (next `GET /api/overview`).
 | `change_since_start` | int\|null | Change since `history[0].date` (kept for older pages) |
 | `positions` | `[{id, account_id, account_name, isin, name, quantity, price, value_cents, cost_cents, currency, updated_at}]` | Depot positions. For Trade Republic they come from the imported CSV trade history (§3.15): `quantity` = buys − sells, `price` = the last price in the export, `cost_cents` = average cost. `updated_at` = **Stand des Kurses**: for positions from a CSV export the time of the trade whose price is used (ISO timestamp, or a date `YYYY-MM-DD` when the export has no time), never the import time; show „Kurs vom {date}". Live sources (none today) would use the time of their price. |
 | `emergency` | `{reserves, monthly_expenses, months: number\|null, target_months, basis_months?}` | Notgroschen |
-| `capital_income_ytd` | int | Kapitalerträge this calendar year: sum of „Zinsen & Dividenden" bookings (not excluded, not transfers; tax corrections lower it) |
+| `capital_income_ytd` | int | Kapitalerträge this calendar year: sum of the booked „Zinsen & Dividenden" bookings and its sub-categories (not excluded, not transfers, not on hidden accounts; tax corrections lower it). Split bookings count by their parts: only a part in this category counts, also when the booking itself is elsewhere. Realised gains from sales are **not** included (not reliably computable from the exports; the page says so) |
 | `capital_income_year` | int | The year |
 | `saver_allowance` | int | Sparer-Pauschbetrag (setting `saver_allowance_cents`, default 100000) |
 
@@ -1151,7 +1162,8 @@ The connect assistant's list. `q` filters by name (case-insensitive, ≤ 60 char
  }],
  test_instance: bool}
 ```
-DKB: `enablebanking` (recommended) then `csv` (for the Visa card). Trade Republic: `csv` only.
+DKB: `enablebanking` (recommended) then `csv` (for the Visa card). Every other bank, Trade Republic included: `csv`
+only (recommended, `needs_setup` false): Enable Banking is set up only for the DKB (build-plan §1.7).
 
 #### `GET /api/connectors`
 → `[{type: "enablebanking", label, institution, description, fields: [], auto_hours, needs_authorization: true,
@@ -1206,16 +1218,17 @@ Loads the sample household (14 months). → `{transactions: {…}, pipeline: {�
 The household shows every block: salary, rent and subscriptions, a joint account, a Visa card, Tagesgeld,
 a Trade Republic account and depot; four budgets: Lebensmittel (650 €, with Übertrag), Shopping (300 €; „überschritten"
 while the MediaMarkt purchase of 10 days ago lies in the period), and Essen & Trinken and Freizeit, whose amounts (whole
-10 €, at least 50 €) are fitted to the generated spending on the day the demo is loaded so that both read „wird knapp"
-— on every day of a period, its first day included (tested for several dates). A test copy loads the demo when it
-starts, so it shows two „wird knapp" budgets on any day; only a server that keeps running for days with the same demo
-drifts (no new bookings come in). Further: a yearly and a quarterly contract (Rücklage),
+10 €, at least 50 €) are fitted to the generated spending on the day the demo is loaded (never over). Under the calm
+„wird knapp" rule (§2.8) they usually read `ok`: a budget only warns when its projection is clearly over. Further: a yearly and a quarterly contract (Rücklage),
 a price increase within 60 days (Netflix), O2 with „1 Monat zum Laufzeitende" and `cancel_by` in 11 days,
 the Sparziel „Urlaub Kreta", a Kontowecker on the joint account, the Stichwort „Urlaub Kreta", and a Rückblick
 Hinweis in the first days of the period.
 
 #### `POST /api/demo/remove`
-→ `{ok: true}`. Removes the sample data, its budgets, goal and Kontowecker state. **It never deletes a real booking:**
+→ `{ok: true}`. **403** on a test copy („In der Testversion bleiben die Beispieldaten für alle Besucher."): there the
+sample household is shared by every visitor; it is loaded afresh at every start and once a day, and whatever a visitor
+wrote (Sparziele, budgets, contracts, own rules and categories, names) goes with it. Removes the sample data, its
+budgets, goal and Kontowecker state. **It never deletes a real booking:**
 a sample account that holds anything that is not sample data (a booking typed by hand, an Apple-Pay payment, a CSV
 booking — any `source` other than `demo` —, or an Apple-Pay event or depot position that is not from the sample
 household) becomes a normal account (`demo` 0, no connection) and keeps those; only its sample bookings are deleted
@@ -1252,11 +1265,29 @@ Body `{pattern: string (≤ 100), category_id: int, amount_sign?: -1|0|1}`. → 
 ### 3.15 Import and export
 
 #### `POST /api/import/csv`
-Multipart form: `file` (the CSV, ≤ 20 MB), optional `account_id`. Recognises DKB (giro, Visa, 2023 format),
-Trade Republic Transaktionsexport and generic CSVs; duplicates are skipped.
-→ `{format: string, account_id: int, inserted: int, skipped: int, warnings: string[], contracts: int,
-depot_account_id: int|null}`. 400 with a German reason when nothing could be read; **403** on the test instance
-(„In der Testversion lassen sich keine Kontoauszüge einlesen …").
+Multipart form: `file` (the CSV, ≤ 20 MB, ≤ 50.000 bookings), optional `account_id`. Recognises DKB (giro, Visa,
+2023 and 2024 formats), Trade Republic Transaktionsexport, ING, Sparkasse (CAMT), comdirect (only its Girokonto
+section; Kreditkarte and Depot sections are skipped with a warning), Volksbank (old and new), Commerzbank,
+Postbank/Deutsche Bank, Consorsbank, N26 (old and new) and similar CSVs; duplicates are skipped. UTF-16, any line
+ending and Excel's quoting are understood; a line that cannot be read is reported in `warnings` („{n} Zeilen konnten
+nicht gelesen werden.").
+→ `{format: string, account_id: int, created: bool, inserted: int, skipped: int, warnings: string[], contracts: int,
+depot_account_id: int|null}` (`created`: a new account was made for the file). 400 with a German reason when nothing
+could be read („Die Datei ist keine lesbare CSV-Datei. Bitte die Originaldatei aus dem Online-Banking wählen, nicht
+eine in Excel oder Numbers gespeicherte.", „Die Datei hat mehr als 50.000 Buchungen. Exportiere einen kürzeren
+Zeitraum.", …); **403** on the test instance („In der Testversion lassen sich keine Kontoauszüge einlesen …").
+**Target account** without `account_id`: the account with the file's own IBAN (preamble or own-account column, never
+a counterparty's); a credit card by type `credit` and the card's last four digits (`external_id` `csv:card:{last4}`);
+Trade Republic its one account; a file without IBAN the one account remembered for its bank (`csv:bank:{bank}`), never
+one per file name. **A new account's name** never comes from the file name and never holds an IBAN: „{Bank} Konto ··1234"
+(last four digits of the IBAN), „DKB Kreditkarte ··1234", „Importiertes Konto" without a known bank; at most 60
+characters. A „Gemeinschaftskonto" (or an export with two holders) is created with `shared` 1. **Balance**: only a
+balance the file really holds (ING „Saldo", comdirect „Neuer Kontostand", Postbank „Kontostand", Volksbank „Saldo nach
+Buchung" of the newest row, the DKB preamble), dated by the file, and only when that date is not older than the stored
+one; any other file leaves the balance alone (a new account then has none, `null`, and the owner can enter it).
+Trade Republic: after every import the cash balance is the sum of all booked cash bookings of the account, dated by
+the newest one; `warnings` says „Exportiere den ganzen Zeitraum …" when the file does not reach back to the oldest
+stored booking.
 **Never into sample data:** the automatic recognition (no `account_id`: by IBAN, card number, or the Trade Republic
 account) only ever picks a real account (`demo` 0); with the sample household loaded a real export gets its own new
 account, even when its IBAN equals a sample IBAN. An `account_id` of a sample account answers **400** „Beispielkonten
@@ -1379,6 +1410,11 @@ when the vault is locked („Mitteilungen gehen nur, solange der Tresor entsperr
 The link of the iPhone Shortcut can only **write** payments, never read. Only a SHA-256 hash of its token is stored
 (security-model §3.15), so the server cannot show the link again: it is shown **once**, right after „Link erneuern".
 Logout everywhere (default) and the Notfall-Sperre make the old link stop working.
+A payment counts at once as a vorgemerkt booking. It is linked to the bank's booking of the same amount (a day before
+to 8 days after) that names the shop (the first five letters of its name in the counterparty or merchant), or — without
+such a name — to the only booking of that amount within a day of the payment; never to an unrelated booking of the
+same amount days later. After 14 days without a booking the vorgemerkt booking stops counting; after 22 days the
+payment is given up and no longer looked at.
 
 #### `GET /api/wallet`
 No state change; no link. → `{has_link: bool, available: bool, cards: string[], mapping: {card: account_id},

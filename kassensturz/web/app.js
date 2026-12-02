@@ -26,8 +26,8 @@ import {
   api, ApiError, endEpoch, idleSince, lastContact, latestBuild, lockSession, logout, onApi, OFFLINE_TEXT, setPasswordPrompt, setSessionActive,
 } from "./lib/api.js";
 import {
-  $, busy, closeAllSheets, closeMenus, emptyState, ensureToastHost, fitMetas, focusKey, html, icon, LOGO, menu, mount, noteNavigation, pageHeader,
-  refocus, sheet, shellState, showError, toast,
+  $, busy, closeAllSheets, closeMenus, emptyState, ensureToastHost, fitMetas, focusKey, html, icon, LOGO, menu, mount, normalizeHeadings, noteNavigation,
+  pageHeader, refocus, sheet, shellState, showError, toast,
 } from "./lib/dom.js";
 import { timeHM } from "./lib/format.js";
 import { followJob } from "./lib/jobs.js";
@@ -241,7 +241,7 @@ export function themeValue() {
   return theme === "light" || theme === "dark" ? theme : "auto";
 }
 
-const THEME_LABELS = Object.freeze({ auto: "Automatisch", light: "Hell", dark: "Dunkel" });
+export const THEME_LABELS = Object.freeze({ auto: "Automatisch", light: "Hell", dark: "Dunkel" });
 
 function shell() {
   const sideLinks = TABS.map((t) => html`<a class="side-link" href="#/${t.key}" data-nav="${t.key}">${tabIcon(t.icon)}<span>${t.label}</span></a>`);
@@ -451,18 +451,53 @@ function loadFailedView(view, route) {
   });
 }
 
+const SLOW_IMPORT_MS = 2500;
+const IMPORT_LIMIT_MS = 20000;
+
+/** Does the Mac answer at all (GET /api/auth/state, passive, 5 s)? */
+async function macAnswers() {
+  try {
+    await api.get("/api/auth/state", { passive: true, timeout: 5000 });
+    return true;
+  } catch (error) {
+    return !(error instanceof ApiError && error.offline);
+  }
+}
+
+/**
+ * Import a page module. A Mac that does not answer never answers the import either: after 2,5 s the shell
+ * asks /api/auth/state, and when that fails too it stops waiting (an error with `ksOffline`), so the offline
+ * notice shows within about ten seconds. A module that is still loading while the Mac answers gets 20 s.
+ */
+async function importPage(name) {
+  const loading = import(`./pages/${name}.js`);
+  loading.catch(() => {}); // when the shell stops waiting, a late failure is no unhandled rejection
+  let timer = null;
+  const slow = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(importPage.SLOW), SLOW_IMPORT_MS);
+  });
+  const first = await Promise.race([loading, slow]);
+  clearTimeout(timer);
+  if (first !== importPage.SLOW) return first;
+  if (!(await macAnswers())) throw Object.assign(new Error("Mac nicht erreichbar"), { ksOffline: true });
+  let limit = null;
+  const timeout = new Promise((_, reject) => {
+    limit = setTimeout(() => reject(new Error("Die Seite lädt zu lange.")), IMPORT_LIMIT_MS - SLOW_IMPORT_MS);
+  });
+  try {
+    return await Promise.race([loading, timeout]);
+  } finally {
+    clearTimeout(limit);
+  }
+}
+importPage.SLOW = Symbol("slow");
+
 /**
  * A page module failed to import: offline → the offline notice; a new version on the Mac → reload
  * (two versions must not mix); else „Diese Seite ließ sich nicht laden." (never „Seite nicht gefunden").
  */
 async function importFailed(view, route) {
-  let reachable = true;
-  try {
-    await api.get("/api/auth/state", { passive: true, timeout: 5000 });
-  } catch (error) {
-    reachable = !(error instanceof ApiError && error.offline);
-  }
-  if (!reachable) return offlineView(view, route);
+  if (!(await macAnswers())) return offlineView(view, route);
   if (await checkForUpdate({ force: true, reloadInShell: true })) return undefined;
   return loadFailedView(view, route);
 }
@@ -553,6 +588,9 @@ async function renderRoute({ keepScroll = false, refresh = false, focus = null }
   const prev = current;
   const opener = document.activeElement;
   const focusAgain = refresh ? focus || focusKey(opener) : null;
+  // The first page after start, login or unlock is no navigation of the person: the focus stays where the
+  // browser put it (a deep link from a Mitteilung must not open with a focus ring on ‹ back).
+  const initial = firstRender;
   const route = resolveRoute();
   const token = ++renderToken;
   const pathChanged = !prev || route.path !== prev.path;
@@ -593,8 +631,9 @@ async function renderRoute({ keepScroll = false, refresh = false, focus = null }
       announced = true;
       syncTitle(view);
       fitMetas(view);
+      normalizeHeadings(view);
       if (refresh) refocus(view, focusAgain);
-      else focusNewPage(view, opener);
+      else if (!initial) focusNewPage(view, opener);
       markScrolled();
     }
     if (!restoreInfo || restoreInfo.done) return;
@@ -684,11 +723,12 @@ async function renderRoute({ keepScroll = false, refresh = false, focus = null }
   }
   let module;
   try {
-    module = await import(`./pages/${route.module}.js`);
+    module = await importPage(route.module);
   } catch (error) {
     if (token !== renderToken) return superseded(null);
     console.warn(error);
-    await importFailed(view, route);
+    if (error?.ksOffline) offlineView(view, route);
+    else await importFailed(view, route);
     if (token !== renderToken) return superseded(null);
     finish();
     settle(record, null);
@@ -1529,6 +1569,20 @@ try {
 syncThemeColor();
 new MutationObserver(syncThemeColor).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
 
+// Large text (W13): at 1rem ≥ about 27 px (160 % and more) (Dynamic Type, browser zoom) <html> gets .large-text and rows stack.
+// A 1rem probe tells when the size changes, also when a style sheet changes it later.
+function watchTextSize() {
+  const probe = document.createElement("span");
+  probe.setAttribute("aria-hidden", "true");
+  probe.style.cssText = "position:absolute;visibility:hidden;pointer-events:none;width:1rem;height:0;overflow:hidden;left:0;top:0";
+  document.body.append(probe);
+  const update = () => document.documentElement.classList.toggle("large-text", probe.getBoundingClientRect().width >= 26.5);
+  update();
+  if ("ResizeObserver" in window) new ResizeObserver(update).observe(probe);
+  else window.addEventListener("resize", update);
+}
+
 createCover();
+watchTextSize();
 setUpServiceWorker();
 start();

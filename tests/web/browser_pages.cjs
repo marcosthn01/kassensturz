@@ -191,14 +191,15 @@ const api = (page, method, path, body) => page.evaluate(async ({ method, path, b
     check("start_gear_counts_all_attention", gear === "Einstellungen – 2 Bankverbindungen brauchen deine Aufmerksamkeit", gear);
     const startChart = await page.evaluate(async (day) => {
       const { dateShortDE } = await import("/lib/format.js");
-      return { label: document.querySelector("#view [data-forecast] svg")?.getAttribute("aria-label") || "", expected: day ? `Gehalt am ${dateShortDE(day)}` : "",
+      // The chart group carries the name; its svg is aria-hidden (W15).
+      return { label: document.querySelector("#view [data-forecast]")?.getAttribute("aria-label") || "", expected: day ? `Gehalt am ${dateShortDE(day)}` : "",
         captions: document.querySelector("#view [data-forecast] .chart-captions")?.textContent || "" };
     }, salary);
     check("start_salary_marker_from_is_salary", Boolean(salary) && startChart.label.includes(startChart.expected) && /Gehalt/.test(startChart.captions), JSON.stringify({ salary, ...startChart }));
     await go(page, "#/start/prognose", ".chart svg");
     const prognose = await page.evaluate(async (day) => {
       const { dateShortDE } = await import("/lib/format.js");
-      const svg = [...document.querySelectorAll("#view .chart svg")].find((s) => /Gehalt|Tiefster/.test(s.getAttribute("aria-label") || ""));
+      const svg = [...document.querySelectorAll("#view .chart[role=group]")].find((s) => /Gehalt|Tiefster/.test(s.getAttribute("aria-label") || ""));
       return { label: svg?.getAttribute("aria-label") || "", expected: `Gehalt am ${dateShortDE(day)}`, markers: document.querySelector("#view .chart")?.textContent || "" };
     }, salary);
     check("prognose_salary_marker_from_is_salary", prognose.label.includes(prognose.expected) && /Gehalt/.test(prognose.markers), JSON.stringify(prognose));
@@ -233,7 +234,8 @@ const api = (page, method, path, body) => page.evaluate(async ({ method, path, b
     check("ausgaben_row_only_fixed_costs", /1\.650 € mehr durch feste Kosten$/.test(ausgaben.firstRow || ""), JSON.stringify(ausgaben));
     // W09: the short explain (the Hilfe keeps the long one); lead:budget-count: every listed budget counts (4 rows,
     // one nested), the sum stays the server's total.
-    check("ausgaben_explain_running", /^Üblich = Schnitt der letzten 6 (Gehaltsmonate|Monate) bis zum gleichen Tag\.$/.test(ausgaben.explain || ""), JSON.stringify(ausgaben));
+    // W18: one plain sentence instead of „Üblich = Schnitt …".
+    check("ausgaben_explain_running", /^Üblich heißt: so viel wie im Schnitt der letzten 6 (Gehaltsmonate|Monate) bis zum gleichen Tag\.$/.test(ausgaben.explain || ""), JSON.stringify(ausgaben));
     check("ausgaben_budgets_total_from_server", ausgaben.budgets === "Noch 123 € in 4 Budgets", JSON.stringify(ausgaben));
     mode = "flexible";
     await go(page, "#/buchungen", ".tx-row, .empty-state");
@@ -266,18 +268,26 @@ const api = (page, method, path, body) => page.evaluate(async ({ method, path, b
     });
     await go(page, "#/ausgaben/budgets", ".bu-hero .hero-value");
     const budgets = norm(await page.evaluate(() => ({
-      hero: document.querySelector("#view .bu-hero .hero-value")?.getAttribute("aria-label"),
+      hero: document.querySelector("#view .bu-hero .hero-value .sr-only")?.textContent,
       nested: [...document.querySelectorAll("#view .bu-row")].map((r) => r.querySelector(".meta")?.textContent || "").find((m) => /zählt\sbei/.test(m)) || "",
       pair: (() => {
-        const bar = document.querySelector("#view .bu-pair .mp-row .meter");
+        const [bar, timeBar] = document.querySelectorAll("#view .bu-pair .mp-row .meter");
         const fill = bar?.querySelector("span");
-        return bar && fill ? { over: bar.classList.contains("over"), share: fill.getBoundingClientRect().width / bar.getBoundingClientRect().width } : null;
+        const timeFill = timeBar?.querySelector("span");
+        return bar && fill ? {
+          over: bar.classList.contains("over"), warn: bar.classList.contains("warn"), neutral: bar.classList.contains("neutral"),
+          share: fill.getBoundingClientRect().width / bar.getBoundingClientRect().width,
+          time: timeFill ? timeFill.getBoundingClientRect().width / timeBar.getBoundingClientRect().width : null,
+        } : null;
       })(),
     })));
     check("budgets_hero_total_from_server", /^750,00 Euro|^750 Euro/.test(budgets.hero || ""), JSON.stringify(budgets));
     check("budgets_nested_row_explained", budgets.nested.includes(`zählt bei ${mainName} mit`), JSON.stringify({ ...budgets, mainName }));
-    // One budget over (25 % of the money spent overall): the Geld bar is red like the status line, at its own 25 %.
-    check("budgets_pair_state_from_worst", budgets.pair?.over === true && budgets.pair.share > 0.2 && budgets.pair.share < 0.3, JSON.stringify(budgets));
+    // W18: the Geld bar (25 % of the money spent overall) takes its colour from the overall pace, not from the one
+    // budget that is over: graphite while Geld ≤ Zeit, amber when the money goes faster than the time.
+    const pace = budgets.pair && budgets.pair.time !== null ? (budgets.pair.share <= budgets.pair.time + 0.005 ? "neutral" : "warn") : "";
+    check("budgets_pair_state_from_pace", Boolean(pace) && budgets.pair[pace] === true && !budgets.pair.over && budgets.pair.share > 0.2 && budgets.pair.share < 0.3,
+      JSON.stringify(budgets));
     await offBudgetPage();
 
     // ------------------------------------------------------------------ Buchungen: the note goes with the new booking

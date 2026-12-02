@@ -27,11 +27,12 @@ import re
 import secrets
 import time
 from datetime import date, datetime, timedelta, timezone
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
 from .. import net
-from ..engine.text import parse_amount
+from ..net import NetError
 from ..jobs import NeedsUser
 from .base import Connector
 
@@ -65,6 +66,9 @@ MESSAGES = {
     "auth_url": "Die Freigabe-Adresse von Enable Banking sieht nicht richtig aus. Kassensturz hat sie nicht geöffnet.",
 }
 SESSION_GONE = "Die Freigabe bei der Bank ist abgelaufen oder wurde beendet. Bitte neu freigeben."
+PARTIAL_SYNC = "{failed} von {total} Konten konnten gerade nicht abgerufen werden. Die anderen sind aktuell."
+# When the bank refuses the long first history (730 days): these shorter periods, in this order.
+HISTORY_FALLBACK_DAYS = (365, 89)
 NO_CONSENT = "Bitte zuerst bei der Bank freigeben."
 CONSENT_EXPIRED = "Freigabe abgelaufen. Bitte bei der Bank neu freigeben."
 
@@ -297,28 +301,81 @@ def dedupe_pages(pages: list[list[dict]]) -> list[dict]:
     return out
 
 
-def _name(party: Optional[dict]) -> str:
-    return (party or {}).get("name") or ""
+def _dict(value: Any) -> dict:
+    """A nested object of the answer, or {} when it is anything else (a string where an object belongs)."""
+    return value if isinstance(value, dict) else {}
 
 
-def _iban(account: Optional[dict]) -> Optional[str]:
-    return (account or {}).get("iban") or ((account or {}).get("other") or {}).get("identification")
+def _str(value: Any) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _name(party: Any) -> str:
+    return _str(_dict(party).get("name"))
+
+
+def _iban(account: Any) -> Optional[str]:
+    account = _dict(account)
+    return _str(account.get("iban")) or _str(_dict(account.get("other")).get("identification")) or None
+
+
+def api_amount(value: Any) -> Optional[int]:
+    """An amount of the API (dot as decimal separator, „1234.567“) in cents, rounded half up. Never the German
+    parser: „1.234“ here is one euro twenty-three, not 1234 euros."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
+        return None
+    try:
+        amount = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    if not amount.is_finite() or abs(amount) > MAX_API_AMOUNT:
+        return None
+    return int((amount * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _remittance_text(lines: list) -> str:
+    """The purpose from its lines. SEPA cuts the text into lines of 35 (or 140) characters, often inside a word:
+    after a line of exactly that length the next one follows without a space."""
+    out = ""
+    for index, line in enumerate(str(item) for item in lines):
+        out += line
+        if index < len(lines) - 1 and len(line) not in (35, 140):
+            out += " "
+    return out
+
+
+# Booked; pending (vorgemerkt: PDNG, HOLD). INFO, SCHD (planned) and OTHR are no money that moved: skipped, like
+# cancelled (CNCL) and rejected (RJCT) ones.
+PENDING_STATUSES = ("PDNG", "HOLD")
+MAX_API_AMOUNT = Decimal("100000000")
 
 
 def map_transaction(tx: dict) -> Optional[dict]:
-    amount = parse_amount((tx.get("transaction_amount") or {}).get("amount"))
+    if not isinstance(tx, dict):
+        return None
+    money = _dict(tx.get("transaction_amount"))
+    amount = api_amount(money.get("amount"))
     if amount is None:
         return None
-    debit = (tx.get("credit_debit_indicator") or "").upper() == "DBIT"
-    cents = -abs(amount) if debit else abs(amount)
+    indicator = _str(tx.get("credit_debit_indicator")).upper()
+    if indicator == "DBIT":
+        cents = -abs(amount)
+    elif indicator == "CRDT":
+        cents = abs(amount)
+    else:
+        cents = amount  # without an indicator the amount keeps its own sign
+    debit = cents < 0
     if debit:
         counterparty, iban = _name(tx.get("creditor")), _iban(tx.get("creditor_account"))
     else:
         counterparty, iban = _name(tx.get("debtor")), _iban(tx.get("debtor_account"))
     remittance = tx.get("remittance_information") or []
-    purpose = " ".join(str(r) for r in remittance) if isinstance(remittance, list) else str(remittance)
-    code = tx.get("bank_transaction_code") or {}
-    booking_text = code.get("description") or tx.get("note") or ""
+    if isinstance(remittance, list):
+        purpose = _remittance_text([r for r in remittance if isinstance(r, (str, int, float))])
+    else:
+        purpose = _str(remittance)
+    code = _dict(tx.get("bank_transaction_code"))
+    booking_text = _str(code.get("description")) or _str(tx.get("note"))
     booking_date = tx.get("booking_date") or tx.get("value_date") or tx.get("transaction_date")
     if not booking_date or not isinstance(booking_date, str):
         return None
@@ -326,34 +383,40 @@ def map_transaction(tx: dict) -> Optional[dict]:
         # Card payments often carry the shop only in the text.
         counterparty = (str(remittance[0]) if isinstance(remittance, list) and remittance else "")[:80]
     uid = tx.get("entry_reference") or tx.get("transaction_id")
-    raw_status = (tx.get("status") or "BOOK").upper()
-    if raw_status in ("CNCL", "RJCT"):
-        return None  # cancelled or rejected: never happened
-    status = "booked" if raw_status == "BOOK" else "pending"
+    uid = uid if isinstance(uid, (str, int)) and not isinstance(uid, bool) else None
+    raw_status = (_str(tx.get("status")) or "BOOK").upper()
+    if raw_status == "BOOK":
+        status = "booked"
+    elif raw_status in PENDING_STATUSES:
+        status = "pending"
+    else:
+        return None  # INFO, SCHD, OTHR, CNCL, RJCT: no booking (yet, or ever)
+    value_date = tx.get("value_date") if isinstance(tx.get("value_date"), str) else None
     return {
         "uid": f"{uid}" if uid and status == "booked" else None,
         "booking_date": booking_date[:10],
-        "value_date": (tx.get("value_date") or booking_date)[:10],
+        "value_date": (value_date or booking_date)[:10],
         "amount_cents": cents,
-        "currency": (tx.get("transaction_amount") or {}).get("currency") or "EUR",
+        "currency": _str(money.get("currency")) or "EUR",
         "counterparty": counterparty,
         "counterparty_iban": iban,
         "purpose": purpose,
         "booking_text": booking_text,
-        "mandate_ref": tx.get("mandate_id") or None,
-        "creditor_id": tx.get("creditor_id") or None,
-        "e2e_ref": tx.get("end_to_end_id") or None,
+        "mandate_ref": _str(tx.get("mandate_id")) or None,
+        "creditor_id": _str(tx.get("creditor_id")) or None,
+        "e2e_ref": _str(tx.get("end_to_end_id")) or None,
         "status": status,
     }
 
 
 def pick_balance(balances: list[dict]) -> Optional[int]:
-    by_type = {(b.get("balance_type") or "").upper(): b for b in balances}
+    balances = [b for b in balances if isinstance(b, dict)]
+    by_type = {_str(b.get("balance_type")).upper(): b for b in balances}
     for wanted in BALANCE_PREFERENCE:
         if wanted in by_type:
-            return parse_amount((by_type[wanted].get("balance_amount") or {}).get("amount"))
+            return api_amount(_dict(by_type[wanted].get("balance_amount")).get("amount"))
     if balances:
-        return parse_amount((balances[0].get("balance_amount") or {}).get("amount"))
+        return api_amount(_dict(balances[0].get("balance_amount")).get("amount"))
     return None
 
 
@@ -464,32 +527,71 @@ class EnableBankingConnector(Connector):
             self.state["session_invalid"] = True
             raise
 
+    def _transactions(self, client: EBClient, uid: str, since: date, long: bool) -> tuple[list[dict], bool]:
+        """The bookings since `since`. When the bank refuses the first long period (730 days), shorter ones (365,
+        then 89 days): (bookings, whole period loaded)."""
+        periods = [since] + ([self.ctx.today - timedelta(days=d) for d in HISTORY_FALLBACK_DAYS] if long else [])
+        for index, start in enumerate(periods):
+            try:
+                return client.transactions(uid, start), index == 0
+            except EBError as exc:
+                if exc.code not in ("bad_request", "bank_error") or index == len(periods) - 1:
+                    raise
+                log.info("Die Bank lehnt %s Tage Verlauf ab, versuche weniger", (self.ctx.today - start).days)
+        return [], False
+
     def _sync(self, client: EBClient) -> dict:
         fresh = self.state.get("authorized_at", "") >= (datetime.now(timezone.utc) - timedelta(minutes=50)).isoformat()
-        since = self.ctx.today - timedelta(days=730) if (fresh and not self.state.get("history_loaded")) else self.since(first_days=89)
+        long = bool(fresh and not self.state.get("history_loaded"))
+        since = self.ctx.today - timedelta(days=730) if long else self.since(first_days=89)
         inserted = 0
-        for account in self.state["accounts"]:
+        complete = True
+        failed: list[EBError | NetError | ValueError] = []
+        accounts = [a for a in self.state["accounts"] if isinstance(a, dict) and isinstance(a.get("uid"), str)]
+        for account in accounts:
             self.job.check()
-            uid = account.get("uid")
-            if not isinstance(uid, str):
+            try:
+                added, whole = self._sync_account(client, account, since, long)
+            except (EBError, NetError, ValueError, TypeError, KeyError) as exc:
+                if isinstance(exc, EBError) and exc.code == "rate_limit":
+                    raise  # the bank's daily limit: no further account today either
+                log.warning("Konto %s nicht abgerufen: %s", len(failed) + 1, type(exc).__name__)
+                failed.append(exc)
                 continue
-            iban = (account.get("account_id") or {}).get("iban")
-            kind = ACCOUNT_TYPES.get((account.get("cash_account_type") or "").upper(), "giro")
-            bank = self.config.get("bank") or "DKB"
-            holders = account.get("name") or ""
-            status = (account.get("psu_status") or "").lower()
-            if re.search(r"\bco[- ]?(account[- ]?)?holder|mitinhaber", status) and holders and "und" not in holders.lower():
-                holders += " (Gemeinschaftskonto)"
-            product = account.get("product") or account.get("details") or {"giro": "Girokonto", "savings": "Tagesgeld", "credit": "Kreditkarte"}.get(kind, "Konto")
-            label = f"{bank} {product}".strip() if bank.lower() not in str(product).lower() else str(product)
-            if iban:
-                label += f" ··{iban[-4:]}"
-            account_id = self.account(uid, label, kind, iban=iban, currency=account.get("currency") or "EUR", holders=holders)
-            self.job.say(f"Lade {label} …")
-            bookings = [b for b in (map_transaction(t) for t in client.transactions(uid, since)) if b]
-            inserted += self.store(account_id, bookings)["inserted"]
-            balance = pick_balance(client.balances(uid))
-            if balance is not None:
-                self.balance(account_id, balance)
-        self.state["history_loaded"] = True
-        return {"buchungen_neu": inserted, "konten": len(self.state["accounts"])}
+            inserted += added
+            complete = complete and whole
+        if accounts and len(failed) == len(accounts):
+            first = failed[0]
+            raise first if isinstance(first, (EBError, NetError)) else EBError("bad_answer")
+        if complete and not failed:
+            self.state["history_loaded"] = True  # else the long history is tried again next time
+        result = {"buchungen_neu": inserted, "konten": len(self.state["accounts"])}
+        if failed:
+            result["text"] = PARTIAL_SYNC.format(failed=len(failed), total=len(accounts))
+            self.job.say(result["text"])
+        return result
+
+    def _sync_account(self, client: EBClient, account: dict, since: date, long: bool) -> tuple[int, bool]:
+        """One account: its bookings and balance. (new bookings, whole period loaded)."""
+        uid = account["uid"]
+        iban = _str(_dict(account.get("account_id")).get("iban")) or None
+        kind = ACCOUNT_TYPES.get(_str(account.get("cash_account_type")).upper(), "giro")
+        bank = self.config.get("bank") or "DKB"
+        holders = _str(account.get("name"))
+        status = _str(account.get("psu_status")).lower()
+        if re.search(r"\bco[- ]?(account[- ]?)?holder|mitinhaber", status) and holders and "und" not in holders.lower():
+            holders += " (Gemeinschaftskonto)"
+        product = (_str(account.get("product")) or _str(account.get("details"))
+                   or {"giro": "Girokonto", "savings": "Tagesgeld", "credit": "Kreditkarte"}.get(kind, "Konto"))
+        label = f"{bank} {product}".strip() if bank.lower() not in str(product).lower() else str(product)
+        if iban:
+            label += f" ··{iban[-4:]}"
+        account_id = self.account(uid, label, kind, iban=iban, currency=_str(account.get("currency")) or "EUR", holders=holders)
+        self.job.say(f"Lade {label} …")
+        found, whole = self._transactions(client, uid, since, long)
+        bookings = [b for b in (map_transaction(t) for t in found) if b]
+        added = self.store(account_id, bookings)["inserted"]
+        balance = pick_balance(client.balances(uid))
+        if balance is not None:
+            self.balance(account_id, balance)
+        return added, whole

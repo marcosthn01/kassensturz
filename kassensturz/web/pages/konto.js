@@ -12,8 +12,8 @@ import { api } from "../lib/api.js";
 import { followJob } from "../lib/jobs.js";
 import { attentionMeta } from "../lib/shared.js";
 import {
-  $, actionSheet, amountInput, busy, chips, emptyState, group, html, icon, iconTile, monogram, mount, on, pageHeader, row, section,
-  segmented, sheet, showError, skeleton, switchRow, tag, toast,
+  $, actionSheet, amountInput, busy, chips, emptyState, group, groupHead, hold, html, icon, iconTile, monogram, mount, on, pageHeader, row,
+  section, segmented, sheet, showError, skeleton, switchRow, tag, toast,
 } from "../lib/dom.js";
 import { agoShort, dateShortDE, eur, eurParts, eurSpoken, eurWhole, maskIban, parseEuro, pct, timeHM, todayISO } from "../lib/format.js";
 import { accountColor, accountGlyph, accountState, errorCard, euroField, formatEuroInput, idOk, isCents, list, localDay, typeLabel } from "./vermoegen.js";
@@ -57,8 +57,8 @@ function walletCard(a) {
     <p class="wc-top">${icon(accountGlyph(a), { size: 17 })}<span class="wc-inst">${institution}</span>
       ${flag(a.shared) ? html`<span class="tag wc-tag">Gemeinsam</span>` : ""}</p>
     <p class="wc-name" id="kt-card-name">${a.name || "Konto"}</p>
-    <p class="wc-balance" aria-label="Kontostand ${eurSpoken(a.balance_cents) || "unbekannt"}">${euros}<span class="cents">${cents}</span></p>
-    <p class="wc-bottom">${iban ? html`<span class="mono wc-iban" aria-label="IBAN endet auf ${iban.slice(-4)}">${iban}</span>` : ""}
+    <p class="wc-balance"><span class="sr-only">Kontostand ${eurSpoken(a.balance_cents) || "unbekannt"}</span><span aria-hidden="true">${euros}<span class="cents">${cents}</span></span></p>
+    <p class="wc-bottom">${iban ? html`<span class="sr-only">IBAN endet auf ${iban.slice(-4)}</span><span class="mono wc-iban" aria-hidden="true">${iban}</span>` : ""}
       <span class="wc-state">${state.problem ? html`${icon("triangle", { size: 13, cls: "warn-glyph" })}<span>${state.problem}</span>` : state.text}</span></p>
   </section>`;
 }
@@ -92,13 +92,14 @@ function positionsSection(a, positions) {
     const qty = isCents(p.quantity) ? quantityFormat.format(p.quantity) : "–";
     const tone = gain > 0 ? "up" : gain < 0 ? "down" : "";
     const arrow = gain ? icon(gain > 0 ? "arrow-up" : "arrow-down", { size: 13 }) : "";
-    // „↑ +1.338,06 € seit Kauf · +15,6 %" (W30): the gain says what it is measured against.
-    const gainText = gain !== null ? `${eur(gain, { sign: true })} seit Kauf${gainPct !== null ? ` · ${signedPct(gainPct)}` : ""}` : "";
+    // „↑ +1.338,06 € seit Kauf · +15,6 %" (W30): the gain says what it is measured against; the percent
+    // never breaks away from its sign, and the arrow sits on the first line (W20).
+    const gainText = gain !== null ? html`${eur(gain, { sign: true })} seit Kauf${gainPct !== null ? html` <span class="nowrap">· ${signedPct(gainPct)}</span>` : ""}` : "";
     return html`<div class="item no-lead kt-position">
       <span class="body"><span class="title">${p.name || p.isin || "Position"}</span>
         <span class="meta">${qty} Stück${price !== null ? ` × ${eur(price)}` : ""}</span>
-        ${p.isin && p.name ? html`<span class="meta mono kt-isin">${p.isin}</span>` : ""}
-        ${gainText ? html`<span class="meta kt-gain ${tone}">${arrow}<span>${gainText}</span></span>` : ""}</span>
+        ${gainText ? html`<span class="meta kt-gain ${tone}">${arrow}<span>${gainText}</span></span>` : ""}
+        ${p.isin && p.name ? html`<details class="kt-isin"><summary>Details</summary><span class="kt-isin-text">ISIN ${p.isin}</span></details>` : ""}</span>
       <span class="end"><span class="amount">${eur(p.value_cents)}</span></span>
     </div>`;
   });
@@ -330,13 +331,13 @@ const CONNECTION_STATE = {
 function connectionBlock(a, connection) {
   const demo = a.connection_type === "demo";
   if (demo) {
-    return html`<div class="group-head"><span>Verbindung</span></div>
+    return html`${groupHead("Verbindung")}
       ${group([html`<div class="item setting kt-conn-row">${iconTile("sparkle")}<span class="body"><span class="title">Beispieldaten</span>
         <span class="meta wrap">Dieses Konto gehört zu den Beispieldaten. Es wird nichts abgerufen.</span></span></div>`])}`;
   }
   const importRow = row({ lead: iconTile("upload"), title: "Ältere Umsätze importieren", href: `#/einstellungen/import?account=${Number(a.id)}`, kind: "setting" });
   if (!a.connection_id) {
-    return html`<div class="group-head"><span>Kontostand</span></div>
+    return html`${groupHead("Kontostand")}
       ${group([
         row({ lead: iconTile("edit"), title: "Kontostand ändern", value: eur(a.balance_cents), action: "kt-balance", kind: "setting" }),
         importRow,
@@ -364,7 +365,7 @@ function connectionBlock(a, connection) {
     action = html`<button type="button" class="btn small" data-kt-sync="${Number(c.id)}">Aktualisieren</button>`;
   }
   const name = c?.name || a.connection_name || a.institution || "Bankverbindung";
-  return html`<div class="group-head"><span>Verbindung</span></div>
+  return html`${groupHead("Verbindung")}
     ${group([
       html`<div class="item kt-conn-row">${monogram(c?.bank || a.institution || name)}<span class="body"><span class="title">${name}</span>
         <span class="meta">${meta}</span>${detail ? html`<span class="meta wrap kt-conn-detail">${detail}</span>` : ""}</span>${action}</div>`,
@@ -429,12 +430,15 @@ export async function render(view, route, app) {
       { footer: "Buchungen, die die Bank schon angekündigt, aber noch nicht gebucht hat." })}</div>` : ""}
     ${a.type === "depot" ? (positions === null ? errorCard("Die Positionen konnten nicht geladen werden.") : positionsSection(a, positions)) : ""}
     <div class="kt-block">${group([row({ lead: iconTile("list"), title: "Umsätze ansehen", href: `#/buchungen?account=${id}`, kind: "setting" })])}</div>
-    <div class="group-head"><span>Zählt zu</span></div>
+    ${groupHead("Zählt zu")}
     ${group([
       switchRow({ name: "include_liquid", label: "Alltagskonten", checked: flag(a.include_liquid) }),
       switchRow({ name: "include_networth", label: "Vermögen", checked: flag(a.include_networth) }),
+    ], { cls: "kt-flags", footer: "Alltagskonten zählen für ‚Noch frei‘ und die Prognose." })}
+    ${groupHead("Art")}
+    ${group([
       switchRow({ name: "shared", label: "Gemeinschaftskonto", checked: flag(a.shared) }),
-    ], { cls: "kt-flags", footer: "Alltagskonten zählen für ‚Noch frei‘ und die Prognose. Ein Gemeinschaftskonto teilst du mit deiner Partnerin oder deinem Partner." })}
+    ], { cls: "kt-flags", footer: "Ein Gemeinschaftskonto teilst du mit deiner Partnerin oder deinem Partner." })}
     ${watched(a) ? html`<div class="kt-block">${group([row({ lead: iconTile("bell"), title: "Kontowecker", value: alarmValue(a), action: "kt-alarm", kind: "setting" })])}</div>`
       : html`<p class="section-foot kt-no-alarm">Den Kontowecker gibt es für deine Alltags-Girokonten.</p>`}
     ${connectionBlock(a, connection)}
@@ -454,15 +458,17 @@ export async function render(view, route, app) {
     const key = input.name;
     if (!["include_liquid", "include_networth", "shared", "hidden"].includes(key)) return;
     const value = input.checked;
-    input.disabled = true;
+    // The switch keeps the focus while it saves; app.refresh() then puts it back on the same switch (W10).
+    const release = hold(input);
     try {
       await api.patch(`/api/accounts/${id}`, { [key]: value });
     } catch (error) {
       input.checked = !value;
-      input.disabled = false;
+      release();
       if (!error?.cancelled) showError(error);
       return;
     }
+    release();
     if (key === "hidden") toast(value ? "Ausgeblendet. Das Konto zählt jetzt nirgends mit." : "Das Konto ist wieder sichtbar.");
     app.refresh();
   });

@@ -1,5 +1,15 @@
 """Read bank exports: DKB (current and pre-2023 formats, account and Visa), the Trade Republic
-transaction export, and generic CSV files of other banks (ING, Sparkasse, N26, comdirect …).
+transaction export, and the CSV files of other banks (ING, Sparkasse, comdirect, Volksbank, Commerzbank,
+Postbank/Deutsche Bank, Consorsbank, N26) or any similar file.
+
+Reading is defensive (a file is third-party data): UTF-16 and BOMs are understood, line endings normalised,
+a file whose header line is unquoted is read without quote handling (an unbalanced quote in a purpose can then
+not swallow the rows after it), a lost line is reported, a single field is capped at 2,000 characters, and an
+unreadable file gets one friendly German sentence instead of an error.
+
+`ParsedFile` (api-contract §3.15) tells the importer the own account (`iban`, or `card_last4` for a credit
+card), the `bank`, a balance only when the file holds a real one (`balance_cents` with the date it is valid for),
+and `shared` for a Gemeinschaftskonto.
 """
 
 from __future__ import annotations
@@ -8,10 +18,19 @@ import csv
 import io
 import re
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from datetime import date
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Optional
 
 from ..engine.text import fold, normalize_iban, parse_amount, parse_date, squash
+
+UNREADABLE = ("Die Datei ist keine lesbare CSV-Datei. Bitte die Originaldatei aus dem Online-Banking wählen, nicht eine "
+              "in Excel oder Numbers gespeicherte.")
+NOT_AMOUNTS = ("In der Spalte für den Betrag stehen keine Beträge. Bitte die Originaldatei aus dem Online-Banking "
+               "wählen, nicht eine in Excel oder Numbers gespeicherte.")
+MAX_FIELD = 2000
+MAX_AMOUNT_CENTS = 10_000_000 * 100  # 10 Mio €: no booking of a private account; a misread column
+IBAN_PATTERN = re.compile(r"\b([A-Z]{2}\d{2}(?:\s?[A-Z0-9]){10,30})\b")
 
 
 @dataclass
@@ -19,31 +38,98 @@ class ParsedFile:
     format: str
     label: str
     account_type: str = "giro"
-    iban: Optional[str] = None
+    iban: Optional[str] = None  # the own account's IBAN (preamble or own-account column), never a counterparty's
     card: Optional[str] = None
     name: Optional[str] = None
-    balance_cents: Optional[int] = None
-    balance_date: Optional[str] = None
+    balance_cents: Optional[int] = None  # only when the file holds a real balance …
+    balance_date: Optional[str] = None  # … and the day it is valid for (never "today")
     transactions: list[dict] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     trades: int = 0  # Trade Republic: bookings that bought or sold a security (holdings, engine.wealth)
+    bank: Optional[str] = None  # "DKB", "ING", "Sparkasse", "comdirect", "Volksbank", "Commerzbank", "Postbank", …
+    card_last4: Optional[str] = None
+    shared: bool = False  # a Gemeinschaftskonto (preamble) or two holders
+    unread: int = 0  # rows after the header with content that could not be read as a booking
+
+
+# -- reading --------------------------------------------------------------------------------------------------
 
 
 def decode(data: bytes) -> str:
-    for encoding in ("utf-8-sig", "cp1252", "latin-1"):
+    """The text of a file: UTF-16 with BOM, UTF-8 (with or without BOM), else Windows-1252. Line endings become
+    \\n (CR LF and a lone CR as old Macs write it). Binary files are refused."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
         try:
-            return data.decode(encoding)
+            text = data.decode("utf-16")
         except UnicodeDecodeError:
-            continue
-    return data.decode("utf-8", errors="replace")
+            raise ValueError(UNREADABLE) from None
+    else:
+        for encoding in ("utf-8-sig", "cp1252"):
+            try:
+                text = data.decode(encoding)
+                break
+            except UnicodeDecodeError:
+                continue
+        else:
+            text = data.decode("latin-1")
+    text = text.lstrip("﻿").replace("\r\n", "\n")
+    # A file that uses CR alone as line end (old Macs) gets \n; a stray CR in a file with \n line ends is a space.
+    text = text.replace("\r", " ") if "\n" in text else text.replace("\r", "\n")
+    controls = sum(1 for ch in text[:20000] if ch < " " and ch not in "\t\n")
+    if controls > max(32, len(text[:20000]) // 20):
+        raise ValueError(UNREADABLE)  # a binary file (a spreadsheet, a PDF) with a .csv name
+    return text
+
+
+def _delimiter(text: str) -> str:
+    sample = "\n".join(text.split("\n")[:30])
+    counts = {d: sample.count(d) for d in (";", ",", "\t")}
+    return max(counts, key=counts.get) if any(counts.values()) else ";"
+
+
+class _Table:
+    """The rows of a file, with the physical line each row starts on."""
+
+    def __init__(self, text: str):
+        self.lines = text.split("\n")
+        self.delimiter = _delimiter(text)
+        self.rows, self.starts = self._parse(text, csv.QUOTE_MINIMAL, 0)
+        self.lost = 0
+
+    def _parse(self, text: str, quoting: int, first_line: int) -> tuple[list[list[str]], list[int]]:
+        reader = csv.reader(io.StringIO(text, newline=""), delimiter=self.delimiter, quotechar='"', quoting=quoting)
+        rows, starts, line = [], [], first_line
+        for row in reader:
+            starts.append(line)
+            cells = []
+            for cell in row:
+                cell = cell.strip().strip("﻿")
+                if quoting == csv.QUOTE_NONE and len(cell) >= 2 and cell[0] == '"' and cell[-1] == '"':
+                    cell = cell[1:-1].replace('""', '"').strip()
+                cells.append(cell[:MAX_FIELD])
+            rows.append(cells)
+            line = first_line + reader.line_num
+        return rows, starts
+
+    def settle(self, header: int) -> None:
+        """The header row is known. An unquoted header: the rows from there on are read without quote handling.
+        Then the non-empty physical lines after the header are compared with what was read."""
+        if header >= len(self.starts):
+            return
+        start = self.starts[header]
+        if not self.lines[start].lstrip().startswith('"'):
+            rows, starts = self._parse("\n".join(self.lines[start:]), csv.QUOTE_NONE, start)
+            self.rows, self.starts = self.rows[:header] + rows, self.starts[:header] + starts
+        physical = sum(1 for line in self.lines[start + 1:] if line.strip())
+        read = 0
+        for row in self.rows[header + 1:]:
+            if any(row):
+                read += 1 + sum(sum(1 for part in cell.split("\n")[1:] if part.strip()) for cell in row)
+        self.lost = max(0, physical - read)
 
 
 def _rows(text: str) -> list[list[str]]:
-    sample = "\n".join(text.splitlines()[:30])
-    counts = {d: sample.count(d) for d in (";", ",", "\t")}
-    delimiter = max(counts, key=counts.get) if any(counts.values()) else ";"
-    reader = csv.reader(io.StringIO(text), delimiter=delimiter, quotechar='"')
-    return [[cell.strip().strip("﻿") for cell in row] for row in reader]
+    return _Table(text).rows
 
 
 def _header_index(rows: list[list[str]], *needles: str) -> Optional[int]:
@@ -55,12 +141,15 @@ def _header_index(rows: list[list[str]], *needles: str) -> Optional[int]:
 
 
 def _col(header: list[str], *names: str) -> Optional[int]:
-    folded = [fold(h) for h in header]
+    """The column whose folded name is one of `names` (exact; a few long names also by prefix)."""
+    folded = [fold(h).rstrip(":") for h in header]
     for name in names:
         for index, cell in enumerate(folded):
             if cell == name:
                 return index
     for name in names:
+        if len(name) < 6:
+            continue  # never „date“, „wert“ or „datum“ by prefix
         for index, cell in enumerate(folded):
             if cell.startswith(name):
                 return index
@@ -71,47 +160,102 @@ def _cell(row: list[str], index: Optional[int]) -> str:
     return row[index].strip() if index is not None and index < len(row) else ""
 
 
+def valid_iban(text: str) -> bool:
+    iban = normalize_iban(text)
+    if not re.fullmatch(r"[A-Z]{2}\d{2}[A-Z0-9]{10,30}", iban):
+        return False
+    digits = "".join(str(int(ch, 36)) for ch in iban[4:] + iban[:4])
+    return int(digits) % 97 == 1
+
+
+def _ibans(cells: list[str]) -> list[str]:
+    found = []
+    for cell in cells:
+        for match in IBAN_PATTERN.finditer(cell.upper()):
+            found.append(normalize_iban(match.group(1)))
+    return found
+
+
+def _pick_iban(candidates: list[str]) -> Optional[str]:
+    """The first IBAN with a valid checksum, else the first that looks like one."""
+    return next((i for i in candidates if valid_iban(i)), candidates[0] if candidates else None)
+
+
+def _last4(text: str) -> Optional[str]:
+    digits = re.findall(r"\d", text or "")
+    return "".join(digits[-4:]) if len(digits) >= 4 else None
+
+
+def _dot_amount(text: str) -> Optional[int]:
+    """An amount with a dot as decimal separator („-23.45“, „2950.0“), as N26 writes them."""
+    value = (text or "").strip().replace(" ", "")
+    if not re.fullmatch(r"[-+]?\d+(\.\d+)?", value):
+        return parse_amount(text)
+    return int((Decimal(value) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+# -- the preamble (the lines above the header) ------------------------------------------------------------------
+
+
 def _preamble(rows: list[list[str]], upto: int, parsed: ParsedFile) -> None:
+    candidates: list[str] = []
     for row in rows[:upto]:
         if not row:
             continue
-        key = fold(row[0])
+        key = fold(row[0]).rstrip(":")
         values = [c for c in row[1:] if c]
+        candidates.extend(_ibans(row))
+        if key == "gemeinschaftskonto" or any(fold(c) == "gemeinschaftskonto" for c in row):
+            parsed.shared = True
         if not values:
             continue
         if key.startswith(("kontostand vom", "saldo vom")):
             parsed.balance_cents = parse_amount(values[0])
             match = re.search(r"(\d{1,2}\.\d{1,2}\.\d{2,4})", row[0])
             parsed.balance_date = parse_date(match.group(1)) if match else None
-        elif key.startswith("saldo"):
+        elif key in ("saldo", "kontostand", "neuer kontostand"):
             parsed.balance_cents = parse_amount(values[0])
+        elif key == "datum" and parse_date(values[0]):
+            parsed.balance_date = parse_date(values[0])
+        elif key == "bis" and parse_date(values[0]) and not parsed.balance_date:
+            parsed.balance_date = parse_date(values[0])
         elif key.startswith("kontonummer"):
-            iban = re.search(r"[A-Z]{2}\d{2}[A-Z0-9]{10,30}", values[0].replace(" ", ""))
-            parsed.iban = iban.group(0) if iban else None
             parsed.name = values[0].split("/")[-1].strip() if "/" in values[0] else parsed.name
+        elif key in ("kunde", "kontoinhaber", "inhaber") and re.search(r"\bund\b|&", values[0]):
+            parsed.shared = True  # two holders
         elif key in ("girokonto", "tagesgeld", "girokonto u18", "dkb festgeld", "gemeinschaftskonto") or "konto" in key:
-            iban = re.search(r"[A-Z]{2}\d{2}[A-Z0-9]{10,30}", values[0].replace(" ", ""))
-            if iban:
-                parsed.iban = iban.group(0)
-                parsed.name = row[0]
+            if _ibans(row):
+                parsed.name = row[0] if key != "konto" else parsed.name
                 if "tagesgeld" in key or "festgeld" in key:
                     parsed.account_type = "savings"
-        elif key in ("karte", "kreditkarte:", "kreditkarte"):
+        if key in ("karte", "kreditkarte"):
             parsed.card = values[-1]
+            parsed.card_last4 = _last4(values[-1])
             parsed.name = values[0] if len(values) > 1 else "Kreditkarte"
+    iban = _pick_iban(candidates)
+    if iban:
+        parsed.iban = iban
+    if parsed.balance_cents is None:
+        parsed.balance_date = None
+
+
+# -- DKB ---------------------------------------------------------------------------------------------------------
 
 
 def _dkb_giro(rows: list[list[str]], start: int, parsed: ParsedFile) -> None:
     header = rows[start]
     c_date, c_value = _col(header, "buchungsdatum"), _col(header, "wertstellung")
     c_status = _col(header, "status")
-    c_payer, c_payee = _col(header, "zahlungspflichtige*r", "zahlungspflichtige"), _col(header, "zahlungsempfanger*in", "zahlungsempfaenger*in", "zahlungsempfaenger")
+    c_payer = _col(header, "zahlungspflichtige*r", "zahlungspflichtige:r", "zahlungspflichtige", "auftraggeber")
+    c_payee = _col(header, "zahlungsempfaenger*in", "zahlungsempfaenger:in", "zahlungsempfaenger", "empfaenger")
     c_purpose, c_type, c_iban = _col(header, "verwendungszweck"), _col(header, "umsatztyp"), _col(header, "iban")
     c_amount = _col(header, "betrag (eur)", "betrag (€)", "betrag")
-    c_creditor, c_mandate, c_ref = _col(header, "glaubiger-id", "glaeubiger-id"), _col(header, "mandatsreferenz"), _col(header, "kundenreferenz")
+    c_creditor = _col(header, "glaeubiger-id", "glaeubiger id", "glaeubiger-identifikationsnummer", "glaeubiger-identifikation")
+    c_mandate, c_ref = _col(header, "mandatsreferenz"), _col(header, "kundenreferenz")
     for row in rows[start + 1:]:
         day, cents = parse_date(_cell(row, c_date)), parse_amount(_cell(row, c_amount))
         if not day or cents is None:
+            parsed.unread += 1 if any(row) else 0
             continue
         counterparty = _cell(row, c_payee) if cents < 0 else _cell(row, c_payer)
         parsed.transactions.append({
@@ -127,12 +271,15 @@ def _dkb_giro(rows: list[list[str]], start: int, parsed: ParsedFile) -> None:
 def _dkb_giro_old(rows: list[list[str]], start: int, parsed: ParsedFile) -> None:
     header = rows[start]
     c_date, c_value, c_text = _col(header, "buchungstag"), _col(header, "wertstellung"), _col(header, "buchungstext")
-    c_party, c_purpose = _col(header, "auftraggeber / begunstigter", "auftraggeber / beguenstigter", "auftraggeber"), _col(header, "verwendungszweck")
+    c_party = _col(header, "auftraggeber / beguenstigter", "auftraggeber / begunstigter", "auftraggeber")
+    c_purpose = _col(header, "verwendungszweck")
     c_account, c_amount = _col(header, "kontonummer"), _col(header, "betrag (eur)", "betrag")
-    c_creditor, c_mandate, c_ref = _col(header, "glaubiger-id", "glaeubiger-id"), _col(header, "mandatsreferenz"), _col(header, "kundenreferenz")
+    c_creditor = _col(header, "glaeubiger-id", "glaeubiger id")
+    c_mandate, c_ref = _col(header, "mandatsreferenz"), _col(header, "kundenreferenz")
     for row in rows[start + 1:]:
         day, cents = parse_date(_cell(row, c_date)), parse_amount(_cell(row, c_amount))
         if not day or cents is None:
+            parsed.unread += 1 if any(row) else 0
             continue
         iban = _cell(row, c_account).replace(" ", "")
         parsed.transactions.append({
@@ -149,11 +296,13 @@ def _dkb_card(rows: list[list[str]], start: int, parsed: ParsedFile, old: bool) 
     c_value = _col(header, "wertstellung")
     c_text = _col(header, "beschreibung")
     c_amount = _col(header, "betrag (eur)", "betrag (€)", "betrag")
-    c_status = _col(header, "status") if not old else _col(header, "umsatz abgerechnet")
+    c_status = _col(header, "status") if not old else _col(header, "umsatz abgerechnet und nicht im saldo enthalten",
+                                                             "umsatz abgerechnet")
     c_type = _col(header, "umsatztyp")
     for row in rows[start + 1:]:
         day, cents = parse_date(_cell(row, c_date) or _cell(row, c_value)), parse_amount(_cell(row, c_amount))
         if not day or cents is None:
+            parsed.unread += 1 if any(row) else 0
             continue
         status = fold(_cell(row, c_status))
         pending = status.startswith("vorgemerkt") or (old and status.startswith("nein"))
@@ -165,29 +314,36 @@ def _dkb_card(rows: list[list[str]], start: int, parsed: ParsedFile, old: bool) 
         })
 
 
+# -- Trade Republic ------------------------------------------------------------------------------------------------
+
 ISIN = re.compile(r"[A-Z]{2}[A-Z0-9]{9}[0-9]")
 TRADE = re.compile(r"buy|sell|trade|saving|sparplan|order|round|spare|saveback|kauf")
 NOT_TRADE = re.compile(r"dividend|distribution|interest|zins|tax|steuer|coupon|fee|gebuehr|gebühr")
 BUY = re.compile(r"buy|kauf|saving|sparplan|round|spare|saveback")
 SELL = re.compile(r"sell|verkauf")
+CENT = Decimal("0.01")
 
 
 def _decimal(text: str) -> Optional[Decimal]:
-    """A number as the TR export writes it (``1.2``, ``0.123456``, ``1,5``). None when unreadable."""
+    """A number as the TR export writes it (``1.2``, ``0.123456``, ``1,5``, ``-12,50``). None when unreadable."""
     value = (text or "").strip().replace(" ", "")
     if not value:
         return None
     if "," in value and "." not in value:
         value = value.replace(",", ".")
     elif "," in value and "." in value:
-        value = value.replace(",", "")
-    if not re.fullmatch(r"-?\d+(\.\d+)?", value):
+        value = value.replace(".", "").replace(",", ".") if value.rfind(",") > value.rfind(".") else value.replace(",", "")
+    if not re.fullmatch(r"[-+]?\d+(\.\d+)?", value):
         return None
     try:
         number = Decimal(value)
     except InvalidOperation:
         return None
     return number if number.is_finite() else None
+
+
+def _cents(value: Optional[Decimal]) -> int:
+    return int((value or Decimal(0)).quantize(CENT, rounding=ROUND_HALF_UP) * 100)
 
 
 def _trade_details(row: list[str], col: dict, kind: str, cents: int) -> Optional[dict]:
@@ -216,18 +372,20 @@ def _trade_republic(rows: list[list[str]], start: int, parsed: ParsedFile) -> No
         "transaction_id", "counterparty_name", "counterparty_iban", "payment_reference", "symbol", "shares", "price")}
     no_cash = 0
     for row in rows[start + 1:]:
-        day = parse_date(_cell(row, col["date"]) or _cell(row, col["datetime"]))
-        raw = _cell(row, col["amount"])
+        day = parse_date(_cell(row, col["date"]) or _cell(row, col["datetime"])[:10])
         if not day:
             continue
-        try:
-            cents = int(round(float(raw.replace(",", "")) * 100)) if re.fullmatch(r"-?[\d,]*\.?\d+", raw) else parse_amount(raw)
-        except ValueError:
-            cents = parse_amount(raw)
+        gross = _decimal(_cell(row, col["amount"]))
+        fee = _decimal(_cell(row, col["fee"]))
+        tax = _decimal(_cell(row, col["tax"]))
+        # The money that moved on the account: amount plus fee plus tax. A fee is always a cost; a tax keeps its sign
+        # (a refund is positive). Not yet checked against a real export of the owner: confirm once with his own file.
+        cash = (gross or Decimal(0)) - abs(fee or Decimal(0)) + (tax or Decimal(0))
+        cents = _cents(cash)
         kind = fold(f"{_cell(row, col['category'])} {_cell(row, col['type'])}")
-        if not cents:
+        if not cents or gross is None:
             if ISIN.fullmatch(_cell(row, col["symbol"]).upper()) and _decimal(_cell(row, col["shares"])):
-                no_cash += 1  # shares without money (a gift, a split, a transfer in): not in the history
+                no_cash += 1  # shares without money (a split, a gift, a transfer in): not in the history
             continue
         hint = None
         if re.search(r"buy|sell|trade|saving|sparplan|order|round|spare", kind):
@@ -247,84 +405,322 @@ def _trade_republic(rows: list[list[str]], start: int, parsed: ParsedFile) -> No
         }
         trade = _trade_details(row, col, kind, cents)
         if trade is not None:
+            trade.update(gross=_cents(gross), fee=-abs(_cents(fee)), tax=_cents(tax))
             tx["raw"] = {"tr": trade}
             parsed.trades += 1
         parsed.transactions.append(tx)
     if no_cash:
-        parsed.warnings.append(f"{no_cash} Wertpapier-Buchung(en) ohne Geldbetrag (z. B. Geschenk-Aktien oder ein Übertrag) "
-                               "zählen nicht zum Depotbestand. Prüfe die Stückzahlen im Depot.")
+        parsed.warnings.append(f"{no_cash} Wertpapier-Buchung(en) ohne Geldbetrag (z. B. ein Aktiensplit, ein Geschenk oder "
+                               "ein Übertrag) zählen nicht zum Depotbestand. Prüfe die Stückzahl im Depot.")
 
 
-def _generic(rows: list[list[str]], parsed: ParsedFile) -> None:
-    date_names = ("buchungstag", "buchungsdatum", "buchung", "datum", "date", "booking date", "belegdatum", "valuta", "wertstellung")
-    start = None
-    for index, row in enumerate(rows[:40]):
-        if _col(row, *date_names) is not None and (_col(row, "betrag", "amount", "umsatz", "wert", "soll", "haben", "betrag (eur)") is not None):
-            start = index
-            break
-    if start is None:
+# -- other banks ------------------------------------------------------------------------------------------------
+
+# Per bank: how its export is recognised (header names, folded) and which column means what. Every name is matched
+# exactly after folding (umlauts → ae/oe/ue, lower case).
+ROLES = ("date", "value", "amount", "debit", "credit", "sign", "counterparty", "iban", "purpose", "text", "creditor",
+         "mandate", "e2e", "info", "own_iban", "balance")
+CREDITOR = ("glaeubiger id", "glaeubiger-id", "glaeubiger-identifikationsnummer", "glaubiger id", "glaubiger-id")
+MANDATE = ("mandatsreferenz", "mandats-referenz")
+LAYOUTS: tuple[tuple[str, tuple[str, ...], dict], ...] = (
+    ("Sparkasse", ("auftragskonto", "beguenstigter/zahlungspflichtiger"), {
+        "date": ("buchungstag",), "value": ("valutadatum",), "amount": ("betrag",), "own_iban": ("auftragskonto",),
+        "counterparty": ("beguenstigter/zahlungspflichtiger",), "iban": ("kontonummer/iban",), "purpose": ("verwendungszweck",),
+        "text": ("buchungstext",), "creditor": CREDITOR, "mandate": MANDATE, "e2e": ("kundenreferenz (end-to-end)",),
+        "info": ("info",)}),
+    ("Volksbank", ("iban auftragskonto", "name zahlungsbeteiligter"), {
+        "date": ("buchungstag",), "value": ("valutadatum",), "amount": ("betrag",), "own_iban": ("iban auftragskonto",),
+        "counterparty": ("name zahlungsbeteiligter",), "iban": ("iban zahlungsbeteiligter",), "purpose": ("verwendungszweck",),
+        "text": ("buchungstext",), "creditor": CREDITOR, "mandate": MANDATE, "balance": ("saldo nach buchung",)}),
+    ("Volksbank", ("empfaenger/zahlungspflichtiger", "vorgang/verwendungszweck"), {
+        "date": ("buchungstag",), "value": ("valuta",), "amount": ("umsatz",), "sign": ("", "soll/haben"),
+        "counterparty": ("empfaenger/zahlungspflichtiger",), "iban": ("iban",), "purpose": ("vorgang/verwendungszweck",),
+        "e2e": ("kundenreferenz",)}),
+    ("ING", ("buchung", "auftraggeber/empfaenger", "betrag"), {
+        "date": ("buchung",), "value": ("wertstellungsdatum", "valuta"), "amount": ("betrag",),
+        "counterparty": ("auftraggeber/empfaenger",), "purpose": ("verwendungszweck",), "text": ("buchungstext",)}),
+    ("comdirect", ("buchungstag", "vorgang", "buchungstext", "umsatz in eur"), {
+        "date": ("buchungstag",), "value": ("wertstellung (valuta)", "umsatztag"), "amount": ("umsatz in eur",),
+        "purpose": ("buchungstext",), "text": ("vorgang",)}),
+    ("Commerzbank", ("auftraggeberkonto", "umsatzart", "buchungstext"), {
+        "date": ("buchungstag",), "value": ("wertstellung",), "amount": ("betrag",), "purpose": ("buchungstext",),
+        "text": ("umsatzart",), "own_iban": ("iban auftraggeberkonto",)}),
+    ("Postbank", ("beguenstigter / auftraggeber",), {
+        "date": ("buchungstag",), "value": ("wert",), "amount": ("betrag",), "debit": ("soll",), "credit": ("haben",),
+        "counterparty": ("beguenstigter / auftraggeber",), "iban": ("iban / kontonummer", "iban"),
+        "purpose": ("verwendungszweck",), "text": ("umsatzart",), "creditor": CREDITOR, "mandate": MANDATE,
+        "e2e": ("kunden-referenz", "kundenreferenz")}),
+    ("Consorsbank", ("sender / empfaenger",), {
+        "date": ("buchung", "buchungstag"), "value": ("valuta",), "amount": ("betrag in eur", "betrag"),
+        "counterparty": ("sender / empfaenger",), "iban": ("iban",), "purpose": ("verwendungszweck",),
+        "text": ("buchungstext",)}),
+    ("N26", ("booking date", "partner name"), {
+        "date": ("booking date",), "value": ("value date",), "amount": ("amount (eur)",), "counterparty": ("partner name",),
+        "iban": ("partner iban",), "purpose": ("payment reference",), "text": ("type",)}),
+    ("N26", ("date", "payee", "transaction type"), {
+        "date": ("date",), "amount": ("amount (eur)",), "counterparty": ("payee",), "iban": ("account number",),
+        "purpose": ("payment reference",), "text": ("transaction type",)}),
+)
+# Any other file: a header made of known names.
+GENERIC = {
+    "date": ("buchungstag", "buchungsdatum", "buchung", "datum", "date", "booking date", "belegdatum", "valuta", "wertstellung"),
+    "value": ("wertstellung", "valuta", "valutadatum", "value date"),
+    "amount": ("betrag (eur)", "betrag (€)", "betrag", "amount (eur)", "amount", "umsatz", "umsatz in eur", "betrag in eur"),
+    "debit": ("soll", "debit"),
+    "credit": ("haben", "credit"),
+    "counterparty": ("zahlungsempfaenger", "empfaenger", "auftraggeber/empfaenger", "auftraggeber", "name", "payee",
+                     "partner name", "gegenkonto name", "merchant", "beguenstigter/zahlungspflichtiger"),
+    "purpose": ("verwendungszweck", "zweck", "payment reference", "description", "beschreibung", "memo", "notiz", "text"),
+    "iban": ("iban", "kontonummer/iban", "account number", "partner iban"),
+    "text": ("buchungstext", "umsatzart", "transaction type", "type", "art"),
+    "creditor": CREDITOR,
+    "mandate": MANDATE,
+}
+COMDIRECT_PARTY = re.compile(r"^(?:Auftraggeber|Empfänger|Empfaenger|Zahlungspflichtiger):\s*(.*?)\s*(?:Kto/IBAN:.*?)?"
+                             r"(?:Buchungstext:\s*(.*))?$", re.IGNORECASE | re.DOTALL)
+
+
+def _known(row: list[str], names: tuple[str, ...]) -> bool:
+    folded = {fold(cell).rstrip(":") for cell in row}
+    return all(name in folded for name in names)
+
+
+def _columns(header: list[str], mapping: dict) -> dict:
+    cols = {role: None for role in ROLES}
+    folded = [fold(h).rstrip(":").strip() for h in header]
+    for role, names in mapping.items():
+        for name in names:
+            if name in folded:
+                cols[role] = folded.index(name)
+                break
+    if mapping.get("sign") and cols["sign"] is None and len(folded) > 1 and folded[-1] == "":
+        cols["sign"] = len(folded) - 1  # Volksbank: an unnamed last column with S or H
+    return cols
+
+
+def _amount(row: list[str], cols: dict, dot: bool) -> Optional[int]:
+    raw = _cell(row, cols["amount"])
+    cents = (_dot_amount(raw) if dot else parse_amount(raw)) if raw else None
+    if cents is None and (cols["debit"] is not None or cols["credit"] is not None):
+        debit, credit = parse_amount(_cell(row, cols["debit"])), parse_amount(_cell(row, cols["credit"]))
+        cents = (credit or 0) - abs(debit or 0) if (debit or credit) else None
+    if cents is not None and cols["sign"] is not None:
+        sign = fold(_cell(row, cols["sign"]))
+        if sign.startswith("s"):
+            cents = -abs(cents)
+        elif sign.startswith("h"):
+            cents = abs(cents)
+    return cents
+
+
+def _score(row: list[str]) -> int:
+    folded = {fold(cell).rstrip(":") for cell in row if cell}
+    return sum(1 for names in GENERIC.values() for name in names if name in folded)
+
+
+def _find_header(rows: list[list[str]]) -> Optional[tuple[int, str, dict]]:
+    """(row, bank, columns) of the header: a known bank layout, else the best row of known names whose next row
+    reads as a booking (a date and an amount)."""
+    for index, row in enumerate(rows[:60]):
+        for bank, signature, mapping in LAYOUTS:
+            if _known(row, signature):
+                return index, bank, _columns(row, mapping)
+    best: Optional[tuple[int, int, dict]] = None
+    for index, row in enumerate(rows[:60]):
+        score = _score(row)
+        if score < 2:
+            continue
+        cols = _columns(row, GENERIC)
+        if cols["date"] is None or (cols["amount"] is None and cols["debit"] is None and cols["credit"] is None):
+            continue
+        following = next((r for r in rows[index + 1:index + 6] if any(r)), None)
+        if following is None or not parse_date(_cell(following, cols["date"])) or _amount(following, cols, False) is None:
+            continue
+        if best is None or score > best[0]:
+            best = (score, index, cols)
+    return (best[1], "", best[2]) if best else None
+
+
+def _section_name(row: list[str]) -> Optional[str]:
+    """comdirect: a line that starts a section („Girokonto“, „Visa-Karte (Kreditkarte)“, „Depot“), as fixed words."""
+    cells = [c for c in row if c]
+    if len(cells) != 1:
+        return None
+    name = fold(cells[0])
+    if "visa" in name or "kreditkarte" in name:
+        return "Kreditkarte"
+    if "depot" in name:
+        return "Depot"
+    if "tagesgeld" in name:
+        return "Tagesgeld"
+    if "girokonto" in name and not name.startswith("umsaetze"):
+        return "Girokonto"
+    return None
+
+
+def _other_bank(rows: list[list[str]], table: _Table, parsed: ParsedFile) -> None:
+    found = _find_header(rows)
+    if found is None:
         parsed.warnings.append("Keine Spalten für Datum und Betrag gefunden.")
         return
+    start, bank, cols = found
+    table.settle(start)
+    rows = table.rows
     header = rows[start]
-    c_date = _col(header, *date_names)
-    c_value = _col(header, "wertstellung", "valuta", "value date")
-    c_amount = _col(header, "betrag (eur)", "betrag", "amount (eur)", "amount", "umsatz", "wert")
-    c_debit, c_credit = _col(header, "soll", "debit"), _col(header, "haben", "credit")
-    c_party = _col(header, "zahlungsempfanger", "zahlungsempfaenger", "empfanger", "empfaenger", "auftraggeber/empfanger",
-                   "auftraggeber/empfaenger", "auftraggeber", "beguenstigter/zahlungspflichtiger", "name", "payee", "partner name",
-                   "gegenkonto name", "beschreibung", "merchant")
-    c_purpose = _col(header, "verwendungszweck", "zweck", "payment reference", "description", "beschreibung", "memo", "notiz", "text")
-    c_iban = _col(header, "iban", "kontonummer/iban", "kontonummer", "account number", "partner iban")
-    c_text = _col(header, "buchungstext", "umsatzart", "transaction type", "type", "art")
+    cols = _columns(header, next((m for b, sig, m in LAYOUTS if b == bank and _known(header, sig)), GENERIC))
+    _preamble(rows, start, parsed)
+    parsed.bank = bank or None
+    preamble_text = fold(" ".join(" ".join(r) for r in rows[:start]))
+    if bank == "Postbank" and "umsatzliste" not in preamble_text and "postbank" not in preamble_text:
+        parsed.bank = "Deutsche Bank"
+    if bank == "ING":
+        created = re.search(r"datei erstellt am:?\s*(\d{1,2}\.\d{1,2}\.\d{4})", preamble_text)
+        period = re.search(r"zeitraum;?\s*\d{1,2}\.\d{1,2}\.\d{4}\s*-\s*(\d{1,2}\.\d{1,2}\.\d{4})", preamble_text)
+        when = created or period
+        parsed.balance_date = parse_date(when.group(1)) if when and parsed.balance_cents is not None else None
+        if parsed.balance_cents is not None and parsed.balance_date is None:
+            parsed.balance_cents = None  # a balance without its date is not used
+    elif bank == "Postbank":
+        period = re.search(r"zeitraum;?\s*\d{1,2}\.\d{1,2}\.\d{4}\s*-\s*(\d{1,2}\.\d{1,2}\.\d{4})", preamble_text)
+        parsed.balance_date = parse_date(period.group(1)) if period and parsed.balance_cents is not None else None
+        if parsed.balance_date is None:
+            parsed.balance_cents = None
+    elif bank not in ("comdirect",):
+        parsed.balance_cents, parsed.balance_date = None, None
+    dot = bank == "N26"
+    section, skipped, newest_balance = "Girokonto", [], None
+    pending_rows = []
     for row in rows[start + 1:]:
-        day = parse_date(_cell(row, c_date))
-        if not day:
+        if bank == "comdirect":
+            name = _section_name(row)
+            if name is not None:
+                section = name
+                if name != "Girokonto" and name not in skipped:
+                    skipped.append(name)
+                continue
+            if section != "Girokonto":
+                continue
+            if fold(_cell(row, 0)).startswith("alter kontostand"):
+                continue
+        if not any(row) or row == header:
             continue
-        cents = parse_amount(_cell(row, c_amount)) if c_amount is not None else None
-        if cents is None and (c_debit is not None or c_credit is not None):
-            debit, credit = parse_amount(_cell(row, c_debit)), parse_amount(_cell(row, c_credit))
-            cents = (credit or 0) - abs(debit or 0) if (debit or credit) else None
+        raw_date = _cell(row, cols["date"])
+        day = parse_date(raw_date)
+        cents = _amount(row, cols, dot)
         if cents is None:
+            parsed.unread += 1 if day else 0
             continue
-        iban = normalize_iban(_cell(row, c_iban))
-        parsed.transactions.append({
-            "booking_date": day, "value_date": parse_date(_cell(row, c_value)) or day, "amount_cents": cents,
-            "counterparty": _cell(row, c_party), "purpose": _cell(row, c_purpose) if c_purpose != c_party else "",
-            "counterparty_iban": iban if re.match(r"^[A-Z]{2}\d{2}", iban) else None, "booking_text": _cell(row, c_text),
-        })
+        status = "booked"
+        if bank == "comdirect" and fold(raw_date) == "offen":
+            status = "pending"
+        elif cols["info"] is not None and "vorgemerkt" in fold(_cell(row, cols["info"])):
+            status = "pending"
+        if not day and status != "pending":
+            continue
+        counterparty = _cell(row, cols["counterparty"])
+        purpose = _cell(row, cols["purpose"]) if cols["purpose"] != cols["counterparty"] else ""
+        if bank == "comdirect":
+            match = COMDIRECT_PARTY.match(purpose)
+            if match:
+                counterparty, purpose = match.group(1).strip(), (match.group(2) or "").strip()
+        if bank == "N26" and purpose.strip() == "-":
+            purpose = ""
+        iban = normalize_iban(_cell(row, cols["iban"]))
+        own = normalize_iban(_cell(row, cols["own_iban"]))
+        if own and not parsed.iban and re.match(r"^[A-Z]{2}\d{2}", own):
+            parsed.iban = own
+        tx = {
+            "booking_date": day, "value_date": parse_date(_cell(row, cols["value"])) or day, "amount_cents": cents,
+            "counterparty": counterparty, "purpose": purpose,
+            "counterparty_iban": iban if re.match(r"^[A-Z]{2}\d{2}", iban) and iban != own else None,
+            "booking_text": _cell(row, cols["text"]),
+            "creditor_id": _cell(row, cols["creditor"]) or None, "mandate_ref": _cell(row, cols["mandate"]) or None,
+            "e2e_ref": _cell(row, cols["e2e"]) or None, "status": status,
+        }
+        if cols["balance"] is not None and day and (newest_balance is None or day > newest_balance[0]):
+            value = parse_amount(_cell(row, cols["balance"]))
+            if value is not None:
+                newest_balance = (day, value)
+        if day is None:
+            pending_rows.append(tx)
+            continue
+        parsed.transactions.append(tx)
+    newest = max((t["booking_date"] for t in parsed.transactions), default=None)
+    for tx in pending_rows:  # comdirect „offen“: no date yet, the newest day of the file
+        tx["booking_date"] = tx["value_date"] = newest or date.today().isoformat()
+        parsed.transactions.append(tx)
+    if newest_balance is not None:
+        parsed.balance_date, parsed.balance_cents = newest_balance
+    if bank == "comdirect":
+        parsed.balance_date = newest if parsed.balance_cents is not None else None
+        if parsed.balance_date is None:
+            parsed.balance_cents = None
+        if skipped:
+            parsed.warnings.append("Aus dieser Datei wurde nur das Girokonto übernommen, nicht: " + ", ".join(skipped)
+                                   + ". Exportiere sie einzeln.")
+    amounts = [abs(t["amount_cents"]) for t in parsed.transactions]
+    raw_amounts = [_cell(r, cols["amount"]) for r in rows[start + 1:] if _cell(r, cols["amount"])]
+    if any(a > MAX_AMOUNT_CENTS for a in amounts) or (raw_amounts and sum(1 for a in raw_amounts if parse_date(a)) > len(raw_amounts) // 2):
+        raise ValueError(NOT_AMOUNTS)
+    if bank in ("ING", "Postbank", "Deutsche Bank", "Volksbank", "Commerzbank", "Sparkasse", "comdirect", "Consorsbank", "N26"):
+        parsed.label = f"{parsed.bank} (CSV)"
 
 
 def parse_csv(data: bytes, filename: str = "") -> ParsedFile:
+    try:
+        return _parse(data, filename)
+    except csv.Error:
+        raise ValueError(UNREADABLE) from None
+
+
+def _parse(data: bytes, filename: str) -> ParsedFile:
     text = decode(data)
-    rows = _rows(text)
+    table = _Table(text)
+    rows = table.rows
     if (start := _header_index(rows, "buchungsdatum", "zahlungsempf", "betrag")) is not None:
-        parsed = ParsedFile("dkb_giro", "DKB Konto (CSV)")
+        parsed = ParsedFile("dkb_giro", "DKB Konto (CSV)", bank="DKB")
+        table.settle(start)
+        rows = table.rows
         _preamble(rows, start, parsed)
         _dkb_giro(rows, start, parsed)
     elif (start := _header_index(rows, "belegdatum", "beschreibung", "betrag")) is not None and _header_index(rows, "umsatz abgerechnet") is None:
-        parsed = ParsedFile("dkb_card", "DKB Kreditkarte (CSV)", account_type="credit")
+        parsed = ParsedFile("dkb_card", "DKB Kreditkarte (CSV)", account_type="credit", bank="DKB")
+        table.settle(start)
+        rows = table.rows
         _preamble(rows, start, parsed)
         _dkb_card(rows, start, parsed, old=False)
     elif (start := _header_index(rows, "umsatz abgerechnet", "belegdatum")) is not None:
-        parsed = ParsedFile("dkb_card_old", "DKB Kreditkarte (CSV, alt)", account_type="credit")
+        parsed = ParsedFile("dkb_card_old", "DKB Kreditkarte (CSV, alt)", account_type="credit", bank="DKB")
+        table.settle(start)
+        rows = table.rows
         _preamble(rows, start, parsed)
         _dkb_card(rows, start, parsed, old=True)
     elif (start := _header_index(rows, "buchungstag", "auftraggeber / beg", "betrag")) is not None:
-        parsed = ParsedFile("dkb_giro_old", "DKB Konto (CSV, alt)")
+        parsed = ParsedFile("dkb_giro_old", "DKB Konto (CSV, alt)", bank="DKB")
+        table.settle(start)
+        rows = table.rows
         _preamble(rows, start, parsed)
         _dkb_giro_old(rows, start, parsed)
     elif (start := _header_index(rows, "transaction_id", "amount", "datetime")) is not None:
-        parsed = ParsedFile("traderepublic", "Trade Republic (CSV)")
+        parsed = ParsedFile("traderepublic", "Trade Republic (CSV)", bank="Trade Republic")
         parsed.name = "Trade Republic Konto"
+        table.settle(start)
+        rows = table.rows
         _trade_republic(rows, start, parsed)
     else:
         parsed = ParsedFile("generic", f"CSV {filename}".strip())
-        _generic(rows, parsed)
+        _other_bank(rows, table, parsed)
     if parsed.card and not parsed.name:
         parsed.name = "Kreditkarte"
+    if parsed.card and not parsed.card_last4:
+        parsed.card_last4 = _last4(parsed.card)
     for tx in parsed.transactions:
         tx["counterparty"] = squash(tx.get("counterparty"))
         tx["purpose"] = squash(tx.get("purpose"))
+    lost = table.lost + parsed.unread
+    if lost:
+        parsed.warnings.append(f"{lost} Zeilen konnten nicht gelesen werden." if lost > 1 else
+                               "1 Zeile konnte nicht gelesen werden.")
     if not parsed.transactions and not parsed.warnings:
         parsed.warnings.append("Die Datei enthält keine erkennbaren Buchungen.")
     return parsed

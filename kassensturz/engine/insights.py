@@ -538,26 +538,36 @@ def _data(row: dict) -> dict:
 
 
 def refresh_insights(db: Database, today: Optional[date] = None) -> int:
-    today = today or date.today()
-    items = generate(db, today)
-    keys = {item["key"] for item in items}
-    now = utcnow()
-    with db.transaction():
-        for item in items:
-            db.execute(
-                """INSERT INTO insights(key, type, severity, title, subject, body, data, date, created_at)
-                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(key) DO UPDATE SET title=excluded.title, subject=excluded.subject, body=excluded.body,
-                   severity=excluded.severity, data=excluded.data""",
-                (item["key"], item["type"], item["severity"], item["title"], item["subject"], item["body"],
-                 json.dumps(item["data"]), item["date"], now),
-            )
-        for row in db.all("SELECT id, key, type, date FROM insights"):
-            if row["key"] in keys:
-                continue
-            if row["type"] in VOLATILE or row["date"] < (today - timedelta(days=60)).isoformat():
-                db.execute("DELETE FROM insights WHERE id=?", (row["id"],))
-    return len(items)
+    """Store the current Hinweise: new ones are added, changed ones updated, gone volatile ones removed. Only
+    differences are written (a refresh with nothing new writes nothing). Never two runs at once."""
+    from .locks import PIPELINE_LOCK
+
+    with PIPELINE_LOCK:
+        today = today or date.today()
+        items = generate(db, today)
+        keys = {item["key"] for item in items}
+        now = utcnow()
+        stored = {row["key"]: row for row in db.all("SELECT id, key, type, severity, title, subject, body, data, date FROM insights")}
+        with db.transaction():
+            for item in items:
+                data = json.dumps(item["data"])
+                old = stored.get(item["key"])
+                if old is None:
+                    db.execute(
+                        """INSERT INTO insights(key, type, severity, title, subject, body, data, date, created_at)
+                           VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (item["key"], item["type"], item["severity"], item["title"], item["subject"], item["body"], data,
+                         item["date"], now))
+                elif (old["title"], old["subject"], old["body"], old["severity"], old["data"]) != (
+                        item["title"], item["subject"], item["body"], item["severity"], data):
+                    db.execute("UPDATE insights SET title=?, subject=?, body=?, severity=?, data=? WHERE id=?",
+                               (item["title"], item["subject"], item["body"], item["severity"], data, old["id"]))
+            for row in stored.values():
+                if row["key"] in keys:
+                    continue
+                if row["type"] in VOLATILE or row["date"] < (today - timedelta(days=60)).isoformat():
+                    db.execute("DELETE FROM insights WHERE id=?", (row["id"],))
+        return len(items)
 
 
 INSIGHT_FIELDS = ("id", "type", "severity", "title", "subject", "body", "date", "dismissed")

@@ -847,8 +847,28 @@ def _canonical(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+# Dev and test-instance mode: the packages check reads every installed distribution, which takes long; its result
+# only changes with uv.lock (the key: path, mtime, size), so it is kept for the lifetime of the process.
+_PACKAGES_CACHE: dict[tuple, Result] = {}
+
+
 def check_packages(env: Env, lock_path: Optional[Path] = None) -> Result:
     path = lock_path or PROJECT_DIR / "uv.lock"
+    config = getattr(env, "config", None)
+    if config is None or getattr(config, "mac", False):
+        return _check_packages(path)
+    try:
+        info = os.stat(path)
+        key = (str(path), info.st_mtime_ns, info.st_size)
+    except OSError:
+        return _check_packages(path)
+    if key not in _PACKAGES_CACHE:
+        _PACKAGES_CACHE.clear()
+        _PACKAGES_CACHE[key] = _check_packages(path)
+    return _PACKAGES_CACHE[key]
+
+
+def _check_packages(path: Path) -> Result:
     try:
         with open(path, "rb") as handle:
             lock = tomllib.load(handle)

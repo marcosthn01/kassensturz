@@ -17,8 +17,8 @@
 
 import { api, qs } from "../lib/api.js";
 import {
-  $, actionSheet, amountInput, avatar, busy, CHEVRON, chips, dateField, emptyState, fitMetas, html, icon, iconTile, mount, on, pageHeader, raw,
-  searchField, segmented, sheet, showError, skeleton, toast,
+  $, actionSheet, amountInput, avatar, busy, CHEVRON, chips, dateField, emptyState, fitMetas, html, icon, iconTile, mount, on, pageHeader,
+  raw, searchField, segmented, sheet, showError, skeleton, submitState, toast,
 } from "../lib/dom.js";
 import { centsToInput, dateShortDE, eur, isoDate, parseEuro, parseISO, periodLabel, todayISO } from "../lib/format.js";
 import { accounts as loadAccounts, categories as loadCategories, invalidateCaches, openTransaction, pickAccount, pickCategory, txListByDay } from "../lib/shared.js";
@@ -231,7 +231,7 @@ export async function render(view, route, app) {
       ${pageHeader({ title: "Buchungen", subtitle: SUBTITLE_EXPLAIN, actions: noAccounts ? [] : [{ icon: "plus", label: "Buchung von Hand eintragen", action: "bk-add" }] })}
       <div class="bk-empty-page">
         ${noAccounts
-          ? html`${emptyState({ icon: "list", title: "Noch keine Buchungen", text: "Einmal am Mac einrichten – Kassensturz kann nur lesen. Danach erscheinen deine Umsätze hier von selbst.", action: { label: "Konto verbinden", href: "#/konten/verbinden", primary: true } })}
+          ? html`${emptyState({ icon: "list", title: "Noch keine Buchungen", text: "Deine Bank verbindest du einmal am Mac – Kassensturz kann dort nur lesen. Danach erscheinen deine Umsätze hier von selbst.", action: { label: "Konto verbinden", href: "#/konten/verbinden", primary: true } })}
             <p class="bk-empty-foot"><a href="#/einstellungen/import">Oder eine CSV-Datei importieren</a></p>`
           : emptyState({ icon: "list", title: "Noch keine Buchungen", text: "Sobald deine Bank Umsätze meldet, erscheinen sie hier von selbst. Bargeld trägst du mit dem Plus oben ein.", action: { label: "Buchung von Hand eintragen", action: "bk-add", primary: true } })}
       </div>`);
@@ -592,7 +592,7 @@ export async function render(view, route, app) {
       if (draft.merchant) rows.push(["merchant", "Händler", merchantName || draft.merchant]);
       if (draft.contract) rows.push(["contract", "Vertrag", contractName || "unbekannt"]);
       if (!rows.length) return "";
-      return html`<p class="group-head">Außerdem</p>
+      return html`<p class="group-head" role="heading" aria-level="3">Außerdem</p>
         <div class="form-group">${rows.map(([key, label, value]) => html`<div class="form-row bk-pick">
           <span class="bk-pick-static"><span class="label">${label}</span><span class="form-value"><span>${value}</span></span></span>
           <button type="button" class="bk-pick-clear" data-bk-unset="${key}" aria-label="${label}-Filter entfernen">${icon("close-circle", { size: 20 })}</button>
@@ -604,7 +604,7 @@ export async function render(view, route, app) {
       const range = preset === "custom" ? { start: draft.start, end: draft.end } : { start: "", end: "" };
       return html`
         <div data-bk-extra>${extraRows()}</div>
-        <p class="group-head">Zeitraum</p>
+        <p class="group-head" role="heading" aria-level="3">Zeitraum</p>
         ${radios(`bk-period-${id}`, "Zeitraum", [
           ...list.map((p) => ({ value: p.value, label: p.label, meta: p.value === "all" ? "" : rangeLabel(p.start, p.end) })),
           { value: "custom", label: "Eigener Zeitraum …" },
@@ -613,11 +613,11 @@ export async function render(view, route, app) {
           <div class="form-row"><label for="bk-from-${id}">Von</label><input type="date" id="bk-from-${id}" name="bk-start" value="${range.start}"></div>
           <div class="form-row"><label for="bk-to-${id}">Bis</label><input type="date" id="bk-to-${id}" name="bk-end" value="${range.end}"></div>
         </div>
-        <p class="group-head">Konto</p>
+        <p class="group-head" role="heading" aria-level="3">Konto</p>
         ${radios(`bk-account-${id}`, "Konto", accountOptions(), draft.account)}
-        <p class="group-head">Kategorie und Stichwort</p>
+        <p class="group-head" role="heading" aria-level="3">Kategorie und Stichwort</p>
         <div class="form-group" data-bk-pickers>${pickerRows()}</div>
-        <p class="group-head">Art</p>
+        <p class="group-head" role="heading" aria-level="3">Art</p>
         ${radios(`bk-kind-${id}`, "Art", KINDS.map((value) => ({ value, label: KIND_LABELS[value] })), draft.kind)}`;
     };
 
@@ -978,7 +978,7 @@ function addBooking({ accountList, findCategory, preset, kind, onSaved }) {
     detent: "large",
     className: "bk-sheet",
     lead: { label: "Abbrechen" },
-    trail: { label: "Sichern", strong: true, disabled: true, action: () => save() },
+    trail: { label: "Sichern", strong: true, action: () => save() },
   });
 
   const element = s.element;
@@ -996,7 +996,7 @@ function addBooking({ accountList, findCategory, preset, kind, onSaved }) {
   };
   const valid = () => Boolean(cents() && form.accountId && validISO(date.value));
   const refresh = () => {
-    if (saveButton) saveButton.disabled = saving || !valid();
+    submitState(saveButton, { busy: saving, ready: valid() });
   };
   const showAmountError = (show) => {
     errorLine.hidden = !show;
