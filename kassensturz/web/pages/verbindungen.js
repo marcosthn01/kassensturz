@@ -811,6 +811,9 @@ function assistantList(banks, ctx) {
     <p class="vb-foot">${icon("lock", { size: 13 })}<span>Kassensturz kann nur lesen – nie Geld bewegen.</span></p>`;
 }
 
+/** A bank's name after „der" (dative): „der Deutschen Bank", „der ING", „der Sparkasse". */
+const BANK_DATIVE = new Map([["deutschebank", "Deutschen Bank"]]);
+
 function csvSteps(b) {
   if (b.key === "traderepublic") {
     return steps([
@@ -827,7 +830,7 @@ function csvSteps(b) {
     ]);
   }
   return steps([
-    html`Im Online-Banking der ${b.name} die <strong>Umsätze</strong> öffnen.`,
+    html`Im Online-Banking der ${BANK_DATIVE.get(b.key) || b.name} die <strong>Umsätze</strong> öffnen.`,
     html`Zeitraum wählen und als <strong>CSV</strong> exportieren.`,
     html`Die Datei hier importieren. Doppelte Umsätze überspringt Kassensturz.`,
   ]);
@@ -859,9 +862,10 @@ function assistantBank(b, ctx) {
         <p class="section-foot">In der App lässt sich bewusst kein Bankzugang anlegen. Kassensturz fragt nie nach deinem Bank-Passwort oder deiner PIN.</p>`;
   }
   const csvTitle = csvOnly ? "So kommen deine Umsätze herein" : b.key === "dkb" ? "Kreditkarte und ältere Umsätze" : "Ältere Umsätze";
-  // W04b: the bank is the source, Kassensturz the reader; Trade Republic exports from its app.
+  // W04b: Kassensturz is the reader, never the bank's object; the sheet title and the hero already name the bank
+  // (no „Die Umsätze von Deutsche Bank"). Trade Republic exports from its app.
   const csvLead = csvOnly
-    ? html`<p class="vb-lead">Die Umsätze von ${b.name} holt Kassensturz aus einer CSV-Datei, die du ${b.key === "traderepublic" ? "in der App" : "im Online-Banking"} exportierst. So gibst du nirgends deine Zugangsdaten ein.</p>`
+    ? html`<p class="vb-lead">Deine Umsätze holt Kassensturz aus einer CSV-Datei, die du ${b.key === "traderepublic" ? "in der App" : "im Online-Banking"} exportierst. So gibst du nirgends deine Zugangsdaten ein.</p>`
     : b.key === "dkb" ? html`<p class="vb-lead">Die Visa-Karte und Umsätze, die älter als 90 Tage sind, holst du als CSV-Datei aus dem Online-Banking.</p>` : "";
   const csvBlock = csv
     ? html`${groupHead(csvTitle)}${csvLead}${csvSteps(b)}

@@ -505,6 +505,36 @@ const digits = (text) => String(text || "").replace(/[^\d−-]/g, "").replace("�
       check("reserve_names_quarterly_payments", false, "keine Rücklage-Zeile");
     }
 
+    // ------------------------------------------------------------------ round 3, NEW-03: income is never „teurer"
+    // A salary raise inside the last six payments, or the partial first month before the full salary (B01: 1.500 → 3.000 €),
+    // is no price increase: the salary's payments carry no „teurer" tag. Netflix (a real increase) keeps it.
+    const contractItems = contracts.json?.items || [];
+    const salary = contractItems.find((c) => c.direction === "in" && c.is_salary) || contractItems.find((c) => c.direction === "in");
+    const netflix = contractItems.find((c) => c.name === "Netflix")
+      || contractItems.find((c) => c.direction === "out" && (c.price_history || []).some((p) => Math.abs(p.new) > Math.abs(p.old)));
+    const payRows = () => page.evaluate(() => [...document.querySelectorAll("#view .vt-pay")].map((r) => ({
+      text: r.innerText.replace(/\s+/g, " ").trim(),
+      tag: Boolean(r.querySelector(".tag")),
+    }))).then(norm);
+    let raisedOn = null;
+    const unraise = await rewrite(page, `/api/contracts/${salary?.id}`, (c) => {
+      const dates = (c.bookings || []).map((b) => b.booking_date).sort();
+      raisedOn = dates[dates.length - 3] || null;
+      c.price_history = [
+        { date: dates[0], old: 150000, new: 300000 },
+        { date: raisedOn, old: 295000, new: 303850 },
+      ];
+      return c;
+    });
+    await open(page, `#/vertraege/${salary?.id}`, ".vt-payments");
+    const salaryPays = await payRows();
+    await unraise();
+    await go(page, `#/vertraege/${netflix?.id}`, ".vt-payments");
+    const netflixPays = await payRows();
+    check("income_payments_never_teurer", Boolean(salary && raisedOn) && salaryPays.length >= 3
+      && salaryPays.every((r) => !/teurer/.test(r.text) && !r.tag) && netflixPays.some((r) => /teurer/.test(r.text)),
+    { salary: salary?.id, raisedOn, salaryPays, netflix: netflix?.id, netflixPays });
+
     // ------------------------------------------------------------------ W04: connect and CSV texts
     // the assistant opens by itself on #/konten/verbinden; ?bank= opens one bank's page
     const assistantText = async (hash) => {
@@ -529,14 +559,21 @@ const digits = (text) => String(text || "").replace(/[^\d−-]/g, "").replace("�
     const tr = await assistantText("#/konten/verbinden?bank=traderepublic");
     check("assistant_sentence_only_with_the_bank_interface", dkb.includes(NO_ACCESS) && !ing.includes(NO_ACCESS) && !tr.includes(NO_ACCESS), { dkb: dkb.slice(0, 300), ing: ing.slice(0, 300) });
     check("trade_republic_export_path", /Profil → Kontoauszüge → Transaktionsexport/.test(tr), tr.slice(0, 400));
-    // W04b: the bank is the source and Kassensturz the reader (never „ING liest Kassensturz …"); Trade Republic exports in its app
+    // W04b: Kassensturz is the reader (never „ING liest Kassensturz …"); Trade Republic exports in its app. Round 3: the lead
+    // no longer names the bank (sheet title and hero do; „Die Umsätze von Deutsche Bank" was wrong German), and the
+    // first step inflects it („der Deutschen Bank").
     const sparkasse = await assistantText("#/konten/verbinden?bank=sparkasse");
+    const deutsche = await assistantText("#/konten/verbinden?bank=deutschebank");
     const CSV_REST = "So gibst du nirgends deine Zugangsdaten ein.";
+    const BANKING_LEAD = `Deine Umsätze holt Kassensturz aus einer CSV-Datei, die du im Online-Banking exportierst. ${CSV_REST}`;
     check("csv_lead_names_the_bank_as_the_source",
-      ing.includes(`Die Umsätze von ING holt Kassensturz aus einer CSV-Datei, die du im Online-Banking exportierst. ${CSV_REST}`)
-      && sparkasse.includes(`Die Umsätze von Sparkasse holt Kassensturz aus einer CSV-Datei, die du im Online-Banking exportierst. ${CSV_REST}`)
-      && tr.includes(`Die Umsätze von Trade Republic holt Kassensturz aus einer CSV-Datei, die du in der App exportierst. ${CSV_REST}`)
-      && ![ing, sparkasse, tr, dkb].some((t) => /liest Kassensturz/.test(t)), { ing: ing.slice(0, 400), sparkasse: sparkasse.slice(0, 400), tr: tr.slice(0, 400) });
+      ing.includes(BANKING_LEAD) && sparkasse.includes(BANKING_LEAD) && deutsche.includes(BANKING_LEAD)
+      && tr.includes(`Deine Umsätze holt Kassensturz aus einer CSV-Datei, die du in der App exportierst. ${CSV_REST}`)
+      && ![ing, sparkasse, tr, dkb, deutsche].some((t) => /liest Kassensturz|Die Umsätze von /.test(t)),
+    { ing: ing.slice(0, 400), sparkasse: sparkasse.slice(0, 400), tr: tr.slice(0, 400), deutsche: deutsche.slice(0, 400) });
+    check("csv_step_inflects_the_bank", deutsche.includes("Im Online-Banking der Deutschen Bank die Umsätze öffnen.")
+      && !/der Deutsche Bank/.test(deutsche) && ing.includes("Im Online-Banking der ING die Umsätze öffnen.")
+      && sparkasse.includes("Im Online-Banking der Sparkasse die Umsätze öffnen."), { deutsche: deutsche.slice(0, 500) });
     await go(page, "#/einstellungen/import", ".group");
     const guide = await page.$("#view [data-action=ms-guide]");
     if (guide) {
@@ -649,10 +686,32 @@ const digits = (text) => String(text || "").replace(/[^\d−-]/g, "").replace("�
       const view = document.getElementById("view");
       const probe = document.createElement("div");
       probe.dataset.probe = "1";
-      dom.mount(probe, dom.html`<div class="group"><div class="item"><span class="icon-tile"></span><span class="body"><span class="title">Mit Symbol</span></span><button type="button" class="btn small">Knopf</button></div></div>${shared.commandBlock("kassensturz sicherung einrichten", { lead: "", help: false })}`);
+      dom.mount(probe, dom.html`<div class="group"><div class="item"><span class="icon-tile"></span><span class="body"><span class="title">Mit Symbol</span></span><button type="button" class="btn small">Knopf</button></div></div>${shared.commandBlock("kassensturz sicherung einrichten", { lead: "", help: false })}
+        <div class="group" data-probe-values>${dom.row({ lead: dom.iconTile("clock"), title: "Symbol mit Wert", value: "5 Minuten", kind: "setting" })}
+        ${dom.row({ lead: dom.iconTile("clock"), title: "Symbol mit Betrag", amount: 1234 })}
+        ${dom.row({ lead: dom.avatar("food", "cart", { size: 29 }), title: "Kleines Bild mit Wert", value: "Eigene", kind: "setting" })}
+        ${dom.row({ lead: dom.monogram("Ab"), title: "Großes Bild mit Wert", value: "Aus", kind: "setting" })}</div>`);
       view.append(probe);
+      // NEW-02: where a stacked value (or amount) starts against its title; real Sicherheit rows plus the probe rows
+      const textLeft = (el) => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        return Math.min(...[...range.getClientRects()].filter((q) => q.width > 0.5).map((q) => q.left));
+      };
+      const values = () => [...view.querySelectorAll(".item:not(.no-lead) > .value, .item:not(.no-lead):not(.date-lead) > .end")]
+        .filter((v) => v.offsetWidth).map((v) => {
+          const item = v.closest(".item");
+          const title = item.querySelector(".title").getBoundingClientRect();
+          return {
+            title: item.querySelector(".title").textContent.trim(),
+            lead: Math.round(item.firstElementChild.getBoundingClientRect().width),
+            stacked: v.getBoundingClientRect().top >= title.bottom - 1,
+            dx: Math.round(textLeft(v) - title.left),
+          };
+        });
       const measure = () => ({
         large: document.documentElement.classList.contains("large-text"),
+        values: values(),
         sessions: [...view.querySelectorAll(".ms-session")].map((row) => Math.round(row.querySelector(".btn").getBoundingClientRect().left - row.querySelector(".title").getBoundingClientRect().left)),
         leadIndent: getComputedStyle(probe.querySelector(".item > .btn.small")).marginLeft,
         chips: [...view.querySelectorAll(".cmd-row")].filter((row) => row.offsetParent).map((row) => {
@@ -674,6 +733,11 @@ const digits = (text) => String(text || "").replace(/[^\d−-]/g, "").replace("�
     check("large_text_button_flush_without_lead", L.large && L.sessions.length > 0 && L.sessions.every((d) => Math.abs(d) <= 1) && L.leadIndent === "40px", sicherheit);
     check("large_text_command_on_its_own_line", L.chips.length > 0 && L.chips.every((c) => c.below && c.codeWidth >= c.rowWidth - 26)
       && !sicherheit.normal.large && sicherheit.normal.chips.every((c) => c.apart && !c.below), sicherheit);
+    // round 3, NEW-02: behind a 29 px icon tile the stacked value starts at its title („Automatisch sperren" / „5 Minuten"),
+    // as it does behind a 36 px avatar (no 7 px step)
+    const realValues = L.values.filter((v) => !/^(Symbol|Kleines Bild|Großes Bild) mit /.test(v.title));
+    check("large_text_value_flush_with_its_title", L.values.length >= 5 && realValues.length > 0 && L.values.every((v) => v.stacked && v.dx >= 0 && v.dx <= 1)
+      && ["Symbol mit Wert", "Symbol mit Betrag", "Kleines Bild mit Wert", "Großes Bild mit Wert"].every((t) => L.values.some((v) => v.title === t)), L.values);
 
     // ------------------------------------------------------------------ W23: the welcome example is a picture
     // showWelcome() settles only when the sheet closes: start it without waiting

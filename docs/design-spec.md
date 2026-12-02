@@ -2659,7 +2659,7 @@ Every row → `#/vertraege/{id}` (price rows with `?focus=preis`).
 5. **Buttons.**
    - `.btn.block` „Kündigungsschreiben": always the tinted secondary style, one per page (W14).
    - `.btn.plain` „Als gekündigt markieren" (when cancelled: „Doch nicht gekündigt").
-6. **Section „Zahlungen":** the last 6 bookings as `.no-lead` rows (date in `--t-body`, amount right). The first booking with a new price gets the tag „teurer". Then the row „Alle in Buchungen" › → `#/buchungen?contract={id}`.
+6. **Section „Zahlungen":** the last 6 bookings as `.no-lead` rows (date in `--t-body`, amount right). The first booking with a new, higher price gets the tag „teurer" – never for income (`direction` „in"): a salary raise or the partial first month of an income is no price increase, so its rows carry no tag (NEW-03). Then the row „Alle in Buchungen" › → `#/buchungen?contract={id}`.
 7. **Section „Details":** a `.form-group`. Each field saves on blur via PATCH, with the toast „Gespeichert.".
    - „Name" (text → `user_name`)
    - „Kategorie" (picker → `user_category_id`)
@@ -2945,9 +2945,11 @@ Every row → `#/vertraege/{id}` (price rows with `?focus=preis`).
 > „Kassensturz richtet dort einen Lesezugang bei der DKB ein (über den Dienst Enable Banking). Nach deinem
 > Bank-Passwort fragt es nie.", step 3 „Lesezugriff bei der Bank erlauben" in Bankverbindungen – and the CSV way for
 > the card and older bookings. „In der App lässt sich bewusst kein Bankzugang anlegen." Every other bank gets the CSV
-> way only („So kommen deine Umsätze herein"), lead „Die Umsätze von {Bank} holt Kassensturz aus einer CSV-Datei, die
+> way only („So kommen deine Umsätze herein"), lead „Deine Umsätze holt Kassensturz aus einer CSV-Datei, die
 > du im Online-Banking exportierst. So gibst du nirgends deine Zugangsdaten ein." – for Trade Republic „in der App"
-> instead of „im Online-Banking" (W04b). E-Mail-Belege: outside the
+> instead of „im Online-Banking" (W04b). The lead never names the bank (the sheet title and the hero do; „Die Umsätze
+> von Deutsche Bank" would be wrong German); step 1 „Im Online-Banking der {Bank im Dativ} die Umsätze öffnen." inflects
+> it („der Deutschen Bank", otherwise the name as it is: „der ING", „der Sparkasse"). E-Mail-Belege: outside the
 > Mac install one sentence where it is set up, one line on what it does, the command `kassensturz yahoo einrichten`
 > and „Fertig" (W24). The rest of this section is kept as the original design record.
 

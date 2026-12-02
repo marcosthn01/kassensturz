@@ -543,5 +543,8 @@ def test_review_round_in_chromium(live_server):
         "no_name_on_plain_elements", "contract_amount_spoken_by_text", "contract_variable_amount_spoken_as_etwa",
         "skeleton_is_a_status_with_text", "depot_gain_dot_ends_the_first_line", "large_text_button_flush_without_lead",
         "large_text_command_on_its_own_line", "csv_lead_names_the_bank_as_the_source",
+        # round 3: NEW-03 no „teurer" on income, W04b the CSV lead without the bank's name and the inflected step,
+        # NEW-02 a stacked value lines up with its title behind a 29 px icon tile
+        "income_payments_never_teurer", "csv_step_inflects_the_bank", "large_text_value_flush_with_its_title",
     }
     assert expected <= set(report["checks"]), expected - set(report["checks"])

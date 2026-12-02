@@ -310,6 +310,112 @@ def test_gehalt_noch_nicht_da_follows_the_forecast(newdb):
     assert hints[0]["data"]["contract_id"] == forecast.salary_contract(db2)["id"] and hints[0]["date"] == late["expected"]
 
 
+# -- round 3: a smaller booking of the salary payer never joins or starts the salary (B01) ---------------------------
+
+
+def _salary_household(db, start, months, extra=(), today=date(2026, 12, 2), amounts=None):
+    """3.038,50 € from Muster Technologies on the 27th (the business day before when it falls on a weekend), plus
+    `extra` bookings (day, cents, purpose) from the same IBAN."""
+    a = acct(db)
+    days = [previous_business_day(add_months(start, i)) for i in range(months)]
+    amounts = amounts or {}
+    add(db, a, [tx(d, amounts.get(d, 303850), "Muster Technologies GmbH", f"Lohn/Gehalt {d:%m/%Y}",
+                   counterparty_iban=SALARY_IBAN) for d in days]
+        + [tx(d, cents, "Muster Technologies GmbH", purpose, counterparty_iban=SALARY_IBAN) for d, cents, purpose in extra])
+    set_balance(db, a, 300000, today.isoformat())
+    refresh(db, today)
+    return a
+
+
+_BONUS = [(date(2026, 11, 20), 100000, "Bonus")]
+
+
+def test_a_bonus_a_week_before_the_salary_is_no_salary(newdb):
+    """A bonus of 1.000 € on 20 Nov, a week before the salary of 3.038,50 € is due (27 Nov): on 22 Nov the salary
+    has not come yet – no „Dein Gehalt ist da", no new period, no price change to 1.000 €."""
+    today = date(2026, 11, 22)
+    plain = newdb(); _salary_household(plain, date(2025, 10, 27), 13, today=today)
+    db = newdb(); _salary_household(db, date(2025, 10, 27), 13, _BONUS, today=today)
+    (salary,) = _incoming(db)
+    assert salary["is_salary"] == 1 and salary["occurrences"] == 13 and salary["amount_cents"] == 303850
+    assert salary["last_date"] == "2026-10-27" == previous_business_day(date(2026, 10, 27)).isoformat()
+    assert salary["next_date"] == "2026-11-27" and json.loads(salary["price_history"]) == []
+    assert db.one("SELECT contract_id FROM transactions WHERE purpose='Bonus'")["contract_id"] is None
+    f = forecast.build_forecast(db, today)
+    assert f["period"]["start"] == forecast.build_forecast(plain, today)["period"]["start"] == "2026-10-27"
+    assert f["salary_late"] is None
+    titles = [i["title"] for i in ins(db, today)]
+    assert "Dein Gehalt ist da" not in titles and "Gehalt noch nicht da" not in titles
+
+
+def test_a_bonus_does_not_hide_a_salary_that_has_not_come(newdb):
+    """1 Dec, the November salary (27 Nov) has not come, only the bonus of 20 Nov: „Gehalt noch nicht da", once."""
+    today = date(2026, 12, 1)
+    db = newdb(); _salary_household(db, date(2025, 10, 27), 13, _BONUS, today=today)
+    (salary,) = _incoming(db)
+    assert salary["last_date"] == "2026-10-27" and salary["occurrences"] == 13
+    f = forecast.build_forecast(db, today)
+    assert f["salary_late"] == {"expected": "2026-11-27"}
+    assert f["period"]["start"] == "2026-10-27"
+    hints = [i for i in ins(db, today) if i["title"] == "Gehalt noch nicht da"]
+    assert len(hints) == 1 and hints[0]["data"]["contract_id"] == salary["id"]
+    assert "Dein Gehalt ist da" not in [i["title"] for i in ins(db, today)]
+
+
+def test_a_bonus_next_to_the_salary_stays_apart_and_a_late_salary_still_counts(newdb):
+    """The bonus on 20 Nov and the salary on 27 Nov; and in another household the salary 10 days late (7 Dec)."""
+    db = newdb(); _salary_household(db, date(2025, 10, 27), 14, _BONUS)
+    (salary,) = _incoming(db)
+    assert salary["last_date"] == "2026-11-27" and salary["occurrences"] == 14 and json.loads(salary["price_history"]) == []
+    assert db.one("SELECT contract_id FROM transactions WHERE purpose='Bonus'")["contract_id"] is None
+    late = newdb()
+    _salary_household(late, date(2025, 10, 27), 13, _BONUS + [(date(2026, 12, 7), 303850, "Lohn/Gehalt 11/2026")],
+                      today=date(2026, 12, 8))
+    (salary,) = _incoming(late)
+    assert salary["last_date"] == "2026-12-07" and salary["occurrences"] == 14
+    assert forecast.build_forecast(late, date(2026, 12, 8))["salary_late"] is None
+
+
+def test_an_erstattung_before_the_first_salary_does_not_start_it(newdb):
+    """150 € „Erstattung" on 22 Oct 2025 from the employer; the salaries begin on 27 Nov 2025."""
+    db = newdb(); _salary_household(db, date(2025, 11, 27), 13, [(date(2025, 10, 22), 15000, "Erstattung")])
+    (salary,) = _incoming(db)
+    assert salary["occurrences"] == 13 and salary["first_date"] == "2025-11-27"
+    assert json.loads(salary["price_history"]) == [] and salary["amount_cents"] == 303850
+    assert db.one("SELECT contract_id FROM transactions WHERE purpose='Erstattung'")["contract_id"] is None
+
+
+def test_a_partial_first_month_of_half_the_salary_stays_in(newdb):
+    """The job began mid-month: 1.519,25 € (half) on 27 Nov 2025, then the full salary."""
+    db = newdb()
+    _salary_household(db, date(2025, 11, 27), 13, amounts={date(2025, 11, 27): 151925})
+    (salary,) = _incoming(db)
+    assert salary["occurrences"] == 13 and salary["first_date"] == "2025-11-27" and salary["amount_cents"] == 303850
+
+
+@pytest.mark.parametrize("salary_cents", [303850, 304500])
+def test_a_13th_salary_a_week_early_does_not_replace_the_salary(newdb, salary_cents):
+    """A 13th salary of the same amount (3.038,50 €) on 20 Nov, the November salary on 27 Nov (also when that one
+    is a few euros more): the salary is the booking on the expected day."""
+    db = newdb()
+    _salary_household(db, date(2025, 11, 27), 13, [(date(2026, 11, 20), 303850, "13. Gehalt")],
+                      amounts={date(2026, 11, 27): salary_cents})
+    (salary,) = _incoming(db)
+    assert salary["last_date"] == "2026-11-27" and salary["occurrences"] == 13 and salary["next_date"] == "2026-12-24"
+    assert db.one("SELECT contract_id FROM transactions WHERE purpose='13. Gehalt'")["contract_id"] is None
+    assert forecast.build_forecast(db, date(2026, 12, 2))["period"]["start"] == "2026-11-27"
+
+
+def test_one_large_bonus_month_does_not_raise_the_bar(newdb):
+    """November 2025 brought salary and bonus in one booking (7.000 €, more than twice the salary): the months
+    after it are the salary all the same."""
+    db = newdb()
+    _salary_household(db, date(2025, 10, 27), 14, amounts={date(2025, 11, 27): 700000})
+    (salary,) = _incoming(db)
+    assert salary["occurrences"] == 14 and salary["last_date"] == "2026-11-27" and salary["amount_cents"] == 303850
+    assert json.loads(salary["price_history"]) == []
+
+
 def _settings(db):
     return {c["id"]: (c["name"], c["user_name"], c["note"], c["notice_kind"], c["cancel_notice_days"], c["term_end"],
                       c["user_state"], c["user_category_id"]) for c in db.all("SELECT * FROM contracts ORDER BY id")}

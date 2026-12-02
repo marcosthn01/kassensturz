@@ -167,7 +167,8 @@ parts stay on one line each; `button.section-link` is a section head link that o
 „Größte Händler" › „Alle"); `.item.current` is gone. `.item.date-lead` rows put title and amount on the
 first line and the meta across the full width below (two lines rather than „…"). Wrap a „›" that is part
 of a link's text in `<span aria-hidden="true">`. Fields never go below 16 px (iOS would zoom in). At large
-text (1rem ≥ 28 px, `html.large-text`) rows stack (amount on its own line), form rows put the label above
+text (1rem ≥ 28 px, `html.large-text`) rows stack (amount or value on its own line, starting exactly under the
+title: 48 px in behind a 36 px avatar, 41 px behind a 29 px icon tile or small avatar), form rows put the label above
 the field, section heads wrap, row titles hyphenate long words („Kündigungs-frist", never inside a short
 word) and subtitles and Hinweis texts show every line instead of „…"; a row's `.btn.small` takes its own line
 under the text (40 px in past the lead icon, flush in a `.no-lead` row), and a Mac command chip puts the

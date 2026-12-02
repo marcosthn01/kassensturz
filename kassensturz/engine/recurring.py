@@ -158,8 +158,12 @@ def status_for(last: date, interval: Interval, today: date) -> str:
 SAME_OCCURRENCE_DAYS = 3
 # Bookings of one amount: ±1 %, at least 5 cents.
 AMOUNT_CLUSTER_SHARE = 0.01
-# Salary: a booking this close to the expected day is the salary, whatever its amount (Weihnachtsgeld in it).
+# Salary: a booking this close to the expected day is the salary however much larger it is (Weihnachtsgeld in it) …
 SALARY_WINDOW_DAYS = 7
+# … but never when it brings less than this share of the salary before it (a bonus, an Erstattung): it is one of the
+# payer's other bookings, and the salary is still expected. Bookings at the start of the salary below this share of
+# its median are not part of it either (an Erstattung a month before the first salary).
+SALARY_MIN_SHARE = 0.5
 # Salary: a month without a booking in that window takes one up to this many days from the expected day when its
 # amount is within ±25 % of the salary before it (a salary that came late).
 SALARY_LATE_DAYS = 14
@@ -330,12 +334,16 @@ def _salary_walk(txs: list[dict], days: list[date], start: int) -> list[int]:
     """The salary occurrences (indices into `txs`, sorted by date) when the salary starts with `txs[start]`.
 
     The next occurrence is expected one month after the last one (from its booking day). Of the bookings within
-    ±SALARY_WINDOW_DAYS of that day the one whose amount is closest to the previous occurrence is the salary, whatever
-    its amount (Weihnachtsgeld in it); the others in that window are not. A month without such a booking takes one up
-    to SALARY_LATE_DAYS away whose amount is within ±25 % (a late salary; the month after is expected from the
-    expected day, not from the late one). A month without either is skipped."""
+    ±SALARY_WINDOW_DAYS of that day that bring at least SALARY_MIN_SHARE of the salary before it (of the smaller of
+    the previous occurrence and the median of the last three: one bonus month does not raise the bar) the one whose
+    amount is closest to the previous occurrence is the salary, however much larger it is (Weihnachtsgeld in it); of
+    two equally close ones (±1 %, at least 5 cents) the one nearer the expected day, then the earlier one, then the
+    lower id. The other bookings in that window are not the salary, and a smaller one (a bonus, an Erstattung) never
+    is, not even alone. A month without such a booking takes one up to SALARY_LATE_DAYS away whose amount is within
+    ±25 % (a late salary; the month after is expected from the expected day, not from the late one). A month without
+    either is skipped."""
     taken = [start]
-    anchor, months, previous = days[start], 1, txs[start]["amount_cents"]
+    anchor, months = days[start], 1
     index, count = start + 1, len(txs)
     while index < count:
         expected = month_date(anchor.year, anchor.month + months, anchor.day)
@@ -344,27 +352,48 @@ def _salary_walk(txs: list[dict], days: list[date], start: int) -> list[int]:
         end = index
         while end < count and (days[end] - expected).days <= SALARY_LATE_DAYS:
             end += 1
-        near = [i for i in range(index, end) if abs((days[i] - expected).days) <= SALARY_WINDOW_DAYS]
-        late = [i for i in range(index, end) if i not in near and _loose_match(txs[i]["amount_cents"], previous)]
+        previous = abs(txs[taken[-1]]["amount_cents"])
+        floor = SALARY_MIN_SHARE * min(previous, statistics.median(abs(txs[i]["amount_cents"]) for i in taken[-3:]))
+        window = [i for i in range(index, end) if abs((days[i] - expected).days) <= SALARY_WINDOW_DAYS]
+        near = [i for i in window if abs(txs[i]["amount_cents"]) >= floor]
+        late = [i for i in range(index, end) if i not in window and _loose_match(txs[i]["amount_cents"], previous)]
         candidates = near or late
         if not candidates:
             months += 1
             continue
-        pick = min(candidates, key=lambda i: (abs(abs(txs[i]["amount_cents"]) - abs(previous)), days[i], txs[i]["id"]))
+
+        def off(i: int) -> int:
+            return abs(abs(txs[i]["amount_cents"]) - previous)
+
+        closest = min(off(i) for i in candidates)
+        tie = max(previous * AMOUNT_CLUSTER_SHARE, 5)
+        pick = min((i for i in candidates if off(i) - closest <= tie),
+                   key=lambda i: (abs((days[i] - expected).days), days[i], txs[i]["id"]))
         taken.append(pick)
-        anchor, months, previous = (days[pick] if near else expected), 1, txs[pick]["amount_cents"]
+        anchor, months = (days[pick] if near else expected), 1
         index = end
     return taken
+
+
+def _trim_salary_start(txs: list[dict], walk: list[int]) -> list[int]:
+    """The walk without the bookings at its start that bring less than SALARY_MIN_SHARE of its median (an Erstattung
+    a month before the first salary). A first partial month of half the salary or more stays."""
+    middle = statistics.median(abs(txs[i]["amount_cents"]) for i in walk)
+    first = 0
+    while abs(txs[walk[first]]["amount_cents"]) < SALARY_MIN_SHARE * middle:
+        first += 1  # never past the median booking itself
+    return walk[first:]
 
 
 def _salary_chains(txs: list[dict]) -> Optional[tuple[list[dict], list[dict]]]:
     """The salary payer's incoming bookings as (salary, other bookings): chained by rhythm before any amount.
 
-    Every booking that is not yet part of a walk starts one (`_salary_walk`); the salary is the walk with at least two
-    occurrences that brought the most money (then: more occurrences, the earlier start). Extra payments, a second
-    account's booking or a second part never join or start the salary: they are the other bookings. None when the
-    payer does not pay monthly (median gap between its booking days up to SALARY_MONTHLY_MIN_GAP days) or no walk has
-    two occurrences: then the plain chains (`_chains`) apply."""
+    Every booking that is not yet part of a walk starts one (`_salary_walk`), without the small bookings at its start
+    (`_trim_salary_start`); the salary is the walk with at least two occurrences that brought the most money (then:
+    more occurrences, the earlier start). Extra payments, a bonus, an Erstattung, a second account's booking or a second
+    part never join or start the salary: they are the other bookings. None when the payer does not pay monthly (median
+    gap between its booking days up to SALARY_MONTHLY_MIN_GAP days) or no walk has two occurrences: then the plain
+    chains (`_chains`) apply."""
     ordered = sorted(txs, key=lambda tx: (_day(tx), tx["id"]))
     if not 2 <= len(ordered) <= SALARY_WALK_LIMIT:
         return None
@@ -384,9 +413,10 @@ def _salary_chains(txs: list[dict]) -> Optional[tuple[list[dict], list[dict]]]:
             continue  # a walk from here follows the one that already holds this booking
         walk = _salary_walk(ordered, days, start)
         covered.update(walk)
+        walk = _trim_salary_start(ordered, walk)  # what it dropped becomes one of the other bookings
         if len(walk) < 2:
             continue
-        key = (sum(abs(ordered[i]["amount_cents"]) for i in walk), len(walk), -start)
+        key = (sum(abs(ordered[i]["amount_cents"]) for i in walk), len(walk), -walk[0])
         if best_key is None or key > best_key:
             best, best_key = walk, key
     if best is None:

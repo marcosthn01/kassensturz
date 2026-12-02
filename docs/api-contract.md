@@ -431,13 +431,20 @@ until the account is shown again, and then they carry on with the same `id`. `GE
 for them. Contracts added by hand (`manual: 1`) are listed as before.
 
 **The salary is followed month by month** (detection, before any grouping by amount). From one salary booking the
-next is expected one month later: of the payer's bookings within ±7 days of that day the one whose amount is closest
-to the previous salary is the salary, whatever its amount (Weihnachtsgeld in it); a month without one takes a
-booking up to 14 days away whose amount is within ±25 % (a salary that came late); a month without either is
-skipped. The payer's other bookings (an extra payment at an older salary amount, a booking on a second account, a
-separate Weihnachtsgeld, a second part) never join or start the salary contract: they become a contract of their own
-(`is_salary` false) only when they recur at least 3 times on their own rhythm. A payer whose booking days lie 20
-days apart or less (weekly wages) keeps the grouping by amount.
+next is expected one month later. Of the payer's bookings within ±7 days of that day that bring at least half of the
+salary before it (half of the smaller of the last salary and the median of the last three, so one bonus month does
+not raise the bar), the one whose amount is closest to the previous salary is the salary, however much larger it is
+(Weihnachtsgeld in it); of two that are equally close (within ±1 %, at least 5 cents) the one nearer the expected
+day, then the earlier one. A smaller booking in that window (a bonus of 1.000 € a week before a salary of 3.000 €,
+an Erstattung) is never the salary, not even while that month's salary has not come: then the salary is still
+expected (`salary_late`, §2.6) and the period does not start. A month without such a booking takes one up to 14 days
+away whose amount is within ±25 % (a salary that came late); a month without either is skipped. Bookings at the
+start of the salary that bring less than half of its median (an Erstattung of 150 € a month before the first
+salary) are not part of it; a first partial month of half the salary or more is. The payer's other bookings (an
+extra payment at an older salary amount, a booking on a second account, a separate Weihnachtsgeld, a bonus, a
+second part) never join or start the salary contract: they become a contract of their own (`is_salary` false) only
+when they recur at least 3 times on their own rhythm. A payer whose booking days lie 20 days apart or less (weekly
+wages) keeps the grouping by amount.
 
 ### 2.10 Insight (Hinweis)
 

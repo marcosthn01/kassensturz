@@ -1907,6 +1907,10 @@ ol.steps li { margin-bottom: 8px; }
 :root.large-text .item:not(.no-lead):not(.date-lead) > .end { padding-left: 48px; }
 :root.large-text .item > .value { order: 5; flex: 1 0 100%; max-width: none; text-align: left; white-space: normal; }
 :root.large-text .item:not(.no-lead) > .value { padding-left: 48px; }
+/* the 48 px fit a 36 px lead (avatar, monogram) plus the 12 px gap; behind a 29 px icon tile (or small avatar)
+   the stacked value lines up with the title at 29 + 12 = 41 px (NEW-02) */
+:root.large-text .item:not(.no-lead):has(> :is(.icon-tile, .avatar.sm):first-child) > .value,
+:root.large-text .item:not(.no-lead):not(.date-lead):has(> :is(.icon-tile, .avatar.sm):first-child) > .end { padding-left: 41px; }
 :root.large-text .item > .btn.small, :root.large-text .item.is-next > .btn { order: 6; }
 /* the button lines up under the text: past the lead icon, or flush in a row without one (W13b) */
 :root.large-text .item:not(.no-lead) > .btn.small, :root.large-text .item.is-next:not(.no-lead) > .btn { margin-left: 40px; }

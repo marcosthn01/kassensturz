@@ -1010,9 +1010,10 @@ function upcomingSection(c) {
 
 function paymentsSection(c) {
   const bookings = list(c.bookings).filter((b) => b && ID.test(String(b.id)) && validISO(b.booking_date) && isCents(b.amount_cents));
-  // The first booking at a new, higher price gets „teurer".
+  // The first booking at a new, higher price gets „teurer" – only for a payment: a salary raise (or the
+  // partial first month before the full salary) is no price increase, so income shows no tag.
   const raised = new Set();
-  for (const change of list(c.price_history)) {
+  for (const change of c.direction !== "in" ? list(c.price_history) : []) {
     if (!change || !validISO(change.date) || !isCents(change.old) || !isCents(change.new) || Math.abs(change.new) <= Math.abs(change.old)) continue;
     const first = bookings.filter((b) => b.booking_date >= change.date).sort((a, b) => a.booking_date.localeCompare(b.booking_date))[0];
     if (first) raised.add(first.id);
