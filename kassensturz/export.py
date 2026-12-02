@@ -20,8 +20,8 @@ from .engine.taxonomy import Categories
 from .engine.text import format_date_de
 
 HEADER = ["Datum", "Wertstellung", "Konto", "Konto-IBAN", "Händler", "Gegenpartei", "IBAN Gegenpartei",
-          "Text des Absenders", "Hauptkategorie", "Kategorie", "Betrag", "Währung", "Status", "Umbuchung",
-          "Ausgeschlossen", "Vertrag", "Notiz", "Stichwörter", "Gläubiger-ID", "Mandatsreferenz"]
+          "Text des Absenders", "Hauptkategorie", "Kategorie", "Betrag", "Währung", "Status", "Zwischen deinen Konten",
+          "Ausgeschlossen", "Vertrag", "Notiz", "Stichwörter", "Gläubiger-ID", "Mandatsreferenz", "Aufteilung"]
 FORMULA_START = ("=", "+", "-", "@", "\t", "\r", "\n", "|", "%")
 CLOUD_FOLDERS = ("Library/Mobile Documents", "Library/CloudStorage", "Dropbox", "Google Drive", "OneDrive")
 UNENCRYPTED = ("Achtung: Die Datei ist NICHT verschlüsselt. Sie enthält alle Umsätze und volle IBANs. Lösch sie, wenn "
@@ -45,25 +45,37 @@ def rows(db: Database, year: Optional[int] = None) -> list[list[str]]:
     if year is not None:
         where, params = "WHERE t.booking_date BETWEEN ? AND ?", (f"{year:04d}-01-01", f"{year:04d}-12-31")
     data = db.all(
-        f"""SELECT t.booking_date, t.value_date, t.amount_cents, t.currency, t.counterparty, t.counterparty_iban, t.purpose,
-                   t.merchant, t.merchant_override, t.category_id, t.status, t.is_transfer, t.excluded, t.contract_id, t.note,
-                   t.tags, t.creditor_id, t.mandate_ref, a.name AS account_name, a.iban AS account_iban
+        f"""SELECT t.id, t.booking_date, t.value_date, t.amount_cents, t.currency, t.counterparty, t.counterparty_iban,
+                   t.purpose, t.merchant, t.merchant_override, t.category_id, t.status, t.is_transfer, t.excluded,
+                   t.contract_id, t.note, t.tags, t.creditor_id, t.mandate_ref, a.name AS account_name,
+                   a.iban AS account_iban
             FROM transactions t JOIN accounts a ON a.id=t.account_id {where}
             ORDER BY t.booking_date, t.id""", params)
     contracts = {c["id"]: c["user_name"] or c["name"] for c in db.all("SELECT id, name, user_name FROM contracts")}
+    # A split booking (api-contract §3.4) is written once per part: the part's category and amount, and in
+    # „Aufteilung“ which part of how many and the whole booking's amount.
+    parts: dict[int, list[dict]] = {}
+    for part in db.all("SELECT tx_id, category_id, amount_cents FROM splits ORDER BY tx_id, sort, id"):
+        parts.setdefault(part["tx_id"], []).append(part)
     out = []
     for r in data:
-        group = cats.group(r["category_id"])
-        out.append([
-            format_date_de(r["booking_date"]), format_date_de(r["value_date"]) if r["value_date"] else "",
-            safe_cell(r["account_name"]), safe_cell(r["account_iban"] or ""), safe_cell(r["merchant_override"] or r["merchant"]),
-            safe_cell(r["counterparty"]), safe_cell(r["counterparty_iban"] or ""), safe_cell(r["purpose"]),
-            safe_cell(group["name"] if group else ""), safe_cell(cats.name(r["category_id"]) if r["category_id"] else ""),
-            _amount(int(r["amount_cents"])), safe_cell(r["currency"] or "EUR"),
-            "gebucht" if r["status"] == "booked" else "vorgemerkt", "ja" if r["is_transfer"] else "",
-            "ja" if r["excluded"] else "", safe_cell(contracts.get(r["contract_id"], "")), safe_cell(r["note"]),
-            safe_cell(r["tags"]), safe_cell(r["creditor_id"] or ""), safe_cell(r["mandate_ref"] or ""),
-        ])
+        pieces = parts.get(r["id"])
+        if not pieces or sum(p["amount_cents"] for p in pieces) != r["amount_cents"]:
+            pieces = [{"category_id": r["category_id"], "amount_cents": r["amount_cents"]}]
+        for index, piece in enumerate(pieces, start=1):
+            group = cats.group(piece["category_id"])
+            note = f"Teil {index} von {len(pieces)} (Buchung {_amount(int(r['amount_cents']))})" if len(pieces) > 1 else ""
+            out.append([
+                format_date_de(r["booking_date"]), format_date_de(r["value_date"]) if r["value_date"] else "",
+                safe_cell(r["account_name"]), safe_cell(r["account_iban"] or ""), safe_cell(r["merchant_override"] or r["merchant"]),
+                safe_cell(r["counterparty"]), safe_cell(r["counterparty_iban"] or ""), safe_cell(r["purpose"]),
+                safe_cell(group["name"] if group else ""),
+                safe_cell(cats.name(piece["category_id"]) if piece["category_id"] else ""),
+                _amount(int(piece["amount_cents"])), safe_cell(r["currency"] or "EUR"),
+                "gebucht" if r["status"] == "booked" else "vorgemerkt", "ja" if r["is_transfer"] else "",
+                "ja" if r["excluded"] else "", safe_cell(contracts.get(r["contract_id"], "")), safe_cell(r["note"]),
+                safe_cell(r["tags"]), safe_cell(r["creditor_id"] or ""), safe_cell(r["mandate_ref"] or ""), note,
+            ])
     return out
 
 

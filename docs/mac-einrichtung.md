@@ -188,7 +188,7 @@ weiterzumachen (Schritt 7).
 
 ### 14. Freigabe für Kassensturz (iPhone)
 
-- **Tun:** In Kassensturz → Konten → Bankverbindungen → DKB → „Bei der Bank freigeben“ → „Weiter zur DKB“ → Passwort
+- **Tun:** In Kassensturz → Konten → Bankverbindungen → DKB → „Lesezugriff bei der Bank erlauben“ → „Weiter zur DKB“ → Passwort
   bestätigen → „Zur DKB“ → bei der DKB anmelden → in der DKB-App bestätigen → zurück zu Kassensturz.
 - ✓ Nach ein paar Minuten erscheinen deine DKB-Konten und Umsätze. Die DKB liefert beim ersten Mal meist nur 90 Tage;
   ältere Umsätze holst du per CSV (Schritt 15). Ab jetzt ruft Kassensturz alle 6 Stunden selbst ab.
@@ -218,8 +218,9 @@ weiterzumachen (Schritt 7).
    bestätigen → „Link kopieren“. **Er erscheint nur dieses eine Mal.**
 2. App Kurzbefehle → Automation → „+“ → **Wallet** (bei älteren iOS-Versionen „Transaktion“) → deine Karten wählen →
    „Sofort ausführen“.
-3. Aktion **„Inhalte von URL abrufen“**: URL = dein Link, Methode **POST**, Anfragetext **JSON** mit drei Textfeldern,
-   die Werte jeweils über „Kurzbefehleingabe“: `amount` = Betrag, `merchant` = Händler, `card` = Karte oder Ausweis.
+3. Aktion **„Inhalte von URL abrufen“**: URL = dein Link, Methode **POST**, Anfragetext **JSON** mit drei Textfeldern.
+   Die Namen genau so abtippen: `amount`, `merchant`, `card`. Als Wert jeweils über „Kurzbefehleingabe“: Betrag,
+   Händler und Karte oder Ausweis. (Die fett gedruckten Wörter findest du genau so in der App Kurzbefehle.)
 
 - ✓ Deine nächste kontaktlose Zahlung erscheint sofort als „vorgemerkt“.
 - ✗ Nichts kommt an: Ist Tailscale am iPhone an (am besten „VPN On Demand“)? Ist der Mac wach?
@@ -259,8 +260,14 @@ nicht dein normales Yahoo-Passwort, und du kannst es jederzeit wieder löschen.
 9. Bei „App-Passwort von Yahoo“: einfügen (⌘ + V), Enter. Es erscheint beim Einfügen nicht; das ist richtig so.
 
 - ✓ „Die Anmeldung klappt, und Yahoo hat das Postfach nur zum Lesen geöffnet.“ Danach „Das App-Passwort liegt jetzt
-  im Schlüsselbund deines Macs.“ und nach höchstens einer Minute der erste Abruf, z. B. „Letzter Abruf: … · 3 neue
-  Belege.“
+  im geschützten Ordner des Abholers.“ und nach höchstens einer Minute der erste Abruf, z. B. „Letzter Abruf: … · 3
+  neue Belege.“
+- Wo das App-Passwort liegt: in einer Datei, die nur der Abholer lesen darf
+  (`~/Library/Application Support/Kassensturz-Abholer/app-passwort`), **nicht** im Schlüsselbund. Kassensturz selbst
+  kommt an diesen Ordner nicht heran, und der Abholer nicht an den Schlüsselbund – so hält keines der beiden
+  Programme beide Geheimnisse. Hattest du den Abholer schon mit einer älteren Version eingerichtet, sagt dir
+  `kassensturz setup` (oder `kassensturz check`), dass du das App-Passwort einmal neu eingeben sollst: einfach
+  `kassensturz yahoo einrichten` (ab Punkt 7); das alte im Schlüsselbund wird dabei gelöscht.
 - ✓ Danach das Yahoo-Fenster schließen. Das App-Passwort musst du dir nicht merken und nirgends aufschreiben.
 - ✗ „Yahoo hat die Anmeldung abgelehnt“: Adresse vertippt oder beim Kopieren etwas vergessen. Bei Yahoo ein neues
   App-Passwort generieren (das alte dort löschen) und `kassensturz yahoo einrichten` noch einmal (ab Punkt 7).
@@ -272,14 +279,16 @@ nicht dein normales Yahoo-Passwort, und du kannst es jederzeit wieder löschen.
 dort kein Feld dafür. Fragt dich eine Seite oder eine Mail nach diesem Passwort, ist das Betrug.
 
 **Später:** `kassensturz yahoo status` zeigt, wann der Abholer zuletzt abgerufen hat; `kassensturz yahoo jetzt` ruft
-sofort ab. **Entfernen:** `kassensturz yahoo entfernen`, dann bei Yahoo unter Kontosicherheit → App-Passwörter den
-Eintrag „Kassensturz“ löschen.
+sofort ab. **Entfernen:** `kassensturz yahoo entfernen` (löscht den Hintergrunddienst, die Datei mit dem App-Passwort
+samt Ordner und ein altes App-Passwort im Schlüsselbund, falls noch eins da ist), dann bei Yahoo unter
+Kontosicherheit → App-Passwörter den Eintrag „Kassensturz“ löschen.
 
 ---
 
 ## Wenn etwas nicht klappt
 
-Fast immer hilft zuerst `kassensturz check`: Bei jedem ✗ oder `?` steht nach dem Pfeil (→), was zu tun ist. Danach
+Fast immer hilft zuerst `kassensturz check`: Bei jedem ✗ oder `?` steht nach dem Pfeil (→), was zu tun ist, und
+darunter nach „Befehl:“ der Befehl dafür, wenn es einen gibt („Details:“ nennt Technisches für Nachfragen). Danach
 kannst du Schritt 7 einfach wiederholen.
 
 | Was du siehst | Was du tust |
@@ -295,7 +304,7 @@ kannst du Schritt 7 einfach wiederholen.
 | „Kassensturz antwortet noch nicht“ | Ein paar Minuten warten, dann `kassensturz check`. Hilft das nicht: Schritt 7 wiederholen. Was schiefging, steht in `~/Kassensturz-Daten/logs/launchd.log` (ohne Passwörter und IBANs). |
 | Das iPhone erreicht Kassensturz unterwegs nicht | Tailscale am iPhone an? Der Mac muss wach und angemeldet sein (Tabelle unten: Ruhezustand). |
 | Die Selbstprüfung meldet „Neues Gerät in deinem Tailscale“ | Ist es deins und soll es Kassensturz öffnen: `kassensturz geraete hinzufuegen`. Sonst in login.tailscale.com entfernen. |
-| „Belege aus dem Yahoo-Postfach“ ist gelb | `kassensturz yahoo status` zeigt den Grund. Hat Yahoo das App-Passwort abgelehnt (z. B. weil du es dort gelöscht hast): neues App-Passwort generieren und `kassensturz yahoo einrichten` (Schritt 18). „Seit über 2 Stunden kein Abruf“ heißt meist: Der Mac hat geschlafen oder du warst abgemeldet. |
+| „Belege aus dem Yahoo-Postfach“ ist gelb | `kassensturz yahoo status` zeigt den Grund. Hat Yahoo das App-Passwort abgelehnt (z. B. weil du es dort gelöscht hast) oder fehlt es nach einem Update: neues App-Passwort generieren und `kassensturz yahoo einrichten` (Schritt 18). „Seit über 2 Stunden kein Abruf“ heißt meist: Der Mac hat geschlafen oder du warst abgemeldet. |
 
 **Was die Einrichtung mit `[ändern]` markiert:**
 
@@ -331,5 +340,5 @@ kannst du Schritt 7 einfach wiederholen.
 - **Yahoo-Belege:** Der Abholer schaut alle 30 Minuten nach, solange der Mac wach ist und du angemeldet bist. Ein
   neues App-Passwort (z. B. nach dem Löschen bei Yahoo): `kassensturz yahoo einrichten`.
 - **Entfernen:** `uninstall-mac.command` im Programmordner. Deine Daten bleiben, außer du tippst `löschen`. Der
-  Abholer für Yahoo-Belege und sein App-Passwort im Schlüsselbund gehen mit; das App-Passwort löschst du dann noch bei
+  Abholer für Yahoo-Belege und die Datei mit seinem App-Passwort gehen mit; das App-Passwort löschst du dann noch bei
   Yahoo.

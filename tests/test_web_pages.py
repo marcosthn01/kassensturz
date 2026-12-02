@@ -10,15 +10,17 @@ What the pages make of the server's answers (api-contract §1.5, §2.6, §2.8, �
 - Budgets (and the Ausgaben budgets row): the sum exactly as the server gives it (``total``), nested budgets
   explained, never counted twice.
 - Buchungen: the note goes with POST /api/transactions; no second PATCH.
-- Einstellungen: „Kassensturz {version} · …"; Sicherheit: the read-only device list and the neutral „–";
-  Berechnung: the Sparer-Pauschbetrag control.
+- Einstellungen: „Kassensturz {version} · …"; Sicherheit: the order (Notfall-Sperre right after the self-check),
+  Mac commands only in the shared block, the „Am Mac einstellen" sheet with the read-only device list, the neutral
+  „–", and on the test copy the switched-off Notfall-Sperre and „Auf allen Geräten abmelden"; Import: no sample
+  account as Zielkonto; Berechnung: the Sparer-Pauschbetrag control.
 - Verbindungen: automatic fetching Aus / 6 / 12 / 24 h (Aus = the global ``auto_sync``); the consent length from
   ``consent_max_days``.
 - Konto: an account made by hand (empty institution) reads „Von Hand angelegt".
 - Polish from the full gate: the Kategorie explain names „üblich bis heute" and the whole period; the Budgets
   pair takes its state from the worst budget; a settings row without a value wraps a long meta inside the row;
   the Verträge segmented control fits its labels; a cancelled contract shows when it was marked
-  (``cancelled_at``); in a test copy „Bank verbinden" is not the main action.
+  (``cancelled_at``); in a test copy „Konto verbinden" is not the main action.
 
 The client idle wipe's POST /api/auth/lock is checked in ``tests/web/browser_shell.cjs`` and
 ``tests/web/api.test.mjs`` (tests/test_web_shell.py). Skips without node or Playwright.
@@ -49,6 +51,9 @@ EXPECTED = {
     # integration polish: the Kategorie explain, the budget pair, setting rows that wrap, Verträge at 130 %, the test copy
     "kategorie_explain_running", "budgets_pair_state_from_worst", "konto_demo_row_wraps", "vertraege_segmented_fits",
     "verbindungen_test_copy_not_primary", "vertraege_cancelled_at_shown",
+    # final review (F-web-B): Sicherheit order, Mac commands only in the shared block, the import picker, the test copy
+    "sicherheit_order_notfall_first", "sicherheit_commands_only_in_blocks", "sicherheit_mac_sheet",
+    "import_target_without_demo", "import_demo_note", "sicherheit_test_copy_off",
 }
 
 

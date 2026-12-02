@@ -27,6 +27,14 @@ IBAN_TR = "DE48100123450000112233"
 # Budgets of the sample household: (main category, amount in cents, carry the rest over). The two in
 # TIGHT_BUDGETS are fitted to the spending on the day the demo is loaded (tighten_budgets).
 DEMO_BUDGETS = (("lebensmittel", 65000, 1), ("essen", 24000, 0), ("shopping", 30000, 0), ("freizeit", 25000, 0))
+# The sample depot's positions: ISIN, name, quantity, price, cost.
+DEMO_POSITIONS = (
+    ("IE00B4L5Y983", "iShares Core MSCI World", 92.4317, 107.52, 860020),
+    ("IE00BK5BQT80", "Vanguard FTSE All-World", 23.8812, 138.11, 302000),
+    ("US0378331005", "Apple", 5.0, 211.85, 101240),
+)
+DEMO_WALLET = "raw LIKE '%\"demo\": true%'"  # Apple-Pay events of the sample household (raw {"demo": true})
+DEMO_WALLET_W = "COALESCE(w.raw, '') LIKE '%\"demo\": true%'"
 TIGHT_BUDGETS = ("essen", "freizeit")
 
 
@@ -293,13 +301,8 @@ def load_demo(db: Database, today: Optional[date] = None) -> dict:
             db.execute("UPDATE accounts SET balance_cents=? WHERE id=?", (balance, account_id))
 
     # Depot: positions and a month-end value history.
-    positions = [
-        ("IE00B4L5Y983", "iShares Core MSCI World", 92.4317, 107.52, 860020),
-        ("IE00BK5BQT80", "Vanguard FTSE All-World", 23.8812, 138.11, 302000),
-        ("US0378331005", "Apple", 5.0, 211.85, 101240),
-    ]
     depot_value = 0
-    for isin, name, quantity, price, cost in positions:
+    for isin, name, quantity, price, cost in DEMO_POSITIONS:
         value = int(round(quantity * price * 100))
         depot_value += value
         db.execute(
@@ -412,12 +415,57 @@ def tighten_budgets(db: Database, today: date) -> None:
                 db.execute("UPDATE budgets SET amount_cents=? WHERE category_id=?", (amount, item["category_id"]))
 
 
+def _keep_real_data(db: Database) -> list[int]:
+    """Safety net of the demo removal (api-contract §3.13): never delete a real booking. A sample account that holds
+    anything that is not sample data — a booking typed by hand, an Apple-Pay payment, a CSV booking (any `source`
+    other than 'demo', except the sample household's own Apple-Pay booking), a real Apple-Pay event or a depot
+    position that is not one of the sample positions — becomes a normal account (demo 0, no connection). Only its
+    sample bookings, sample positions and balance history are deleted there; its balance is then the sum of the
+    bookings that stay. Returns the ids of the accounts kept."""
+    demo_wallet = {row["id"] for row in db.all(
+        f"SELECT tx_id AS id FROM wallet_events WHERE {DEMO_WALLET} AND tx_id IS NOT NULL "
+        f"UNION SELECT pending_tx_id FROM wallet_events WHERE {DEMO_WALLET} AND pending_tx_id IS NOT NULL")}
+    demo_isins = [isin for isin, *_ in DEMO_POSITIONS]
+    kept = []
+    for account in db.all("SELECT id FROM accounts WHERE demo=1"):
+        account_id = account["id"]
+        real = [row["id"] for row in db.all("SELECT id FROM transactions WHERE account_id=? AND source<>'demo'", (account_id,))
+                if row["id"] not in demo_wallet]
+        real_events = db.scalar(
+            f"""SELECT 1 FROM wallet_events w JOIN transactions t ON t.id IN (w.tx_id, w.pending_tx_id)
+                WHERE t.account_id=? AND NOT ({DEMO_WALLET_W}) LIMIT 1""", (account_id,))
+        real_positions = db.scalar(
+            f"SELECT 1 FROM positions WHERE account_id=? AND isin NOT IN ({','.join('?' * len(demo_isins))}) LIMIT 1",
+            (account_id, *demo_isins))
+        if not (real or real_events or real_positions):
+            continue
+        keep = set(real)
+        sample = [row["id"] for row in db.all("SELECT id FROM transactions WHERE account_id=?", (account_id,))
+                  if row["id"] not in keep]
+        for start in range(0, len(sample), 500):
+            chunk = sample[start:start + 500]
+            db.execute(f"DELETE FROM transactions WHERE id IN ({','.join('?' * len(chunk))})", chunk)
+        db.execute(f"DELETE FROM positions WHERE account_id=? AND isin IN ({','.join('?' * len(demo_isins))})",
+                   (account_id, *demo_isins))
+        db.execute("DELETE FROM balance_snapshots WHERE account_id=?", (account_id,))
+        balance = db.scalar("SELECT COALESCE(SUM(amount_cents), 0) FROM transactions WHERE account_id=? AND status='booked'",
+                            (account_id,)) or 0
+        if real_positions:
+            balance += db.scalar("SELECT COALESCE(SUM(value_cents), 0) FROM positions WHERE account_id=?", (account_id,)) or 0
+        db.execute("UPDATE accounts SET demo=0, connection_id=NULL, external_id=?, low_balance_cents=NULL WHERE id=?",
+                   (f"manual:demo-{account_id}", account_id))
+        set_balance(db, account_id, balance, date.today().isoformat())
+        kept.append(account_id)
+    return kept
+
+
 def remove_demo(db: Database) -> None:
     with db.transaction():
         demo_budgets = db.get_setting("demo_budgets", []) or []
         for category_id in demo_budgets:
             db.execute("DELETE FROM budgets WHERE category_id=?", (category_id,))
-        db.execute("DELETE FROM wallet_events WHERE raw LIKE '%\"demo\": true%'")
+        _keep_real_data(db)
+        db.execute(f"DELETE FROM wallet_events WHERE {DEMO_WALLET}")
         for goal_id in db.get_setting("demo_goals", []) or []:
             db.execute("DELETE FROM goals WHERE id=?", (goal_id,))
         db.execute("DELETE FROM accounts WHERE demo=1")

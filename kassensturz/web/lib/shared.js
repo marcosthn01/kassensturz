@@ -3,9 +3,9 @@
 
 import { api } from "./api.js";
 import {
-  $, actionSheet, avatar, CHEVRON, disclosure, esc, html, icon, iconTile, menu, mount, on, raw, searchField, sheet, showError, switchRow, tag, toast,
+  $, actionSheet, avatar, busy, CHEVRON, copyText, disclosure, esc, html, icon, iconTile, menu, mount, on, raw, searchField, sheet, showError, switchRow, tag, toast,
 } from "./dom.js";
-import { ACCOUNT_TYPES, agoShort, dateShortDE, dayHead, eur, eurShort, maskIban, MONTHS, timeHM, weekdayShort } from "./format.js";
+import { ACCOUNT_TYPES, agoShort, dateShortDE, dayHead, eur, eurShort, eurWhole, maskIban, MONTHS, parseEuro, timeHM, weekdayShort } from "./format.js";
 
 let categoryCache = null;
 let accountCache = null;
@@ -46,43 +46,65 @@ export function budgetTotal(data) {
   return { available, spent, left, count: own.length };
 }
 
-const SHARED_GLYPH = () => html`<span class="shared-glyph" role="img" aria-label="Gemeinschaftskonto">${icon("shared", { size: 14 })}</span>`;
+/**
+ * The words of one budget, the same on every page (whole euros in sentences, design-spec §1.5):
+ * budgetWords({available, spent, left}) → {left, leftText: „noch 122 € übrig" | „33 € drüber",
+ * ofText: „487 von 650 €", meta: „noch 122 € übrig · 487 von 650 €"}.
+ */
+export function budgetWords(b) {
+  const available = isInt(b?.available) ? b.available : 0;
+  const spent = isInt(b?.spent) ? b.spent : 0;
+  const left = isInt(b?.left) ? b.left : available - spent;
+  const leftText = left >= 0 ? `noch ${eurWhole(left)} übrig` : `${eurWhole(-left)} drüber`;
+  const ofText = `${eurWhole(Math.max(0, spent)).replace(/\s?€$/, "")} von ${eurWhole(available)}`;
+  return { left, leftText, ofText, meta: `${leftText} · ${ofText}` };
+}
+
 const RECEIPT_GLYPH = () => html`<span class="meta tx-receipt" role="img" aria-label="Beleg vorhanden">${icon("receipt", { size: 13 })}</span>`;
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const validId = (id) => (typeof id === "number" && Number.isSafeInteger(id) && id > 0) || (typeof id === "string" && /^\d{1,12}$/.test(id) && Number(id) > 0);
 
 /**
  * One booking as a list row (§5.5): button with data-tx. Lead avatar, title (merchant, else
- * counterparty, else "Unbekannt") + shared glyph, meta with state prefix · category · account,
- * signed amount (income green with „+"; transfers and not-counted grey, without „+"), and a 13 px
- * receipt glyph („Beleg vorhanden") under the amount when receipts are linked (tx.emails > 0).
- * No chevron: it opens a sheet.
+ * counterparty, else "Unbekannt"), meta with state prefix · category · account (the word „Gemeinsam"
+ * instead of a joint account's name: never a symbol alone, design-spec §1.3), signed amount (income
+ * green with „+"; transfers and not-counted grey, without „+"), and a 13 px receipt glyph („Beleg
+ * vorhanden") under the amount when receipts are linked (tx.emails > 0). A split booking (§3.4
+ * `split`) shows the split glyph and „aufgeteilt" instead of a category; in a list about one category
+ * (`part_amount_cents`) the row shows the part and „Teil von …" under it. No chevron: it opens a sheet.
  */
 export function txRow(tx, { showDate = false, showAccount = true } = {}) {
   const pending = Boolean(tx.status && tx.status !== "booked");
   const name = tx.merchant || tx.counterparty || "Unbekannt";
+  const split = tx.split === true || tx.split === 1;
+  const part = Number.isSafeInteger(tx.part_amount_cents) ? tx.part_amount_cents : null;
   const rest = [];
   if (showDate && tx.booking_date) rest.push(dateShortDE(tx.booking_date));
   let lead = "";
   if (tx.is_transfer) {
     lead = icon("arrows-left-right", { size: 13 });
     rest.push("Zwischen deinen Konten");
+  } else if (split) {
+    lead = icon("split", { size: 13 });
+    rest.push("aufgeteilt");
   } else {
     if (pending) lead = icon("clock", { size: 13 });
     if (tx.category) rest.push(tx.category);
   }
-  if (showAccount && tx.account_name) rest.push(tx.account_name);
+  if (tx.account_shared) rest.push("Gemeinsam");
+  else if (showAccount && tx.account_name) rest.push(tx.account_name);
   const prefix = tx.is_transfer ? "" : pending ? "vorgemerkt · " : tx.excluded ? "nicht mitgezählt · " : "";
   const muted = Boolean(tx.is_transfer || tx.excluded);
-  const tone = muted ? "muted" : tx.amount_cents > 0 ? "pos" : "";
+  const shown = part !== null ? part : tx.amount_cents;
+  const tone = muted ? "muted" : shown > 0 ? "pos" : "";
   const receipts = typeof tx.emails === "number" ? tx.emails : Array.isArray(tx.emails) ? tx.emails.length : 0;
   return html`<button type="button" class="item tx-row" data-tx="${tx.id}">
-    ${avatar(tx.group_key, tx.icon)}
+    ${avatar(tx.group_key, split ? "split" : tx.icon)}
     <span class="body">
-      <span class="title">${tx.account_shared ? html`<span class="title-text">${name}</span>${SHARED_GLYPH()}` : name}</span>
+      <span class="title">${name}</span>
       <span class="meta">${lead}<span>${prefix}${rest.join(" · ")}</span></span>
     </span>
-    <span class="end"><span class="amount ${tone}">${eur(tx.amount_cents, { sign: !muted })}</span>${receipts > 0 ? RECEIPT_GLYPH() : ""}</span>
+    <span class="end"><span class="amount ${tone}">${eur(shown, { sign: !muted })}</span>${part !== null ? html`<span class="meta">Teil von ${eur(Math.abs(tx.amount_cents))}</span>` : ""}${receipts > 0 ? RECEIPT_GLYPH() : ""}</span>
   </button>`;
 }
 
@@ -265,7 +287,7 @@ const RECEIPT_KINDS = { receipt: "Beleg", invoice: "Rechnung", paypal: "PayPal-B
 /**
  * „Belege aus dem Postfach" (§5.5.2 item 4; api-contract §3.4 `emails`): one row per linked receipt.
  * The subject is third-party text: only under the label „Betreff (Text des Absenders)", never in an
- * app sentence; meta „{sender_domain} · {date}". Everything as escaped text.
+ * app sentence; meta „E-Mail von {sender_domain} · {date}" (the source first). Everything as escaped text.
  */
 function receiptGroup(emails) {
   const list = (Array.isArray(emails) ? emails : []).filter((e) => e && typeof e === "object");
@@ -276,7 +298,8 @@ function receiptGroup(emails) {
       const subject = typeof e.subject_text === "string" ? e.subject_text.trim() : "";
       const domain = typeof e.sender_domain === "string" ? e.sender_domain.trim() : "";
       const date = typeof e.date === "string" && ISO_DATE.test(e.date) ? dateShortDE(e.date) : "";
-      const meta = [domain, date].filter(Boolean).join(" · ");
+      // The source first, so the receipt never reads like the bank's text below it.
+      const meta = [domain ? `E-Mail von ${domain}` : "E-Mail", date].filter(Boolean).join(" · ");
       const kind = Object.prototype.hasOwnProperty.call(RECEIPT_KINDS, e.kind) ? RECEIPT_KINDS[e.kind] : "Beleg";
       return html`<div class="item receipt-row">
         ${iconTile("receipt")}
@@ -362,9 +385,27 @@ export async function openTransaction(id, { onChange } = {}) {
       tx.booking_text ? html`<div class="form-row"><span class="label">Buchungsart</span><span class="form-value"><span>${tx.booking_text}</span></span></div>` : "",
     ].filter(Boolean);
     const deletable = ["manual", "csv", "wallet"].includes(tx.source);
-    const options = html`
+    const splits = splitParts(tx);
+    // „Aufteilen" only where the server allows it (`can_split`: not between own accounts, not vorgemerkt).
+    const canSplit = tx.can_split === true && !tx.is_transfer && !pending;
+    // „Als Vertrag merken": an outgoing, counted booking that is not between own accounts and has no contract yet.
+    const canContract = !tx.contract && tx.amount_cents < 0 && !tx.is_transfer && !tx.excluded && !pending;
+    const switches = html`<div class="group tx-switches">
       ${switchRow({ name: "transfer", label: "Zwischen deinen Konten", help: "Zählt weder als Einnahme noch als Ausgabe.", checked: Boolean(tx.is_transfer) })}
       ${switchRow({ name: "excluded", label: "Nicht mitzählen", help: "Zählt nicht zu Ausgaben, Budgets und Prognose – z. B. eine Auslage, die du zurückbekommst.", checked: Boolean(tx.excluded) })}
+    </div>`;
+    const categoryRow = splits.length
+      ? html`<button type="button" class="form-row as-button" data-tx-action="split"><span class="label">Kategorie</span>
+          <span class="form-value">${avatar("", "split", { size: 29 })}<span>Aufgeteilt auf ${splits.length}</span>${CHEVRON}</span></button>
+        ${splits.map((p) => html`<div class="form-row tx-part-row"><span class="label">${avatar(p.group_key, p.icon, { size: 29 })}<span>${p.category || "Ohne Kategorie"}</span></span><span class="amount">${eur(p.amount_cents, { sign: p.amount_cents > 0 })}</span></div>`)}`
+      : html`<button type="button" class="form-row as-button" data-tx-action="category"><span class="label">Kategorie</span>
+          <span class="form-value">${avatar(tx.group_key, tx.icon, { size: 29 })}<span>${tx.category || "Ohne Kategorie"}</span>${CHEVRON}</span></button>
+        ${canSplit ? html`<button type="button" class="form-row as-button" data-tx-action="split"><span class="label tint">Aufteilen</span></button>` : ""}`;
+    let contractRow;
+    if (tx.contract) contractRow = html`<a class="form-row as-button" href="#/vertraege/${tx.contract.id}" data-tx-close><span class="label">Vertrag</span><span class="form-value"><span>${tx.contract.user_name || tx.contract.name}</span>${CHEVRON}</span></a>`;
+    else if (canContract) contractRow = html`<button type="button" class="form-row as-button" data-tx-action="contract"><span class="label tint">Als Vertrag merken</span></button>`;
+    else contractRow = html`<div class="form-row"><span class="label">Vertrag</span><span class="form-value"><span>–</span></span></div>`;
+    const options = html`
       <button type="button" class="item no-lead setting" data-tx-action="rename"><span class="body"><span class="title tint">Händler umbenennen</span></span></button>
       ${tx.merchant_key ? html`<a class="item no-lead setting" href="#/buchungen?merchant=${encodeURIComponent(tx.merchant_key)}" data-tx-close><span class="body"><span class="title">Alle Buchungen bei ${name()}</span></span>${CHEVRON}</a>` : ""}
       ${deletable ? html`<button type="button" class="item no-lead danger" data-tx-action="delete"><span class="body"><span class="title">Buchung löschen</span></span></button>` : ""}`;
@@ -377,11 +418,8 @@ export async function openTransaction(id, { onChange } = {}) {
         ${states.length ? html`<div class="tag-row">${states}</div>` : ""}
       </div>
       <div class="form-group tx-form">
-        <button type="button" class="form-row as-button" data-tx-action="category"><span class="label">Kategorie</span>
-          <span class="form-value">${avatar(tx.group_key, tx.icon, { size: 29 })}<span>${tx.category || "Ohne Kategorie"}</span>${CHEVRON}</span></button>
-        ${tx.contract
-          ? html`<a class="form-row as-button" href="#/vertraege/${tx.contract.id}" data-tx-close><span class="label">Vertrag</span><span class="form-value"><span>${tx.contract.user_name || tx.contract.name}</span>${CHEVRON}</span></a>`
-          : html`<div class="form-row"><span class="label">Vertrag</span><span class="form-value"><span>–</span></span></div>`}
+        ${categoryRow}
+        ${contractRow}
         <div class="form-row"><label for="tx-note-${tx.id}">Notiz</label><input id="tx-note-${tx.id}" name="note" value="${savedNote}" placeholder="Hinzufügen …" maxlength="500" autocomplete="off" enterkeyhint="done"></div>
         <div class="form-row tags-row"><span class="label">Stichwörter</span>
           <div class="tx-tags">
@@ -396,8 +434,9 @@ export async function openTransaction(id, { onChange } = {}) {
         <p>Auch die anderen ${ui.learn.n} Buchungen von ${name()} auf ‚${ui.learn.category}‘ setzen – und alle künftigen?</p>
         <div class="actions"><button type="button" class="btn small" data-tx-action="learn-all">Für alle ${ui.learn.n}</button><button type="button" class="btn plain" data-tx-action="learn-one">Nur diese</button></div>
       </div>` : ""}
+      ${switches}
       ${receiptGroup(tx.emails)}
-      ${purpose ? html`<div class="sender-text"><p class="label">Text des Absenders</p><p class="text ${ui.purposeOpen ? "" : "clamp"}">${purpose}</p>${!ui.purposeOpen && purpose.length > 80 ? html`<button type="button" class="btn plain" data-tx-action="purpose">Mehr</button>` : ""}</div>` : ""}
+      ${purpose ? html`<div class="sender-text"><p class="label">Verwendungszweck (Text des Absenders)</p><p class="text ${ui.purposeOpen ? "" : "clamp"}">${purpose}</p>${!ui.purposeOpen && purpose.length > 80 ? html`<button type="button" class="btn plain" data-tx-action="purpose">Mehr</button>` : ""}</div>` : ""}
       ${details.length ? html`<div class="group tx-more">${disclosure({ title: "Details", body: details, id: `tx-details-${tx.id}`, open: ui.detailsOpen })}</div>` : ""}
       <div class="group tx-more">${disclosure({ title: "Weitere Optionen", body: options, id: `tx-options-${tx.id}`, open: ui.optionsOpen })}</div>`;
   };
@@ -559,6 +598,10 @@ export async function openTransaction(id, { onChange } = {}) {
       paint();
     } else if (action === "rename") {
       renameMerchant();
+    } else if (action === "split") {
+      openSplit();
+    } else if (action === "contract") {
+      rememberAsContract();
     } else if (action === "delete") {
       const ok = await actionSheet({ title: "Buchung löschen?", message: "Die Buchung wird endgültig entfernt.", actions: [{ label: "Löschen", value: true, danger: true }] });
       if (ok !== true) return;
@@ -582,10 +625,10 @@ export async function openTransaction(id, { onChange } = {}) {
       sheetApi.close();
       await patch({ merchant: value });
     };
-    const rename = sheet("Händler umbenennen", html`
+    const rename = sheet("Umbenennen", html`
       <div class="form-group"><div class="form-row"><label for="tx-merchant-${tx.id}" class="sr-only">Name</label>
         <input id="tx-merchant-${tx.id}" name="merchant" value="${current}" maxlength="80" autocomplete="off" enterkeyhint="done" autofocus style="text-align:left"></div></div>
-      <p class="section-foot">So heißt ${current} ab jetzt in deinen Buchungen.</p>`, {
+      <p class="section-foot">Nur diese Buchung heißt dann so.</p>`, {
       detent: "medium",
       lead: { label: "Abbrechen" },
       trail: { label: "Sichern", strong: true, action: save },
@@ -598,7 +641,263 @@ export async function openTransaction(id, { onChange } = {}) {
     });
   }
 
+  /**
+   * „Aufteilen" (api-contract §3.4 PUT/DELETE /api/transactions/{id}/split): the parts with a category
+   * picker and an amount each; the last part takes the rest (shown live); „Sichern" only when every part
+   * has a category and the rest is above zero. Only Kassensturz's own evaluation changes, nothing at the bank.
+   */
+  async function openSplit() {
+    let groups = [];
+    try {
+      groups = await categories();
+    } catch {
+      /* the picker loads them again */
+    }
+    const total = Number(tx.amount_cents) || 0;
+    const sign = total < 0 ? -1 : 1;
+    const whole = Math.abs(total);
+    const existing = splitParts(tx);
+    const parts = existing.length >= 2
+      ? existing.map((p) => ({ categoryId: p.category_id, text: centsText(Math.abs(p.amount_cents)) }))
+      : [{ categoryId: validId(tx.category_id) ? Number(tx.category_id) : null, text: "" }, { categoryId: null, text: "" }];
+    const findCategory = (cid) => {
+      for (const g of Array.isArray(groups) ? groups : []) {
+        if (String(g.id) === String(cid)) return { name: g.name, key: g.key, icon: g.icon };
+        const child = (g.children || []).find((c) => String(c.id) === String(cid));
+        if (child) return { name: child.name, key: g.key, icon: g.icon };
+      }
+      return null;
+    };
+    const amountOf = (p) => {
+      const cents = parseEuro(p.text);
+      return Number.isSafeInteger(cents) && cents > 0 ? cents : null;
+    };
+    const rest = () => whole - parts.slice(0, -1).reduce((sum, p) => sum + (amountOf(p) || 0), 0);
+    const ready = () => parts.every((p) => validId(p.categoryId)) && parts.slice(0, -1).every((p) => amountOf(p) !== null) && rest() > 0;
+
+    const partMarkup = (p, i) => {
+      const last = i === parts.length - 1;
+      const cat = validId(p.categoryId) ? findCategory(p.categoryId) : null;
+      return html`<div class="form-group tx-part" data-part="${i}">
+        <button type="button" class="form-row as-button" data-part-pick="${i}"><span class="label">Teil ${i + 1}</span>
+          <span class="form-value">${cat ? html`${avatar(cat.key, cat.icon, { size: 29 })}<span>${cat.name}</span>` : html`<span>Kategorie wählen</span>`}${CHEVRON}</span></button>
+        <div class="form-row">${last
+          ? html`<span class="label">Rest</span><span class="amount" data-split-last></span>`
+          : html`<label for="tx-part-${tx.id}-${i}">Betrag</label><input id="tx-part-${tx.id}-${i}" data-part-amount="${i}" value="${p.text}" inputmode="decimal" placeholder="0,00 €" autocomplete="off" enterkeyhint="next">`}
+          ${parts.length > 2 ? html`<button type="button" class="btn plain icon tx-part-x" data-part-remove="${i}" aria-label="Teil ${i + 1} entfernen">${icon("close", { size: 16 })}</button>` : ""}</div>
+      </div>`;
+    };
+    const body = () => html`
+      <p class="sheet-sub">Verteile ${eur(whole)} auf mehrere Kategorien. Der letzte Teil bekommt den Rest.</p>
+      ${parts.map(partMarkup)}
+      ${parts.length < 10 ? html`<button type="button" class="btn plain tx-part-add" data-part-add>${icon("plus", { size: 16 })}Teil hinzufügen</button>` : ""}
+      <p class="tx-split-state" data-split-state aria-live="polite"></p>
+      ${existing.length ? html`<div class="group tx-more"><button type="button" class="item no-lead danger center" data-split-remove><span class="body"><span class="title">Aufteilung entfernen</span></span></button></div>` : ""}
+      <p class="section-foot">Kassensturz zählt dann die Teile in ihren Kategorien – an der Buchung bei der Bank ändert sich nichts.</p>`;
+
+    let saving = false;
+    const split = sheet("Aufteilen", html`<div class="tx-split" data-split></div>`, {
+      detent: "large",
+      lead: { label: "Abbrechen" },
+      trail: { label: "Sichern", strong: true, disabled: true, action: () => save() },
+    });
+    const box = split.body.querySelector("[data-split]");
+    const saveButton = split.element.querySelector("[data-sheet-trail]");
+    const update = () => {
+      const left = rest();
+      const last = box.querySelector("[data-split-last]");
+      if (last) last.textContent = eur(Math.max(0, left) * sign, { sign: sign > 0 });
+      const state = box.querySelector("[data-split-state]");
+      if (state) {
+        const missing = parts.some((p) => !validId(p.categoryId));
+        state.classList.toggle("bad", left <= 0);
+        state.textContent = left <= 0 ? "Die Teile sind zusammen größer als die Buchung."
+          : missing ? "Wähle für jeden Teil eine Kategorie." : `Zusammen ${eur(whole)} – passt.`;
+      }
+      if (saveButton) saveButton.disabled = saving || !ready();
+    };
+    const draw = () => {
+      mount(box, body());
+      update();
+    };
+    draw();
+
+    box.addEventListener("input", (event) => {
+      const input = event.target.closest("[data-part-amount]");
+      if (!input) return;
+      parts[Number(input.dataset.partAmount)].text = input.value;
+      split.markDirty();
+      update();
+    });
+    on(box, "click", "[data-part-pick]", async (_e, button) => {
+      const i = Number(button.dataset.partPick);
+      const picked = await pickCategory({ title: `Teil ${i + 1}`, current: parts[i]?.categoryId ?? null, kind: total > 0 ? "income" : "expense" });
+      if (!picked || !parts[i]) return;
+      parts[i].categoryId = picked;
+      split.markDirty();
+      draw();
+      box.querySelector(`[data-part-pick="${i}"]`)?.focus({ preventScroll: true });
+    });
+    on(box, "click", "[data-part-add]", () => {
+      if (parts.length >= 10) return;
+      parts.push({ categoryId: null, text: "" });
+      split.markDirty();
+      draw();
+      box.querySelector(`[data-part-pick="${parts.length - 1}"]`)?.focus({ preventScroll: true });
+    });
+    on(box, "click", "[data-part-remove]", (_e, button) => {
+      if (parts.length <= 2) return;
+      parts.splice(Number(button.dataset.partRemove), 1);
+      split.markDirty();
+      draw();
+    });
+    on(box, "click", "[data-split-remove]", async (_e, button) => {
+      const yes = await actionSheet({ title: "Aufteilung entfernen?", message: "Die Buchung zählt dann wieder ganz in einer Kategorie.", actions: [{ label: "Aufteilung entfernen", value: true, danger: true }] });
+      if (yes !== true) return;
+      try {
+        await busy(button, () => api.del(`/api/transactions/${id}/split`));
+      } catch (error) {
+        if (!error?.cancelled) showError(error);
+        return;
+      }
+      split.markClean();
+      split.close();
+      await reload();
+      paint();
+      toast("Aufteilung entfernt.");
+      changed();
+    });
+
+    async function save() {
+      if (saving || !ready()) return;
+      const left = rest();
+      const body = {
+        parts: parts.map((p, i) => ({ category_id: Number(p.categoryId), amount_cents: sign * (i === parts.length - 1 ? left : amountOf(p)) })),
+      };
+      saving = true;
+      update();
+      try {
+        await busy(saveButton, () => api.put(`/api/transactions/${id}/split`, body));
+      } catch (error) {
+        saving = false;
+        update();
+        if (!error?.cancelled) showError(error);
+        return;
+      }
+      split.markClean();
+      split.close();
+      await reload();
+      paint();
+      toast("Aufgeteilt.");
+      changed();
+    }
+  }
+
+  /**
+   * „Als Vertrag merken" (api-contract §3.7 POST /api/contracts {from_transaction}): the „Vertrag
+   * hinzufügen" sheet of the Verträge page, filled from this booking; afterwards the row shows the contract.
+   */
+  async function rememberAsContract() {
+    let mod;
+    try {
+      mod = await import("../pages/vertraege.js");
+    } catch (error) {
+      showError(error);
+      return;
+    }
+    // The sheet's own layout lives in the Verträge stylesheet (the shell loads it only on that page).
+    if (!document.querySelector('link[href="pages/vertraege.css"]')) {
+      const link = document.createElement("link");
+      link.rel = "stylesheet";
+      link.href = "pages/vertraege.css";
+      document.head.append(link);
+    }
+    await mod.addContract(null, {
+      fromTransaction: {
+        id: Number(tx.id), name: name(), amount: tx.amount_cents, account: tx.account_name || "", category: tx.category || "",
+        group_key: tx.group_key, icon: tx.icon, date: tx.booking_date,
+      },
+      onSaved: async () => {
+        await reload();
+        paint();
+        changed();
+      },
+    });
+  }
+
   return s.done;
+}
+
+/** The parts of a split booking (api-contract §3.4 `splits`), only well-formed ones. */
+function splitParts(tx) {
+  return (Array.isArray(tx?.splits) ? tx.splits : []).filter((p) => p && validId(p.category_id) && Number.isSafeInteger(p.amount_cents) && p.amount_cents !== 0);
+}
+
+/** 1234 → „12,34" (the look of an amount field). */
+function centsText(cents) {
+  return (Math.abs(Number(cents) || 0) / 100).toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+// ---------------------------------------------------------------------------- Mac commands (lead decision 6)
+//
+// Some steps exist only on the Mac (security: the app can never change them). Every place shows them the
+// same way: one plain sentence, the command copyable in one row, and „So geht das am Mac" for the three
+// steps in the Terminal. Only plain `kassensturz …` words are ever shown or copied; nothing runs here.
+
+const MAC_COMMAND = /^kassensturz(?: [a-z0-9-]{1,24}){1,4}$/;
+export const MAC_LEAD = "Das machst du einmal am Mac. Aus Sicherheitsgründen geht das nur dort.";
+
+/** The command when it is a plain `kassensturz …` command, else null. */
+export function macCommand(value) {
+  const text = typeof value === "string" ? value.trim() : "";
+  return MAC_COMMAND.test(text) ? text : null;
+}
+
+let commandClicks = false;
+function listenForCommands() {
+  if (commandClicks) return;
+  commandClicks = true;
+  // One delegated listener for pages, sheets and the shell's full-screen notices.
+  document.addEventListener("click", (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    const copy = target?.closest("[data-cmd-copy]");
+    if (copy) {
+      const cmd = macCommand(copy.getAttribute("data-cmd-copy"));
+      if (cmd) copyText(cmd, { message: "Befehl kopiert." });
+      return;
+    }
+    if (target?.closest("[data-cmd-help]")) macHelpSheet();
+  });
+}
+
+/**
+ * The one look for a Mac command (lead decision 6): `lead` (one plain sentence; "" leaves it out), the
+ * command in monospace on --fill with „Kopieren" in the same row, and the plain button „So geht das am Mac".
+ * Returns "" for anything that is not a plain `kassensturz …` command.
+ */
+export function commandBlock(value, { lead = MAC_LEAD, help = true, cls = "" } = {}) {
+  const cmd = macCommand(value);
+  if (!cmd) return "";
+  listenForCommands();
+  return html`<div class="cmd-block ${cls}">
+    ${lead ? html`<p class="cmd-lead">${lead}</p>` : ""}
+    <div class="cmd-row"><code class="cmd-text">${cmd.split(" ").map((word, i) => html`${i ? " " : ""}<span class="cmd-word">${word}</span>`)}</code><button type="button" class="btn small cmd-copy" data-cmd-copy="${cmd}" aria-label="Befehl ${cmd} kopieren">Kopieren</button></div>
+    ${help ? macHelpButton() : ""}
+  </div>`;
+}
+
+/** The plain „So geht das am Mac" button on its own (for a row that already shows the command block). */
+export function macHelpButton() {
+  listenForCommands();
+  return html`<button type="button" class="btn plain cmd-help" data-cmd-help>So geht das am Mac</button>`;
+}
+
+/** „So geht das am Mac": the three Terminal steps of docs/mac-einrichtung.md (line „Terminal:"). */
+export function macHelpSheet() {
+  const steps = ["⌘ + Leertaste drücken, „Terminal“ tippen, Enter.", "Den Befehl einfügen (⌘ + V), Enter.", "Fertig, wenn Kassensturz es meldet."];
+  return sheet("So geht das am Mac", html`<p class="cmd-sheet-lead">Am Mac, auf dem Kassensturz läuft:</p>
+    <ol class="group cmd-steps">${steps.map((step, i) => html`<li class="item cmd-step"><span class="cmd-step-n" aria-hidden="true">${i + 1}</span><span class="body"><span class="title">${step}</span></span></li>`)}</ol>
+    <p class="section-foot">Fragt das Terminal nach deinem Kassensturz-Passwort: eintippen, Enter. Es erscheint beim Tippen nicht; das ist richtig so.</p>`, { detent: "auto", className: "cmd-sheet" });
 }
 
 /** Account selector options (for legacy <select> filters). */

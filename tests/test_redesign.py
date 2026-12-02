@@ -38,7 +38,8 @@ PASSWORD = "lang-genug-1"
 FULL_IBAN = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{12,30}\b")
 # Every hash route a Hinweis may open (design-spec §2.3).
 ROUTE = re.compile(
-    r"#/(start|start/prognose|start/hinweise|buchungen\?tx=\d+|ausgaben/budgets|ausgaben/rueckblick/\d{4}-(0[1-9]|1[0-2])"
+    r"#/(start|start/prognose|start/hinweise|buchungen\?tx=\d+|buchungen\?merchant=[a-z0-9]{1,40}&start=\d{4}-\d{2}-\d{2}"
+    r"&end=\d{4}-\d{2}-\d{2}|ausgaben/budgets|ausgaben/rueckblick/\d{4}-(0[1-9]|1[0-2])"
     r"|vertraege/\d+(\?focus=preis)?|konten/\d+|konten/ziel/\d+|konten/verbindungen(\?edit=\d+)?)"
 )
 # Modules that ask for "today"; the tests pin it to TODAY.
@@ -1344,9 +1345,10 @@ SHAPES = {
                 "connection_last_sync_at", "pending", "manual"},
     "booking": {"id", "account_id", "booking_date", "amount_cents", "currency", "counterparty", "merchant", "merchant_key",
                 "category_src", "is_transfer", "excluded", "status", "note", "tags", "tag_list", "contract_id", "source",
-                "sender_text", "account_name", "account_shared", "emails"} | CATEGORY_INFO,
+                "sender_text", "account_name", "account_shared", "emails", "split", "part_amount_cents"} | CATEGORY_INFO,
     "booking_detail_extra": {"value_date", "counterparty_iban", "booking_text", "creditor_id", "mandate_ref", "merchant_override",
-                             "transfer_peer_id", "transfer_account_id", "wallet", "contract", "peer", "similar", "similar_count"},
+                             "transfer_peer_id", "transfer_account_id", "wallet", "contract", "peer", "similar", "similar_count",
+                             "splits", "can_split"},
     "event": {"date", "amount", "name", "contract_id", "category_id", "category", "group_key", "icon", "is_salary", "variable",
               "overdue"},
     "forecast": {"today", "period", "balance", "pending", "income_in", "fixed_out", "buffer", "reserve", "reserve_monthly",
@@ -1361,8 +1363,8 @@ SHAPES = {
                  "interval_label", "amount_cents", "monthly", "yearly", "variable", "first_date", "last_date", "next_date", "due_day",
                  "occurrences", "status", "is_salary", "user_salary", "user_state", "user_name", "user_category_id", "notice_kind",
                  "cancel_notice_days", "term_end", "effective_term_end", "cancel_by", "cancel_text", "provider_email",
-                 "provider_address", "price_history", "price_increase", "reserve", "note", "manual", "cancelled_at",
-                 "created_at", "updated_at"} | CATEGORY_INFO,
+                 "provider_address", "price_history", "price_increase", "price_notice", "reserve", "note", "manual",
+                 "cancelled_at", "created_at", "updated_at"} | CATEGORY_INFO,
     "insight": {"id", "type", "kind", "severity", "title", "subject", "body", "date", "dismissed", "data", "url"},
     "goal": {"id", "name", "icon", "target", "saved", "saved_manual", "account_id", "account_name", "deadline", "deadline_month",
              "created_at", "progress", "months_left", "per_month_needed", "expected_now", "status", "archived", "sort"},
@@ -1372,7 +1374,8 @@ SHAPES = {
                  "unlocked", "jobs", "accounts", "insights", "budgets", "emergency", "security"},
     "settings": {"period_mode", "buffer_cents", "owner_name", "partner_name", "emergency_months", "sync_hours",
                  "auto_sync", "version", "reserve_in_free", "low_balance_cents", "push_types", "saver_allowance_cents", "intro_seen", "setup_dismissed",
-                 "salary_confirmed", "push_details", "idle_lock_minutes", "auto_unlock", "auto_unlock_text", "data_dir"},
+                 "salary_confirmed", "push_details", "idle_lock_minutes", "auto_unlock", "auto_unlock_text",
+                 "auto_unlock_command", "data_dir"},
     "review": {"period", "offset", "income", "expenses", "saved", "net", "left", "savings_rate", "typical", "net_rank",
                "groups_top", "contracts_new", "price_increases", "budgets"},
     "wealth": {"total", "groups", "history", "change_30", "change_since_start", "positions", "emergency", "capital_income_ytd",

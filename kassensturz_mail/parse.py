@@ -31,6 +31,8 @@ from kassensturz.engine.text import fold, subject_text
 from . import senders as sender_list
 
 SUBJECT_MAX = 120
+MAX_NESTING = 50  # multipart parts; a deeper mail is skipped before parsing (Python's parser recurses per level)
+MULTIPART = re.compile(rb"(?i)content-type:\s*multipart/")
 HINT_MAX = 60
 TEXT_MAX = 200_000
 KINDS = ("receipt", "invoice", "paypal", "price_change")
@@ -186,6 +188,8 @@ def order_number(subject: str, text: str) -> Optional[str]:
 def parse_message(raw: bytes, senders: tuple, *, today: Optional[date] = None, fallback_id: str = "") -> Union[Receipt, Skipped]:
     """One raw mail (bytes as Yahoo sent them) → a :class:`Receipt`, or :class:`Skipped` with the reason."""
     today = today or datetime.now().date()
+    if len(MULTIPART.findall(raw)) > MAX_NESTING:
+        return Skipped("not_receipt")  # nested deeper than any receipt: never handed to the MIME parser
     message = email.message_from_bytes(raw, policy=email.policy.compat32)
     address = sender_address(message)
     domain = address_domain(address) if address else None
@@ -197,6 +201,8 @@ def parse_message(raw: bytes, senders: tuple, *, today: Optional[date] = None, f
     if not authenticated(message, domain):
         return Skipped("unverified")
     subject = one_line(header_text(message, "Subject"), SUBJECT_MAX)
+    if receipts.member_message(address, subject):
+        return Skipped("not_receipt")  # a member-to-member or guest-host message, not a receipt
     text = receipts.message_text(message)[:TEXT_MAX]
     info = receipts.classify(sender.label, domain, subject, text)
     kind = info["kind"]

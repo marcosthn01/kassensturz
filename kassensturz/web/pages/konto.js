@@ -70,6 +70,12 @@ function signedPct(value) {
   return `${value > 0 ? "+" : value < 0 ? "−" : ""}${pct(Math.abs(value), 1)}`;
 }
 
+/** „1. Mai 2026" style date of a timestamp or date (the year only when it is not this year). */
+function stampDay(value) {
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(String(value || "")) ? String(value) : localDay(value);
+  return day ? dateShortDE(day) : "";
+}
+
 function positionsSection(a, positions) {
   const items = list(positions).filter((p) => p && Number(p.account_id) === Number(a.id) && isCents(p.value_cents));
   if (!items.length) {
@@ -86,18 +92,29 @@ function positionsSection(a, positions) {
     const qty = isCents(p.quantity) ? quantityFormat.format(p.quantity) : "–";
     const tone = gain > 0 ? "up" : gain < 0 ? "down" : "";
     const arrow = gain ? icon(gain > 0 ? "arrow-up" : "arrow-down", { size: 13 }) : "";
+    // „↑ +1.338,06 € seit Kauf · +15,6 %" (W30): the gain says what it is measured against.
+    const gainText = gain !== null ? `${eur(gain, { sign: true })} seit Kauf${gainPct !== null ? ` · ${signedPct(gainPct)}` : ""}` : "";
     return html`<div class="item no-lead kt-position">
       <span class="body"><span class="title">${p.name || p.isin || "Position"}</span>
-        ${p.isin ? html`<span class="meta mono">${p.isin}</span>` : ""}
-        <span class="meta">${qty} Stück${price !== null ? ` × ${eur(price)}` : ""}</span></span>
-      <span class="end"><span class="amount">${eur(p.value_cents)}</span>
-        ${gain !== null ? html`<span class="meta kt-gain ${tone}">${arrow}${eur(gain, { sign: true })}</span>` : ""}
-        ${gainPct !== null ? html`<span class="meta kt-gain ${tone}">${signedPct(gainPct)}</span>` : ""}</span>
+        <span class="meta">${qty} Stück${price !== null ? ` × ${eur(price)}` : ""}</span>
+        ${p.isin && p.name ? html`<span class="meta mono kt-isin">${p.isin}</span>` : ""}
+        ${gainText ? html`<span class="meta kt-gain ${tone}">${arrow}<span>${gainText}</span></span>` : ""}</span>
+      <span class="end"><span class="amount">${eur(p.value_cents)}</span></span>
     </div>`;
   });
   const stamp = items.map((p) => p.updated_at).filter(Boolean).sort().pop();
-  const source = a.institution ? `Kurse von ${a.institution}` : "Kurse aus deinem letzten Import";
-  return section({ title: "Positionen", cls: "kt-positions", body: group(rows), foot: `${source}${stamp ? `, Stand ${stampText(stamp)}` : ""}.` });
+  let foot;
+  if (flag(a.demo) || a.connection_type === "demo") foot = "Beispielkurse – sie ändern sich nicht.";
+  else if (!a.connection_id) {
+    // A depot from a CSV export (B16): `updated_at` is the date of the prices in that export.
+    // „Trade-Republic-Export" (hyphens join the whole compound); „Stand 1. Mai." never ends in „..".
+    const from = a.institution ? `deinem letzten ${String(a.institution).trim().replace(/\s+/g, "-")}-Export` : "deinem letzten Export";
+    const day = stamp ? stampDay(stamp) : "";
+    foot = `Kurse aus ${from}${day ? `, Stand ${day}` : ""}${day.endsWith(".") ? "" : "."} Neuer Stand mit dem nächsten Export.`;
+  } else {
+    foot = `Kurse von ${a.institution || "deiner Bank"}${stamp ? `, Stand ${stampText(stamp)}` : ""}.`;
+  }
+  return section({ title: "Positionen", cls: "kt-positions", body: group(rows), foot });
 }
 
 // ---------------------------------------------------------------------------- Kontowecker (§7.6)
@@ -334,7 +351,7 @@ function connectionBlock(a, connection) {
   } else if (c.status_kind === "running" || c.job) {
     meta = html`<span class="spinner kt-spinner" aria-hidden="true"></span>Wird aktualisiert …`;
   } else if (c.status_kind === "setup") {
-    meta = html`Am Mac einrichten: <span class="mono">kassensturz bank</span>`;
+    meta = "Einrichtung am Mac fehlt";
   } else if (CONNECTION_STATE[c.status_kind]) {
     meta = CONNECTION_STATE[c.status_kind]();
     // As on the attention rows (§4.22): how old the bookings are, else the server's fixed text.
@@ -418,7 +435,8 @@ export async function render(view, route, app) {
       switchRow({ name: "include_networth", label: "Vermögen", checked: flag(a.include_networth) }),
       switchRow({ name: "shared", label: "Gemeinschaftskonto", checked: flag(a.shared) }),
     ], { cls: "kt-flags", footer: "Alltagskonten zählen für ‚Noch frei‘ und die Prognose. Ein Gemeinschaftskonto teilst du mit deiner Partnerin oder deinem Partner." })}
-    ${watched(a) ? html`<div class="kt-block">${group([row({ lead: iconTile("bell"), title: "Kontowecker", value: alarmValue(a), action: "kt-alarm", kind: "setting" })])}</div>` : ""}
+    ${watched(a) ? html`<div class="kt-block">${group([row({ lead: iconTile("bell"), title: "Kontowecker", value: alarmValue(a), action: "kt-alarm", kind: "setting" })])}</div>`
+      : html`<p class="section-foot kt-no-alarm">Den Kontowecker gibt es für deine Alltags-Girokonten.</p>`}
     ${connectionBlock(a, connection)}
     <div class="kt-block">
       <div class="form-group kt-last">

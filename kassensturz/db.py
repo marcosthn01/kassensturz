@@ -307,6 +307,21 @@ MIGRATIONS: list[str] = [
     UPDATE accounts SET institution = '' WHERE institution = 'Manuell' AND connection_id IS NULL
         AND external_id LIKE 'manual:%';
     """,
+    # 7: „Buchung aufteilen“ (api-contract §3.4): a booking split across categories. The parts sum exactly to the
+    # booking's amount and carry its sign; every evaluation counts the parts instead of the whole booking. Only
+    # Kassensturz's own evaluation changes, never anything at the bank. Deleting the booking deletes its parts.
+    """
+    CREATE TABLE splits (
+        id INTEGER PRIMARY KEY,
+        tx_id INTEGER NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+        category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
+        amount_cents INTEGER NOT NULL,
+        sort INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX idx_splits_tx ON splits(tx_id);
+    CREATE INDEX idx_splits_category ON splits(category_id);
+    """,
 ]
 
 # user_version once the read-only migration has run. Below it the database may still hold the

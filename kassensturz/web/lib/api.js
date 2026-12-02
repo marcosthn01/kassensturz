@@ -204,7 +204,14 @@ function parse(text) {
   }
 }
 
+// Without an open session (lock screen, login, blocked screen, during a wipe) only these may go out:
+// login, unlock, confirm and state (`/api/auth/*`), the Notfall-Sperre and its bank step, and logging
+// out everywhere. Everything else is answered by never(): a change handler that fires while the idle
+// lock wipes an open sheet can no longer save anything (api-contract §1.5).
+const WITHOUT_SESSION = /^\/api\/(?:auth\/[^?#]*|emergency(?:\/[^?#]*)?|logout-everywhere)(?:[?#]|$)/;
+
 async function request(method, path, body, options = {}) {
+  if (!sessionActive && !options.outsideSession && !WITHOUT_SESSION.test(String(path))) return never();
   const myEpoch = epochNo;
   const headers = {};
   if (method !== "GET" && method !== "HEAD") headers["X-Kassensturz"] = "1";
@@ -304,7 +311,10 @@ async function afterSuccess(method, path, body, data) {
  * `api.upload(path, formData, options)` → Promise of the parsed JSON (or null).
  * options: {passive: true} for anything the person did not start (refresh timers, prefetch);
  *          {stepUp: false} to get the 403 {step_up} / 423 {locked} as an ApiError instead of the sheet;
- *          {confirmText} the sentence the step-up sheet shows.
+ *          {confirmText} the sentence the step-up sheet shows;
+ *          {outsideSession: true} only for the shell's own reads while no session is open (the
+ *          blocked screen asks for its reason): without it nothing but /api/auth/*, /api/emergency*
+ *          and /api/logout-everywhere goes out while the session is locked, logged out or wiped.
  * Errors: ApiError {message (German), status, data, offline, cancelled, stepUp}.
  */
 export const api = {

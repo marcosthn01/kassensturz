@@ -49,19 +49,12 @@
   .ms-page .ms-desktop { display: block; }
 }
 
-/* ---------- Terminal commands: copyable text, never a button that runs anything ---------- */
-.ms-cmd-row { align-items: stretch; padding-top: 6px; padding-bottom: 12px; }
-.ms-cmd-row .body { gap: 6px; }
-.ms-cmd-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; }
-.ms-cmd-head > .meta { flex: 1 1 auto; }
-.ms-cmd-head > .btn.small { flex: none; margin-right: -4px; }
-/* wraps only between words, never inside „--jahr" */
-.ms-cmd {
-  display: block; max-width: 100%; padding: 8px 12px; border-radius: var(--r-sm); background: var(--fill);
-  color: var(--ink); font: var(--t-subhead); font-family: var(--font-mono); letter-spacing: 0;
-  white-space: normal; word-break: normal; overflow-wrap: break-word; user-select: all; -webkit-user-select: all;
-}
-.sheet .ms-cmd { background: var(--fill); }
+/* ---------- Mac commands inside a group (lib/shared.js commandBlock, lead decision 6) ---------- */
+.ms-cmd-item { align-items: stretch; padding-top: 12px; padding-bottom: 8px; }
+.ms-cmd-item .body { gap: 6px; }
+.ms-cmd-item .meta { white-space: normal; }
+.ms-cmd-group { margin-top: 0; }
+.sheet .ms-cmd-item .cmd-row { background: var(--fill); }
 
 /* ---------- radio rows (Zeitraum) ---------- */
 .ms-radio { cursor: pointer; }
@@ -141,7 +134,28 @@
 .ms-check > .status-dot { margin-top: 1px; }
 .ms-check .title { white-space: normal; overflow: visible; font: var(--t-body); font-weight: 600; letter-spacing: var(--ls-body); }
 .ms-check .meta { overflow-wrap: anywhere; }
-.ms-fix { display: block; margin-top: 4px; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink); overflow-wrap: anywhere; }
+/* „install-mac.command" must never be hyphenated: manual hyphens, breaks anywhere only when needed */
+.ms-fix { display: block; margin-top: 4px; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink); overflow-wrap: anywhere; hyphens: manual; }
+.ms-check .ms-detail { hyphens: manual; }
+.ms-check .cmd-block { margin-top: 8px; }
+.ms-check .cmd-text { font: var(--t-footnote); font-family: var(--font-mono); letter-spacing: 0; }
+.ms-check-links { display: flex; flex-wrap: wrap; align-items: center; gap: 0 16px; margin: 2px 0 -4px -8px; }
+.ms-check-links .btn.plain { min-height: 44px; margin: 0; font: var(--t-subhead); letter-spacing: var(--ls-subhead); }
+.ms-details-btn::after { content: "›"; margin-left: 6px; display: inline-block; transition: transform 0.2s; }
+.ms-details-btn[aria-expanded="true"]::after { transform: rotate(90deg); }
+.ms-details-text {
+  display: block; margin: 0 0 8px; font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--ink-2);
+  overflow-wrap: anywhere; hyphens: manual;
+}
+.ms-details-text[hidden] { display: none; }
+/* the test copy's switched-off protective rows (lead decision 3): text only, never tinted */
+.item.ms-off { justify-content: center; }
+.item.ms-off .body { flex: none; align-items: center; }
+.item.ms-off .title { color: var(--ink-3); font: var(--t-body); letter-spacing: var(--ls-body); }
+.ms-emergency .ms-foot-cmd { margin: 8px 16px 0; }
+.ms-mac-row .meta { white-space: normal; }
+.ms-mac .ms-sheet-text { margin-bottom: 4px; }
+.ms-mac .group-head { margin-top: 20px; }
 .ms-fix-label { font-weight: 600; }
 .ms-page .group .ms-check + .ms-check::before,
 .ms-oks .disclosure-inner .ms-check + .ms-check::before { left: 48px; }
@@ -149,7 +163,7 @@
 /* „Nichts zu tun" (api-contract §3.19 neutral): a calm dash, neither ✓ nor a warning. */
 .ms-dot-neutral { background: var(--fill-2); color: var(--ink-2); font: var(--t-footnote); font-weight: 700; letter-spacing: 0; }
 .ms-device .title { font: var(--t-body); letter-spacing: var(--ls-body); }
-.ms-oks .disclosure .title { font: var(--t-body); letter-spacing: var(--ls-body); }
+.ms-oks .disclosure .title { font: var(--t-body); letter-spacing: var(--ls-body); white-space: normal; overflow-wrap: break-word; }
 .ms-oks .disclosure > .status-dot { margin: 0 4px; }
 
 .ms-note { min-height: 0; padding-top: 0; }
@@ -190,3 +204,9 @@
 .ms-device .meta { white-space: normal; }
 
 .ms-page .item.setting > .value { white-space: nowrap; }
+
+/* ---------- Mitteilungen: the kinds while this device gets none (W38, like iOS) ---------- */
+.ms-kinds .ms-kinds-note { margin: 8px 16px 0; }
+.ms-kinds.is-off .ms-kind .title, .ms-kinds.is-off .ms-kind .meta { color: var(--ink-3); }
+.ms-kinds.is-off .switch:disabled { opacity: 0.5; }
+.ms-kinds.is-off .switch:checked { background: var(--fill-2); }

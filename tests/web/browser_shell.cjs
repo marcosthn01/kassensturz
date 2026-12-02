@@ -219,6 +219,27 @@ const json = (status, body) => ({ status, contentType: "application/json", body:
     check("unlock_brings_the_app_back", await page.waitForSelector("#view:not(.is-pending)", { timeout: 8000 }).then(() => true, () => false));
     await page.waitForTimeout(500);
 
+    // the idle-lock wipe of an open booking sheet with a typed note sends nothing but the lock (W34)
+    const txId = await page.evaluate(async () => ((await (await fetch("/api/transactions?limit=1", { credentials: "same-origin" })).json()).items || [])[0]?.id);
+    await page.evaluate((id) => { location.hash = `#/buchungen?tx=${id}`; }, txId);
+    const noteField = await page.waitForSelector(".tx-sheet input[name=note]", { timeout: 8000 }).catch(() => null);
+    const sentAfter = [];
+    if (noteField) {
+      await noteField.click();
+      await page.keyboard.type("nicht senden");
+      page.on("request", (request) => {
+        if (request.method() !== "GET") sentAfter.push(`${request.method()} ${new URL(request.url()).pathname}`);
+      });
+      await page.clock.fastForward("05:10");
+      await page.waitForSelector("[data-screen=lock]", { timeout: 5000 }).catch(() => {});
+      await page.waitForTimeout(400);
+    }
+    check("idle_lock_wipe_sends_no_pending_write", Boolean(noteField) && sentAfter.length >= 1 && sentAfter.every((r) => r === "POST /api/auth/lock"), JSON.stringify(sentAfter));
+    await page.fill("[data-screen=lock] input[name=password]", password);
+    await page.click("[data-screen=lock] button[type=submit]");
+    await page.waitForSelector("#view:not(.is-pending)", { timeout: 8000 }).catch(() => {});
+    await page.waitForTimeout(500);
+
     // a hidden app that comes back after the idle time: wiped before the cover goes away
     await page.evaluate(() => {
       Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });

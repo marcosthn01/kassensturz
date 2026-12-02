@@ -13,11 +13,11 @@
 import { api, ApiError, qs } from "../lib/api.js";
 import { columnChart, meter, rankBar, tableView } from "../lib/charts.js";
 import {
-  avatar, busy, CHEVRON, disclosure, emptyState, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section, showError,
+  avatar, busy, CHEVRON, disclosure, emptyState, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section, sheet, showError,
   skeleton, tag, toast,
 } from "../lib/dom.js";
 import { dateShortDE, eur, eurWhole, isoDate, MONTHS, pct, pctWords, periodLabel, timeHM, todayISO } from "../lib/format.js";
-import { accountMenu, accounts, budgetTotal, categories, openTransaction, txRow } from "../lib/shared.js";
+import { accountMenu, accounts, budgetTotal, budgetWords, categories, openTransaction, txRow } from "../lib/shared.js";
 
 export const css = "analyse";
 export const shell = 2;
@@ -112,7 +112,8 @@ export function groupVsTypical(g) {
 
 /** Stat tile (§4.15): label, whole-euro value, delta {text, dir, good}. */
 export function tile(label, value, delta) {
-  const tone = delta ? (delta.good === true ? "good" : delta.good === false ? "bad" : "") : "";
+  // bad = amber (more than usual, less income); alert = red, only for a minus (design-spec §1.1.3)
+  const tone = delta ? (delta.alert ? "alert" : delta.good === true ? "good" : delta.good === false ? "bad" : "") : "";
   const glyph = delta?.dir === "up" ? icon("arrow-up", { size: 12 }) : delta?.dir === "down" ? icon("arrow-down", { size: 12 }) : "";
   return html`<div class="tile"><div class="label">${label}</div><div class="value">${value}</div>${delta?.text ? html`<div class="delta ${tone}">${glyph}${delta.text}</div>` : ""}</div>`;
 }
@@ -267,7 +268,7 @@ function reviewRow(c) {
   }
   if (!MONTH_RE.test(month)) return "";
   return group([row({
-    lead: iconTile("calendar", { tint: true }),
+    lead: iconTile("calendar"),
     title: `Dein ${monthName(month)} im Rückblick`,
     meta: "Was rein- und rausging und was teurer wurde.",
     href: `#/ausgaben/rueckblick/${month}`,
@@ -282,7 +283,8 @@ function overviewHero(c) {
   if (n < 2) explain = `Für einen Vergleich fehlt noch Verlauf – nach dem ersten vollen ${c.words.one} geht es los.`;
   // Running period (api-contract §3.5): flexible spending is compared „bis zum gleichen Tag", contract
   // payments by whole periods, so rent paid a day earlier than last time is never „11-mal so viel".
-  else if (r.running) explain = `Üblich = Schnitt der letzten ${n} ${c.words.many} bis zum gleichen Tag, Verträge nach ganzen ${c.words.dat}.`;
+  // (the long rule, Verträge nach ganzen Gehaltsmonaten, stands in Hilfe › Begriffe › „üblich")
+  else if (r.running) explain = `Üblich = Schnitt der letzten ${n} ${c.words.many} bis zum gleichen Tag.`;
   else explain = `Üblich = Schnitt der ${n} ${c.words.many} davor.`;
   const variable = isCents(r.variable) ? r.variable : isCents(r.expenses) && isCents(r.fixed) ? r.expenses - r.fixed : null;
   const delta = n >= 2 ? spendDelta(r.expenses, r.typical_spent, variable, r.typical_variable) : null;
@@ -295,25 +297,43 @@ function overviewHero(c) {
   });
 }
 
+/**
+ * „Bilanz" = rein minus raus (design-spec §1.4: „übrig" is only for budgets). In a scoped view (one
+ * account or the joint account) the money paid in from the owner's other accounts (`transfers_in`,
+ * api-contract §3.5) counts in, so the joint account does not look like a loss every month.
+ */
+function bilanzOf(r, scoped) {
+  const income = isCents(r.income) ? r.income : 0;
+  const expenses = isCents(r.expenses) ? r.expenses : 0;
+  const paidIn = scoped && isCents(r.transfers_in) ? r.transfers_in : 0;
+  if (paidIn) return income + paidIn - expenses;
+  return isCents(r.left) ? r.left : income - expenses;
+}
+
 function overviewTiles(c) {
   const r = c.r;
   const n = Number(r.history_periods) || 0;
   const income = isCents(r.income) ? r.income : 0;
-  const left = isCents(r.left) ? r.left : income - (isCents(r.expenses) ? r.expenses : 0);
+  const scoped = Boolean(c.scope);
+  const paidIn = scoped && isCents(r.transfers_in) ? r.transfers_in : null;
+  const left = bilanzOf(r, scoped);
   const saved = isCents(r.saved) ? r.saved : 0;
   let leftDelta = null;
-  if (left < 0) leftDelta = { dir: "up", good: false, text: "mehr ausgegeben als eingenommen" };
-  // „davon" only when the savings fit into what was left; otherwise they came from the balance.
-  else if (saved > 0) leftDelta = { text: saved <= left ? `davon ${eurWhole(saved)} gespart` : `${eurWhole(saved)} gespart` };
+  if (left < 0) leftDelta = { dir: "up", good: false, alert: true, text: "mehr ausgegeben als eingenommen" };
+  // „davon" only when the savings fit into the Bilanz; otherwise they came from the balance.
+  else if (saved > 0) leftDelta = { text: saved <= left ? `davon ${eurWhole(saved)} gespart` : `${eurWhole(saved)} auf Rücklagen` };
   else leftDelta = { text: "Eingenommen minus ausgegeben" };
   let incomeDelta = n >= 2 ? compareDelta(income, r.typical_income, { higherIsGood: true }) : null;
   // Running period, nothing in yet (e.g. the partner pays on the 25th): name the usual whole amount.
   if (r.running && income <= 0 && incomeDelta && isCents(r.avg_income) && r.avg_income > 0) {
     incomeDelta = { dir: "flat", good: null, text: `üblich: ${eurWhole(r.avg_income)} pro ${c.words.one}` };
   }
-  return html`<div class="tiles an-tiles">
+  // With „Eingezahlt" (scoped view) the Bilanz takes the whole second row: three tiles in one row
+  // would cut „Eingenommen".
+  return html`<div class="tiles an-tiles ${paidIn !== null ? "an-tiles-scoped" : ""}">
     ${tile("Eingenommen", eurWhole(income), incomeDelta)}
-    ${tile("Übrig", eurWhole(left), leftDelta)}
+    ${paidIn !== null ? tile("Eingezahlt", eurWhole(paidIn), { text: "von dir" }) : ""}
+    ${tile("Bilanz", eurWhole(left), leftDelta)}
   </div>`;
 }
 
@@ -329,11 +349,12 @@ function rankRow(g, max, c) {
   const href = idOk(g.id)
     ? `#/ausgaben/kategorie/${Number(g.id)}${qs({ p: c.p || "", accounts: c.scope })}`
     : bookingsLink({ kind: "uncategorized", start: r.start, end: r.end, account: c.scope });
-  const budget = g.budget && isCents(g.budget.available) && isCents(g.budget.left) ? g.budget : null;
+  // Budgets are for all accounts: a scoped view (one account, the joint account) shows none.
+  const budget = !c.scope && g.budget && isCents(g.budget.available) && isCents(g.budget.left) ? g.budget : null;
   let meta;
   let endTag = "";
   if (budget) {
-    meta = budget.left >= 0 ? `Budget: noch ${eurWhole(budget.left)} übrig` : `Budget: ${eurWhole(-budget.left)} drüber`;
+    meta = `Budget: ${budgetWords(budget).leftText}`;
     if (budget.state === "over") endTag = tag("critical", "überschritten");
     else if (budget.state === "warn") endTag = tag("warning", "wird knapp");
   } else {
@@ -391,21 +412,21 @@ function categoriesSection(c) {
 
 function budgetRiskRow(b, tick) {
   const spent = isCents(b.spent) ? b.spent : 0;
-  const left = isCents(b.left) ? b.left : b.available - spent;
   const over = b.state === "over";
   const ratio = b.available > 0 ? Math.max(0, spent) / b.available : 1;
-  const leftText = left >= 0 ? `noch ${eurWhole(left)} übrig` : `${eurWhole(-left)} drüber`;
+  const { leftText, ofText, meta } = budgetWords(b);
   return html`<a class="item an-budget" href="#/ausgaben/budgets">
     ${avatar(b.group_key, b.icon)}
     <span class="body"><span class="an-line"><span class="title">${b.name || "Budget"}</span>${over ? tag("critical", "überschritten") : tag("warning", "wird knapp")}</span>
-      ${meter(ratio, over ? "over" : "warn", tick, { dense: true, valuetext: `${wholeNumber(spent)} von ${eurWhole(b.available)}, ${leftText}` })}
-      <span class="meta">${leftText} · ${wholeNumber(spent)} von ${eurWhole(b.available)}</span></span>
+      ${meter(ratio, over ? "over" : "warn", tick, { dense: true, valuetext: `${ofText}, ${leftText}` })}
+      <span class="meta">${meta}</span></span>
     ${CHEVRON}</a>`;
 }
 
 function budgetsSection(c) {
   const data = c.budgets;
-  if (!data || typeof data !== "object") return "";
+  // Budgets count every account: not in a scoped view (W31).
+  if (c.scope || !data || typeof data !== "object") return "";
   const items = list(data.items).filter((b) => b && isCents(b.available) && isCents(b.spent));
   const period = data.period || {};
   const running = Boolean(period.running);
@@ -442,7 +463,8 @@ function budgetsSection(c) {
   // The sum exactly as the server gives it (every booking once, nested budgets not again).
   const total = budgetTotal(data);
   const leftTotal = total.left;
-  const counted = total.count || n;
+  // „in 4 Budgets" counts every budget the page lists (a nested one too); only the sum skips it.
+  const counted = n;
   let state;
   if (over.length) state = tag("critical", `${count(over.length)} überschritten`);
   else if (warn.length) state = tag("warning", `${count(warn.length)} ${warn.length === 1 ? "wird" : "werden"} knapp`);
@@ -468,7 +490,7 @@ function trendSection(c) {
   if (c.trend.length < 2) return "";
   const w = c.words;
   const table = tableView(
-    [w.one, "Rein", "Raus", "Übrig"],
+    [w.one, "Rein", "Raus", "Bilanz"],
     c.trend.map((t) => [`${monthName(t.label_month)}${t.running ? " (läuft noch)" : ""}`, eurWhole(t.income), eurWhole(t.expenses), eurWhole(t.left)]),
     [1, 2, 3],
   );
@@ -489,17 +511,22 @@ function splitSection(c) {
   const variable = isCents(r.variable) ? r.variable : expenses - r.fixed;
   const ratio = clamp01(r.fixed / expenses);
   const percent = pct(Math.round(ratio * 100));
+  // The running period counts only what was booked so far: „bisher", so the row never looks like the
+  // Verträge hero („Feste Kosten pro Monat"), which is the whole month (W10).
+  const so = r.running ? " bisher" : "";
   return section({
-    title: "Feste und flexible Kosten",
+    title: "Feste Kosten und flexible Ausgaben",
     body: html`<div class="group an-split">
       <div class="an-split-head">
         <p class="an-sentence">${percent} deiner Ausgaben sind feste Kosten.</p>
         ${meter(ratio, "neutral", null, { valuetext: `${percent} feste Kosten` })}
       </div>
-      ${row({ title: "Feste Kosten (Verträge)", amount: eurWhole(r.fixed), href: "#/vertraege", kind: "setting" })}
-      ${row({ title: "Flexible Ausgaben", amount: eurWhole(variable), kind: "setting" })}
+      ${row({ title: `Feste Kosten${so}`, amount: eurWhole(r.fixed), href: "#/vertraege", kind: "setting" })}
+      ${row({ title: `Flexible Ausgaben${so}`, amount: eurWhole(variable), kind: "setting" })}
     </div>`,
-    foot: "Feste Kosten sind Zahlungen aus deinen Verträgen.",
+    foot: r.running
+      ? `Feste Kosten sind Zahlungen aus deinen Verträgen – hier, was davon in diesem ${c.words.one} schon abgebucht ist.`
+      : "Feste Kosten sind Zahlungen aus deinen Verträgen.",
   });
 }
 
@@ -523,16 +550,43 @@ function merchantsSection(c) {
   const r = c.r;
   const items = list(r.merchants).filter((m) => m && isCents(m.total) && m.total > 0).slice(0, 5);
   if (!items.length) return "";
-  return section({
-    title: "Häufigste Händler",
-    body: group(items.map((m) => row({
-      lead: avatar(m.group_key, m.icon),
-      title: m.name || "Unbekannt",
-      meta: plural(Number(m.count) || 0, "Buchung", "Buchungen"),
-      amount: eur(m.total),
-      href: m.key ? bookingsLink({ merchant: m.key, start: r.start, end: r.end, account: c.scope }) : undefined,
-    }))),
+  // „Alle" opens every merchant of the period in a sheet (GET /api/analysis/merchants, W33).
+  return html`<section class="section an-merchants">
+    <div class="section-head"><h2>Häufigste Händler</h2><button type="button" class="section-link" data-an-merchants aria-haspopup="dialog">Alle</button></div>
+    ${group(items.map((m) => merchantRow(m, r, c.scope)))}
+  </section>`;
+}
+
+/** One merchant row: name (third-party text, row title only), „{n} Buchungen", the sum; it opens its bookings. */
+function merchantRow(m, period, scope) {
+  return row({
+    lead: avatar(m.group_key, m.icon),
+    title: m.name || "Unbekannt",
+    meta: plural(Number(m.count) || 0, "Buchung", "Buchungen"),
+    amount: eur(m.total),
+    href: m.key ? bookingsLink({ merchant: m.key, start: period.start, end: period.end, account: scope }) : undefined,
   });
+}
+
+/** „Alle Händler" (large sheet): every merchant with spending in the shown period and scope. */
+async function openMerchants(c) {
+  const r = c.r;
+  const s = sheet("Alle Händler", html`<p class="sheet-sub">${periodLabel(r.start, r.end)}</p><div data-an-merchant-list>${skeleton(5)}</div>`, { detent: "large", className: "an-merchant-sheet" });
+  const box = s.element.querySelector("[data-an-merchant-list]");
+  let data;
+  try {
+    data = await api.get(`/api/analysis/merchants${qs({ offset: c.p || "", accounts: c.scope })}`);
+  } catch (error) {
+    if (!box.isConnected || error?.cancelled) return;
+    mount(box, html`<p class="sheet-sub" role="alert">${error instanceof ApiError && error.message ? error.message : "Die Händler konnten nicht geladen werden."}</p>`);
+    return;
+  }
+  if (!box.isConnected) return;
+  const period = data?.period && ISO_RE.test(data.period.start || "") && ISO_RE.test(data.period.end || "") ? data.period : r;
+  const items = list(data?.items).filter((m) => m && isCents(m.total) && m.total > 0);
+  mount(box, items.length
+    ? html`${group(items.map((m) => merchantRow(m, period, c.scope)))}<p class="section-foot">${plural(items.length, "Händler", "Händler")} · zusammen ${eurWhole(items.reduce((sum, m) => sum + m.total, 0))}</p>`
+    : html`<p class="sheet-sub">In diesem Zeitraum gab es keine Ausgaben bei Händlern.</p>`);
 }
 
 function overviewBody(c) {
@@ -613,11 +667,23 @@ async function renderOverview(view, route, app) {
     return { report, trend, budgets };
   }
 
+  // A past period gets a past sentence (W47): „Wofür dein Geld im Oktober draufging."
+  let shownExplain = "";
+  const explainFor = (r) => (offsetFrom(r.offset) < 0 && monthName(r.label_month)
+    ? `Wofür dein Geld im ${monthName(r.label_month)} draufging.`
+    : `Wofür dein Geld in diesem ${periodWords(r.mode).one} draufgeht.`);
+  function syncExplain(r) {
+    const next = explainFor(r);
+    const sub = view.querySelector(".subtitle");
+    if (sub && sub.textContent.trim() === shownExplain && next !== shownExplain) sub.textContent = next;
+    shownExplain = next;
+  }
+
   function frame(r) {
-    const words = periodWords(r.mode);
+    shownExplain = explainFor(r);
     const header = pageHeader({
       title: "Ausgaben",
-      subtitle: { key: "ausgaben", explain: `Wofür dein Geld in diesem ${words.one} draufgeht.`, context: standText(accountList) },
+      subtitle: { key: "ausgaben", explain: shownExplain, context: standText(accountList) },
     });
     mount(view, html`${header}
       <div class="ausgaben-filter" data-an-filter>${filterRow({ start: r.start, end: r.end, p: state.p, first: limits.first, scope: state.scope, accountList, menu: accountList.length > 1 })}</div>
@@ -633,7 +699,8 @@ async function renderOverview(view, route, app) {
       <div class="an-empty">${emptyState({
         icon: "chart",
         title: "Noch keine Ausgaben",
-        text: "Sobald Buchungen da sind, siehst du hier, wofür dein Geld draufgeht.",
+        text: test ? "Sobald Buchungen da sind, siehst du hier, wofür dein Geld draufgeht."
+          : "Einmal am Mac einrichten – Kassensturz kann nur lesen. Danach siehst du hier, wofür dein Geld draufgeht.",
         action: test ? { label: "Beispieldaten laden", action: "demo", primary: true } : { label: "Konto verbinden", href: "#/konten/verbinden", primary: true },
       })}</div>`);
   }
@@ -657,8 +724,12 @@ async function renderOverview(view, route, app) {
       r, p: state.p, scope: state.scope, words: periodWords(r.mode), history: (Number(r.history_periods) || 0) >= 2,
       trend: rows, budgets, ui, trendInMain: layout.trendInMain,
     };
+    ui.current = c;
     if (!framed) frame(r);
-    else syncFilter(view, { start: r.start, end: r.end, p: state.p, first: limits.first, scope: state.scope, accountList });
+    else {
+      syncFilter(view, { start: r.start, end: r.end, p: state.p, first: limits.first, scope: state.scope, accountList });
+      syncExplain(r);
+    }
     const content = view.querySelector("[data-an-content]");
     mount(content, overviewBody(c));
     content.classList.remove("is-stale");
@@ -678,7 +749,7 @@ async function renderOverview(view, route, app) {
         label: t.label_short || monthName(t.label_month, { year: false }).slice(0, 3),
         title: `${c.words.one} ${monthName(t.label_month)} · ${periodLabel(t.start, t.end)}`,
         value: t.value,
-        rows: [{ name: "Rein", value: t.income }, { name: "Raus", value: t.expenses }, { name: "Übrig", value: t.left }],
+        rows: [{ name: "Rein", value: t.income }, { name: "Raus", value: t.expenses }, { name: "Bilanz", value: t.left }],
         running: Boolean(t.running),
       })),
       selected: selected >= 0 ? selected : null,
@@ -744,6 +815,9 @@ async function renderOverview(view, route, app) {
     if (scope === state.scope) return;
     state.scope = scope;
     load();
+  });
+  on(view, "click", "[data-an-merchants]", () => {
+    if (ui.current) openMerchants(ui.current);
   });
   on(view, "click", "[data-retry]", (_e, button) => busy(button, () => load({ first: true })));
   on(view, "click", "[data-action=demo]", (_e, button) => busy(button, async () => {
@@ -822,13 +896,13 @@ function categoryHero(c) {
 
 function categoryBudget(c) {
   const { data, cat, period, words } = c;
-  if (!period.running || c.income || cat.kind === "neutral") return "";
+  // Budgets count every account: none in a scoped view (W31).
+  if (!period.running || c.income || cat.kind === "neutral" || c.scope) return "";
   const b = data.budget;
   if (b && isCents(b.available) && isCents(b.spent)) {
-    const left = isCents(b.left) ? b.left : b.available - b.spent;
     const state = b.state === "over" ? "over" : b.state === "warn" ? "warn" : "ok";
     const ratio = b.available > 0 ? Math.max(0, b.spent) / b.available : 1;
-    const leftText = left >= 0 ? `noch ${eurWhole(left)} übrig` : `${eurWhole(-left)} drüber`;
+    const { leftText } = budgetWords(b);
     const tick = period.days_total > 0 ? clamp01((Number(period.days_elapsed) || 0) / period.days_total) : null;
     const stateTag = state === "over" ? tag("critical", "überschritten") : state === "warn" ? tag("warning", "wird knapp") : "";
     return html`<div class="an-cat-budget">
@@ -986,7 +1060,7 @@ async function renderCategory(view, route, app) {
       <div class="an-empty">${emptyState({
         icon: "chart",
         title: "Noch keine Ausgaben",
-        text: "Sobald Buchungen da sind, siehst du hier, wofür dein Geld draufgeht.",
+        text: "Einmal am Mac einrichten – Kassensturz kann nur lesen. Danach siehst du hier, wofür dein Geld draufgeht.",
         action: { label: "Konto verbinden", href: "#/konten/verbinden", primary: true },
       })}</div>`);
   }

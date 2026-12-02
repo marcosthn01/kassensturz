@@ -39,10 +39,13 @@
 .an-page .an-review-row .title, .an-page .an-review-row .meta { white-space: normal; }
 .an-page .an-tiles { margin-top: 16px; }
 .an-page .an-tiles .tile .delta { overflow-wrap: anywhere; }
+.an-page .an-tiles-scoped > .tile:last-child { grid-column: 1 / -1; }
 
 /* ---------------- ranked rows (§4.13 ranked bars) ---------------- */
 .an-page .an-line { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; min-width: 0; }
 .an-page .an-line > .title { flex: 1 1 auto; min-width: 0; }
+/* category, merchant and income names wrap instead of ending in „…" (W08); only booking rows keep „…" */
+.an-page .item:not(.tx-row) .title { white-space: normal; overflow-wrap: break-word; }
 .an-page .an-line > .amount { flex: none; }
 .an-page .an-line.an-sub { align-items: center; gap: 8px; }
 .an-page .an-line.an-sub > .meta { flex: 1 1 auto; white-space: normal; }
@@ -111,6 +114,10 @@
 @media (min-width: 1200px) {
   .an-page .an-grid { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 0 24px; align-items: start; }
   .an-page .an-side > .section:first-child { margin-top: 20px; }
+  /* the narrow side column: a merchant name may take a second line instead of „…" (W48) */
+  .an-page .an-merchants .item .title {
+    white-space: normal; overflow-wrap: break-word; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2;
+  }
 }
 
 /* forced colours: the stepper and the account menu lose their fill, so they get an outline */

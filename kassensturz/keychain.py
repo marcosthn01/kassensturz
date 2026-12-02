@@ -28,14 +28,18 @@ SERVICE = macos.KEYCHAIN_SERVICE  # "Kassensturz Tresor"
 ACCOUNT = re.compile(r"[A-Za-z0-9._-]{1,64}")
 FERNET_KEY = re.compile(r"[A-Za-z0-9_-]{43}=")
 
-UNAVAILABLE = ("Auf diesem Computer gibt es keinen macOS-Schlüsselbund. Kassensturz hält den Tresor-Schlüssel hier "
-               "nur im Arbeitsspeicher: Nach jedem Neustart musst du dich einmal anmelden, bevor Kassensturz wieder "
-               "abruft oder Mitteilungen schickt.")
-TEXT_ON = ("An: Nach einem Neustart des Macs ruft Kassensturz von selbst weiter ab. Der Tresor-Schlüssel liegt dafür "
-           "im Schlüsselbund deines Macs.")
+# Plain texts for the owner (api-contract §3.16, build-plan §1.2): no command inside; the command to switch it is
+# `command` in status() and `auto_unlock_command` in GET /api/settings.
+UNAVAILABLE = ("Auf diesem Computer gibt es keinen Schlüsselbund. Nach jedem Neustart musst du dich einmal anmelden, "
+               "bevor Kassensturz wieder abruft oder Mitteilungen schickt.")
+TEXT_ON = ("An: Nach einem Neustart des Macs ruft Kassensturz von selbst weiter ab. Dafür liegt der Schlüssel zu deinem "
+           "gespeicherten Bankzugang im Schlüsselbund, dem Passwort-Speicher deines Macs.")
 TEXT_OFF = ("Aus: Nach einem Neustart des Macs ruft Kassensturz erst wieder ab, wenn du dich einmal angemeldet hast. "
-            "Umstellen am Mac: kassensturz auto-entsperren an")
-TEXT_BROKEN = ("An, aber der Schlüssel fehlt im Schlüsselbund. Am Mac im Terminal: kassensturz auto-entsperren an")
+            "Umstellen kannst du das am Mac.")
+TEXT_BROKEN = ("An, aber der Schlüssel fehlt im Schlüsselbund, dem Passwort-Speicher deines Macs. Schalte es am Mac noch "
+               "einmal ein.")
+COMMAND_ON = "kassensturz auto-entsperren an"
+COMMAND_OFF = "kassensturz auto-entsperren aus"
 
 
 def current_user() -> str:
@@ -105,19 +109,19 @@ def default(config: Any = None) -> Optional[Keychain]:
 
 
 def status(db: Database, keychain: Optional[Keychain], *, probe: bool = False) -> dict:
-    """For the settings page and the self-check: {on: bool, state, text}. Never reads the key itself;
+    """For the settings page and the self-check: {on: bool, state, text, command}. Never reads the key itself;
     with ``probe`` it asks the keychain whether the item exists (a subprocess: not for every request)."""
     on = db.get_setting("auto_unlock", False) is True
     if keychain is None or not keychain.available():
-        return {"on": False, "state": "unavailable", "text": UNAVAILABLE}
+        return {"on": False, "state": "unavailable", "text": UNAVAILABLE, "command": None}
     if not on:
-        return {"on": False, "state": "off", "text": TEXT_OFF}
+        return {"on": False, "state": "off", "text": TEXT_OFF, "command": COMMAND_ON}
     if not probe:
-        return {"on": True, "state": "on", "text": TEXT_ON}
+        return {"on": True, "state": "on", "text": TEXT_ON, "command": COMMAND_OFF}
     present = keychain.present()
     if present is False:
-        return {"on": True, "state": "missing", "text": TEXT_BROKEN}
-    return {"on": True, "state": "on" if present else "unknown", "text": TEXT_ON}
+        return {"on": True, "state": "missing", "text": TEXT_BROKEN, "command": COMMAND_ON}
+    return {"on": True, "state": "on" if present else "unknown", "text": TEXT_ON, "command": COMMAND_OFF}
 
 
 # -- Terminal ------------------------------------------------------------------------------------

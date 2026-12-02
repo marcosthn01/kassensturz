@@ -220,6 +220,8 @@ const PATHS = {
   graduation: '<path d="M22 10v6M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c3 3 9 3 12 0v-5"/>',
   income: '<path d="M12 19V5M5 12l7-7 7 7"/>',
   repeat: '<path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/>',
+  // a booking split across categories (Lucide „split")
+  split: '<path d="M16 3h5v5"/><path d="M8 3H3v5"/><path d="M12 22v-8.3a4 4 0 0 0-1.172-2.872L3 3"/><path d="m15 9 6-6"/>',
 };
 PATHS.dots = PATHS.more;
 PATHS.users = PATHS.shared;
@@ -280,7 +282,7 @@ export function monogram(text, { size = 36 } = {}) {
   return html`<span class="avatar monogram ${size >= 56 ? "lg" : ""}" aria-hidden="true">${letters}</span>`;
 }
 
-/** 29 px settings icon tile; tint: true only for "Bankverbindungen"; tone: "warning" for attention rows. */
+/** 29 px settings icon tile (grey; tint: true only for an action row such as „Konto verbinden"); tone: "warning" for attention rows. */
 export function iconTile(name, { tint = false, tone = "" } = {}) {
   return html`<span class="icon-tile ${tint ? "tint" : ""} ${tone}" aria-hidden="true">${icon(name, { size: 17 })}</span>`;
 }
@@ -317,8 +319,8 @@ function adaptiveSubtitle(subtitle) {
   const { key, explain = "", context = "" } = subtitle;
   if (!key || !context) return explain || context;
   try {
-    // Session storage on purpose: security-model §3.12 allows only `ks-theme` and the deep link
-    // in localStorage. See docs/ui-guide.md ("Adaptive subtitles") for the open decision.
+    // Session storage on purpose (security-model §3.12): localStorage holds only `ks-theme`;
+    // `ks-intro-seen` and `ks-visits` live in sessionStorage. See docs/ui-guide.md („Adaptive subtitles").
     const store = window.sessionStorage;
     const visits = JSON.parse(store.getItem("ks-visits") || "{}") || {};
     if (visitedSeq[key] !== shellState.navSeq) {
@@ -792,6 +794,8 @@ export function toast(message, { error = false, action = null, timeout } = {}) {
     toastHost.setAttribute("aria-live", "polite");
     document.body.append(toastHost);
   }
+  // Only the newest „Rückgängig" can be tapped: an older undo would restore a state that is gone.
+  if (action && action.label) toastHost.querySelectorAll(".toast.has-action").forEach((old) => old.remove());
   while (toastHost.children.length >= 2) toastHost.firstElementChild.remove();
   const element = document.createElement("div");
   element.className = `toast ${error ? "error" : ""}`;
@@ -807,6 +811,7 @@ export function toast(message, { error = false, action = null, timeout } = {}) {
     setTimeout(() => element.remove(), 260);
   };
   if (action && action.label) {
+    element.classList.add("has-action");
     const button = document.createElement("button");
     button.type = "button";
     button.className = "btn plain strong toast-action";
@@ -843,11 +848,34 @@ function headButton(button, slot) {
   return html`<button type="button" class="btn plain ${button.strong ? "strong" : ""}" data-sheet-${raw(slot)} ${button.disabled ? raw("disabled") : ""}>${button.label}</button>`;
 }
 
-/** Close every open sheet (route change). */
-export function closeAllSheets() {
-  [...openSheets].reverse().forEach((s) => s.close(undefined, { instant: true }));
-  document.querySelectorAll(".action-overlay, .popover").forEach((el) => el.remove());
-  document.documentElement.classList.remove("has-sheet");
+const QUIET_EVENTS = ["change", "input", "blur", "focusout", "focusin", "focus", "keydown", "click"];
+
+/**
+ * Close the open sheets. A route change (no options) keeps a sheet that cannot be dismissed (the
+ * welcome sheet): it must be answered, not swept away by a link. `all: true` closes every sheet
+ * (wipe, logout). `silent: true` (the idle-lock wipe) first swallows every event the removal could
+ * fire (a focused note field sends „change" and „blur" when it goes), so no sheet handler can save
+ * anything after the session ended; lib/api.js sends nothing then either.
+ */
+export function closeAllSheets({ all = false, silent = false } = {}) {
+  let quiet = null;
+  if (silent) {
+    quiet = (event) => {
+      event.stopImmediatePropagation();
+    };
+    QUIET_EVENTS.forEach((type) => window.addEventListener(type, quiet, true));
+    const active = document.activeElement;
+    if (active && active !== document.body && active.closest?.(".overlay, .action-overlay, .popover")) active.blur?.();
+  }
+  try {
+    [...openSheets].reverse().forEach((s) => {
+      if (all || s.dismissible) s.close(undefined, { instant: true, silent });
+    });
+    document.querySelectorAll(".action-overlay, .popover").forEach((el) => el.remove());
+    if (!openSheets.length) document.documentElement.classList.remove("has-sheet");
+  } finally {
+    if (quiet) setTimeout(() => QUIET_EVENTS.forEach((type) => window.removeEventListener(type, quiet, true)), 0);
+  }
 }
 
 /**
@@ -894,6 +922,7 @@ export function sheet(title, content, options = {}) {
       return element.querySelector(".sheet-foot");
     },
     done,
+    dismissible,
     close: (value, { instant = false } = {}) => close(value, instant),
     setTitle(text) {
       const h = element.querySelector(".sheet-title");
@@ -988,6 +1017,8 @@ export function sheet(title, content, options = {}) {
     const spec = leadButton ? lead : trailButton ? trail : null;
     if (spec) {
       if (typeof spec.action === "function") spec.action(api);
+      // „Abbrechen" without its own action asks „Änderungen verwerfen?" like a tap outside or Escape.
+      else if (leadButton && dismissible) requestClose();
       else close(undefined);
     }
     if (event.target.closest(".sheet-grabber")) api.setDetent(element.dataset.detent === "large" ? "medium" : "large");

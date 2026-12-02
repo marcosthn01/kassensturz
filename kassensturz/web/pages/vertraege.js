@@ -6,7 +6,7 @@
 // [Ausgaben | Einnahmen | Beendet] with the sort menu, the list, and „So erkennt Kassensturz Verträge".
 // Query: seg=out|in|ended, sort=kategorie|datum|preis, filter=abos (anything else is ignored).
 // Detail: the centred block, the price card (`id="preis"`, `?focus=preis` scrolls to it), „Kündigung"
-// with the preset chips (§7.11), the letter button, „Demnächst", „Zahlungen", „Details" (saves on
+// with the presets as a radio list (§7.11, W14), the letter button, „Demnächst", „Zahlungen", „Details" (saves on
 // blur) and „Das ist kein Vertrag". Sheets: Kündigungsschreiben (§5.10.2), Rücklage (§5.10.3),
 // Vertrag hinzufügen (§5.10.4).
 //
@@ -101,6 +101,9 @@ function clean(c) {
     cancel_by: validISO(c.cancel_by) ? c.cancel_by : null,
     price_increase: c.price_increase && isCents(c.price_increase.old) && isCents(c.price_increase.new) && validISO(c.price_increase.date)
       ? c.price_increase : null,
+    // A price change announced by e-mail (api-contract §2.9, B15): sender domain and subject are third-party text.
+    price_notice: c.price_notice && typeof c.price_notice === "object" && validISO(String(c.price_notice.date || "").slice(0, 10))
+      ? { date: String(c.price_notice.date).slice(0, 10), sender_domain: text(c.price_notice.sender_domain), subject: text(c.price_notice.subject_text) } : null,
   };
 }
 
@@ -127,6 +130,13 @@ function recentIncrease(c) {
   return days !== null && days <= 0 && days >= -PRICE_DAYS ? c.price_increase : null;
 }
 
+/** A price change announced by e-mail at most 60 days ago (W29), for a contract that still runs. */
+function recentNotice(c) {
+  if (c.direction !== "out" || isInactive(c) || !c.price_notice) return null;
+  const days = daysUntil(c.price_notice.date);
+  return days !== null && days <= 0 && days >= -PRICE_DAYS ? c.price_notice : null;
+}
+
 /** The Kündigungsfrist ends within 30 days. */
 function deadlineSoon(c) {
   if (c.direction !== "out" || isInactive(c) || !c.cancel_by) return false;
@@ -135,20 +145,6 @@ function deadlineSoon(c) {
 }
 
 const isOverdue = (c) => c.status === "overdue" && !isIgnored(c) && !isCancelled(c);
-
-const SHARED_GLYPH = () => html`<span class="shared-glyph" role="img" aria-label="Gemeinschaftskonto">${icon("shared", { size: 14 })}</span>`;
-
-/** The name as a row title; on the joint account the glyph sticks to the last word when it wraps. */
-function rowTitle(c) {
-  if (!c.account_shared) return c.name;
-  // A short last word moves to the next line together with the glyph; a long one may still be
-  // hyphenated, only its last letter stays with the glyph.
-  const chars = [...c.name];
-  const space = c.name.lastIndexOf(" ");
-  const word = [...c.name.slice(space + 1)];
-  const keep = word.length <= 10 ? word.length : 1;
-  return html`${chars.slice(0, chars.length - keep).join("")}<span class="vt-tail">${chars.slice(chars.length - keep).join("")}${SHARED_GLYPH()}</span>`;
-}
 
 const DAY_MONTH = new Intl.DateTimeFormat("de-DE", { day: "numeric", month: "short" });
 
@@ -251,9 +247,11 @@ function contractRow(c, { dateLead = false } = {}) {
     const last = c.last_date ? `zuletzt am ${nb(dateShortDE(c.last_date))}` : "";
     meta = t && last ? html`${last} · ${t}` : t || last;
   } else meta = t || nextText(c.next_date) || "";
+  // The joint account in words, never a symbol alone (design-spec §1.3 rule 2): „nächste am 4. Jan. · Gemeinsam".
+  if (c.account_shared) meta = meta ? html`${meta} · Gemeinsam` : "Gemeinsam";
   return row({
     lead: dated ? dateTile(c.next_date) : avatar(c.group_key, c.icon),
-    title: rowTitle(c),
+    title: c.name,
     meta,
     amount: amountText(c),
     amountTone: isInactive(c) ? "muted" : c.direction === "in" ? "pos" : "",
@@ -315,6 +313,9 @@ function listMarkup(items, state) {
     })}`)}`;
 }
 
+/** A contract's name as a row title (the joint account is named in the row meta, never as a bare glyph). */
+const rowTitle = (c) => c.name;
+
 /** „Jetzt wichtig" (§5.10 point 4): at most 3 rows, one per contract, the most urgent case first. */
 function urgentRows(items) {
   const found = [];
@@ -322,6 +323,7 @@ function urgentRows(items) {
     if (c.direction !== "out" || isSaving(c)) continue;
     if (deadlineSoon(c)) found.push({ c, rank: 0, order: daysUntil(c.cancel_by) });
     else if (recentIncrease(c)) found.push({ c, rank: 1, order: -daysUntil(c.price_increase.date) });
+    else if (recentNotice(c)) found.push({ c, rank: 1, order: -daysUntil(c.price_notice.date) });
     else if (isOverdue(c) && c.next_date) found.push({ c, rank: 2, order: daysUntil(c.next_date) });
   }
   found.sort((a, b) => a.rank - b.rank || a.order - b.order);
@@ -329,13 +331,15 @@ function urgentRows(items) {
     if (rank === 0) {
       return row({
         lead: iconTile("clock", { tone: "warning" }), title: rowTitle(c),
-        meta: `Spätestens kündigen am ${nb(dateShortDE(c.cancel_by))} · ${nb(relativeDays(c.cancel_by))}`, href: `#/vertraege/${c.id}`,
+        meta: `Spätestens kündigen bis ${nb(dateShortDE(c.cancel_by))} · ${nb(relativeDays(c.cancel_by))}`, href: `#/vertraege/${c.id}`,
       });
     }
     if (rank === 1) {
       return row({
         lead: iconTile("arrow-up-right", { tone: "warning" }), title: rowTitle(c),
-        meta: `${eur(cents(c.price_increase.per_month) || cents(c.price_increase.diff))} teurer im Monat · Sonderkündigung meist möglich`,
+        meta: c.price_increase && recentIncrease(c)
+          ? `${eur(cents(c.price_increase.per_month) || cents(c.price_increase.diff))} teurer im Monat · Sonderkündigung meist möglich`
+          : `Preisänderung angekündigt am ${nb(dateShortDE(c.price_notice.date))} · Sonderkündigung meist möglich`,
         href: `#/vertraege/${c.id}?focus=preis`,
       });
     }
@@ -535,7 +539,7 @@ async function openReserve({ reserveMonthly, reserveItems }) {
   }));
   const s = sheet("Rücklage für Jahresverträge", html`<div class="vt-reserve">
       <p class="sheet-amount vt-reserve-amount">${amount} im Monat</p>
-      <p class="vt-reserve-text">Diese Verträge kommen nicht jeden Monat. Leg dafür jeden Monat ${amount} zur Seite, dann trifft dich keine Jahresrechnung unvorbereitet.</p>
+      <p class="vt-reserve-text">Diese Verträge kommen nicht jeden Monat. Leg dafür jeden Monat ${amount} zurück, dann trifft dich keine Jahresrechnung unvorbereitet.</p>
       ${group(rows, { cls: "vt-reserve-list" })}
       <div class="group vt-reserve-switch">${switchRow({
         name: "reserve_in_free",
@@ -562,7 +566,107 @@ async function openReserve({ reserveMonthly, reserveItems }) {
 
 // ---------------------------------------------------------------------------- new contract (§5.10.4)
 
-async function addContract(app) {
+const RHYTHM_MONTHS = { monthly: 1, bimonthly: 2, quarterly: 3, fourmonthly: 4, halfyearly: 6, yearly: 12 };
+
+/** The booking date plus one rhythm (the server's default for `next_date`, api-contract §3.7). */
+function nextAfter(iso, interval) {
+  if (!validISO(iso)) return todayISO();
+  const date = parseISO(iso);
+  if (interval === "weekly" || interval === "biweekly") {
+    date.setDate(date.getDate() + (interval === "weekly" ? 7 : 14));
+    return isoDate(date);
+  }
+  const months = RHYTHM_MONTHS[interval] || 1;
+  const day = date.getDate();
+  const target = new Date(date.getFullYear(), date.getMonth() + months, 1);
+  target.setDate(Math.min(day, new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate()));
+  return isoDate(target);
+}
+
+/**
+ * „Als Vertrag merken" from the booking sheet (api-contract §3.7 `from_transaction`): Kassensturz takes
+ * the amount, the account and the category from the booking; here only the name, the rhythm and the
+ * next date can change. onSaved(id) runs after the contract exists (the booking sheet shows it then).
+ */
+function addContractFromBooking(booking, onSaved) {
+  const id = ++seq;
+  let dateTouched = false;
+  const s = sheet("Vertrag hinzufügen", html`<form class="vt-add" data-vt-add novalidate>
+      <div class="sheet-hero vt-from">
+        ${avatar(booking.group_key, booking.icon, { size: 56 })}
+        <p class="sheet-amount">${eur(Number(booking.amount) || 0, { sign: true })}</p>
+        <p class="meta">${[booking.category, booking.account].filter(Boolean).join(" · ")}</p>
+      </div>
+      <div class="form-group">
+        <div class="form-row"><label for="vt-name-${id}">Name</label><input id="vt-name-${id}" name="name" maxlength="80" value="${String(booking.name || "").slice(0, 80)}" autocomplete="off" enterkeyhint="next"></div>
+        <div class="form-row"><label for="vt-int-${id}">Rhythmus</label><select id="vt-int-${id}" name="interval" class="vt-select">${INTERVALS.map(([value, label]) => html`<option value="${value}" ${value === "monthly" ? "selected" : ""}>${label}</option>`)}</select></div>
+        <div class="form-row"><label for="vt-date-${id}">Nächste Zahlung</label><input type="date" id="vt-date-${id}" name="next_date" value="${nextAfter(booking.date, "monthly")}" required></div>
+      </div>
+      <p class="section-foot">Betrag, Konto und Kategorie kommen aus der Buchung. Spätere Buchungen desselben Händlers mit ähnlichem Betrag zählen dann zu diesem Vertrag.</p>
+    </form>`, {
+    detent: "auto",
+    className: "vt-sheet",
+    lead: { label: "Abbrechen" },
+    trail: { label: "Sichern", strong: true, action: () => save() },
+  });
+  const root = $("[data-vt-add]", s.element);
+  const name = $("input[name=name]", root);
+  const date = $("input[name=next_date]", root);
+  const interval = $("select[name=interval]", root);
+  const saveButton = $("[data-sheet-trail]", s.element);
+  let saving = false;
+  const valid = () => Boolean(name.value.trim() && validISO(date.value));
+  const refresh = () => {
+    if (saveButton) saveButton.disabled = saving || !valid();
+  };
+  root.addEventListener("submit", (event) => event.preventDefault());
+  root.addEventListener("input", refresh);
+  date.addEventListener("change", () => {
+    dateTouched = true;
+    refresh();
+  });
+  interval.addEventListener("change", () => {
+    if (!dateTouched) date.value = nextAfter(booking.date, interval.value);
+    s.markDirty();
+    refresh();
+  });
+
+  async function save() {
+    if (saving || !valid()) return;
+    saving = true;
+    refresh();
+    const body = {
+      from_transaction: Number(booking.id),
+      name: name.value.replace(/\s+/g, " ").trim().slice(0, 80),
+      interval: INTERVALS.some(([key]) => key === interval.value) ? interval.value : "monthly",
+      next_date: date.value,
+    };
+    try {
+      await busy(saveButton, async () => {
+        const result = await api.post("/api/contracts", body);
+        invalidateCaches();
+        s.markClean();
+        s.close();
+        toast("Vertrag hinzugefügt.");
+        await onSaved?.(ID.test(String(result?.id)) ? Number(result.id) : null);
+      });
+    } catch (error) {
+      if (!error?.cancelled) showError(error);
+    } finally {
+      saving = false;
+      if (s.element.isConnected) refresh();
+    }
+  }
+  refresh();
+  return s.done;
+}
+
+/**
+ * „Vertrag hinzufügen" (§5.10.4). Also used by the booking sheet (lib/shared.js „Als Vertrag merken"):
+ * addContract(null, {fromTransaction: {id, name, amount, account, category, group_key, icon, date}, onSaved}).
+ */
+export async function addContract(app, { fromTransaction = null, onSaved = null } = {}) {
+  if (fromTransaction && ID.test(String(fromTransaction.id))) return addContractFromBooking(fromTransaction, onSaved);
   const id = ++seq;
   let groups = [];
   let accountList = [];
@@ -760,18 +864,29 @@ function topBlock(c, back) {
   </div>`;
 }
 
+/**
+ * The price card (#preis, Hinweis „Preisänderung angekündigt" → ?focus=preis): the announcement by e-mail
+ * (W29: date, sender domain, and the subject only under its label as third-party text) and the increase
+ * itself, with the plain button „Wegen der Preiserhöhung kündigen" (the same letter sheet, reason=price).
+ */
 function priceCard(c) {
-  const pi = c.price_increase;
-  if (!pi || c.direction !== "out") return "";
+  const pi = c.direction === "out" ? c.price_increase : null;
+  const pn = c.direction === "out" ? c.price_notice : null;
+  if (!pi && !pn) return "";
   const recent = recentIncrease(c);
-  const old = eur(Math.abs(cents(pi.old)));
+  const announced = recentNotice(c);
+  const sentence = announced
+    ? "Bis die neuen Preise gelten, darfst du meist kündigen (Sonderkündigungsrecht)."
+    : recent
+      ? "Nach einer Preiserhöhung darfst du meist kündigen (Sonderkündigungsrecht)."
+      : "Ein Sonderkündigungsrecht gilt meist nur kurz nach einer Preiserhöhung. Die Frist steht in den Unterlagen des Anbieters.";
   return html`<div class="card vt-price" id="preis" tabindex="-1">
-    <p class="vt-price-title">${icon("arrow-up-right", { size: 17 })}<span>${eur(Math.abs(cents(pi.diff)) || Math.abs(pi.new - pi.old))} teurer seit ${monthName(pi.date)}</span></p>
-    <p class="vt-price-text">Vorher ${old}: ${eurWhole(Math.abs(cents(pi.per_year)))} mehr im Jahr.</p>
-    <p class="vt-price-text">${recent
-      ? "Nach einer Preiserhöhung darfst du meist sofort kündigen (Sonderkündigungsrecht)."
-      : "Ein Sonderkündigungsrecht gilt meist nur kurz nach einer Preiserhöhung. Die Frist steht in den Unterlagen des Anbieters."}</p>
-    ${letterable(c) ? html`<button type="button" class="btn small vt-price-btn" data-action="vt-letter">Kündigungsschreiben</button>` : ""}
+    ${pn ? html`<p class="vt-price-title">${icon("mail", { size: 17 })}<span>Preisänderung angekündigt am ${nb(dateShortDE(pn.date))}${pn.sender_domain ? ` · ${pn.sender_domain}` : ""}</span></p>
+      ${pn.subject ? html`<p class="vt-sender-label">Betreff (Text des Absenders)</p><p class="vt-sender-text">${pn.subject}</p>` : ""}` : ""}
+    ${pi ? html`<p class="vt-price-title ${pn ? "vt-price-next" : ""}">${icon("arrow-up-right", { size: 17 })}<span>${eur(Math.abs(cents(pi.diff)) || Math.abs(pi.new - pi.old))} teurer seit ${monthName(pi.date)}</span></p>
+      <p class="vt-price-text">Vorher ${eur(Math.abs(cents(pi.old)))}: ${eurWhole(Math.abs(cents(pi.per_year)))} mehr im Jahr.</p>` : ""}
+    <p class="vt-price-text">${sentence}</p>
+    ${letterable(c) && (recent || announced) ? html`<button type="button" class="btn plain vt-price-btn" data-action="vt-letter-price">Wegen der Preiserhöhung kündigen</button>` : ""}
   </div>`;
 }
 
@@ -783,7 +898,7 @@ function noticeTexts(c, preset) {
     if (c.notice_kind === "monthly") computed = { title: `Kündigen: ${text(c.cancel_text, "jederzeit, mit 1 Monat Frist")}` };
     else if (c.cancel_by) {
       const days = daysUntil(c.cancel_by);
-      computed = { title: `Spätestens kündigen am ${nb(dateShortDE(c.cancel_by))}`, meta: days !== null && days >= 0 && days <= 60 ? relativeDays(c.cancel_by) : "", soon: days !== null && days >= 0 && days <= NOW_DAYS };
+      computed = { title: `Spätestens kündigen bis ${nb(dateShortDE(c.cancel_by))}`, meta: days !== null && days >= 0 && days <= 60 ? relativeDays(c.cancel_by) : "", soon: days !== null && days >= 0 && days <= NOW_DAYS };
     } else if (c.notice_kind === "custom" && Number(c.cancel_notice_days) > 0) {
       computed = { title: `Kündigungsfrist: ${Number(c.cancel_notice_days)} Tage` };
     }
@@ -803,19 +918,24 @@ function noticeTexts(c, preset) {
   return { computed, foot };
 }
 
+/** „Kündigung" (§5.10.1 point 4, W14): the question, the presets as an iOS radio list, the computed line. */
 function noticeSection(c, uid) {
   const preset = presetOf(c);
   const term = validISO(c.effective_term_end) ? c.effective_term_end : validISO(c.term_end) ? c.term_end : "";
   const { computed, foot } = noticeTexts(c, preset);
-  const items = PRESETS.map((p) => ({ ...p, active: p.value === preset }));
+  const question = "Was steht in deinem Vertrag?";
+  const radio = (p) => html`<label class="item setting no-lead vt-radio"><span class="body"><span class="title">${p.label}</span></span>
+    <input type="radio" class="sr-only" name="vt-preset-${uid}" value="${p.value}" ${p.value === preset ? "checked" : ""}>${icon("check", { size: 20, stroke: 2.4, cls: "vt-check-mark" })}</label>`;
+  const fields = ["term30", "term90", "custom"].includes(preset) || Boolean(computed);
   return html`<section class="section vt-notice" id="kuendigung" data-vt-notice>
     <div class="section-head"><h2>Kündigung</h2></div>
-    <div class="form-group">
-      <div class="form-row vt-chiprow">${chips(items, { name: "vt-preset", radio: true, label: "Wie kann der Vertrag gekündigt werden?", wrap: true })}</div>
+    <div class="group-head vt-question" id="vt-question-${uid}"><span>${question}</span></div>
+    <div class="group vt-presets" role="radiogroup" aria-labelledby="vt-question-${uid}">${PRESETS.map(radio)}</div>
+    <div class="form-group vt-notice-fields" data-vt-fields ${fields ? "" : "hidden"}>
       <div class="form-row" data-vt-term-row ${["term30", "term90", "custom"].includes(preset) ? "" : "hidden"}>
         <label for="vt-term-${uid}">Laufzeit bis</label><input type="date" id="vt-term-${uid}" name="term_end" value="${term}"></div>
       <div class="form-row" data-vt-days-row ${preset === "custom" ? "" : "hidden"}>
-        <label for="vt-days-${uid}">Frist in Tagen</label><input type="number" id="vt-days-${uid}" name="cancel_notice_days" inputmode="numeric" min="1" max="730" step="1" placeholder="z. B. 30" value="${preset === "custom" && Number(c.cancel_notice_days) > 0 ? Number(c.cancel_notice_days) : ""}" enterkeyhint="done"></div>
+        <label for="vt-days-${uid}">Frist in Tagen</label><input type="number" id="vt-days-${uid}" name="cancel_notice_days" inputmode="numeric" min="1" max="730" step="1" placeholder="z. B. 30" value="${preset === "custom" && Number(c.cancel_notice_days) > 0 ? Number(c.cancel_notice_days) : ""}" enterkeyhint="done"></div>
       <div class="item no-lead vt-computed" data-vt-computed ${computed ? "" : "hidden"}>${computedMarkup(computed)}</div>
     </div>
     <p class="field-error" data-vt-notice-error hidden>${icon("exclamation-circle", { size: 13 })}<span data-vt-notice-error-text></span></p>
@@ -829,9 +949,8 @@ function computedMarkup(computed) {
   return html`<span class="body"><span class="title">${computed.title}</span>${meta ? html`<span class="meta">${meta}</span>` : ""}</span>`;
 }
 
-/** The letter button is filled only when it matters now (§5.10.1 point 5). */
+/** One „Kündigungsschreiben" button per page, always the tinted secondary style (W14). */
 function buttonsMarkup(c) {
-  const urgent = deadlineSoon(c) || Boolean(recentIncrease(c));
   const income = c.direction === "in" || isSaving(c);
   if (isIgnored(c)) return "";
   if (isCancelled(c)) {
@@ -839,7 +958,7 @@ function buttonsMarkup(c) {
   }
   if (c.status === "ended") return "";
   return html`<div class="vt-buttons">
-    ${letterable(c) ? html`<button type="button" class="btn block ${urgent ? "primary" : ""}" data-action="vt-letter">Kündigungsschreiben</button>` : ""}
+    ${letterable(c) ? html`<button type="button" class="btn block" data-action="vt-letter">Kündigungsschreiben</button>` : ""}
     <button type="button" class="btn plain" data-action="vt-mark">${income ? "Als beendet markieren" : "Als gekündigt markieren"}</button>
   </div>`;
 }
@@ -970,6 +1089,10 @@ async function renderDetail(view, route, app) {
     ${paymentsSection(c)}
     ${detailsSection(c, uid)}
     ${dangerMarkup(c)}`);
+  // W12: the back bar sits before and outside the centred .vt-top (top-left like every detail page, and the
+  // sticky desktop bar spans the column); the title stays inside, centred under the avatar.
+  const bar = $(".vt-top > .navbar", view);
+  if (bar) view.prepend(bar);
 
   /** Fresh contract data without drawing the page again (fields keep their focus). */
   const reload = async () => {
@@ -998,11 +1121,13 @@ async function renderDetail(view, route, app) {
     let preset = presetOf(c);
     let saving = Promise.resolve();
 
+    const fieldsBox = $("[data-vt-fields]", notice);
     const paintNotice = () => {
       termRow.hidden = !["term30", "term90", "custom"].includes(preset);
       daysRow.hidden = preset !== "custom";
       const { computed, foot } = noticeTexts(c, preset);
       computedRow.hidden = !computed;
+      fieldsBox.hidden = termRow.hidden && daysRow.hidden && computedRow.hidden;
       mount(computedRow, computedMarkup(computed));
       footLine.hidden = !foot;
       footLine.textContent = foot;
@@ -1055,8 +1180,8 @@ async function renderDetail(view, route, app) {
     };
 
     offs.push(
-      on(notice, "change", "[data-chips=vt-preset]", (event) => {
-        const value = event.detail?.value;
+      on(notice, "change", "input[name^=vt-preset]", (_event, input) => {
+        const value = input.value;
         if (!PRESETS.some((p) => p.value === value)) return;
         preset = value;
         showNoticeError("");
@@ -1161,8 +1286,8 @@ async function renderDetail(view, route, app) {
   // ------------------------------------------------------------------ actions
 
   offs.push(
-    on(view, "click", "[data-action=vt-letter]", (_event, button) => busy(button, () => openLetter({
-      c, view, app, later, alive: () => !disposed, registerOff: (off) => offs.push(off),
+    on(view, "click", "[data-action=vt-letter], [data-action=vt-letter-price]", (_event, button) => busy(button, () => openLetter({
+      c, view, app, later, alive: () => !disposed, registerOff: (off) => offs.push(off), price: button.dataset.action === "vt-letter-price",
     }))),
     on(view, "click", "[data-action=vt-mark]", (_event, button) => busy(button, () => setState(c, "cancelled", { after: refreshPage }))),
     on(view, "click", "[data-action=vt-uncancel]", (_event, button) => busy(button, () => setState(c, "", { after: refreshPage }))),
@@ -1243,9 +1368,10 @@ function previewMarkup(letterText) {
   return parts.map((part, i) => (i % 2 ? html`<mark class="vt-ph">${part}</mark>` : part));
 }
 
-async function openLetter({ c, view, app, later, alive, registerOff }) {
-  // The Sonderkündigung sentence only for a recent increase (≤ 60 days); it is on by default then.
-  const recent = recentIncrease(c);
+async function openLetter({ c, view, app, later, alive, registerOff, price = false }) {
+  // The Sonderkündigung sentence only for a recent increase or announcement (≤ 60 days); it is on by default
+  // then, and always when the letter was opened with „Wegen der Preiserhöhung kündigen" (reason=price).
+  const recent = recentIncrease(c) || recentNotice(c) || (price ? c.price_increase || c.price_notice : null);
   let usePrice = Boolean(recent);
   const path = () => `/api/contracts/${c.id}/letter${usePrice ? "?reason=price" : ""}`;
   const valid = (l) => l && typeof l.subject === "string" && typeof l.text === "string" && l.text.length > 0;
@@ -1272,10 +1398,10 @@ async function openLetter({ c, view, app, later, alive, registerOff }) {
   const s = sheet("Kündigungsschreiben", html`<form class="vt-letter" data-vt-letter novalidate>
       <div class="form-group">
         <div class="form-row"><label for="vt-to-${id}">An</label><input type="email" id="vt-to-${id}" name="to" inputmode="email" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="254" placeholder="E-Mail des Anbieters" value="${saved.to}" enterkeyhint="done" aria-describedby="vt-to-error-${id}"></div>
-        <div class="form-row vt-stack"><label for="vt-addr-${id}">Adresse</label><textarea id="vt-addr-${id}" name="address" rows="${rowsFor(c.provider_address)}" maxlength="300" placeholder="Straße, PLZ und Ort (optional)">${text(c.provider_address)}</textarea></div>
+        <div class="form-row vt-stack"><label for="vt-addr-${id}">Anschrift des Anbieters</label><textarea id="vt-addr-${id}" name="address" rows="${rowsFor(c.provider_address)}" maxlength="300" placeholder="Straße, PLZ und Ort (optional)">${text(c.provider_address)}</textarea></div>
       </div>
       <p class="field-error" id="vt-to-error-${id}" data-vt-to-error hidden>${icon("exclamation-circle", { size: 13 })}<span>Bitte eine gültige E-Mail-Adresse eingeben, z. B. kuendigung@anbieter.de.</span></p>
-      <p class="section-foot">Wird für diesen Vertrag gespeichert.</p>
+      <p class="section-foot">E-Mail und Anschrift des Anbieters merkt sich Kassensturz für diesen Vertrag.</p>
       ${recent ? html`<div class="group vt-gap">${switchRow({ name: "vt-price", label: "Wegen der Preiserhöhung kündigen", checked: usePrice })}</div>` : ""}
       <div class="group-head vt-preview-head"><span>Vorschau</span></div>
       <div class="card vt-preview" tabindex="0" role="region" aria-label="Vorschau des Kündigungsschreibens" data-vt-preview>${previewMarkup(letter.text)}</div>
@@ -1284,7 +1410,8 @@ async function openLetter({ c, view, app, later, alive, registerOff }) {
     </form>`, {
     detent: "large",
     className: "vt-sheet vt-letter-sheet",
-    foot: html`<button type="button" class="btn primary block" data-vt-mail disabled>${icon("mail")}<span>Per E-Mail senden</span></button>
+    foot: html`<button type="button" class="btn primary block" data-vt-mail disabled aria-describedby="vt-mail-hint-${id}">${icon("mail")}<span>In Mail öffnen</span></button>
+      <p class="vt-mail-hint" id="vt-mail-hint-${id}" data-vt-mail-hint>Trag oben die E-Mail-Adresse des Anbieters ein.</p>
       ${canShare ? html`<button type="button" class="btn block" data-vt-share>${icon("share")}<span>Teilen …</span></button>` : ""}
       <button type="button" class="btn plain" data-vt-copy>Text kopieren</button>`,
     onClose: () => {
@@ -1301,6 +1428,12 @@ async function openLetter({ c, view, app, later, alive, registerOff }) {
   const preview = $("[data-vt-preview]", root);
   const hints = $("[data-vt-hints]", root);
   const mailButton = $("[data-vt-mail]", s.element);
+  const mailHint = $("[data-vt-mail-hint]", s.element);
+  /** The mail button and, while it is off, the reason under it (W14). */
+  const syncMail = () => {
+    mailButton.disabled = !EMAIL.test(toValue());
+    if (mailHint) mailHint.hidden = !mailButton.disabled;
+  };
 
   const toValue = () => toInput.value.trim();
   const paintHints = () => {
@@ -1316,7 +1449,7 @@ async function openLetter({ c, view, app, later, alive, registerOff }) {
   const paint = () => {
     mount(preview, previewMarkup(letter.text));
     paintHints();
-    mailButton.disabled = !EMAIL.test(toValue());
+    syncMail();
   };
   paint();
 
@@ -1372,7 +1505,7 @@ async function openLetter({ c, view, app, later, alive, registerOff }) {
   toInput.addEventListener("input", () => {
     const value = toValue();
     if (!toError.hidden && (!value || EMAIL.test(value))) showToError(false);
-    mailButton.disabled = !EMAIL.test(value);
+    syncMail();
     queue();
   });
   toInput.addEventListener("change", () => {

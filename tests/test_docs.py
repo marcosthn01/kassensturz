@@ -60,3 +60,81 @@ def test_owner_docs_hold_no_forbidden_instruction(doc):
     for pattern, meaning in FORBIDDEN:
         assert not re.search(pattern, text), f"{doc.name} contains {meaning}"
     assert "kassensturz-demo" in (ROOT / "README.md").read_text(encoding="utf-8")
+
+
+# -- the owner docs name only labels and Terminal texts that exist (lead:doc-label-test) --------------------
+#
+# The owner follows docs/mac-einrichtung.md and README.md word by word („Zahnrad → Apple Pay → „Link erstellen““).
+# If a page or a Terminal prompt is renamed, the guide silently goes stale. Each entry below is a label the docs
+# name; the test fails when the docs still name it but the code no longer has it (or the docs dropped it, so the
+# list stays honest).
+
+GUIDE = ROOT / "docs" / "mac-einrichtung.md"
+README = ROOT / "README.md"
+
+# (doc, label as the doc names it, the exact text in the web code)
+APP_LABELS = [
+    (GUIDE, "„Lesezugriff bei der Bank erlauben“", "Lesezugriff bei der Bank erlauben"),
+    (GUIDE, "„Weiter zur DKB“", "Weiter zur ${bank}"),
+    (GUIDE, "„Zur DKB“", "Zur ${bank}</a>"),
+    (GUIDE, "„Erneuern“", "\"Erneuern\""),
+    (GUIDE, "„Link erstellen“", "\"Link erstellen\""),
+    (GUIDE, "„Link erneuern“", "\"Link erneuern\""),
+    (GUIDE, "„Link kopieren“", "Link kopieren"),
+    (GUIDE, "„Notfall-Sperre auslösen“", "Notfall-Sperre auslösen"),
+    (GUIDE, "„Mitteilungen auf diesem Gerät“", "Mitteilungen auf diesem Gerät"),
+    (GUIDE, "„Probe-Mitteilung senden“", "Probe-Mitteilung senden"),
+    (GUIDE, "Zahnrad → Import & Export → CSV-Datei wählen", "CSV-Datei wählen"),
+    (GUIDE, "Bankverbindungen → „Abrufen“", "title: \"Abrufen\""),
+    (README, "„Automatisch sperren“", "Automatisch sperren"),
+    (README, "„Nur Gemeinschaftskonto“", "Nur Gemeinschaftskonto"),
+    (README, "„Nur private Konten“", "Nur private Konten"),
+    (README, "„E-Mail-Belege“", "E-Mail-Belege"),
+    (README, "„Belege aus dem Postfach“", "Belege aus dem Postfach"),
+    (README, "„Betreff (Text des Absenders)“", "Betreff (Text des Absenders)"),
+    (README, "„Spätestens kündigen bis …“", "Spätestens kündigen bis"),
+    (README, "„Das ist kein Vertrag“", "Das ist kein Vertrag"),
+]
+
+# Terminal messages the guide quotes („…“): each must still be printed by a command or a .command script.
+TERMINAL_TEXTS = [
+    "Ohne Tailnet Lock weitermachen?",
+    "Ohne Sandbox weitermachen?",
+    "Automatisch weiter abrufen? (ja/nein) [ja]",
+    "Welche Geräte dürfen Kassensturz öffnen?",
+    "Kassensturz prüft sich jetzt selbst (bis zu einer Minute) …",
+    "Fertig. Kassensturz läuft im Hintergrund, auch nach einem Neustart.",
+    "Alles in Ordnung.",
+    "Der Test-Abruf hat geklappt. Enable Banking ist eingerichtet.",
+    "Deine Yahoo-Adresse",
+    "App-Passwort von Yahoo",
+    "Die Anmeldung klappt, und Yahoo hat das Postfach nur zum Lesen geöffnet.",
+    "Den Abholer ohne Sandbox einrichten?",
+    "Alle Punkte erledigt.",
+]
+
+
+def _folded(path):
+    """The doc's text with line breaks and runs of spaces folded, so a label wrapped across lines still matches."""
+    return " ".join(path.read_text(encoding="utf-8").split())
+
+
+def _web_code():
+    return "\n".join(p.read_text(encoding="utf-8") for p in sorted((ROOT / "kassensturz" / "web").rglob("*.js")))
+
+
+def _python_and_scripts():
+    files = sorted((ROOT / "kassensturz").rglob("*.py")) + sorted((ROOT / "kassensturz_mail").rglob("*.py")) + sorted(ROOT.glob("*.command"))
+    return "\n".join(p.read_text(encoding="utf-8") for p in files)
+
+
+@pytest.mark.parametrize("doc,label,code", APP_LABELS, ids=[label for _, label, _ in APP_LABELS])
+def test_owner_docs_name_existing_app_labels(doc, label, code):
+    assert label in _folded(doc), f"{doc.name} no longer names {label}; drop it from APP_LABELS"
+    assert code in _web_code(), f"{doc.name} names {label}, but no page has it any more"
+
+
+@pytest.mark.parametrize("text", TERMINAL_TEXTS)
+def test_owner_guide_names_existing_terminal_texts(text):
+    assert f"„{text}“" in _folded(GUIDE), f"the guide no longer quotes {text!r}"
+    assert text in _python_and_scripts(), f"the guide quotes {text!r}, but no Terminal command prints it"

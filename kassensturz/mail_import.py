@@ -57,8 +57,10 @@ STATUS_COMMAND = "kassensturz yahoo status"
 TEXTS = {
     "ok": "Der letzte Abruf hat geklappt.",
     "partial": "Der letzte Abruf hat geklappt; weitere Mails holt der nächste Abruf.",
-    "not_configured": "Im Schlüsselbund fehlt das App-Passwort für Yahoo. Richte den Abholer neu ein.",
-    "keychain": "Der Abholer konnte das App-Passwort nicht aus dem Schlüsselbund lesen. Ist der Mac entsperrt?",
+    "not_configured": "Das App-Passwort für Yahoo fehlt. Richte den Abholer neu ein.",
+    "keychain": "Der Abholer konnte das App-Passwort nicht lesen. Richte den Abholer neu ein.",
+    "secret": "Das App-Passwort des Abholers ist nicht so geschützt, wie es sein soll. Der Abholer hat es deshalb "
+              "nicht benutzt. Richte den Abholer neu ein.",
     "login_failed": "Yahoo hat die Anmeldung abgelehnt. Wurde das App-Passwort widerrufen? Richte den Abholer mit "
                     "einem neuen App-Passwort neu ein.",
     "tls": "Die sichere Verbindung zu Yahoo ist fehlgeschlagen (Zertifikat). Der Abholer hat nichts gesendet.",
@@ -71,11 +73,13 @@ TEXTS = {
     "spool_full": "Es warten schon viele Belege darauf, dass Kassensturz sie übernimmt. Der Abholer pausiert so lange.",
     "spool_unsafe": "Der Ordner für die Belege ist kein normaler eigener Ordner. Der Abholer schreibt dort nichts.",
     "internal": "Im Abholer ist ein unerwarteter Fehler aufgetreten.",
+    "stuck": "Eine Mail ließ sich zweimal hintereinander nicht fertig lesen. Der Abholer hat sie übersprungen; der "
+             "nächste Abruf macht mit den neueren weiter.",
 }
 UNKNOWN_TEXT = "Der Abholer hat einen unbekannten Zustand gemeldet."
 OK_CODES = ("ok", "partial")
 # Codes that need a new setup rather than a look at the status.
-SETUP_CODES = ("not_configured", "login_failed")
+SETUP_CODES = ("not_configured", "login_failed", "keychain", "secret")
 
 
 def spool_dir(data_dir: Any) -> Path:
@@ -306,7 +310,8 @@ def read_config(home: Optional[Path] = None) -> Optional[dict]:
     since = _moment(data.get("configured_at"))
     if not isinstance(masked, str) or not 3 <= len(masked) <= 120 or since is None:
         return None
-    return {"address_masked": masked, "configured_at": since, "sandbox": data.get("sandbox") is not False,
+    # Only an explicit `true` counts as sandboxed: a missing or broken key never reads as protected.
+    return {"address_masked": masked, "configured_at": since, "sandbox": data.get("sandbox") is True,
             "sandbox_declined_at": data.get("sandbox_declined_at") if isinstance(data.get("sandbox_declined_at"), str) else None}
 
 
@@ -333,8 +338,18 @@ def mask_address(address: str) -> str:
     return f"{local[:1]}…@{domain}"
 
 
+def masked_or_none(value: Any) -> Optional[str]:
+    """A stored address masked once more for the app (security-model §3.23): `None` unless it comes out as
+    „x…@domain“, so a full address can never leave the server even if yahoo.json held one."""
+    masked = mask_address(value) if isinstance(value, str) else ""
+    return masked if "…" in masked and "@" in masked and len(masked) <= 120 else None
+
+
 def german_moment(moment: datetime) -> str:
-    return moment.astimezone().strftime("%d.%m.%Y, %H:%M") + " Uhr"
+    """„1. Dez., 10:30 Uhr“ (the year only when it is not this year), like every time in the app."""
+    from .engine.text import format_moment_de
+
+    return format_moment_de(moment)
 
 
 def status(data_dir: Any, *, home: Optional[Path] = None, now: Optional[datetime] = None, mac: bool = True,
@@ -349,9 +364,10 @@ def status(data_dir: Any, *, home: Optional[Path] = None, now: Optional[datetime
                 "command": None}
     config = read_config(home)
     if config is None:
-        return {**base, "text": "Nicht eingerichtet. Am Mac im Terminal: " + SETUP_COMMAND, "command": SETUP_COMMAND}
+        # Plain text; the command is `command` (shown as copyable text, api-contract §3.20).
+        return {**base, "text": "Nicht eingerichtet (freiwillig).", "command": SETUP_COMMAND}
     report = read_fetcher_status(data_dir)
-    out = {**base, "configured": True, "address": config["address_masked"], "sandbox": config["sandbox"]}
+    out = {**base, "configured": True, "address": masked_or_none(config["address_masked"]), "sandbox": config["sandbox"]}
     limit = timedelta(hours=STALE_HOURS)
     if report is None or report["last_run"] < config["configured_at"]:
         stale = now - config["configured_at"] > limit

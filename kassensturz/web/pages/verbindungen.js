@@ -19,7 +19,7 @@ import {
 } from "../lib/dom.js";
 import { ACCOUNT_TYPES, agoShort, centsToInput, dateShortDE, eur, isoDate, parseEuro, relDay } from "../lib/format.js";
 import { followJob } from "../lib/jobs.js";
-import { accounts as loadAccounts, invalidateCaches, openTransaction } from "../lib/shared.js";
+import { accounts as loadAccounts, commandBlock, invalidateCaches, macCommand, openTransaction } from "../lib/shared.js";
 
 export const css = "verbindungen";
 export const shell = 2;
@@ -39,9 +39,7 @@ const list = (value) => (Array.isArray(value) ? value : []);
 const idOk = (value) => /^\d{1,9}$/.test(String(value ?? ""));
 const isCents = (value) => typeof value === "number" && Number.isFinite(value);
 const str = (value, fallback = "") => (typeof value === "string" && value.trim() ? value.trim() : fallback);
-// Terminal commands come from the server; only plain `kassensturz …` words are ever shown or copied.
-const COMMAND = /^kassensturz(?: [a-z0-9-]{1,24}){1,3}$/;
-const command = (value) => (typeof value === "string" && COMMAND.test(value) ? value : null);
+const command = macCommand;
 const BANK_KEY = /^[a-z]{2,20}$/;
 const NOTFALL = "#/einstellungen/sicherheit";
 const PARTNER_FOOT = "Gemeinschaftskonten erkennt Kassensturz an zwei Kontoinhabern. Den Namen deiner Partnerin oder deines Partners trägst du unter Einstellungen › Angaben ein.";
@@ -68,24 +66,8 @@ function notice({ tone = "info", glyph = "info", title = "", body = "", cls = ""
     ${title ? html`<p class="vb-notice-title">${title}</p>` : ""}${body}</div></div>`;
 }
 
-/** A Terminal command to type on the Mac: monospace, copyable, never a button that runs anything. */
-function commandBox(value, { label = "Am Mac im Terminal eingeben" } = {}) {
-  const cmd = command(value);
-  if (!cmd) return "";
-  return html`<div class="vb-cmd">
-    <div class="vb-cmd-head"><p class="vb-cmd-label">${icon("lock", { size: 13 })}<span>${label}</span></p>
-      <button type="button" class="btn plain small vb-copy" data-copy="${cmd}" aria-label="Befehl ${cmd} kopieren">Kopieren</button></div>
-    <div class="vb-cmd-box"><code class="vb-cmd-text">${cmd}</code></div>
-  </div>`;
-}
-
-/** The same command inside a numbered step. */
-function inlineCommand(value) {
-  const cmd = command(value);
-  if (!cmd) return "";
-  return html`<span class="vb-inline-cmd"><code class="vb-cmd-text">${cmd}</code>
-    <button type="button" class="btn plain small vb-copy" data-copy="${cmd}" aria-label="Befehl ${cmd} kopieren">Kopieren</button></span>`;
-}
+// Terminal commands come from the server; only plain `kassensturz …` words are ever shown or copied, always
+// in the shared block of lib/shared.js (commandBlock: one plain sentence, the command, „So geht das am Mac").
 
 /** Numbered steps (design-spec §5.12.3 „numbered steps in a group"). */
 function steps(items) {
@@ -95,13 +77,6 @@ function steps(items) {
 
 const groupHead = (title) => html`<div class="group-head"><span>${title}</span></div>`;
 const heroGlyph = (name) => html`<span class="avatar lg monogram vb-glyph" aria-hidden="true">${icon(name)}</span>`;
-
-function copyFrom(root) {
-  return on(root, "click", "[data-copy]", (_event, button) => {
-    const cmd = command(button.dataset.copy);
-    if (cmd) copyText(cmd);
-  });
-}
 
 function retryBlock(message, error) {
   return html`<div class="vb-error">${notice({
@@ -139,7 +114,8 @@ function canConsent(c, ctx) {
   return !ctx.test && consentInfo(c).renewable && c.setup_complete !== false && c.status_kind !== "setup" && !isRunning(c);
 }
 
-const consentLabel = (c) => (consentInfo(c).until ? "Erneuern" : "Bei der Bank freigeben");
+// Calm words (lead decision 5): the bank only lets Kassensturz read, nothing here sounds like moving money.
+const consentLabel = (c) => (consentInfo(c).until ? "Lesezugriff erneuern" : "Lesezugriff bei der Bank erlauben");
 
 /** One status line per `status_kind` (api-contract §5.5). Unknown kinds never read as „Aktuell". */
 function statusMeta(c, { full = false } = {}) {
@@ -149,7 +125,7 @@ function statusMeta(c, { full = false } = {}) {
     case "running":
       return html`<span class="spinner vb-spin" aria-hidden="true"></span><span>Wird aktualisiert …</span>`;
     case "setup":
-      return full ? tag("warning", "Einrichtung fehlt") : html`<span>Am Mac einrichten: <span class="mono">kassensturz bank</span></span>`;
+      return full ? tag("warning", "Einrichtung fehlt") : html`<span>Einrichtung am Mac fehlt</span>`;
     case "auth_needed":
       return tag("warning", k.until && k.expired ? "Freigabe abgelaufen" : "Freigabe nötig");
     case "error":
@@ -168,7 +144,7 @@ function statusMeta(c, { full = false } = {}) {
 function connectionRow(c, ctx) {
   const k = consentInfo(c);
   const action = canConsent(c, ctx)
-    ? html`<button type="button" class="btn small vb-conn-act" data-consent="${c.id}">${k.until ? "Erneuern" : "Freigeben"}</button>` : "";
+    ? html`<button type="button" class="btn small vb-conn-act" data-consent="${c.id}" aria-label="${k.until ? "Lesezugriff erneuern" : "Lesezugriff erlauben"}">${k.until ? "Erneuern" : "Erlauben"}</button>` : "";
   return html`<div class="item vb-conn">
     <button type="button" class="vb-conn-open" data-manage="${c.id}">
       ${monogram(bankMark(bankOf(c)))}
@@ -229,7 +205,6 @@ async function renderConnections(view, route, app) {
 
   const byId = (id) => ctx.connections.find((c) => String(c.id) === String(id));
   const offs = [
-    copyFrom(view),
     on(view, "click", "[data-manage]", (_e, button) => openManage(byId(button.dataset.manage), ctx)),
     on(view, "click", "[data-consent]", (_e, button) => {
       const c = byId(button.dataset.consent);
@@ -281,7 +256,7 @@ function clearDeepLink(app) {
 function listBody(ctx) {
   const items = ctx.connections;
   // In a test copy bank connections are off: the way there is shown, but never as the main action.
-  const connect = html`<a class="btn ${items.length || ctx.test ? "" : "primary"} block vb-connect" href="#/konten/verbinden">${icon("plus", { size: 17 })}Bank verbinden</a>`;
+  const connect = html`<a class="btn ${items.length || ctx.test ? "" : "primary"} block vb-connect" href="#/konten/verbinden">${icon("plus", { size: 17 })}Konto verbinden</a>`;
   const empty = html`<div class="group vb-empty">${emptyState({
     icon: "bank",
     title: "Noch keine Bankverbindung",
@@ -302,7 +277,7 @@ function listBody(ctx) {
       row({ lead: iconTile("wallet"), title: "Apple Pay", meta: "Kartenzahlungen sofort sehen", href: "#/einstellungen/applepay" }),
     ])}
     ${groupHead("E-Mail-Belege")}
-    ${mailBlock(ctx.mail)}
+    ${mailBlock(ctx.mail, { test: ctx.test })}
     ${items.length && ctx.settings ? html`${groupHead("Automatisch aktualisieren")}${group([rhythmRow(ctx)], {
       footer: "Ohne dich darf Kassensturz höchstens viermal am Tag bei der Bank abrufen – deshalb höchstens alle 6 Stunden, und nur, solange dein Mac wach ist.",
     })}` : ""}`;
@@ -366,12 +341,18 @@ function consentDays(c) {
 // ---------------------------------------------------------------------------- E-Mail-Belege (api-contract §3.20)
 
 const MAIL_TAGS = { ok: ["good", "Aktiv", undefined], waiting: ["neutral", "Wartet", "clock"], warn: ["warning", "Prüfen", undefined], off: ["neutral", "Aus", null] };
-const MAIL_EXPLAIN = "Ein eigener Abholer liest nur Kaufbelege aus deinem Yahoo-Postfach – er kann nur lesen. Das App-Passwort gibst du nur am Mac ein.";
+const MAIL_EXPLAIN = "Ein eigenes kleines Programm liest nur Kaufbelege aus deinem Yahoo-Postfach – es kann nur lesen. Das App-Passwort (ein Passwort nur für Kassensturz, das du bei Yahoo erzeugst) gibst du nur am Mac ein.";
+const MAIL_DOES = "Kassensturz liest Belege aus deinem Yahoo-Postfach, nur lesend.";
+const MAIL_COMMAND = "kassensturz yahoo einrichten";
+/** Outside the Mac install the receipts are off (W24): say where they are set up instead of a dead end. */
+const mailOffText = (test) => (test
+  ? "In der Testversion aus – in deinem Kassensturz am Mac richtest du das einmal ein."
+  : "Nur in deiner Mac-Installation – dort richtest du das einmal ein.");
 // The server masks the address („m…@yahoo.de"); anything that does not look masked is not shown.
 const MASKED = /^[^\s@…]{1,3}…@[A-Za-z0-9.-]{3,80}$/;
 
 /** Status of the Yahoo receipts fetcher: no form, no button that runs anything – only text and the command. */
-function mailBlock(m) {
+function mailBlock(m, { test = false } = {}) {
   if (!m) {
     return group([row({ lead: iconTile("mail"), title: "Yahoo-Postfach", meta: "Der Status lässt sich gerade nicht laden." })], { footer: MAIL_EXPLAIN });
   }
@@ -380,7 +361,7 @@ function mailBlock(m) {
   const state = available ? (MAIL_TAGS[m.state] ? m.state : "warn") : null;
   const [tone, word, glyph] = state ? MAIL_TAGS[state] : [null, "", null];
   const address = configured && typeof m.address === "string" && MASKED.test(m.address) ? m.address : "";
-  const meta = !available ? "Nur in Kassensturz auf deinem Mac" : configured ? address || "Eingerichtet" : "Nicht eingerichtet";
+  const meta = !available ? mailOffText(test) : configured ? address || "Eingerichtet" : "Nicht eingerichtet";
   const textLine = str(m.text);
   const error = str(m.error);
   const imported = Number.isInteger(m.imported) && m.imported > 0 ? m.imported : 0;
@@ -389,7 +370,7 @@ function mailBlock(m) {
   if (configured && imported) rows.push(row({ title: "Belege in Kassensturz", value: String(imported), kind: "setting" }));
   return html`${group(rows)}
     ${configured && error && !textLine.includes(error) ? notice({ tone: "warn", glyph: "triangle", body: html`<p class="vb-notice-text">${error}</p>`, cls: "vb-mail-error" }) : ""}
-    ${available ? commandBox(m.command) : ""}
+    ${available ? commandBlock(command(m.command) || (configured ? null : MAIL_COMMAND), { cls: "vb-cmd" }) : ""}
     <p class="section-foot">${MAIL_EXPLAIN}</p>`;
 }
 
@@ -427,8 +408,8 @@ function manageBody(c, ctx) {
       <p class="vb-hero-status ${c.status_kind === "error" ? "is-error" : ""}">${statusMeta(c, { full: true })}</p></div>
     ${setup ? html`${notice({
       tone: "info", glyph: "info", title: "Die Einrichtung am Mac ist noch nicht fertig.",
-      body: html`<p class="vb-notice-text">Gib dort den Befehl unten ein. Danach kannst du hier bei der Bank freigeben.</p>`,
-    })}${commandBox("kassensturz bank")}` : html`${groupHead("Freigabe bei der Bank")}${group(consentRows, { footer: consentFoot(c, k) })}`}
+      body: html`<p class="vb-notice-text">Danach erlaubst du hier den Lesezugriff bei der Bank.</p>`,
+    })}${commandBlock("kassensturz bank", { cls: "vb-cmd" })}` : html`${groupHead("Freigabe bei der Bank")}${group(consentRows, { footer: consentFoot(c, k) })}`}
     ${accounts.length ? html`${groupHead("Konten")}${group(accounts.map(accountRow))}` : ""}
     ${groupHead(setup ? "Verbindung" : "Abruf")}
     ${group([
@@ -485,7 +466,6 @@ function openManage(c, ctx, { fromLink = false } = {}) {
   ctx.sheetPaint = paint;
   paint();
 
-  copyFrom(s.element);
   on(s.element, "click", "[data-action=consent]", () => {
     const now = current();
     if (now) openConsent(now, ctx);
@@ -568,7 +548,7 @@ function openRename(c, ctx) {
   const s = sheet("Name ändern", html`
     <form class="form-group" data-rename novalidate>
       <div class="form-row"><label for="vb-name">Name</label>
-        <input id="vb-name" name="name" type="text" maxlength="60" value="${original}" autocomplete="off" autocapitalize="words" enterkeyhint="done" spellcheck="false"></div>
+        <input id="vb-name" name="name" type="text" maxlength="60" value="${original}" autocomplete="off" autocapitalize="words" enterkeyhint="done" spellcheck="false" autofocus></div>
     </form>
     <p class="field-error vb-field-error" data-error hidden></p>
     <p class="section-foot">So heißt die Verbindung in Kassensturz.</p>`, {
@@ -687,7 +667,8 @@ function openConsent(c, ctx) {
     timer = null;
     document.removeEventListener("visibilitychange", onVisible);
   };
-  const s = sheet(renewing ? "Freigabe erneuern" : "Bei der Bank freigeben", html`<div data-consent-body></div>`, {
+  // Short titles: the bank's name stands right below in the sheet hero (no „…" at larger text sizes).
+  const s = sheet(renewing ? "Lesezugriff erneuern" : "Lesezugriff erlauben", html`<div data-consent-body></div>`, {
     detent: "large",
     className: "vb-consent",
     foot: html`<span hidden></span>`,
@@ -783,7 +764,7 @@ function openConsent(c, ctx) {
     }
     const url = bankUrl(result?.url);
     if (!url) {
-      failed("Diese Adresse öffnet Kassensturz nicht.", "Die Freigabe-Seite sieht nicht wie die von Enable Banking aus. Prüf am Mac mit kassensturz check, ob alles in Ordnung ist. Steht in der Bank-App ein Betrag: ablehnen und die Notfall-Sperre wählen.");
+      failed("Diese Adresse öffnet Kassensturz nicht.", "Die Freigabe-Seite sieht nicht wie die von Enable Banking aus. Lass am Mac die Selbstprüfung laufen (Einstellungen › Sicherheit › Am Mac einstellen). Steht in der Bank-App ein Betrag: ablehnen und die Notfall-Sperre wählen.");
       return;
     }
     ready(url);
@@ -866,14 +847,15 @@ function assistantBank(b, ctx) {
       ? html`${groupHead("Verbindung")}${group([row({
         lead: monogram(str(b.monogram, b.name)), title: `${b.name} ist eingerichtet`, meta: "Freigabe und Abruf ansehen",
         action: "show-connection", data: { id: connectedIds[0] },
-      })], { footer: html`Eine weitere ${b.name}-Verbindung richtest du am Mac ein: <span class="mono">${setupCmd}</span>` })}`
+      })])}
+        ${commandBlock(setupCmd, { lead: `Eine weitere ${b.name}-Verbindung richtest du einmal am Mac ein. Aus Sicherheitsgründen geht das nur dort.`, cls: "vb-cmd" })}`
       : html`${groupHead("Einmal am Mac einrichten")}
         ${steps([
-          html`Am Mac im Terminal eingeben:${inlineCommand(setupCmd)}`,
-          html`Kassensturz erzeugt dort den Bankschlüssel selbst und führt dich durch die Einrichtung bei Enable Banking.`,
-          html`Danach hier: Konten › Bankverbindungen › ${b.name} › „Bei der Bank freigeben“.`,
+          html`Am Mac einmal einrichten. Aus Sicherheitsgründen geht das nur dort.${commandBlock(setupCmd, { lead: "", cls: "vb-step-cmd" })}`,
+          html`Kassensturz richtet dort einen Lesezugang bei der ${b.name} ein (über den Dienst Enable Banking). Nach deinem Bank-Passwort fragt es nie.`,
+          html`Danach hier: Konten › Bankverbindungen › ${b.name} › „Lesezugriff bei der Bank erlauben“.`,
         ])}
-        <p class="section-foot">Über das Netz lässt sich bewusst kein Bankzugang anlegen. Kassensturz fragt nie nach deinem Bank-Passwort oder deiner PIN.</p>`;
+        <p class="section-foot">In der App lässt sich bewusst kein Bankzugang anlegen. Kassensturz fragt nie nach deinem Bank-Passwort oder deiner PIN.</p>`;
   }
   const csvTitle = csvOnly ? "So kommen deine Umsätze herein" : b.key === "dkb" ? "Kreditkarte und ältere Umsätze" : "Ältere Umsätze";
   const csvLead = csvOnly
@@ -907,7 +889,6 @@ function openAssistant(ctx, { bankKey = null } = {}) {
   setLead(false);
   // Typing in the bank search is not an edit: an overlay tap closes without „Änderungen verwerfen?".
   s.element.addEventListener("input", () => s.markClean());
-  copyFrom(s.element);
 
   const top = () => {
     const box = s.element.querySelector(".sheet-body");
@@ -924,6 +905,7 @@ function openAssistant(ctx, { bankKey = null } = {}) {
 
   async function showList() {
     setLead(false);
+    s.setDetent?.("large");
     s.setTitle("Konto verbinden");
     try {
       await loadBanks();
@@ -940,6 +922,7 @@ function openAssistant(ctx, { bankKey = null } = {}) {
     const b = list(banks).find((x) => x.key === key);
     if (!b) return showList();
     setLead(true);
+    s.setDetent?.("large");
     s.setTitle(`${b.name} verbinden`);
     mount(step, assistantBank(b, ctx));
     top();
@@ -955,12 +938,24 @@ function openAssistant(ctx, { bankKey = null } = {}) {
       if (error?.cancelled) return;
     }
     const off = m && m.available === true && m.configured !== true;
-    mount(step, html`<div class="vb-sheet-hero">${heroGlyph("mail")}<p class="vb-sheet-lead">Kaufbelege von Amazon, PayPal, Apple & Co. erscheinen direkt bei der passenden Buchung.</p></div>
+    const hero = html`<div class="vb-sheet-hero">${heroGlyph("mail")}<p class="vb-sheet-lead">Kaufbelege von Amazon, PayPal, Apple & Co. erscheinen direkt bei der passenden Buchung.</p></div>`;
+    if (m && m.available !== true) {
+      // Test copy or a development install (W24): no dead end – where it is set up, what it does, the command.
+      s.setDetent?.("medium");
+      mount(step, html`${hero}
+        <p class="vb-lead vb-mail-off">${mailOffText(ctx.test)}</p>
+        <p class="vb-lead">${MAIL_DOES}</p>
+        ${commandBlock(MAIL_COMMAND, { cls: "vb-cmd" })}
+        <div class="vb-step-foot"><button type="button" class="btn block" data-action="mail-done">Fertig</button></div>`);
+      top();
+      return;
+    }
+    mount(step, html`${hero}
       ${off ? html`${groupHead("So richtest du es ein")}${steps([
-        html`Bei Yahoo ein <strong>App-Passwort</strong> erstellen: login.yahoo.com → Kontosicherheit → App-Passwort generieren.`,
-        html`Am Mac im Terminal den Befehl unten eingeben und das App-Passwort dort einfügen – nie hier in der App.`,
+        html`Bei Yahoo ein <strong>App-Passwort</strong> erstellen – ein Passwort nur für Kassensturz, das du bei Yahoo erzeugst: login.yahoo.com → Kontosicherheit → App-Passwort generieren.`,
+        html`Am Mac den Befehl unten eingeben und das App-Passwort dort einfügen – nie hier in der App.`,
       ])}` : ""}
-      ${mailBlock(m)}`);
+      ${mailBlock(m, { test: ctx.test })}`);
     top();
   }
 
@@ -969,6 +964,7 @@ function openAssistant(ctx, { bankKey = null } = {}) {
     if (!button.disabled) showBank(button.dataset.bank);
   });
   on(s.element, "click", "[data-action=step-mail]", () => showMail());
+  on(s.element, "click", "[data-action=mail-done]", () => s.close());
   on(s.element, "click", "[data-action=step-cash]", () => openCashSheet(ctx, s));
   on(s.element, "click", "[data-action=show-connection]", (_e, button) => {
     // The list underneath is rendered again for the plain route; ?edit=ID opens this connection there.
@@ -1100,17 +1096,18 @@ function applePayBody(w, accounts, test) {
       lead: iconTile("link"), title: "Link für den Kurzbefehl",
       meta: hasLink ? "Eingerichtet" : "Noch kein Link erstellt",
       cls: "vb-link-row",
-    })], { footer: `Den Link siehst du nur einmal, direkt nach „${label}“. Er kann nur Zahlungen eintragen, nichts lesen.` })}
+    })], { footer: `Den Link siehst du nur einmal, direkt nach „${label}“. Über den Link kommen nur neue Zahlungen in Kassensturz. Er kann nichts lesen und nichts bezahlen.` })}
     <button type="button" class="btn ${hasLink ? "" : "primary"} block vb-renew" data-action="renew">${icon("refresh", { size: 17 })}${label}</button>
 
     ${groupHead("So richtest du es ein")}
+    <p class="vb-lead vb-steps-lead">Die fett gedruckten Wörter findest du genau so in der App Kurzbefehle.</p>
     ${steps([
       html`Tippe auf „${label}“, bestätige mit deinem Passwort und kopiere den Link. Er erscheint nur dieses eine Mal.`,
       html`Öffne die App <strong>Kurzbefehle</strong> → Automation → „+“ → <strong>Wallet</strong> (bei älteren iOS-Versionen „Transaktion“). Wähle deine Karten und „Sofort ausführen“.`,
       html`Füge die Aktion <strong>Inhalte von URL abrufen</strong> hinzu: URL = dein Link, Methode <strong>POST</strong>, Anfragetext <strong>JSON</strong>.`,
-      html`Lege drei Textfelder an, die Werte jeweils über „Kurzbefehleingabe“: <code>amount</code> = Betrag, <code>merchant</code> = Händler, <code>card</code> = Karte oder Ausweis.`,
+      html`Lege drei Textfelder an – die Namen genau so abtippen: <code>amount</code>, <code>merchant</code>, <code>card</code>. Als Wert jeweils über „Kurzbefehleingabe“: Betrag, Händler und Karte oder Ausweis.`,
     ])}
-    <p class="section-foot">Dein iPhone erreicht Kassensturz über Tailscale. Nur kontaktlose Apple-Pay-Zahlungen lösen den Kurzbefehl aus.</p>
+    <p class="section-foot">Das klappt nur, wenn dein iPhone Kassensturz erreicht – so wie beim Öffnen dieser App. Nur kontaktlose Apple-Pay-Zahlungen lösen den Kurzbefehl aus.</p>
 
     ${groupHead("Karten")}
     ${group([

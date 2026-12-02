@@ -193,6 +193,8 @@ def auto_entsperren(config: Any, action: Optional[str], *, ask=None, say: Callab
             return keychain_module.disable(db, keychain=chain, ask=ask, say=say)
         info = keychain_module.status(db, chain, probe=True)
         say(info["text"])
+        if info.get("command"):
+            say(f"Umstellen: {info['command']}")
         return 0 if info["state"] in ("on", "off") else 1
     finally:
         if own:

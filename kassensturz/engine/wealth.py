@@ -60,11 +60,12 @@ def networth(db: Database, today: Optional[date] = None, months: int = 12) -> di
         group["total"] += value
         group["accounts"].append(account)
 
+    # On the same day of month as today (api-contract §3.10): point k is today minus (months − 1 − k) months, clamped
+    # to that month's length, and the last point is today. So history[-1] − history[-2] is the change „seit {date}“
+    # and the chart never falls while the hero says ↑ (a month end right after payday would).
     history = []
-    first_month = add_months(today.replace(day=1), -(months - 1))
     for index in range(months):
-        month_start = add_months(first_month, index)
-        point_day = min(month_bounds(month_start.strftime("%Y-%m"))[1], today)
+        point_day = same_day_months_back(today, months - 1 - index)
         value = 0
         known = False
         for account in accounts:
@@ -87,6 +88,31 @@ def networth(db: Database, today: Optional[date] = None, months: int = 12) -> di
         "change_30": _change_since(db, accounts, today - timedelta(days=30)),
         "change_since_start": _change_since(db, accounts, date.fromisoformat(history[0]["date"])) if len(history) > 1 else None,
     }
+
+
+def price_time(value: str, fallback: Optional[str]) -> str:
+    """The time of a trade from the export as an ISO timestamp in UTC ('2026-05-01T10:00:00Z'), or only its date
+    ('2026-05-01') when the export has no time."""
+    text = str(value or "").strip()
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00").replace(" ", "T"))
+    except ValueError:
+        moment = None
+    if moment is not None and len(text) > 10:
+        moment = moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+        return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    day = text[:10]
+    try:
+        return date.fromisoformat(day).isoformat()
+    except ValueError:
+        return (fallback or date.today().isoformat())[:10]
+
+
+def same_day_months_back(today: date, months: int) -> date:
+    """The same day of month `months` months before `today`, clamped to that month's length (31 Mar → 28/29 Feb)."""
+    first = add_months(today.replace(day=1), -months)
+    last = month_bounds(first.strftime("%Y-%m"))[1]
+    return min(first.replace(day=min(today.day, last.day)), today)
 
 
 TR_DEPOT_ID = "csv:traderepublic-depot"
@@ -152,7 +178,6 @@ def tr_holdings(db: Database, cash_account_id: int) -> dict:
         return {"account_id": None, "positions": 0, "warnings": []}
     depot = ensure_account(db, connection_id=None, external_id=TR_DEPOT_ID, name="Trade Republic Depot",
                            institution="Trade Republic", type="depot")
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     keep, total = [], 0
     with db.transaction():
         for isin, entry in sorted(book.items()):
@@ -168,15 +193,15 @@ def tr_holdings(db: Database, cash_account_id: int) -> dict:
             cost = int(max(entry["cost"], Decimal(0)).to_integral_value())
             keep.append(isin)
             total += value
+            # `updated_at` is the Stand des Kurses (api-contract §3.10): when the price used was paid, never the
+            # import time — an export's prices are its last trade prices, not today's.
             db.execute(
                 """INSERT INTO positions(account_id, isin, name, quantity, price, value_cents, cost_cents, currency, updated_at)
                    VALUES(?, ?, ?, ?, ?, ?, ?, 'EUR', ?)
                    ON CONFLICT(account_id, isin) DO UPDATE SET name=excluded.name, quantity=excluded.quantity,
                      price=excluded.price, value_cents=excluded.value_cents, cost_cents=excluded.cost_cents,
-                     updated_at=CASE WHEN positions.quantity=excluded.quantity AND positions.price=excluded.price
-                                     AND positions.value_cents=excluded.value_cents THEN positions.updated_at
-                                     ELSE excluded.updated_at END""",
-                (depot, isin, entry["name"], float(qty), float(price), value, cost, now))
+                     updated_at=excluded.updated_at""",
+                (depot, isin, entry["name"], float(qty), float(price), value, cost, price_time(entry["at"], latest)))
         marks = ",".join("?" for _ in keep) or "''"
         db.execute(f"DELETE FROM positions WHERE account_id=? AND isin NOT IN ({marks})", (depot, *keep))
     set_balance(db, depot, total, latest or date.today().isoformat())

@@ -17,21 +17,15 @@ export const shell = 2;
 const BACK = { label: "Ausgaben", href: "#/ausgaben" };
 
 /**
- * Hero delta (§5.8): „mehr als in {k} der letzten {n} Monate" (good, up), „weniger als üblich"
- * (bad, down) or „wie üblich". Omitted with fewer than 2 earlier periods.
+ * Hero delta (§5.8) in whole euros: „316 € mehr als üblich" (good, up), „120 € weniger als üblich"
+ * (amber: less than usual is not a minus) or „wie üblich". Omitted with fewer than 2 earlier periods.
  */
-function reviewDelta(left, typical, rank) {
+function reviewDelta(left, typical) {
   if (!typical || !isCents(typical.left) || !isCents(left) || (Number(typical.periods) || 0) < 2) return null;
   const diff = left - typical.left;
   if (Math.abs(diff) <= Math.max(1000, Math.abs(typical.left) * 0.05)) return { dir: "flat", good: null, text: "wie üblich" };
-  if (diff < 0) return { dir: "down", good: false, text: "weniger als üblich" };
-  const k = Number(rank?.better_than) || 0;
-  const n = Number(rank?.of) || 0;
-  let text = "mehr als üblich";
-  if (n >= 2 && k >= n) text = `mehr als in den letzten ${n} Monaten`;
-  else if (n >= 2 && k === 1) text = `mehr als in einem der letzten ${n} Monate`;
-  else if (n >= 2 && k > 1) text = `mehr als in ${k} der letzten ${n} Monate`;
-  return { dir: "up", good: true, text };
+  if (diff < 0) return { dir: "down", good: false, text: `${eurWhole(-diff)} weniger als üblich` };
+  return { dir: "up", good: true, text: `${eurWhole(diff)} mehr als üblich` };
 }
 
 function heroBlock(d, name) {
@@ -40,13 +34,19 @@ function heroBlock(d, name) {
   const left = isCents(d.left) ? d.left : income - expenses;
   const saved = isCents(d.saved) ? d.saved : 0;
   let explain = "Rein minus raus.";
-  // „Davon" only when the savings fit into what was left; otherwise they came from the balance.
-  if (saved > 0) explain += saved <= left ? ` Davon hast du ${eurWhole(saved)} auf Rücklagen gelegt.` : ` Auf Rücklagen hast du ${eurWhole(saved)} gelegt.`;
+  // „Davon" only when the savings fit into the Bilanz; otherwise say how they relate (the rest came
+  // from the balance), so „Gespart" larger than the Bilanz never looks like an error.
+  if (saved > 0 && saved <= left) explain += ` Davon hast du ${eurWhole(saved)} auf Rücklagen gelegt.`;
+  else if (saved > 0) {
+    explain += left > 0
+      ? ` Auf Rücklagen hast du ${eurWhole(saved)} gelegt – ${eurWhole(saved - left)} mehr als die Bilanz, der Rest kam von deinem Kontostand.`
+      : ` Auf Rücklagen hast du ${eurWhole(saved)} gelegt – das kam von deinem Kontostand.`;
+  }
   return hero({
-    label: `Übrig im ${name}`,
+    label: `Bilanz im ${name}`,
     cents: left,
     size: "md",
-    delta: reviewDelta(left, d.typical, d.net_rank),
+    delta: reviewDelta(left, d.typical),
     explain,
   });
 }

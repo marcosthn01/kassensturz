@@ -16,6 +16,7 @@ from datetime import date, datetime, timedelta
 from typing import Optional
 
 from ..db import Database, utcnow
+from .merchants import normalize_merchant
 from .text import alnum_key, to_date
 
 PROCESSOR_KEYS = {"paypal", "klarna", "sumup", "zettle", "square", "zahlungsdienst", "unbekannt", "visa", "mastercard"}
@@ -146,7 +147,8 @@ def match_emails(db: Database, today: Optional[date] = None) -> int:
                 db.execute(
                     """UPDATE transactions SET merchant_override=?, merchant_key=NULL,
                        category_src=CASE WHEN category_src='auto' THEN NULL ELSE category_src END, updated_at=? WHERE id=?""",
-                    (email["merchant_hint"], utcnow(), tx["id"]),
+                    # Brand-normalised (the owner's own renames are verbatim, a receipt's hint is not).
+                    (normalize_merchant(email["merchant_hint"], "").name, utcnow(), tx["id"]),
                 )
             matched += 1
     return matched

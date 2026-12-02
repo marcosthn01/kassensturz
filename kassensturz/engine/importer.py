@@ -145,9 +145,13 @@ def ensure_account(
     shared: bool = False,
     holders: str = "",
 ) -> int:
-    """Find or create the account a connector reports. Never renames what the user renamed."""
+    """Find or create the account a connector reports. Never renames what the user renamed.
+
+    A real account is never matched to a sample account and the other way round (api-contract §3.15): a CSV
+    export must never land in the sample household, whose removal deletes its accounts."""
     row = db.one(
-        "SELECT id FROM accounts WHERE connection_id IS ? AND external_id=?", (connection_id, external_id)
+        "SELECT id FROM accounts WHERE connection_id IS ? AND external_id=? AND demo=?",
+        (connection_id, external_id, 1 if demo else 0),
     )
     if row:
         if iban:

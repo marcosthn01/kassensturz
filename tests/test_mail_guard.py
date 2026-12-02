@@ -140,6 +140,11 @@ def fetcher_violations(root: Path = ROOT) -> list:
                     isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)
                     and node.args[1].value.lower() not in WRITE_METHODS):
                 out.append(f"{rel}: {name}() with a computed or write name")
+        # The parsed-code rules shared with the update check (B10): joined literals, FETCH items, raw socket access,
+        # escapes inside literals.
+        from kassensturz.update_scan import mail_structure_findings
+
+        out.extend(f"{rel}: {text}" for text in mail_structure_findings(source, tree, rel))
     return out
 
 
@@ -246,6 +251,58 @@ def test_imaplib_only_in_the_fetcher_and_the_server_never_imports_it(tmp_path, r
     path.write_text(source, encoding="utf-8")
     found = violations(tmp_path)
     assert any(expected in item for item in found), found
+
+
+# B10: the reviewer's probes (scratchpad r3/probe_scan.py) — each one passed both checkers before.
+PROBES = [
+    ('conn.uid("FETCH", "1", "(UID BODY[])")\n', "BODY[…] statt BODY.PEEK[…]"),
+    ('conn.uid("FETCH", "1", "(RFC822)")\n', "RFC822 außer RFC822.SIZE"),
+    ('conn.uid("FETCH", "1", "(RFC822.TEXT)")\n', "RFC822 außer RFC822.SIZE"),
+    ('conn.uid("FETCH", "1", "(UID BINARY[1])")\n', "BODY[…] statt BODY.PEEK[…]"),
+    ('conn.send(b"A9 UID \\x53TORE 1 +FLAGS (\\\\Deleted)\\r\\n")\n', "„.send“"),
+    ('conn.sslobj.write(b"A9 UID \\x53TORE 1 +FLAGS.SILENT (\\\\Seen)\\r\\n")\n', "„.sslobj“"),
+    ('conn.sslobj.write(b"A9 UID \\x53TORE 1 +FLAGS.SILENT (\\\\Seen)\\r\\n")\n', "„.write“"),
+    ('conn.send(b"A9 UID \\x53TORE 1")\n', "Escape-Folge"),
+    ('conn.send(b"A9 UID \\123TORE 1")\n', "Escape-Folge"),
+    ('WORD = "STO" "RE"\n', "IMAP-Befehl, der das Postfach ändert: STORE"),
+    ('WORD = ("SEL"\n        "ECT")\n', "IMAP-Befehl, der das Postfach ändert: SELECT"),
+    ("conn.sock.sendall(b'x')\n", "„.sock“"),
+    ("conn.readline()\n", "„.readline“"),
+    ("conn.file.write(b'x')\n", "„.file“"),
+    ("tag = conn._new_tag()\n", "„._new_tag“"),
+]
+
+
+@pytest.mark.parametrize("snippet, expected", PROBES)
+def test_the_fetcher_rules_find_raw_access_hidden_words_and_marking_fetches(tmp_path, snippet, expected):
+    """Both checkers (this test's own and the update check's) refuse each probe (security-model §1.1)."""
+    import ast
+
+    from kassensturz import update_scan
+
+    (tmp_path / MAIL).mkdir()
+    (tmp_path / MAIL / "evil.py").write_text(snippet, encoding="utf-8")
+    found = violations(tmp_path)
+    assert found and any(expected in item for item in found), found
+    scan = update_scan.mail_rule_findings(snippet, ast.parse(snippet), f"{MAIL}/evil.py")
+    assert any(expected in item for item in scan), scan
+
+
+def test_the_explicit_exceptions_stay_narrow(tmp_path):
+    """imap.py's own `_send` and the spool's `os.write` are the only allowed uses of those names."""
+    import ast
+
+    from kassensturz import update_scan
+
+    allowed = {"imap.py": "def _send(self):\n    return self._conn.readline\n",
+               "spool.py": "import os\n\ndef put(fd, data):\n    return os.write(fd, data)\n"}
+    for name, source in allowed.items():
+        assert update_scan.mail_structure_findings(source, ast.parse(source), f"{MAIL}/{name}") == []
+    refused = {"imap.py": "def other(self):\n    return self._conn.readline\n",
+               "spool.py": "def put(handle, data):\n    return handle.write(data)\n",
+               "fetch.py": "import os\n\ndef put(fd, data):\n    return os.write(fd, data)\n"}
+    for name, source in refused.items():
+        assert update_scan.mail_structure_findings(source, ast.parse(source), f"{MAIL}/{name}"), name
 
 
 def test_imaplib_inside_the_fetcher_is_allowed(tmp_path):
@@ -735,26 +792,68 @@ def test_abholen_prints_only_the_code(monkeypatch, capsys, spool):
     assert capsys.readouterr().out.strip() == "Yahoo-Abholer: ok (2 neue Belege)"
 
 
-def test_the_keychain_read_keeps_the_password_off_the_command_line():
+def _secret_folder(tmp_path, password="abcdefghijklmnop", file_mode=0o600, dir_mode=0o700):
+    folder = tmp_path / "Kassensturz-Abholer"
+    folder.mkdir(mode=0o700)
+    (folder / "app-passwort").write_text(password + "\n")
+    os.chmod(folder / "app-passwort", file_mode)
+    os.chmod(folder, dir_mode)
+    return folder
+
+
+def test_the_app_password_is_read_from_its_private_file_only(tmp_path, monkeypatch):
+    """security-model §3.24: the fetcher reads one 0600 file in its 0700 folder; no keychain, no command."""
     import subprocess as sp
 
     from kassensturz_mail import secret
+
+    monkeypatch.setattr(sp, "run", lambda *a, **k: pytest.fail("the fetcher must not start a program"))
+    folder = _secret_folder(tmp_path)
+    assert secret.read_password("max.muster@yahoo.de", folder) == "abcdefghijklmnop"
+    monkeypatch.setenv("KASSENSTURZ_MAIL_SECRET_DIR", str(folder))
+    assert secret.read_password("max.muster@yahoo.de") == "abcdefghijklmnop"  # the LaunchAgent's folder
+    code = "\n".join(line for line in (ROOT / "kassensturz_mail" / "secret.py").read_text(encoding="utf-8").splitlines()
+                     if line.strip() and not line.lstrip().startswith("#"))
+    code = code.split('"""', 2)[2]  # without the module docstring
+    assert "security" not in code and "subprocess" not in code and "O_NOFOLLOW" in code
+
+
+@pytest.mark.parametrize("case, code", [
+    ("missing_folder", "not_configured"), ("missing_file", "not_configured"), ("file_open", "secret"),
+    ("folder_open", "secret"), ("file_link", "secret"), ("folder_link", "secret"), ("too_long", "secret"),
+    ("not_an_app_password", "secret"), ("no_address", "not_configured"),
+])
+def test_the_app_password_file_is_refused_unless_private(tmp_path, case, code):
+    from kassensturz_mail import secret
     from kassensturz_mail.imap import MailError
 
-    calls = []
-
-    def run(argv, **kwargs):
-        calls.append((argv, kwargs))
-        return sp.CompletedProcess(argv, 0, "abcdefghijklmnop\n", "")
-
-    assert secret.read_password("max.muster@yahoo.de", run=run) == "abcdefghijklmnop"
-    argv, kwargs = calls[0]
-    assert argv == ["/usr/bin/security", "find-generic-password", "-s", "kassensturz-yahoo", "-a", "max.muster@yahoo.de", "-w"]
-    assert kwargs["timeout"] == 10 and kwargs["stdin"] == sp.DEVNULL
-    for returncode, stdout, code in ((44, "", "not_configured"), (1, "", "keychain"), (0, "zu kurz\n", "keychain")):
-        with pytest.raises(MailError) as caught:
-            secret.read_password("max.muster@yahoo.de", run=lambda argv, **k: sp.CompletedProcess(argv, returncode, stdout, ""))
-        assert caught.value.code == code
+    address = "max.muster@yahoo.de"
+    folder = tmp_path / "Kassensturz-Abholer"
+    if case == "missing_file":
+        folder.mkdir(mode=0o700)
+    elif case == "file_open":
+        _secret_folder(tmp_path, file_mode=0o644)
+    elif case == "folder_open":
+        _secret_folder(tmp_path, dir_mode=0o755)
+    elif case == "file_link":
+        elsewhere = tmp_path / "anderswo"
+        elsewhere.write_text("abcdefghijklmnop\n")
+        os.chmod(elsewhere, 0o600)
+        folder.mkdir(mode=0o700)
+        os.symlink(elsewhere, folder / "app-passwort")
+    elif case == "folder_link":
+        (tmp_path / "echt").mkdir()
+        os.symlink(_secret_folder(tmp_path / "echt"), folder)
+    elif case == "too_long":
+        _secret_folder(tmp_path, password="a" * 300)
+    elif case == "not_an_app_password":
+        _secret_folder(tmp_path, password="mein normales Passwort!")
+    elif case == "no_address":
+        _secret_folder(tmp_path)
+        address = "keine adresse"
+    with pytest.raises(MailError) as caught:
+        secret.read_password(address, folder)
+    assert caught.value.code == code
 
 
 # =========================================================================================================
@@ -1061,7 +1160,7 @@ def test_status_states_and_texts(tmp_path):
     data.mkdir()
     info = mail_import.status(data, home=home)
     assert info["configured"] is False and info["state"] == "off" and info["command"] == "kassensturz yahoo einrichten"
-    assert "kassensturz yahoo einrichten" in info["text"]
+    assert info["text"] == "Nicht eingerichtet (freiwillig)."  # plain; the command is only in `command`
     _configure(home, at=datetime.now(timezone.utc) - timedelta(minutes=5))
     assert mail_import.status(data, home=home)["state"] == "waiting"
     _configure(home, at=datetime.now(timezone.utc) - timedelta(hours=3))
@@ -1145,7 +1244,8 @@ def test_the_self_check_row(tmp_path):
     env = selfcheck.Env(config=Config(data_dir=data, mode="mac"), db=database, tools=macos.Tools(macos.ScriptedRunner()),
                         home=home)
     result = selfcheck.check_mail(env)
-    assert result.status == "ok" and result.neutral and "kassensturz yahoo einrichten" in result.detail
+    assert result.status == "ok" and result.neutral and result.detail == "Nicht eingerichtet (freiwillig)."
+    assert result.command == "kassensturz yahoo einrichten"
     _configure(home)
     _report(data / "mail-spool", found=1)
     result = selfcheck.check_mail(env)
@@ -1164,7 +1264,126 @@ def test_the_self_check_row(tmp_path):
                                  tools=macos.Tools(macos.ScriptedRunner()), home=home, terminal=True)
     result = selfcheck.check_mail(terminal_env)
     assert result.status == "warn" and "Hintergrunddienst" in result.detail  # Terminal: the LaunchAgent is missing
+    assert result.command == "kassensturz yahoo einrichten"
     database.close()
+
+
+def _mail_plist(home, args):
+    import plistlib
+
+    folder = home / "Library" / "LaunchAgents"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "de.kassensturz.mail.plist").write_bytes(plistlib.dumps({"Label": "de.kassensturz.mail",
+                                                                         "ProgramArguments": args}))
+
+
+def _sandboxed_args(home, profile=None, params=None):
+    from kassensturz import setup_mac
+
+    paths = setup_mac.Paths(home)
+    head = ["/usr/bin/sandbox-exec"]
+    for key in params if params is not None else setup_mac.MAIL_PARAMS:
+        head += ["-D", f"{key}=/x/{key.lower()}"]
+    return head + ["-f", str(profile or paths.mail_profile), str(paths.venv_python), "-I", "-B", "-c", "…",
+                   str(paths.program), "abholen"]
+
+
+def _secret(home):
+    from kassensturz import setup_mac
+
+    assert setup_mac.write_mail_secret(setup_mac.Paths(home), "abcdefghijklmnop")
+
+
+@pytest.mark.parametrize("case", ["ok", "no_sandbox_exec", "other_profile", "old_parameters", "declined",
+                                  "no_secret_file", "missing_sandbox_key"])
+def test_the_terminal_self_check_reads_the_real_mail_agent(tmp_path, case):
+    """B03: the Terminal run trusts the installed LaunchAgent, not what yahoo.json declares: sandbox-exec first, the
+    installed profile, every parameter it needs; unless the owner declined the sandbox (a dated decision)."""
+    from kassensturz import macos, selfcheck, setup_mac
+    from kassensturz.config import Config
+    from kassensturz.db import Database
+
+    home, data = tmp_path, tmp_path / "Kassensturz-Daten"
+    data.mkdir()
+    database = Database(":memory:")
+    env = selfcheck.Env(config=Config(data_dir=data, mode="mac"), db=database, tools=macos.Tools(macos.ScriptedRunner()),
+                        home=home, terminal=True)
+    _configure(home)
+    _report(data / "mail-spool", found=1)
+    _secret(home)
+    paths = setup_mac.Paths(home)
+    args = _sandboxed_args(home)
+    if case == "no_sandbox_exec":
+        args = args[args.index(str(paths.venv_python)):]
+    elif case == "other_profile":
+        args = _sandboxed_args(home, profile=home / "anderes.sb")
+    elif case == "old_parameters":
+        args = _sandboxed_args(home, params=("PROGRAM", "SPOOL", "KEYCHAINS", "PYTHON", "PYTHON_PREFIX", "VENV_PYTHON"))
+    elif case == "declined":
+        args = args[args.index(str(paths.venv_python)):]
+        folder = home / ".config" / "kassensturz"
+        settings = json.loads((folder / "yahoo.json").read_text())
+        settings.update(sandbox=False, sandbox_declined_at="2026-12-01T10:00:00+00:00", sandbox_reason="fehlt")
+        (folder / "yahoo.json").write_text(json.dumps(settings))
+    elif case == "no_secret_file":
+        setup_mac.remove_mail_secret_file(paths)
+    elif case == "missing_sandbox_key":
+        folder = home / ".config" / "kassensturz"
+        settings = json.loads((folder / "yahoo.json").read_text())
+        del settings["sandbox"]
+        (folder / "yahoo.json").write_text(json.dumps(settings))
+    _mail_plist(home, args)
+    result = selfcheck.check_mail(env)
+    if case == "ok":
+        assert result.status == "ok" and "1 neuer Beleg" in result.detail and result.command is None
+    else:
+        assert result.status == "warn", (case, result)
+        assert result.fix and result.command in ("kassensturz yahoo einrichten", "kassensturz yahoo status")
+    if case in ("no_sandbox_exec", "other_profile"):
+        assert "obwohl du das nicht so entschieden hast" in result.detail
+    if case == "old_parameters":
+        assert "ältere Version" in result.detail and result.command == "kassensturz yahoo einrichten"
+    if case == "declined":
+        assert "deine Entscheidung" in result.detail and "obwohl" not in result.detail
+    if case == "no_secret_file":
+        assert "App-Passwort fehlt" in result.detail and result.command == "kassensturz yahoo einrichten"
+    if case == "missing_sandbox_key":
+        assert "ohne Sandbox" in result.detail  # a missing key never reads as protected
+    database.close()
+
+
+def test_a_missing_sandbox_key_means_not_sandboxed(tmp_path):
+    from kassensturz import mail_import
+
+    _configure(tmp_path)
+    path = tmp_path / ".config" / "kassensturz" / "yahoo.json"
+    settings = json.loads(path.read_text())
+    del settings["sandbox"]
+    path.write_text(json.dumps(settings))
+    assert mail_import.read_config(tmp_path)["sandbox"] is False
+    settings["sandbox"] = "ja"
+    path.write_text(json.dumps(settings))
+    assert mail_import.read_config(tmp_path)["sandbox"] is False
+    settings["sandbox"] = True
+    path.write_text(json.dumps(settings))
+    assert mail_import.read_config(tmp_path)["sandbox"] is True
+
+
+@pytest.mark.parametrize("stored, sent", [("m…@yahoo.de", "m…@yahoo.de"), ("max.muster@yahoo.de", "m…@yahoo.de"),
+                                          ("kaputt", None), ("nur…text", None)])
+def test_the_mail_status_masks_the_address_again(tmp_path, stored, sent):
+    """B03: even if yahoo.json held a full address, the app only ever gets a masked one (or null)."""
+    from kassensturz import mail_import
+
+    data = tmp_path / "Kassensturz-Daten"
+    data.mkdir()
+    _configure(tmp_path)
+    path = tmp_path / ".config" / "kassensturz" / "yahoo.json"
+    settings = json.loads(path.read_text())
+    settings["address_masked"] = stored
+    path.write_text(json.dumps(settings))
+    info = mail_import.status(data, home=tmp_path)
+    assert info["configured"] is True and info["address"] == sent
 
 
 # =========================================================================================================
@@ -1303,11 +1522,20 @@ def test_einrichten_tests_read_only_stores_in_the_keychain_and_starts_the_agent(
     assert probe[-1] == "pruefen" and "-f" in probe and probe[probe.index("-f") + 1].endswith("kassensturz-mail.sb")
     assert json.loads(runner.call_options[probe_index]["input_text"]) == {"address": "max.muster@yahoo.de",
                                                                          "password": PASSWORD}
-    # The keychain item: through `security -i`, the command on stdin.
-    index = next(i for i, c in enumerate(runner.calls) if c == (macos.SECURITY, "-i"))
-    command = runner.call_options[index]["input_text"]
-    assert 'add-generic-password -s "kassensturz-yahoo" -a "max.muster@yahoo.de"' in command
-    assert f'-w "{PASSWORD}"' in command and command.endswith("\n")
+    # The app password: one 0600 file in the fetcher's own 0700 folder, never in the keychain (security-model §3.24).
+    assert (macos.SECURITY, "-i") not in runner.calls
+    assert not any(c[:2] == (macos.SECURITY, "add-generic-password") for c in runner.calls)
+    secret_file = mac.paths.mail_secret
+    assert secret_file.read_text() == PASSWORD + "\n"
+    assert stat.S_IMODE(os.stat(secret_file).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(mac.paths.mail_secret_dir).st_mode) == 0o700
+    assert mac.paths.mail_secret_dir.parent.name == "Application Support"
+    for folder in (mac.paths.data, mac.paths.backups, mac.paths.config, mac.paths.keychains, mac.paths.program):
+        assert folder not in secret_file.parents  # outside everything the server's sandbox may read
+    # An app password of an older installation is deleted from the keychain, never read.
+    assert runner.called(macos.SECURITY, "delete-generic-password", "-s", "kassensturz-yahoo")
+    assert not any(c[:2] == (macos.SECURITY, "find-generic-password") for c in runner.calls)
+    assert plist_secret_dir(mac) == os.path.realpath(mac.paths.mail_secret_dir)
     # The LaunchAgent: sandbox-exec first, every 30 minutes, the address, no password.
     plist = plistlib.loads(mac.paths.mail_plist.read_bytes())
     args = plist["ProgramArguments"]
@@ -1322,6 +1550,62 @@ def test_einrichten_tests_read_only_stores_in_the_keychain_and_starts_the_agent(
     assert "2 neue Belege" in ui.text and PASSWORD not in ui.text
 
 
+def plist_secret_dir(mac) -> str:
+    import plistlib
+
+    plist = plistlib.loads(mac.paths.mail_plist.read_bytes())
+    args = plist["ProgramArguments"]
+    assert f"MAIL_SECRET={os.path.realpath(mac.paths.mail_secret_dir)}" in args
+    return plist["EnvironmentVariables"]["KASSENSTURZ_MAIL_SECRET_DIR"]
+
+
+def test_einrichten_refuses_a_link_in_place_of_the_secret_folder(mac, tmp_path):
+    from kassensturz import cli_yahoo
+
+    elsewhere = tmp_path / "fremd"
+    elsewhere.mkdir()
+    mac.paths.mail_secret_dir.parent.mkdir(parents=True)
+    os.symlink(elsewhere, mac.paths.mail_secret_dir)
+    ui = UI({"Yahoo-Adresse": "max.muster@yahoo.de"}, secrets=[PASSWORD])
+    assert cli_yahoo.run(_args("einrichten"), _config(mac.paths), mac.build(ui)) == 1
+    assert list(elsewhere.iterdir()) == [] and not mac.paths.mail_plist.exists()
+    assert "ließ sich nicht speichern" in ui.text
+
+
+def test_the_secret_file_is_written_atomically_and_never_through_a_link(mac, tmp_path):
+    from kassensturz import setup_mac
+
+    paths = mac.paths
+    assert setup_mac.write_mail_secret(paths, "abcdefghijklmnop") is True
+    assert setup_mac.mail_secret_present(paths)
+    assert [p.name for p in paths.mail_secret_dir.iterdir()] == ["app-passwort"]  # no temporary file left
+    assert setup_mac.write_mail_secret(paths, "zyxwvutsrqponmlk") is True  # replaced
+    assert paths.mail_secret.read_text() == "zyxwvutsrqponmlk\n"
+    assert setup_mac.write_mail_secret(paths, "kein App-Passwort!") is False
+    paths.mail_secret.unlink()
+    target = tmp_path / "ziel"
+    os.symlink(target, paths.mail_secret)
+    assert setup_mac.write_mail_secret(paths, "abcdefghijklmnop") is False
+    assert not target.exists()
+    assert setup_mac.remove_mail_secret_file(paths) == "deleted"
+    assert not os.path.lexists(paths.mail_secret_dir)
+    assert setup_mac.remove_mail_secret_file(paths) == "absent"
+
+
+def test_setup_asks_once_for_the_app_password_when_it_still_lives_in_the_keychain(mac):
+    """An installation from before the move: the fetcher is set up but has no secret file. The owner enters the
+    app password once more; the old keychain item is never read from inside the fetcher."""
+    from kassensturz import cli_yahoo, setup_mac
+
+    ui = UI({"Yahoo-Adresse": "max.muster@yahoo.de"}, secrets=[PASSWORD])
+    assert cli_yahoo.run(_args("einrichten"), _config(mac.paths), mac.build(ui)) == 0
+    setup_mac.remove_mail_secret_file(mac.paths)
+    ui = UI()
+    setup_mac.refresh_mail_agent(mac.build(ui))
+    assert "kassensturz yahoo einrichten" in ui.text and "neu ein" in ui.text
+    assert setup_mac.mail_secret_missing(mac.paths)
+
+
 def test_einrichten_stores_nothing_when_yahoo_refuses(mac):
     from kassensturz import cli_yahoo, macos
 
@@ -1330,6 +1614,7 @@ def test_einrichten_stores_nothing_when_yahoo_refuses(mac):
     ctx = mac.build(ui)
     assert cli_yahoo.run(_args("einrichten"), _config(mac.paths), ctx) == 1
     assert (macos.SECURITY, "-i") not in ctx.tools.runner.calls
+    assert not os.path.lexists(mac.paths.mail_secret)
     assert not mac.paths.mail_plist.exists() and not mac.paths.mail_config.exists()
     assert "abgelehnt" in ui.text and "nichts gespeichert" in ui.text
 
@@ -1382,6 +1667,7 @@ def test_entfernen_removes_agent_password_and_spool(mac):
     assert runner.called(macos.LAUNCHCTL, "bootout")
     assert runner.called(macos.SECURITY, "delete-generic-password", "-s", "kassensturz-yahoo", "-a", "max.muster@yahoo.de")
     assert not mac.paths.mail_plist.exists() and not mac.paths.spool.exists() and not mac.paths.mail_config.exists()
+    assert not os.path.lexists(mac.paths.mail_secret_dir)  # the app password file is gone
     assert "Kontosicherheit" in ui.text and "bleiben" in ui.text
 
 
@@ -1397,7 +1683,7 @@ def test_status_and_jetzt(mac):
     mac.responses[(macos.LAUNCHCTL, "print")] = macos.reply("gui/501/de.kassensturz.mail = {\n\tpid = 42\n}")
     ui = UI()
     code = cli_yahoo.run(_args("status"), _config(mac.paths), mac.build(ui))
-    assert "Postfach: m…@yahoo.de" in ui.text and "liegt im Schlüsselbund" in ui.text, ui.text
+    assert "Postfach: m…@yahoo.de" in ui.text and "liegt im geschützten Ordner" in ui.text, ui.text
     assert code in (0, 1)
     ui = UI()
     ctx = mac.build(ui)
@@ -1454,10 +1740,48 @@ def test_the_fetcher_profile_allows_only_reading_mail():
     assert [w.split() for w in writes] == [["(allow", "file-read*", "file-write*", "(subpath", "(param", '"SPOOL")))']]
     assert [" ".join(b.split()) for b in _blocks(rules, "(allow file-write")] == [
         '(allow file-write-data (literal "/dev/null"))']
-    for forbidden in ('"DATA"', '"BACKUPS"', '"CONFIG"', '"SOCKET"', "Kassensturz-Daten", "kassensturz.sqlite"):
+    for forbidden in ('"BACKUPS"', '"CONFIG"', '"SOCKET"', '"KEYCHAINS"', "Kassensturz-Daten", "kassensturz.sqlite"):
         assert forbidden not in rules
+    # The server's data folder and the login keychains appear only in a deny (security-model §3.24), and the deny
+    # comes before the spool's allow (the last matching rule wins: only the spool inside DATA is open again).
+    denies = _blocks(rules, "(deny file-read* file-write*")
+    assert len(denies) == 1
+    assert set(re.findall(r'\(param "([A-Z_]+)"\)', denies[0])) == {"DATA", "KEYCHAIN_FOLDER"}
+    assert '(subpath "/Library/Keychains")' in denies[0]
+    assert rules.index(denies[0]) < rules.index(writes[0])
+    outside = rules.replace(denies[0], "")
+    assert '"DATA"' not in outside and '"KEYCHAIN_FOLDER"' not in outside and "/Library/Keychains" not in outside
+    # Reading: the secret folder, once, read only.
+    reads = _blocks(rules, "(allow file-read*\n")
+    assert sum('(param "MAIL_SECRET")' in r for r in reads) == 1
+    assert rules.count('(param "MAIL_SECRET")') == 1
+    # Programs: Python only; /usr/bin/security never (and denied explicitly), no keychain service.
     execs = _blocks(rules, "(allow process-exec")
-    assert len(execs) == 1 and set(re.findall(r'"([^"]+)"', execs[0])) == {"PYTHON", "VENV_PYTHON", "/usr/bin/security"}
+    assert len(execs) == 1 and set(re.findall(r'"([^"]+)"', execs[0])) == {"PYTHON", "VENV_PYTHON"}
+    assert [" ".join(b.split()) for b in _blocks(rules, "(deny process-exec")] == [
+        '(deny process-exec (literal "/usr/bin/security"))']
+    assert "/usr/bin/security" not in rules.replace('(deny process-exec\n    (literal "/usr/bin/security"))', "")
+    lookups = _blocks(rules, "(allow mach-lookup")
+    assert "SecurityServer" not in lookups[0] and "securityd" not in lookups[0]
+    assert "com.apple.SecurityServer" in _blocks(rules, "(deny mach-lookup")[0]
+
+
+def test_the_server_profile_denies_the_app_password_folder():
+    """security-model §3.24, V23: the server cannot read the fetcher's app password, even if a folder it may read
+    were ever widened: an explicit deny after its read/write allow."""
+    from kassensturz import setup_mac
+
+    text = (ROOT / "macos" / "kassensturz.sb").read_text(encoding="utf-8")
+    rules = "\n".join(line.split(";;")[0] for line in text.splitlines())
+    allow = _blocks(rules, "(allow file-read* file-write*")
+    deny = _blocks(rules, "(deny file-read* file-write*")
+    assert len(allow) == 1 and len(deny) == 1 and rules.index(allow[0]) < rules.index(deny[0])
+    pattern = re.search(r'\(regex #"([^"]+)"\)', deny[0]).group(1)
+    folder = setup_mac.Paths(Path("/Users/max")).mail_secret_dir
+    assert re.search(pattern, str(folder)) and re.search(pattern, str(folder / setup_mac.MAIL_SECRET_NAME))
+    assert re.search(pattern, "/System/Volumes/Data" + str(folder / "app-passwort"))
+    assert not re.search(pattern, "/Users/max/Library/Application Support/Kassensturz-Abholer-alt/x")
+    assert not re.search(pattern, "/Users/max/Kassensturz-Daten/kassensturz.sqlite")
 
 
 def test_removal_of_kassensturz_removes_the_fetcher_too(mac):
@@ -1548,3 +1872,160 @@ def test_the_owner_docs_explain_the_app_password_and_the_terminal_command():
     assert "### 3.24" in model and "kassensturz_mail" in model
     contract = (ROOT / "docs" / "api-contract.md").read_text(encoding="utf-8")
     assert "GET /api/mail/status" in contract
+
+
+# =========================================================================================================
+# B09: one hostile mail never ends a run or stalls the receipts
+# =========================================================================================================
+
+
+def _nested(depth: int) -> bytes:
+    head = b'From: "amazon.de" <x@evil.example>\r\nSubject: hi\r\nMIME-Version: 1.0\r\n'
+    body = b"".join(b'Content-Type: multipart/mixed; boundary="b%d"\r\n\r\n--b%d\r\n' % (i, i) for i in range(depth))
+    return head + body + b"Content-Type: text/plain\r\n\r\nx\r\n"
+
+
+def test_a_deeply_nested_poison_mail_is_skipped_and_the_receipt_after_it_arrives(spool):
+    """The reviewer's probe (r3/probe_poison.py): before, the parser's RecursionError ended every run on that mail."""
+    yahoo = FakeYahoo({1: _nested(3000), 2: AMAZON})
+    status = _run(spool, yahoo)
+    assert status["result"] == "ok" and status["found"] == 1 and status["skipped"] == 1, status
+    assert len(_files(spool)) == 1
+    state = json.loads((spool / "state.json").read_text())
+    assert state["last_uid"] == 2
+
+
+def test_any_parser_failure_skips_only_that_mail(spool, monkeypatch):
+    from kassensturz_mail import parse
+
+    real = parse.parse_message
+
+    def flaky(raw, *args, **kwargs):
+        if b"GEHEIMER-TEXT" not in raw:
+            raise UnicodeError("kaputt")
+        return real(raw, *args, **kwargs)
+
+    monkeypatch.setattr(parse, "parse_message", flaky)
+    status = _run(spool, FakeYahoo({1: PAYPAL, 2: AMAZON, 3: APPLE}))
+    assert status["result"] == "ok" and status["found"] == 1 and status["skipped"] == 2, status
+    assert json.loads((spool / "state.json").read_text())["last_uid"] == 3
+
+
+def test_an_idna_charset_is_skipped_not_fatal():
+    from kassensturz_mail import parse
+
+    raw = (_auth_header("amazon.de") + b"From: Amazon <bestellung@amazon.de>\r\nSubject: Ihre Bestellung\r\n"
+           b"MIME-Version: 1.0\r\nContent-Type: text/plain; charset=idna\r\n\r\nGesamtbetrag: 12,34 EUR\r\n")
+    result = parse.parse_message(raw, _senders(), today=TODAY)
+    assert isinstance(result, (parse.Skipped, parse.Receipt))  # no UnicodeError
+
+
+def test_a_script_flood_parses_in_well_under_a_second():
+    import time
+
+    from kassensturz.engine import receipts
+    from kassensturz_mail import parse
+
+    started = time.perf_counter()
+    receipts.html_to_text("<script>" * 20_000)
+    raw = (_auth_header("amazon.de") + b"From: Amazon <bestellung@amazon.de>\r\nSubject: Ihre Bestellung\r\n"
+           b"MIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" + b"<script>" * 250_000)
+    parse.parse_message(raw, _senders(), today=TODAY)
+    receipts.extract_amounts("1" + ".000" * 50_000)
+    assert time.perf_counter() - started < 1.0
+    assert receipts.html_to_text("<head><title>x</title></head>A<script>b()</script>B<style>c</style>C") == "A B C"
+
+
+def test_a_mail_that_hits_the_time_limit_twice_is_skipped_and_reported(spool, monkeypatch):
+    """When the hard time limit stops a run inside the same mail twice in a row, that mail is skipped and the run
+    reports `stuck` (a warning in the self-check), so the receipts never stall unseen."""
+    from kassensturz import mail_import
+    from kassensturz_mail import fetch, parse
+
+    real = parse.parse_message
+
+    def hang(raw, *args, **kwargs):
+        if b"paypal" in raw:
+            raise fetch.TimeLimit()
+        return real(raw, *args, **kwargs)
+
+    monkeypatch.setattr(parse, "parse_message", hang)
+    yahoo = FakeYahoo({1: AMAZON, 2: PAYPAL, 3: APPLE})
+    first = _run(spool, yahoo)
+    assert first["result"] == "partial" and first["found"] == 1, first
+    state = json.loads((spool / "state.json").read_text())
+    assert state["last_uid"] == 1 and state["stuck_uid"] == 2
+    second = _run(spool, yahoo)
+    assert second["result"] == "stuck" and second["skipped"] == 1, second
+    assert json.loads((spool / "state.json").read_text())["last_uid"] == 2
+    assert "stuck" in fetch.CODES and mail_import.TEXTS["stuck"]
+    third = _run(spool, yahoo)
+    assert third["result"] == "ok" and third["found"] == 1, third  # Apple: the receipts flow again
+    assert "stuck_uid" not in json.loads((spool / "state.json").read_text())
+
+
+def _auth_header(domain: str) -> bytes:
+    return (f"Authentication-Results: atlas1.mail.yahoo.com; dkim=pass header.i=@{domain} header.s=x; "
+            f"dmarc=pass(p=QUARANTINE) header.from={domain};\r\n").encode()
+
+
+# =========================================================================================================
+# B11: a stranger's PayPal money request is no receipt; member messages neither
+# =========================================================================================================
+
+
+@pytest.mark.parametrize("subject", [
+    "Zahlungsaufforderung von Kundendienst - Rückruf 0800 123456",
+    "Rechnung von Fremde GmbH",
+    "Kundendienst hat Ihnen eine Zahlungsaufforderung gesendet",
+    "Max hat Ihnen 49,99 EUR gesendet",
+    "You have a money request",
+    "Invoice from Strange Corp",
+    "Geld angefordert",
+    "Neue Nachricht von PayPal",
+])
+def test_paypal_mails_that_are_not_the_payers_receipt_are_skipped(subject):
+    from kassensturz_mail import parse
+
+    raw = make_mail("PayPal <service@paypal.de>", subject, "Betrag: 49,99 EUR\nBitte rufen Sie 0800 123456 an.\n")
+    assert parse.parse_message(raw, _senders(), today=TODAY) == parse.Skipped("not_receipt")
+
+
+def test_the_reviewers_paypal_probe_is_skipped():
+    from kassensturz_mail import parse
+
+    raw = (b"Authentication-Results: atlas-production.v2-mail-prod1-gq1.omega.yahoo.com; dkim=pass header.i=@paypal.de "
+           b"header.s=pp-dkim1; spf=pass smtp.mailfrom=paypal.de; dmarc=pass(p=REJECT) header.from=paypal.de;\r\n"
+           b"From: PayPal <service@paypal.de>\r\nSubject: =?utf-8?q?Zahlungsaufforderung_von_Kundendienst_-_R=C3=BCckruf_0800_123456?=\r\n"
+           b"Message-ID: <x1@paypal.de>\r\nDate: Tue, 1 Dec 2026 10:00:00 +0100\r\nMIME-Version: 1.0\r\n"
+           b"Content-Type: text/plain; charset=utf-8\r\n\r\nKundendienst hat Ihnen eine Zahlungsaufforderung gesendet.\r\n"
+           b"Betrag: 49,99 EUR\r\nHinweis: Bitte rufen Sie 0800 123456 an.\r\n")
+    assert parse.parse_message(raw, _senders(), today=TODAY) == parse.Skipped("not_receipt")
+
+
+@pytest.mark.parametrize("subject", [
+    "Sie haben eine Zahlung an Spotify AB gesendet",
+    "Zahlungsbeleg für Ihre Zahlung an Fahrradladen Huber",
+    "Receipt for your payment to Spotify AB",
+    "Ihre Zahlung an Spotify AB",
+])
+def test_the_payers_own_paypal_confirmations_stay_receipts(subject):
+    from kassensturz_mail import parse
+
+    raw = make_mail("PayPal <service@paypal.de>", subject, "Sie haben 10,99 € EUR an Spotify AB gesendet.\nGesamt 10,99 €")
+    result = parse.parse_message(raw, _senders(), today=TODAY)
+    assert isinstance(result, parse.Receipt) and result.kind == "paypal" and result.amounts[0] == 1099
+
+
+@pytest.mark.parametrize("sender, subject", [
+    ("eBay-Mitglied <abc123@members.ebay.de>", "Bestellbestätigung: Frage zu Ihrem Artikel"),
+    ("Verkäufer <xyz@marketplace.amazon.de>", "Bestellung 302-1234567-1234567: Nachricht vom Verkäufer"),
+    ("Gastgeber <h1@mchat.booking.com>", "Buchung 4711: Bestätigung"),
+    ("Airbnb <automated@airbnb.com>", "Buchung bestätigt: Nachricht von Anna"),
+    ("eBay <ebay@ebay.de>", "Neue Nachricht von einem Mitglied zu Ihrer Bestellung"),
+])
+def test_member_messages_of_listed_platforms_are_not_receipts(sender, subject):
+    from kassensturz_mail import parse
+
+    raw = make_mail(sender, subject, "Gesamt 49,99 €\nBestellnummer 12-34567-89012")
+    assert parse.parse_message(raw, _senders(), today=TODAY) == parse.Skipped("not_receipt")

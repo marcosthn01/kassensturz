@@ -271,11 +271,15 @@ def test_the_guard_sees_a_subject_in_a_title():
 
 
 def test_receipt_subjects_only_under_their_label():
-    # emails[].subject_text is rendered in exactly one place: the booking sheet, under its label.
-    users = [rel(p) for p in web_files(".js") if "subject_text" in p.read_text(encoding="utf-8")]
-    assert users == ["kassensturz/web/lib/shared.js"], users
+    # Mail subjects (`subject_text`) are rendered in exactly two places, each under the label „Betreff (Text des
+    # Absenders)": receipts in the booking sheet and the price announcement on a contract (api-contract §2.9, W29).
+    users = sorted(rel(p) for p in web_files(".js") if "subject_text" in p.read_text(encoding="utf-8"))
+    assert users == ["kassensturz/web/lib/shared.js", "kassensturz/web/pages/vertraege.js"], users
     shared = (WEB / "lib" / "shared.js").read_text(encoding="utf-8")
     assert re.search(r'receipt-label">Betreff \(Text des Absenders\)</span><span class="title receipt-subject">\$\{subject\}', shared)
+    contracts = (WEB / "pages" / "vertraege.js").read_text(encoding="utf-8")
+    assert re.search(r'vt-sender-label">Betreff \(Text des Absenders\)</p><p class="vt-sender-text">\$\{pn\.subject\}</p>', contracts)
+    assert contracts.count("subject_text") == 1  # read once into price_notice.subject, never into a title
 
 
 # -- storage (security-model §3.12) -------------------------------------------------------------------

@@ -3,7 +3,10 @@ mode and the list on Einstellungen › Sicherheit (`GET /api/security/status`).
 
 Every tool runs through :mod:`kassensturz.macos` (absolute path, 10-second timeout, defensive parsers:
 an answer that does not look as expected is ``unknown``, never ``ok``). Each result is
-``{id, status: ok|warn|fail|unknown, title, detail, fix, effect}`` in German.
+``{id, status: ok|warn|fail|unknown, title, detail, fix, command, details, effect, neutral}`` in German
+(api-contract §3.19): ``detail`` says what it means for the owner and ``fix`` what to do, both in plain words
+without commands, files or package names; ``command`` is the one Terminal command to copy (or None);
+``details`` holds the technical detail for „Details“.
 
 Effects:
 - **block**: a ``fail`` (and, for most checks, an ``unknown``) puts the server into blocked mode: every
@@ -52,8 +55,13 @@ MAIL_LABEL = "de.kassensturz.mail"
 PUSH_SETTING = "security_check_push"
 RED_PUSH_DAYS = 7
 BLOCK_PUSH_HOURS = 24
-SETUP = "Am Mac im Terminal: kassensturz setup"
-DEVICES_FIX = "Am Mac im Terminal: kassensturz geraete"
+# Plain fixes (no command inside; the command goes to `command`).
+SETUP = "Führe die Einrichtung am Mac noch einmal aus."
+SETUP_COMMAND = "kassensturz setup"
+CHECK_COMMAND = "kassensturz check"
+DEVICES_FIX = "Prüf am Mac, welche Geräte Kassensturz öffnen dürfen."
+DEVICES_COMMAND = "kassensturz geraete"
+SANDBOX_WORD = "die Abschirmung von deinen übrigen Dateien"
 VM_PROCESSES = ("com.docker", "docker", "qemu", "virtualbox", "vboxheadless", "vmware", "prl_vm_app", "parallels",
                 "utm", "multipassd", "orbstack", "colima", "lima")
 
@@ -112,6 +120,10 @@ class Result:
     # A neutral note (e.g. an optional part that is not set up): status ok, nothing to do; the Terminal shows „–“
     # and the API reports `neutral: true`, so the Sicherheit page can show a neutral symbol instead of ✓.
     neutral: bool = False
+    # Exactly one Terminal command to copy (COMMAND), or None. `detail` and `fix` never name a command, a file or a
+    # package (api-contract §3.19, build-plan §1.2); technical detail goes to `details`, shown behind „Details“.
+    command: Optional[str] = None
+    details: str = ""
 
     @property
     def spec(self) -> Spec:
@@ -137,12 +149,18 @@ class Result:
 
     def as_dict(self) -> dict:
         return {"id": self.id, "status": self.status, "title": self.title, "detail": self.detail, "fix": self.fix,
-                "effect": self.effect, "neutral": bool(self.neutral and self.status == "ok")}
+                "command": self.command, "details": self.details, "effect": self.effect,
+                "neutral": bool(self.neutral and self.status == "ok")}
 
 
-def _r(check_id: str, status: str, detail: str, fix: str = "") -> Result:
+COMMAND = re.compile(r"kassensturz [a-z0-9 -]+")
+
+
+def _r(check_id: str, status: str, detail: str, fix: str = "", command: Optional[str] = None, details: str = "", *,
+       neutral: bool = False, pending: bool = False) -> Result:
     assert status in STATUSES
-    return Result(check_id, status, detail, fix)
+    assert command is None or COMMAND.fullmatch(command), command
+    return Result(check_id, status, detail, fix, pending=pending, neutral=neutral, command=command, details=details)
 
 
 # -- the environment the checks run in --------------------------------------------------------------
@@ -202,10 +220,15 @@ def check_mode(env: Env) -> Result:
     if mode == "mac":
         return _r("mode", "ok", "Kassensturz läuft als eingerichtete Installation auf deinem Mac.")
     if mode == "test-instance":
-        return _r("mode", "warn", "Das ist eine Testversion. Die Schutzmaßnahmen des Macs gelten hier nicht; gib hier nie "
-                                  "echte Daten oder dein echtes Passwort ein.")
-    return _r("mode", "warn", "Entwicklungsmodus: Die Schutzmaßnahmen des Macs gelten hier nicht.",
-              "Für deine echten Konten Kassensturz am Mac einrichten: install-mac.command")
+        # Outside mac mode `mode` is a warning (security-model §4.7); there is nothing to do here.
+        return _r("mode", "warn", "Das ist die öffentliche Testversion mit Beispieldaten. Gib hier nie echte Daten ein – "
+                                  "deine echte Installation läuft auf deinem Mac.",
+                  details="Die Schutzmaßnahmen des Macs (Sandbox, Tailscale, FileVault) gelten in der Testversion nicht.")
+    return _r("mode", "warn", "Das ist eine Entwicklungsversion. Verbinde hier nie echte Konten – deine echte Installation "
+                              "läuft auf deinem Mac.",
+              "Richte Kassensturz für deine echten Konten auf deinem Mac ein.",
+              details="Entwicklungsmodus: Die Schutzmaßnahmen des Macs gelten hier nicht. Die Installation am Mac startest "
+                      "du mit install-mac.command.")
 
 
 def _waiver(env: Env) -> Optional[dict]:
@@ -215,6 +238,11 @@ def _waiver(env: Env) -> Optional[dict]:
         return sandbox_waiver(env.home)
     except Exception:  # noqa: BLE001 - no recorded decision
         return None
+
+
+SANDBOX_WAIVED = ("Kassensturz läuft ohne Sandbox, also ohne " + SANDBOX_WORD + "; das hast du bei der Einrichtung "
+                  "so entschieden. Es könnte dann deine übrigen Dateien lesen.")
+SANDBOX_RETRY = "Probier die Einrichtung noch einmal, damit Kassensturz abgeschirmt läuft."
 
 
 def check_sandbox(env: Env) -> Result:
@@ -228,44 +256,54 @@ def check_sandbox(env: Env) -> Result:
         except (OSError, ValueError, plistlib.InvalidFileException):
             args = None
         if not isinstance(args, list) or not args:
-            return _r("sandbox", "unknown", "Der Hintergrunddienst ist nicht eingerichtet; ob die Sandbox wirkt, lässt sich nicht "
-                                            "prüfen.", SETUP)
+            return _r("sandbox", "unknown", "Der Hintergrunddienst von Kassensturz ist nicht eingerichtet. Ob Kassensturz "
+                                            "abgeschirmt läuft, lässt sich deshalb nicht prüfen.", SETUP, SETUP_COMMAND,
+                      f"Die Datei ~/Library/LaunchAgents/{LABEL}.plist fehlt oder ist unlesbar.")
         if args[0] != macos.SANDBOX_EXEC:
             if waiver:
-                return _r("sandbox", "warn", "Kassensturz läuft ohne Sandbox; das hast du bei der Einrichtung so entschieden. "
-                                             "Es könnte dann deine übrigen Dateien lesen.", SETUP)
-            return _r("sandbox", "fail", "Der Hintergrunddienst startet Kassensturz ohne Sandbox.", SETUP)
+                return _r("sandbox", "warn", SANDBOX_WAIVED, SANDBOX_RETRY, SETUP_COMMAND)
+            return _r("sandbox", "fail", "Der Hintergrunddienst startet Kassensturz ohne Sandbox, also ohne " + SANDBOX_WORD
+                      + ".", SETUP, SETUP_COMMAND, "Der Hintergrunddienst startet nicht über /usr/bin/sandbox-exec.")
         server = _report_result(env, "sandbox")
         if server is None:
             if report_pending(env):
-                return Result("sandbox", "unknown", "Wird noch geprüft: Kassensturz ist gerade gestartet und hat sich noch "
-                                                    "nicht selbst geprüft.",
-                              "In ein paar Minuten noch einmal: kassensturz check", pending=True)
-            return _r("sandbox", "unknown", "Der Hintergrunddienst hat sich noch nicht selbst geprüft (läuft er?).",
-                      "Ein paar Minuten warten und erneut prüfen; sonst: kassensturz setup")
+                return _r("sandbox", "unknown", "Wird noch geprüft: Kassensturz ist gerade gestartet und hat sich noch "
+                                                "nicht selbst geprüft.",
+                          "Schau in ein paar Minuten noch einmal nach.", CHECK_COMMAND, pending=True)
+            return _r("sandbox", "unknown", "Kassensturz hat sich noch nicht selbst geprüft. Läuft es?",
+                      "Warte ein paar Minuten und prüf noch einmal. Hilft das nicht, führe die Einrichtung noch einmal aus.",
+                      SETUP_COMMAND, "Der Hintergrunddienst hat keinen frischen Bericht der Selbstprüfung geschrieben.")
         return server
     state = env.canary(canary)
     if state == "denied":
         return _r("sandbox", "ok", "Die Sandbox ist aktiv: Kassensturz kommt nicht an deine übrigen Dateien.")
     if waiver:
-        return _r("sandbox", "warn", "Kassensturz läuft ohne Sandbox; das hast du bei der Einrichtung so entschieden. "
-                                     "Es könnte dann deine übrigen Dateien lesen.", SETUP)
+        return _r("sandbox", "warn", SANDBOX_WAIVED, SANDBOX_RETRY, SETUP_COMMAND)
     if state == "readable":
-        return _r("sandbox", "fail", "Kassensturz läuft ohne Sandbox: Es kann Dateien außerhalb seiner Ordner lesen.", SETUP)
+        return _r("sandbox", "fail", "Kassensturz läuft ohne Sandbox: Es kann Dateien außerhalb seiner Ordner lesen.", SETUP,
+                  SETUP_COMMAND, "Die Prüfdatei ~/.kassensturz-canary ist lesbar.")
     if state == "missing":
-        return _r("sandbox", "unknown", "Die Prüfdatei ~/.kassensturz-canary fehlt; ob die Sandbox wirkt, lässt sich nicht "
-                                        "sehen.", SETUP)
-    return _r("sandbox", "unknown", "Ob die Sandbox wirkt, ließ sich nicht prüfen.", SETUP)
+        return _r("sandbox", "unknown", "Eine Prüfdatei fehlt, darum lässt sich nicht sehen, ob die Sandbox wirkt.",
+                  "Führe die Einrichtung noch einmal aus; sie legt die Prüfdatei wieder an.", SETUP_COMMAND,
+                  "Die Prüfdatei ~/.kassensturz-canary fehlt.")
+    return _r("sandbox", "unknown", "Ob die Sandbox wirkt, ließ sich nicht prüfen.", SETUP, SETUP_COMMAND)
+
+
+def _unclear(check_id: str, what: str, probe: Any, fix: str, command: Optional[str] = None) -> Result:
+    """An answer that could not be read: plain words up front, the tool's own explanation behind „Details“."""
+    return _r(check_id, "unknown", f"{what} ließ sich gerade nicht prüfen. Sicherheitshalber gilt das als unklar.", fix,
+              command, str(getattr(probe, "detail", "") or ""))
 
 
 def check_filevault(env: Env) -> Result:
     probe = env.tools.filevault()
     if probe.state == "on":
-        return _r("filevault", "ok", probe.detail)
+        return _r("filevault", "ok", "FileVault ist an: Die Festplatte deines Macs ist verschlüsselt.")
     if probe.state == "off":
-        return _r("filevault", "fail", probe.detail + " Ohne FileVault zeigt Kassensturz keine Daten.",
-                  "Systemeinstellungen → Datenschutz & Sicherheit → FileVault → Einschalten")
-    return _r("filevault", "unknown", probe.detail, "Am Mac im Terminal: kassensturz check")
+        return _r("filevault", "fail", "Die Festplatte deines Macs ist nicht vollständig mit FileVault verschlüsselt. Ohne "
+                                       "FileVault zeigt Kassensturz keine Daten.",
+                  "Schalte FileVault ein: Systemeinstellungen → Datenschutz & Sicherheit → FileVault.", details=probe.detail)
+    return _unclear("filevault", "Ob FileVault an ist", probe, "Prüf es am Mac noch einmal.", CHECK_COMMAND)
 
 
 def _private_dir_problem(path: Path) -> Optional[str]:
@@ -292,41 +330,54 @@ def check_bind(env: Env) -> Result:
     else:
         transport, socket_path, port = config.transport, config.socket_file, config.port
         if pins is not None and pins.transport and pins.transport != transport:
-            return _r("bind", "fail", "Der laufende Dienst und die Einrichtung passen nicht zusammen (Datei-Verbindung oder "
-                                      "Anschluss).", SETUP)
+            return _r("bind", "fail", "Der laufende Kassensturz und deine Einrichtung passen nicht zusammen.", SETUP,
+                      SETUP_COMMAND, f"Eingerichtet: {pins.transport}, laufend: {transport}.")
     pid = env.server_pid
     if env.terminal and pid is None:
-        return _r("bind", "unknown", "Der Kassensturz-Hintergrunddienst läuft nicht.",
-                  "Am Mac: launchctl kickstart -k gui/$(id -u)/de.kassensturz.server oder kassensturz setup")
+        return _r("bind", "unknown", "Kassensturz läuft gerade nicht.",
+                  "Starte Kassensturz am Mac neu, indem du die Einrichtung noch einmal ausführst.", SETUP_COMMAND,
+                  "Neu starten geht auch mit: launchctl kickstart -k gui/$(id -u)/de.kassensturz.server")
     if transport == "socket":
         problem = _private_dir_problem(socket_path.parent)
         if problem:
-            return _r("bind", "fail", problem, SETUP)
+            return _r("bind", "fail", "Der Ordner für die Verbindung zu Kassensturz ist nicht richtig geschützt.", SETUP,
+                      SETUP_COMMAND, problem)
         try:
             info = os.lstat(socket_path)
         except OSError:
-            return _r("bind", "fail", "Die Datei-Verbindung von Kassensturz fehlt.", SETUP)
+            return _r("bind", "fail", "Die Verbindung zu Kassensturz fehlt.", SETUP, SETUP_COMMAND,
+                      f"Die Socket-Datei {socket_path.name} fehlt.")
         if not stat.S_ISSOCK(info.st_mode):
-            return _r("bind", "fail", "An der Stelle der Datei-Verbindung liegt etwas anderes.", SETUP)
+            return _r("bind", "fail", "An der Stelle der Verbindung zu Kassensturz liegt etwas anderes.", SETUP,
+                      SETUP_COMMAND, f"{socket_path.name} ist keine Socket-Datei.")
         if (hasattr(os, "getuid") and info.st_uid != os.getuid()) or stat.S_IMODE(info.st_mode) & 0o077:
-            return _r("bind", "fail", "Die Datei-Verbindung ist für andere Benutzer offen.", SETUP)
+            return _r("bind", "fail", "Die Verbindung zu Kassensturz ist für andere Benutzer dieses Macs offen.", SETUP,
+                      SETUP_COMMAND)
         listeners = env.tools.listeners()
         if listeners is not None and pid is not None and any(item.pid == pid for item in listeners):
-            return _r("bind", "fail", "Kassensturz hört zusätzlich auf einem Netzwerk-Anschluss.", SETUP)
-        return _r("bind", "ok", "Kassensturz ist nur über eine Datei-Verbindung erreichbar, die nur dein Benutzer öffnen kann.")
+            return _r("bind", "fail", "Kassensturz ist zusätzlich über das Netzwerk erreichbar.", SETUP, SETUP_COMMAND,
+                      "Der Dienst hört zusätzlich auf einem Netzwerk-Anschluss.")
+        return _r("bind", "ok", "Kassensturz ist nur über eine Verbindung erreichbar, die nur dein Benutzer öffnen kann.")
     listeners = env.tools.listeners(port)
     if listeners is None:
-        return _r("bind", "unknown", f"Wer auf dem Anschluss {port} hört, ließ sich nicht prüfen.", "Am Mac: kassensturz check")
+        return _r("bind", "unknown", "Ob Kassensturz nur auf diesem Mac erreichbar ist, ließ sich nicht prüfen.",
+                  "Prüf es am Mac noch einmal.", CHECK_COMMAND, f"Wer auf dem Anschluss {port} hört, ließ sich nicht sehen.")
     if not listeners:
-        return _r("bind", "unknown", f"Auf dem Anschluss {port} hört gerade niemand.", "Am Mac: kassensturz check")
+        return _r("bind", "unknown", "Kassensturz antwortet gerade nicht.", "Prüf es am Mac noch einmal.", CHECK_COMMAND,
+                  f"Auf dem Anschluss {port} hört gerade niemand.")
     for item in listeners:
         host = item.address.rsplit(":", 1)[0].strip("[]")
         if item.pid != pid:
-            return _r("bind", "fail", f"Ein anderes Programm ({item.command or 'unbekannt'}) hört auf dem Anschluss {port} "
-                                      "von Kassensturz.", "Das Programm beenden, dann: kassensturz setup")
+            return _r("bind", "fail", "Ein anderes Programm hat sich an die Stelle von Kassensturz gesetzt.",
+                      "Beende dieses Programm und führe dann die Einrichtung noch einmal aus.", SETUP_COMMAND,
+                      f"„{item.command or 'unbekannt'}“ hört auf dem Anschluss {port} von Kassensturz.")
         if host not in ("127.0.0.1", "::1", "localhost"):
-            return _r("bind", "fail", f"Kassensturz hört auf {item.address} statt nur auf diesem Mac.", SETUP)
-    return _r("bind", "ok", f"Kassensturz hört nur auf diesem Mac (Anschluss {port}).")
+            return _r("bind", "fail", "Kassensturz ist nicht nur auf diesem Mac erreichbar, sondern auch im Netzwerk.", SETUP,
+                      SETUP_COMMAND, f"Kassensturz hört auf {item.address}.")
+    return _r("bind", "ok", "Kassensturz ist nur auf diesem Mac erreichbar.", details=f"Anschluss {port} auf localhost.")
+
+
+TAILSCALE_FIX = "Öffne Tailscale oben in der Menüleiste und verbinde dich."
 
 
 def check_tailscale(env: Env) -> Result:
@@ -335,25 +386,26 @@ def check_tailscale(env: Env) -> Result:
     if probe.state == "running":
         status: macos.TailnetStatus = probe.data
         if pins is None:
-            return _r("tailscale", "fail", "Kassensturz ist noch nicht mit Tailscale eingerichtet.", SETUP)
+            return _r("tailscale", "fail", "Kassensturz ist noch nicht mit Tailscale eingerichtet. Tailscale verbindet dein "
+                                           "iPhone sicher mit deinem Mac.", SETUP, SETUP_COMMAND)
         if status.host != pins.host or status.owner_login.casefold() != pins.owner_login.casefold() or \
                 (pins.self_stable_id and status.self_node.stable_id != pins.self_stable_id):
-            return _r("tailscale", "fail", "Tailscale meldet einen anderen Mac-Namen, ein anderes Konto oder ein neues Gerät "
-                                           "als bei der Einrichtung.", SETUP)
+            return _r("tailscale", "fail", "Tailscale meldet einen anderen Mac, ein anderes Konto oder ein neues Gerät als "
+                                           "bei der Einrichtung. Kassensturz zeigt deshalb keine Daten.", SETUP, SETUP_COMMAND,
+                      f"Eingerichtet: {pins.host} ({pins.owner_login}); jetzt: {status.host} ({status.owner_login}).")
         return _r("tailscale", "ok", f"Tailscale läuft; angemeldet als {status.owner_login}.")
     if probe.state in ("stopped", "missing"):
-        return _r("tailscale", "fail", probe.detail, "Tailscale öffnen und verbinden")
-    return _r("tailscale", "unknown", probe.detail, "Tailscale öffnen und verbinden")
+        return _r("tailscale", "fail", probe.detail, TAILSCALE_FIX)
+    return _unclear("tailscale", "Ob Tailscale läuft", probe, TAILSCALE_FIX)
 
 
 def check_devices(env: Env, *, whois: bool = False) -> Result:
     pins = env.pins()
     if pins is None:
-        return _r("devices", "fail", "Es ist noch kein Gerät freigegeben.", SETUP)
+        return _r("devices", "fail", "Es ist noch kein Gerät freigegeben, das Kassensturz öffnen darf.", SETUP, SETUP_COMMAND)
     probe = env.tailscale()
     if probe.state != "running":
-        return _r("devices", "unknown", "Ohne Tailscale lassen sich die freigegebenen Geräte nicht prüfen.",
-                  "Tailscale öffnen und verbinden")
+        return _r("devices", "unknown", "Ohne Tailscale lassen sich die freigegebenen Geräte nicht prüfen.", TAILSCALE_FIX)
     report = tailnet.device_report(pins, probe.data)
     problems = list(report.problems)
     if whois and not problems:
@@ -361,20 +413,26 @@ def check_devices(env: Env, *, whois: bool = False) -> Result:
         if extra:
             problems += extra
     if problems:
-        return _r("devices", "fail", " ".join(problems), SETUP if report.setup_needed else DEVICES_FIX)
+        if report.setup_needed:
+            return _r("devices", "fail", " ".join(problems), SETUP, SETUP_COMMAND)
+        return _r("devices", "fail", " ".join(problems), DEVICES_FIX, DEVICES_COMMAND)
     names = ", ".join(d.name or d.stable_id for d in pins.devices) or "kein Gerät"
     if report.new_nodes:
         new = ", ".join(n.name for n in report.new_nodes)
         return _r("devices", "warn", f"Neues Gerät in deinem Tailscale: {new}. Es kommt nicht an Kassensturz heran, "
                                      f"solange du es nicht freigibst. Freigegeben: {names}.",
-                  "Wenn du es kennst und möchtest: kassensturz geraete hinzufuegen. Sonst in login.tailscale.com entfernen.")
+                  "Kennst du das Gerät und soll es Kassensturz öffnen, gib es am Mac frei. Sonst entferne es auf "
+                  "login.tailscale.com.", "kassensturz geraete hinzufuegen")
     return _r("devices", "ok", f"Freigegeben: {names}.")
+
+
+SERVE_FIX = "Führe die Einrichtung am Mac noch einmal aus; sie stellt die Freigabe richtig ein."
 
 
 def check_serve(env: Env) -> Result:
     pins = env.pins()
     if pins is None:
-        return _r("serve", "fail", "Kassensturz ist noch nicht in Tailscale freigegeben.", SETUP)
+        return _r("serve", "fail", "Kassensturz ist noch nicht in Tailscale freigegeben.", SETUP, SETUP_COMMAND)
     if env.terminal:
         target = pins.serve_target or ""
         socket_path = pins.socket
@@ -384,26 +442,31 @@ def check_serve(env: Env) -> Result:
         socket_path = str(env.config.socket_file)
         port = env.config.port
         if pins.serve_target and pins.serve_target.rstrip("/") != target.rstrip("/"):
-            return _r("serve", "fail", "Die Tailscale-Freigabe zeigt nicht auf diesen Dienst.", SETUP)
+            return _r("serve", "fail", "Die Tailscale-Freigabe zeigt nicht auf dieses Kassensturz.", SERVE_FIX, SETUP_COMMAND,
+                      f"Eingerichtet: {pins.serve_target}; laufend: {target}.")
     if not target:
-        return _r("serve", "fail", "Kassensturz ist noch nicht in Tailscale freigegeben.", SETUP)
+        return _r("serve", "fail", "Kassensturz ist noch nicht in Tailscale freigegeben.", SETUP, SETUP_COMMAND)
     probe = env.tools.serve_status(pins.host, target, port, socket_path)
     if probe.state == "ok":
-        return _r("serve", "ok", probe.detail)
+        return _r("serve", "ok", "Kassensturz ist über Tailscale freigegeben, sonst nichts.")
     if probe.state == "fail":
-        return _r("serve", "fail", probe.detail, "Andere Freigaben entfernen (tailscale serve reset), dann: kassensturz setup")
-    return _r("serve", "unknown", probe.detail, "Tailscale öffnen und verbinden; sonst: kassensturz setup")
+        return _r("serve", "fail", "Die Tailscale-Freigabe ist anders eingestellt, als Kassensturz es braucht.",
+                  "Entferne die anderen Tailscale-Freigaben und führe dann die Einrichtung noch einmal aus.", SETUP_COMMAND,
+                  probe.detail + " Andere Freigaben entfernen: tailscale serve reset")
+    return _unclear("serve", "Die Tailscale-Freigabe", probe, "Öffne Tailscale und verbinde dich. Bleibt es unklar, führe "
+                    "die Einrichtung noch einmal aus.", SETUP_COMMAND)
 
 
 def check_peers(env: Env) -> Result:
     probe = env.tailscale()
     if probe.state != "running":
-        return _r("peers", "unknown", "Ohne Tailscale lässt sich das nicht prüfen.")
+        return _r("peers", "unknown", "Ohne Tailscale lässt sich das nicht prüfen.", TAILSCALE_FIX)
     foreign = probe.data.foreign_nodes()
     if foreign:
         names = ", ".join(n.name for n in foreign[:8])
-        return _r("peers", "warn", f"In deinem Tailscale-Netz sind Geräte anderer Nutzer oder geteilte Geräte: {names}.",
-                  "In login.tailscale.com prüfen und entfernen, was du nicht kennst.")
+        return _r("peers", "warn", f"In deinem Tailscale-Netz sind Geräte anderer Nutzer oder geteilte Geräte: {names}. "
+                                   "Sie können Kassensturz nicht öffnen, sind aber unnötig.",
+                  "Prüf auf login.tailscale.com, ob du sie kennst, und entferne die anderen.")
     return _r("peers", "ok", "Im Tailscale-Netz sind nur deine eigenen Geräte.")
 
 
@@ -416,7 +479,10 @@ def _lock_waiver(env: Env) -> Optional[dict]:
         return None
 
 
-LOCK_FIX = "login.tailscale.com → Settings → Device management → Tailnet lock (Anleitung: tailscale.com/kb/1226)"
+LOCK_FIX = "Schalte Tailnet Lock auf login.tailscale.com ein: Settings → Device management → Tailnet lock."
+LOCK_WORD = ("Tailnet Lock sorgt dafür, dass niemand – auch nicht Tailscale selbst – heimlich ein fremdes Gerät in dein "
+             "Tailscale-Netz bringen kann.")
+LOCK_DETAILS = "Anleitung: tailscale.com/kb/1226"
 
 
 def check_tailnet_lock(env: Env) -> Result:
@@ -425,11 +491,15 @@ def check_tailnet_lock(env: Env) -> Result:
     yellow. A Mac that is locked out (lock on, Mac not signed) stays red either way."""
     probe = env.tools.lock_status()
     if probe.state == "on":
-        return _r("tailnet_lock", "ok", probe.detail)
+        return _r("tailnet_lock", "ok", "Tailnet Lock ist an: Niemand kann heimlich ein fremdes Gerät in dein "
+                                        "Tailscale-Netz bringen.", details=probe.detail)
     if probe.state == "locked_out":
-        return _r("tailnet_lock", "fail", probe.detail,
-                  "Den Befehl „tailscale lock sign …“, den login.tailscale.com bei diesem Mac zeigt, auf einem Gerät "
-                  "ausführen, dem Tailnet Lock schon vertraut (Anleitung: tailscale.com/kb/1226)")
+        return _r("tailnet_lock", "fail", "Tailnet Lock ist an, aber dieser Mac ist darin noch nicht bestätigt. "
+                                          "Kassensturz zeigt deshalb keine Daten.",
+                  "Bestätige den Mac von einem Gerät aus, dem Tailnet Lock schon vertraut. Den nötigen Befehl zeigt "
+                  "login.tailscale.com bei diesem Mac.",
+                  details="Auf einem vertrauten Gerät den Befehl „tailscale lock sign …“ ausführen, den login.tailscale.com "
+                          "zeigt. " + LOCK_DETAILS)
     waiver = _lock_waiver(env)
     if waiver:
         from .setup_mac import german_date
@@ -438,35 +508,41 @@ def check_tailnet_lock(env: Env) -> Result:
         return _r("tailnet_lock", "warn", f"{state} Du hast am {german_date(waiver['since'])} bei der Einrichtung "
                                           "entschieden, ohne Tailnet Lock weiterzumachen. Schütze dein Tailscale-Konto mit "
                                           "Zwei-Faktor.",
-                  "Wenn möglich einschalten: " + LOCK_FIX)
+                  "Wenn möglich: " + LOCK_FIX, details=LOCK_WORD + " " + LOCK_DETAILS)
     if probe.state == "off":
-        return _r("tailnet_lock", "fail", probe.detail,
-                  f"Einschalten: {LOCK_FIX}. Gibt es das in deinem Tarif nicht: kassensturz setup (fragt, ob du ohne "
-                  "weitermachen möchtest)")
-    return _r("tailnet_lock", "unknown", probe.detail,
-              "Tailscale öffnen und verbinden; lässt es sich weiterhin nicht prüfen: kassensturz setup")
+        return _r("tailnet_lock", "fail", "Tailnet Lock ist aus. " + LOCK_WORD + " Ohne zeigt Kassensturz keine Daten.",
+                  LOCK_FIX + " Gibt es das in deinem Tarif nicht, kannst du bei der Einrichtung entscheiden, ohne "
+                  "weiterzumachen.", SETUP_COMMAND, LOCK_DETAILS)
+    return _unclear("tailnet_lock", "Ob Tailnet Lock an ist", probe,
+                    "Öffne Tailscale und verbinde dich. Bleibt es unklar, führe die Einrichtung noch einmal aus.",
+                    SETUP_COMMAND)
 
 
 def check_node_key(env: Env) -> Result:
     probe = env.tailscale()
     if probe.state != "running":
-        return _r("node_key", "unknown", "Ohne Tailscale lässt sich das nicht prüfen.")
+        return _r("node_key", "unknown", "Ohne Tailscale lässt sich das nicht prüfen.", TAILSCALE_FIX)
+    word = "Der Tailscale-Schlüssel ist die Anmeldung dieses Macs bei Tailscale."
     expiry = probe.data.self_node.key_expiry
     if not expiry:
-        return _r("node_key", "warn", "Der Tailscale-Schlüssel dieses Macs läuft nie ab (Schlüsselablauf ist aus).",
-                  "In login.tailscale.com beim Mac den Schlüsselablauf wieder einschalten.")
+        return _r("node_key", "warn", "Die Tailscale-Anmeldung dieses Macs läuft nie ab. Sicherer ist, wenn sie "
+                                      "regelmäßig erneuert werden muss.",
+                  "Schalte auf login.tailscale.com beim Mac den Schlüsselablauf wieder ein.",
+                  details=word + " Der Schlüsselablauf (Key expiry) ist aus.")
     try:
         moment = datetime.fromisoformat(expiry.replace("Z", "+00:00"))
     except ValueError:
-        return _r("node_key", "unknown", "Das Ablaufdatum des Tailscale-Schlüssels ist unlesbar.")
+        return _r("node_key", "unknown", "Wann die Tailscale-Anmeldung dieses Macs abläuft, ließ sich nicht lesen.",
+                  details=word)
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
     left = moment - env.now()
     date_text = macos.parse_iso_date(expiry) or expiry[:10]
     if left <= timedelta(days=14):
-        return _r("node_key", "warn", f"Der Tailscale-Schlüssel dieses Macs läuft am {date_text} ab.",
-                  "In login.tailscale.com → Machines → dein Mac → „Renew key“ / neu anmelden.")
-    return _r("node_key", "ok", f"Der Tailscale-Schlüssel dieses Macs gilt bis {date_text}.")
+        return _r("node_key", "warn", f"Die Tailscale-Anmeldung dieses Macs läuft am {date_text} ab. Danach erreicht dein "
+                                      "iPhone Kassensturz nicht mehr.",
+                  "Erneuere sie auf login.tailscale.com: Machines → dein Mac → „Renew key“.", details=word)
+    return _r("node_key", "ok", f"Die Tailscale-Anmeldung dieses Macs gilt bis {date_text}.", details=word)
 
 
 def check_local_users(env: Env) -> Result:
@@ -492,10 +568,11 @@ def check_local_users(env: Env) -> Result:
             unknown.append("Laufende Programme ließen sich nicht prüfen.")
     if findings:
         return _r("local_users", "warn", " ".join(findings) + " Deren Programme könnten Kassensturz ansprechen.",
-                  "Weitere Benutzer und den Gastzugang entfernen (Systemeinstellungen → Benutzer:innen & Gruppen); "
-                  "Docker und virtuelle Maschinen beenden.")
+                  "Entferne weitere Benutzer und den Gastzugang (Systemeinstellungen → Benutzer:innen & Gruppen) und "
+                  "beende Docker und virtuelle Maschinen.")
     if unknown:
-        return _r("local_users", "unknown", " ".join(unknown))
+        return _r("local_users", "unknown", "Ob andere Benutzer oder Programme Kassensturz ansprechen könnten, ließ sich "
+                                            "nicht ganz prüfen.", details=" ".join(unknown))
     return _r("local_users", "ok", "Du bist der einzige Benutzer; der Gastzugang ist aus.")
 
 
@@ -504,13 +581,16 @@ def check_connectors(env: Env) -> Result:
 
     if set(CONNECTORS) != {"enablebanking"}:
         return _r("connectors", "fail", "Diese Programmversion enthält einen Bankzugang, der mehr als lesen kann.",
-                  "Nur Versionen über update-mac.command installieren.")
+                  "Installiere nur geprüfte Versionen über das Update am Mac.", "kassensturz update",
+                  "Bankzugänge in dieser Version: " + ", ".join(sorted(CONNECTORS)))
     if env.db.security_migration_pending:
-        return _r("connectors", "fail", "Die Datenbank hat noch das alte Feld für Bank-Passwörter.", SETUP)
+        return _r("connectors", "fail", "In der Datenbank gibt es noch das alte Feld für Bank-Passwörter.", SETUP,
+                  SETUP_COMMAND)
     other = env.db.scalar("SELECT COUNT(*) FROM connections WHERE type NOT IN ('enablebanking', 'demo')") or 0
     if other:
-        return _r("connectors", "fail", "In der Datenbank steht noch ein entfernter Bankzugang.", SETUP)
-    return _r("connectors", "ok", "Nur lesende Bankzugänge (Enable Banking); kein Feld für Bank-Passwörter.")
+        return _r("connectors", "fail", "In der Datenbank steht noch ein entfernter Bankzugang.", SETUP, SETUP_COMMAND)
+    return _r("connectors", "ok", "Kassensturz kann bei deinen Banken nur lesen; es speichert kein Bank-Passwort.",
+              details="Nur Enable Banking (Kontoinformationen, PSD2).")
 
 
 def check_eb_consent(env: Env) -> Result:
@@ -532,17 +612,18 @@ def check_eb_consent(env: Env) -> Result:
             worst = "warn"
         else:
             notes.append(f"{name}: Freigabe bis {until.astimezone().strftime('%d.%m.%Y')}.")
-    fix = "In der App: Konten → Bankverbindung → „Erneuern“ (nur in den letzten 14 Tagen)." if worst == "warn" else ""
+    fix = ("Erneuere die Freigabe in der App unter Konten › Bankverbindungen › „Erneuern“ (geht in den letzten 14 Tagen)."
+           if worst == "warn" else "")
     return _r("eb_consent", worst, " ".join(notes), fix)
 
 
 def check_eb_app(env: Env) -> Result:
     rows = env.db.all("SELECT id, name FROM connections WHERE type='enablebanking' ORDER BY id")
     if not rows:
-        return _r("eb_app", "ok", "Keine Enable-Banking-Application eingerichtet.")
+        return _r("eb_app", "ok", "Kein Bankzugang über Enable Banking eingerichtet.")
     if env.sync is None or env.security is None or not env.security.unlocked:
-        return _r("eb_app", "unknown", "Zum Prüfen der Application braucht Kassensturz den entsperrten Tresor.",
-                  "In der App einmal anmelden; die Prüfung läuft dann von selbst.")
+        return _r("eb_app", "unknown", "Um den Bankzugang zu prüfen, muss Kassensturz einmal entsperrt sein.",
+                  "Melde dich einmal in der App an; die Prüfung läuft dann von selbst.")
     from .sync import eb_redirect_url
 
     try:
@@ -562,10 +643,15 @@ def check_eb_app(env: Env) -> Result:
         notes.append(f"{row['name']}: {text}")
         if verdict == "fail" or (verdict == "unknown" and worst == "ok"):
             worst = verdict
-    fix = {"fail": "Im Enable-Banking-Kontrollzentrum eine PRODUCTION-Application nur für Kontoinformationen anlegen, dann: "
-                   "kassensturz bank --neuer-schluessel",
-           "unknown": "Im Enable-Banking-Kontrollzentrum nachsehen, dass die Application keine Zahlungen kann."}.get(worst, "")
-    return _r("eb_app", worst, " ".join(notes), fix)
+    detail = {"ok": "Dein Bankzugang über Enable Banking kann nur Kontoinformationen lesen, keine Zahlungen.",
+              "fail": "Dein Bankzugang über Enable Banking ist nicht so eingerichtet, wie Kassensturz es verlangt. "
+                      "Kassensturz zeigt deshalb keine Daten.",
+              "unknown": "Ob dein Bankzugang über Enable Banking nur lesen kann, ließ sich nicht prüfen."}[worst]
+    fix = {"fail": "Lege im Enable-Banking-Kontrollzentrum eine Application nur für Kontoinformationen an und hinterlege "
+                   "sie am Mac neu.",
+           "unknown": "Sieh im Enable-Banking-Kontrollzentrum nach, dass die Application keine Zahlungen kann."}.get(worst, "")
+    return _r("eb_app", worst, detail, fix, "kassensturz bank --neuer-schluessel" if worst == "fail" else None,
+              " ".join(notes))
 
 
 def judge_application(info: Any, expected_redirect: Optional[str]) -> tuple[str, str]:
@@ -590,9 +676,11 @@ def judge_application(info: Any, expected_redirect: Optional[str]) -> tuple[str,
 
 
 def check_vault(env: Env) -> Result:
+    word = "Der Tresor ist der verschlüsselte Speicher für deinen Bankzugang."
     if (Path(env.config.data_dir) / ".vaultkey").exists() or (Path(env.config.data_dir) / ".vaultkey").is_symlink():
-        return _r("vault", "fail", "Im Datenordner liegt eine Schlüsseldatei (.vaultkey). So eine Datei darf es nicht geben.",
-                  SETUP)
+        return _r("vault", "fail", "Im Datenordner liegt eine Schlüsseldatei für den Tresor. So eine Datei darf es nicht "
+                                   "geben: Mit ihr ließe sich der Tresor ohne dein Passwort öffnen.", SETUP, SETUP_COMMAND,
+                  word + " Datei: .vaultkey im Datenordner.")
     from . import keychain as keychain_module
 
     try:
@@ -600,7 +688,8 @@ def check_vault(env: Env) -> Result:
         text = info.get("text") or ""
     except Exception:  # noqa: BLE001 - only an information line
         text = ""
-    return _r("vault", "ok", ("Keine Schlüsseldatei. " + text).strip())
+    return _r("vault", "ok", "Der Schlüssel zum Tresor liegt nirgends offen auf dem Mac.",
+              details=(word + " Automatisch entsperren – " + text).strip() if text else word)
 
 
 def _repair(path: Path, mode: int, label: str, repaired: list, problems: list) -> None:
@@ -648,23 +737,25 @@ def check_files(env: Env) -> Result:
     except OSError:
         pass
     if problems:
-        return _r("files", "warn", "Diese Dateien lassen sich nicht schützen: " + ", ".join(problems[:6]) + ".",
-                  "Am Mac: kassensturz check (oder kassensturz setup)")
+        return _r("files", "warn", "Einige Dateien von Kassensturz lassen sich nicht so schützen, dass nur du sie lesen "
+                                   "kannst.", SETUP, SETUP_COMMAND, "Betroffen: " + ", ".join(problems[:6]) + ".")
     if repaired:
-        return _r("files", "warn", "Die Rechte waren zu offen und sind jetzt korrigiert: " + ", ".join(repaired[:6]) + ".")
+        return _r("files", "warn", "Einige Dateien waren für andere Benutzer offen. Kassensturz hat das gerade korrigiert.",
+                  details="Korrigiert: " + ", ".join(repaired[:6]) + ".")
     return _r("files", "ok", "Nur du kannst die Daten, Protokolle und Sicherungen lesen.")
 
 
 def check_timemachine(env: Env) -> Result:
     notes, worst = [], "ok"
+    included = False
     excluded = env.tools.tm_is_excluded(env.config.data_dir)
     if excluded.state == "excluded":
         notes.append("Der Datenordner ist von Time Machine ausgenommen.")
     elif excluded.state == "included":
-        notes.append("Der Datenordner landet in Time-Machine-Sicherungen.")
-        worst = "warn"
+        notes.append("Der Datenordner landet unverschlüsselt in Time-Machine-Sicherungen.")
+        worst, included = "warn", True
     else:
-        notes.append(excluded.detail)
+        notes.append("Ob der Datenordner in Time Machine landet, ließ sich nicht prüfen.")
         worst = "unknown"
     encryption = env.tools.tm_encryption()
     if encryption.state == "encrypted":
@@ -673,22 +764,39 @@ def check_timemachine(env: Env) -> Result:
         notes.append("Time Machine ist nicht eingerichtet; die verschlüsselten Sicherungen liegen nur auf diesem Mac.")
         worst = "warn"
     elif encryption.state == "unencrypted":
-        notes.append(encryption.detail)
+        notes.append("Die Time-Machine-Sicherungen sind nicht verschlüsselt.")
         worst = "warn"
     else:
-        notes.append(encryption.detail)
+        notes.append("Ob die Time-Machine-Sicherungen verschlüsselt sind, ließ sich nicht prüfen.")
         worst = worst if worst == "warn" else "unknown"
-    fix = "Am Mac: kassensturz setup (Ausnahme) · Time Machine mit „Backup verschlüsseln“ einrichten" if worst != "ok" else ""
-    return _r("timemachine", worst, " ".join(notes), fix)
+    if worst == "ok":
+        return _r("timemachine", "ok", " ".join(notes))
+    if included:
+        fix, command = "Führe die Einrichtung am Mac noch einmal aus; sie nimmt den Datenordner aus Time Machine aus.", \
+            SETUP_COMMAND
+    else:
+        fix, command = "Richte Time Machine mit „Backup verschlüsseln“ ein (Systemeinstellungen → Allgemein → Time Machine).", None
+    return _r("timemachine", worst, " ".join(notes), fix, command, " ".join(
+        p.detail for p in (excluded, encryption) if getattr(p, "detail", "")))
+
+
+BACKUPS_ONLY_ON_MAC = "Sicherungen gibt es nur in deiner Mac-Installation."
+BACKUP_COMMAND = "kassensturz sicherung"
 
 
 def check_backup(env: Env) -> Result:
     from . import backup
+    from .engine.text import format_moment_de
 
+    if env.config.mode == "test-instance":
+        # The public test copy keeps nothing worth backing up; there is nothing to do (api-contract §3.19).
+        return _r("backup", "ok", BACKUPS_ONLY_ON_MAC, neutral=True)
     info = backup.status(env.db, env.config.backups)
     if not info["set_up"]:
-        return _r("backup", "warn", "Die verschlüsselten Sicherungen sind noch nicht eingerichtet.", "Am Mac: kassensturz sicherung")
-    notes, worst = [], "ok"
+        return _r("backup", "warn", "Die verschlüsselten Sicherungen sind noch nicht eingerichtet. Ohne sie wären deine "
+                                    "Daten bei einem Defekt des Macs weg.", "Richte die Sicherungen einmal am Mac ein.",
+                  BACKUP_COMMAND)
+    notes, worst, details = [], "ok", []
     last = info["last_at"]
     try:
         moment = datetime.fromisoformat(last.replace("Z", "+00:00")) if last else None
@@ -698,20 +806,23 @@ def check_backup(env: Env) -> Result:
         notes.append("Es gibt noch keine Sicherung mit dem jetzigen Schlüssel.")
         worst = "warn"
     elif env.now() - moment > timedelta(hours=48):
-        notes.append(f"Die letzte Sicherung ist vom {moment.astimezone().strftime('%d.%m.%Y')} (älter als 48 Stunden).")
+        notes.append(f"Die letzte Sicherung ist vom {format_moment_de(moment)} – älter als zwei Tage.")
         worst = "warn"
     else:
-        notes.append(f"Letzte Sicherung: {moment.astimezone().strftime('%d.%m.%Y, %H:%M')} Uhr.")
+        notes.append(f"Letzte Sicherung: {format_moment_de(moment)}.")
     if info["old_key_files"]:
         count = len(info["old_key_files"])
-        listed = (": " + ", ".join(info["old_key_files"][:5])) if env.terminal else ""
-        notes.append(f"{count} Sicherung(en) mit altem Passwort{listed}.")
+        notes.append(f"{count} ältere Sicherung(en) lassen sich nur mit deinem früheren Passwort öffnen.")
+        if env.terminal:
+            details.append("Mit altem Passwort: " + ", ".join(info["old_key_files"][:5]) + ".")
         worst = "warn"
     if info["last_error"]:
-        notes.append(info["last_error"])
+        notes.append("Die letzte Sicherung ist fehlgeschlagen.")
+        details.append(str(info["last_error"]))
         worst = "warn"
-    fix = "Am Mac: kassensturz sicherung" if worst != "ok" else ""
-    return _r("backup", worst, " ".join(notes), fix)
+    if worst == "ok":
+        return _r("backup", "ok", " ".join(notes))
+    return _r("backup", worst, " ".join(notes), "Leg am Mac jetzt eine Sicherung an.", BACKUP_COMMAND, " ".join(details))
 
 
 def check_macos(env: Env) -> Result:
@@ -724,10 +835,11 @@ def check_macos(env: Env) -> Result:
         elif probe.unknown:
             unknown.append(probe.detail)
     if findings:
-        return _r("macos", "warn", " ".join(findings), "Die genannten Einstellungen ändern (Systemeinstellungen).")
+        return _r("macos", "warn", " ".join(findings), "Ändere die genannten Einstellungen in den Systemeinstellungen.")
     if unknown:
-        return _r("macos", "unknown", " ".join(unknown), "Von Hand prüfen: Firewall an, keine automatische Anmeldung, "
-                                                         "Bildschirmsperre „Sofort“.")
+        return _r("macos", "unknown", "Einige Mac-Einstellungen ließen sich nicht prüfen.",
+                  "Prüf von Hand: Firewall an, keine automatische Anmeldung, Bildschirmsperre „Sofort“.",
+                  details=" ".join(unknown))
     return _r("macos", "ok", "Firewall an, keine automatische Anmeldung, Systemschutz an, Bildschirmsperre sofort.")
 
 
@@ -741,7 +853,9 @@ def check_packages(env: Env, lock_path: Optional[Path] = None) -> Result:
         with open(path, "rb") as handle:
             lock = tomllib.load(handle)
     except (OSError, ValueError):
-        return _r("packages", "unknown", "Die Liste der festgelegten Versionen (uv.lock) fehlt oder ist unlesbar.")
+        return _r("packages", "unknown", "Die Liste der geprüften Programmversionen fehlt oder ist unlesbar.",
+                  "Aktualisiere Kassensturz einmal am Mac.", "kassensturz update",
+                  f"{path.name} fehlt oder ist unlesbar.")
     wanted = {}
     for package in lock.get("package") or []:
         if isinstance(package, dict) and isinstance(package.get("name"), str) and isinstance(package.get("version"), str):
@@ -754,9 +868,10 @@ def check_packages(env: Env, lock_path: Optional[Path] = None) -> Result:
         if dist.version != wanted[name]:
             differences.append(f"{name} {dist.version} statt {wanted[name]}")
     if differences:
-        return _r("packages", "warn", "Installierte Versionen weichen von uv.lock ab: " + ", ".join(sorted(differences)[:6]) + ".",
-                  "Am Mac: update-mac.command (installiert genau die festgelegten Versionen).")
-    return _r("packages", "ok", "Die installierten Programmteile entsprechen genau uv.lock.")
+        return _r("packages", "warn", "Ein Programmteil hat nicht die geprüfte Version.",
+                  "Aktualisiere Kassensturz einmal am Mac.", "kassensturz update",
+                  "Abweichend: " + ", ".join(sorted(differences)[:6]) + f" (festgelegt in {path.name}).")
+    return _r("packages", "ok", "Alle Programmteile haben die geprüfte Version.")
 
 
 def check_push(env: Env) -> Result:
@@ -765,8 +880,8 @@ def check_push(env: Env) -> Result:
     devices = push.subscriptions(env.db)
     bad = [d for d in devices if not net.push_endpoint_allowed(str((d.get("subscription") or {}).get("endpoint") or ""))]
     if bad:
-        return _r("push", "warn", f"{len(bad)} Mitteilungs-Gerät(e) mit einer unbekannten Adresse.",
-                  "In der App unter Sicherheit entfernen.")
+        return _r("push", "warn", f"{len(bad)} Gerät(e) für Mitteilungen mit einer unbekannten Adresse.",
+                  "Entferne sie in der App unter Einstellungen › Sicherheit.")
     unconfirmed = sum(1 for d in devices if not d.get("confirmed"))
     if not devices:
         return _r("push", "ok", "Kein Gerät für Mitteilungen angemeldet.")
@@ -788,9 +903,10 @@ def check_emergency(env: Env) -> Result:
         live = env.db.scalar(f"SELECT COUNT(*) FROM connections WHERE id IN ({marks}) AND consent_until IS NOT NULL",
                              pending) or 0
         if live or emergency.bank_pending(env.db):
-            return _r("emergency", "fail", "Bei der Notfall-Sperre ließ sich die Bankfreigabe nicht beenden.",
-                      "In der App das Passwort eingeben (Notfall-Sperre) oder „Freigabe beenden“, oder im "
-                      "Enable-Banking-Kontrollzentrum die Application löschen.")
+            return _r("emergency", "fail", "Bei der Notfall-Sperre ließ sich die Bankfreigabe nicht beenden: Die Bank "
+                                           "erlaubt Kassensturz noch das Lesen deiner Konten.",
+                      "Gib in der App bei der Notfall-Sperre dein Passwort ein oder tippe „Freigabe beenden“. Oder lösch "
+                      "die Application im Enable-Banking-Kontrollzentrum.")
     return _r("emergency", "ok", "Keine offene Notfall-Sperre.")
 
 
@@ -798,13 +914,15 @@ def check_migration(env: Env) -> Result:
     from . import security_migration
 
     if security_migration.pending(env.db, mac_mode=env.config.mode == "mac"):
-        return _r("migration", "fail", "Die Umstellung auf die Nur-Lesen-Version ist noch nicht gelaufen.", SETUP)
+        return _r("migration", "fail", "Die Umstellung auf die Nur-Lesen-Version ist noch nicht gelaufen.", SETUP,
+                  SETUP_COMMAND)
     items = security_migration.open_todos(env.db)
     if items:
         urgent = sum(1 for i in items if i.get("urgent"))
         detail = f"{len(items)} Punkt(e) deiner Umstiegs-Liste sind noch offen"
         detail += f", {urgent} davon dringend." if urgent else "."
-        return _r("migration", "fail", detail, "Am Mac im Terminal: kassensturz umstieg erledigt")
+        return _r("migration", "fail", detail, "Erledige die Punkte und hak sie dann am Mac ab.",
+                  "kassensturz umstieg erledigt")
     return _r("migration", "ok", "Die Umstiegs-Liste ist abgehakt.")
 
 
@@ -816,33 +934,91 @@ def check_old_copies(env: Env) -> Result:
     agents = find_old_agents(paths)
     if found or agents:
         names = [str(p).replace(str(env.home), "~") for p in found[:5]] + [label for _p, label in agents[:3]]
-        return _r("old_copies", "warn", "Alte Kassensturz-Kopien gefunden: " + ", ".join(names) + ". Starte sie nie wieder.",
-                  "Am Mac: kassensturz alte-kopien")
+        return _r("old_copies", "warn", "Auf deinem Mac liegen alte Kassensturz-Kopien. Starte sie nie wieder.",
+                  "Leg sie am Mac in den Papierkorb.", "kassensturz alte-kopien", "Gefunden: " + ", ".join(names) + ".")
     return _r("old_copies", "ok", "Keine alten Kassensturz-Kopien gefunden.")
 
 
+MAIL_SETUP_COMMAND = "kassensturz yahoo einrichten"
+MAIL_STATUS_COMMAND = "kassensturz yahoo status"
+
+
+def _mail_agent_problem(env: Env, declined: bool) -> Optional[str]:
+    """Terminal only: what is wrong with the installed fetcher LaunchAgent, in plain words, or None. It must start
+    the fetcher through /usr/bin/sandbox-exec with the installed profile and every parameter that profile needs,
+    unless the owner declined the sandbox (a dated decision in yahoo.json)."""
+    from .setup_mac import MAIL_PARAMS, Paths
+
+    plist = env.home / "Library" / "LaunchAgents" / f"{MAIL_LABEL}.plist"
+    try:
+        data = plistlib.loads(plist.read_bytes())
+        args = data.get("ProgramArguments") if isinstance(data, dict) else None
+    except FileNotFoundError:
+        return "missing"
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        args = None
+    if not isinstance(args, list) or not args or not all(isinstance(a, str) for a in args):
+        return "broken"
+    if args[0] != macos.SANDBOX_EXEC:
+        return None if declined else "unsandboxed"
+    profile = os.fspath(Paths(env.home).mail_profile)
+    if "-f" not in args or args.index("-f") + 1 >= len(args) or args[args.index("-f") + 1] != profile:
+        return "unsandboxed"
+    passed = {args[i + 1].split("=", 1)[0] for i, a in enumerate(args[:-1]) if a == "-D"}
+    if not set(MAIL_PARAMS) <= passed:
+        return "outdated"
+    return None
+
+
 def check_mail(env: Env) -> Result:
-    """The Yahoo receipts fetcher (build-plan §4): yellow on an error or when it has not run for 2 hours;
-    not set up is a neutral note (it is optional). Reads only its status files, never mail or a password."""
+    """The Yahoo receipts fetcher (build-plan §4): yellow on an error, when it has not run for 2 hours, or when it
+    runs without its sandbox; not set up is a neutral note (it is optional). Reads only its status files and, in the
+    Terminal, its LaunchAgent — never mail or a password."""
     from . import mail_import
 
     if env.config.mode != "mac":
-        return Result("mail", "ok", "Gibt es nur in der Installation auf deinem Mac.", neutral=True)
+        return _r("mail", "ok", "Gibt es nur in der Installation auf deinem Mac.", neutral=True)
     info = mail_import.status(env.config.data_dir, home=env.home, now=env.now())
     if not info["configured"]:
-        return Result("mail", "ok", "Nicht eingerichtet (freiwillig). Einrichten am Mac: kassensturz yahoo einrichten",
-                      neutral=True)
+        return _r("mail", "ok", "Nicht eingerichtet (freiwillig).", command=MAIL_SETUP_COMMAND, neutral=True)
+    config = mail_import.read_config(env.home) or {}
+    declined = bool(config.get("sandbox_declined_at"))
     notes = [info["text"]]
     status = "warn" if info["state"] == "warn" else "ok"
-    fix = "Am Mac: " + (info["command"] or mail_import.STATUS_COMMAND)
+    fix = "Sieh dir den Abholer am Mac genauer an."
+    command = info["command"] if info["command"] in (MAIL_SETUP_COMMAND, MAIL_STATUS_COMMAND) else MAIL_STATUS_COMMAND
+    if command == MAIL_SETUP_COMMAND:
+        fix = "Richte den Abholer am Mac neu ein."
+    details = []
     if info["sandbox"] is False:
-        notes.append("Der Abholer läuft ohne Sandbox (deine Entscheidung bei der Einrichtung).")
+        notes.append("Der Abholer läuft ohne Sandbox (die Abschirmung von deinen übrigen Dateien)"
+                     + (" – deine Entscheidung bei der Einrichtung." if declined else "."))
         status = "warn"
-    if env.terminal and not (env.home / "Library" / "LaunchAgents" / f"{MAIL_LABEL}.plist").is_file():
-        notes.append("Sein Hintergrunddienst fehlt.")
-        status = "warn"
-        fix = "Am Mac: " + mail_import.SETUP_COMMAND
-    return _r("mail", status, " ".join(notes), fix if status != "ok" else "")
+        if not declined:
+            fix, command = "Richte den Abholer am Mac neu ein, damit er abgeschirmt läuft.", MAIL_SETUP_COMMAND
+    if env.terminal:
+        from .setup_mac import Paths, mail_secret_missing
+
+        problem = _mail_agent_problem(env, declined)
+        if problem is not None:
+            status = "warn"
+            fix, command = "Richte den Abholer am Mac neu ein.", MAIL_SETUP_COMMAND
+            notes.append({
+                "missing": "Sein Hintergrunddienst fehlt.",
+                "broken": "Sein Hintergrunddienst ist beschädigt.",
+                "unsandboxed": "Sein Hintergrunddienst startet ihn ohne Sandbox (die Abschirmung von deinen übrigen "
+                               "Dateien), obwohl du das nicht so entschieden hast.",
+                "outdated": "Sein Hintergrunddienst ist noch für eine ältere Version eingerichtet und startet nicht.",
+            }[problem])
+            details.append(f"~/Library/LaunchAgents/{MAIL_LABEL}.plist: erwartet /usr/bin/sandbox-exec mit "
+                           f"{os.fspath(Paths(env.home).mail_profile)} und allen Parametern.")
+        if mail_secret_missing(Paths(env.home)):
+            status = "warn"
+            fix, command = "Gib das App-Passwort von Yahoo am Mac einmal neu ein.", MAIL_SETUP_COMMAND
+            notes.append("Das App-Passwort fehlt in seinem geschützten Ordner. (Ältere Versionen hatten es im "
+                         "Schlüsselbund; dort liest der Abholer es nicht mehr.)")
+    return _r("mail", status, " ".join(notes), fix if status != "ok" else "", command if status != "ok" else None,
+              " ".join(details))
 
 
 CHECKS: dict[str, Callable[[Env], Result]] = {
@@ -881,7 +1057,8 @@ def run(env: Env, ids: list[str], *, whois: bool = False) -> list[Result]:
                 result = CHECKS[check_id](env)
         except Exception:  # noqa: BLE001 - fail closed, details in the log
             log.exception("Selbstprüfung %s ist abgebrochen", check_id)
-            result = _r(check_id, "unknown", "Diese Prüfung ist mit einem Fehler abgebrochen (Einzelheiten im Protokoll).")
+            result = _r(check_id, "unknown", "Diese Prüfung ist mit einem Fehler abgebrochen.",
+                        "Prüf es am Mac noch einmal.", CHECK_COMMAND, "Einzelheiten stehen im Protokoll.")
         results.append(result)
     return results
 
@@ -897,8 +1074,11 @@ def _report_result(env: Env, check_id: str) -> Optional[Result]:
         return None
     for item in report.get("results") or []:
         if isinstance(item, dict) and item.get("id") == check_id and item.get("status") in STATUSES:
+            command = item.get("command") if isinstance(item.get("command"), str) and COMMAND.fullmatch(item["command"]) \
+                else None
             return Result(check_id, item["status"], str(item.get("detail") or "")[:400], str(item.get("fix") or "")[:200],
-                          neutral=item.get("neutral") is True and item["status"] == "ok")
+                          neutral=item.get("neutral") is True and item["status"] == "ok", command=command,
+                          details=str(item.get("details") or "")[:600])
     return None
 
 
@@ -1043,9 +1223,13 @@ class SelfCheckService:
         with self._lock:
             result = self.results.get(reason)
         if result is None:
-            return "Die Sicherheitsprüfung hat ein Problem gefunden. Am Mac: kassensturz check"
+            return "Die Sicherheitsprüfung hat ein Problem gefunden. Am Mac im Terminal: kassensturz check"
         text = f"{result.title}: {result.detail}"
-        return f"{text} Lösung: {result.fix}" if result.fix else text
+        if result.fix:
+            text += f" Lösung: {result.fix}"
+        if result.command:
+            text += f" Am Mac im Terminal: {result.command}"
+        return text
 
     def snapshot(self) -> list[dict]:
         """For the Sicherheit page: the latest results, in table order."""
@@ -1058,7 +1242,8 @@ class SelfCheckService:
             if spec.terminal_only:
                 continue
             result = known.get(spec.id)
-            out.append(result.as_dict() if result else _r(spec.id, "unknown", "Noch nicht geprüft.").as_dict())
+            out.append(result.as_dict() if result else _r(spec.id, "unknown", "Noch nicht geprüft.",
+                                                          "Warte ein paar Minuten; die Prüfung läuft von selbst.").as_dict())
         return out
 
     def red(self) -> list[dict]:
@@ -1194,8 +1379,13 @@ def terminal(config: Config, *, say: Callable[[str], Any] = print, tools: Option
     for result in results:
         symbol = PENDING_SYMBOL if result.pending else NEUTRAL_SYMBOL if result.neutral else SYMBOLS[result.status]
         say(f" {symbol} {result.title}: {result.detail}")
-        if result.fix and result.status != "ok":
-            say(f"     → {result.fix}")
+        if result.status != "ok":
+            if result.fix:
+                say(f"     → {result.fix}")
+            if result.command:
+                say(f"     Befehl: {result.command}")
+        if result.details:
+            say(f"     Details: {result.details}")
     lock_note = _end_lock_waiver(results, home or Path.home())
     if lock_note:
         say(lock_note)

@@ -5,6 +5,7 @@
 
 import { api, epoch } from "./api.js";
 import { html, icon, sheet, toast } from "./dom.js";
+import { commandBlock } from "./shared.js";
 
 const POLL_MS = 1000;
 const MAX_FAILURES = 60;
@@ -19,7 +20,7 @@ const SUMMARY_LABELS = {
 // api-contract §5.4: one sentence per error_kind; job.error (a fixed German text) follows below it.
 const KIND_TEXT = {
   consent: "Die Freigabe bei der Bank muss erneuert werden.",
-  credentials: "Der Bankzugang muss am Mac neu eingerichtet werden: kassensturz bank",
+  credentials: "Der Bankzugang muss am Mac neu eingerichtet werden.",
   bank_down: "Die Bank ist gerade nicht erreichbar. Versuch es später noch einmal.",
   rate_limit: "Für heute lässt die Bank keine weiteren Abrufe zu.",
   network: "Keine Verbindung zum Internet. Prüfe dein WLAN oder den Mobilfunk.",
@@ -44,8 +45,10 @@ function showProblem(job) {
   const lead = KIND_TEXT[job.error_kind] || "";
   const detail = typeof job.error === "string" && job.error ? job.error : "Das hat nicht geklappt.";
   const warn = job.status === "needs_user" || job.error_kind === "consent" || job.error_kind === "locked";
+  // The command never sits inside the sentence: the shared Mac block shows it copyable (lead decision 6).
   const link = job.error_kind === "consent"
-    ? html`<a class="btn block mt-2" href="#/konten/verbindungen" data-close>Zu den Bankverbindungen</a>` : "";
+    ? html`<a class="btn block mt-2" href="#/konten/verbindungen" data-close>Zu den Bankverbindungen</a>`
+    : job.error_kind === "credentials" ? commandBlock("kassensturz bank") : "";
   const s = sheet(typeof job.title === "string" && job.title ? job.title : "Aktualisieren", html`
     <div class="callout ${warn ? "warn" : "alert"}">${icon("alert")}
       <div><div class="title">${lead || (warn ? "Aktion nötig" : "Das hat nicht geklappt")}</div>

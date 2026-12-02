@@ -2,16 +2,20 @@
 (docs/build-plan.md §4, security-model §3.24).
 
     kassensturz yahoo einrichten   Yahoo-Adresse und App-Passwort eingeben (nur hier im Terminal), die
-                                   Anmeldung nur lesend prüfen, das Passwort in den Schlüsselbund legen,
-                                   den Hintergrunddienst starten
+                                   Anmeldung nur lesend prüfen, das Passwort in den eigenen Ordner des
+                                   Abholers legen (nur er darf ihn lesen), den Hintergrunddienst starten
     kassensturz yahoo entfernen    Hintergrunddienst, App-Passwort und wartende Belege löschen
     kassensturz yahoo status       zeigen, ob und wann der Abholer zuletzt gelaufen ist
     kassensturz yahoo jetzt        einmal sofort abrufen
 
-The app password goes only to two places, each on stdin, never in a command line: the fetcher's login
-test (``python … kassensturz_mail pruefen`` inside its sandbox) and ``/usr/bin/security -i`` through
-:mod:`kassensturz.macos`. This module never reads it back; only the fetcher does. ``kassensturz/`` never
-imports ``kassensturz_mail``: the fetcher always runs as its own process.
+The app password goes only to two places, never in a command line: the fetcher's login test (``python …
+kassensturz_mail pruefen`` inside its sandbox, on stdin) and one 0600 file in the fetcher's own 0700 folder
+``~/Library/Application Support/Kassensturz-Abholer`` (security-model §3.24), written atomically without
+following links (:func:`kassensturz.setup_mac.write_mail_secret`). The server's sandbox denies that folder, and
+the fetcher's sandbox has no keychain access: neither process holds both the vault key and the app password.
+This module never reads it back; only the fetcher does. ``kassensturz/`` never imports ``kassensturz_mail``:
+the fetcher always runs as its own process. An app password of an older installation in the login keychain
+is deleted, never read.
 """
 
 from __future__ import annotations
@@ -27,8 +31,6 @@ from . import macos, mail_import, setup_mac
 
 ACTIONS = ("einrichten", "entfernen", "status", "jetzt")
 APP_PASSWORD = re.compile(r"[A-Za-z0-9]{12,64}\Z")
-KEYCHAIN_LABEL = "Kassensturz Yahoo-Belege"
-KEYCHAIN_COMMENT = "App-Passwort nur fuer den Beleg-Abholer von Kassensturz (liest nur). Widerrufen bei Yahoo."
 FIRST_RUN_WAIT = 90  # seconds: a run takes at most 60
 POLL = 3.0
 RESULT_CODES = tuple(mail_import.TEXTS)
@@ -46,8 +48,8 @@ HOW_TO = (
     "Schritte stehen auch in docs/mac-einrichtung.md."
 )
 WHERE = (
-    "Das App-Passwort gibst du nur hier im Terminal ein. Es kommt in den Schlüsselbund deines Macs; nur der Abholer "
-    "liest es dort, Kassensturz selbst bekommt es nie. Widerrufen kannst du es jederzeit bei Yahoo."
+    "Das App-Passwort gibst du nur hier im Terminal ein. Es kommt in einen eigenen, geschützten Ordner auf deinem Mac, "
+    "den nur der Abholer lesen darf; Kassensturz selbst kommt nie heran. Widerrufen kannst du es jederzeit bei Yahoo."
 )
 REVOKE = (
     "Widerrufe das App-Passwort jetzt auch bei Yahoo: login.yahoo.com → Kontoinformationen → Kontosicherheit → "
@@ -166,19 +168,12 @@ def login_test(ctx: setup_mac.Context, address: str, password: str) -> tuple:
     return login_probe(ctx, params, False, address, password) or "internal", False, reason
 
 
-def store_app_password(tools: macos.Tools, address: str, password: str) -> bool:
-    """Into the login keychain through `security -i` with the command on stdin (never in argv). An older
-    item for this address is deleted first, so the presence check afterwards proves this write."""
+def store_app_password(paths: setup_mac.Paths, address: str, password: str) -> bool:
+    """Into the fetcher's own file (0600 in a 0700 folder outside everything the server may read), written
+    atomically without following links. True when the file is there afterwards."""
     if not setup_mac.MAIL_ADDRESS.fullmatch(address) or not APP_PASSWORD.fullmatch(password):
         return False
-    setup_mac.delete_mail_secret(tools, address)
-    # Every value is from a safe alphabet (checked above), so plain double quotes are enough.
-    command = (f'add-generic-password -s "{setup_mac.MAIL_SERVICE}" -a "{address}" -l "{KEYCHAIN_LABEL}" '
-               f'-j "{KEYCHAIN_COMMENT}" -w "{password}"\n')
-    result = tools.run([macos.SECURITY, "-i"], input_text=command, timeout=20)
-    if result.error:
-        return False
-    return tools.keychain_item_exists(address, setup_mac.MAIL_SERVICE).state == "present"
+    return setup_mac.write_mail_secret(paths, password)
 
 
 def write_settings(paths: setup_mac.Paths, address: str, sandbox: bool, reason: Optional[str]) -> None:
@@ -252,15 +247,18 @@ def set_up(ctx: setup_mac.Context) -> int:
         ui.say("Es wurde nichts gespeichert.")
         return 1
     ui.say("Die Anmeldung klappt, und Yahoo hat das Postfach nur zum Lesen geöffnet.")
-    stored = store_app_password(tools, address, password)
+    stored = store_app_password(paths, address, password)
     del password
     if not stored:
-        ui.say("Das App-Passwort ließ sich nicht im Schlüsselbund speichern. Ist der Mac entsperrt? Dann noch einmal: "
-               "kassensturz yahoo einrichten")
+        ui.say(f"Das App-Passwort ließ sich nicht speichern. Liegt an der Stelle {paths.mail_secret_dir} etwas "
+               "anderes als ein eigener Ordner? Dann bitte entfernen und noch einmal: kassensturz yahoo einrichten")
         return 1
-    ui.say("Das App-Passwort liegt jetzt im Schlüsselbund deines Macs.")
-    if old_address and old_address.lower() != address.lower():
-        setup_mac.delete_mail_secret(tools, old_address)
+    ui.say("Das App-Passwort liegt jetzt im geschützten Ordner des Abholers.")
+    # An app password of an older installation in the login keychain is deleted (never read): nothing lingers.
+    for item in {old_address, address} - {None}:
+        setup_mac.delete_mail_secret(tools, item)
+    if setup_mac.delete_mail_secret(tools) == "deleted":
+        ui.say("Das alte App-Passwort im Schlüsselbund ist gelöscht.")
     prepare_spool(paths)
     write_settings(paths, address, sandbox, reason)
     started = _now()
@@ -280,7 +278,7 @@ def set_up(ctx: setup_mac.Context) -> int:
 def remove(ctx: setup_mac.Context) -> int:
     ui = ctx.ui
     ui.heading("Abholer für Yahoo-Belege entfernen")
-    if not ui.confirm("Den Abholer entfernen? Sein App-Passwort wird aus dem Schlüsselbund gelöscht.", default=False):
+    if not ui.confirm("Den Abholer entfernen? Sein App-Passwort wird von diesem Mac gelöscht.", default=False):
         ui.say("Abgebrochen. Nichts verändert.")
         return 1
     for line in setup_mac.remove_mail(ctx):
@@ -296,16 +294,15 @@ def show_status(ctx: setup_mac.Context) -> int:
     info = mail_import.status(paths.data, home=paths.home)
     if not info["configured"]:
         ui.say(info["text"])
+        ui.say("Einrichten: " + mail_import.SETUP_COMMAND)
         return 1
-    address = setup_mac.mail_agent_address(paths)
     loaded = tools.agent_state(setup_mac.MAIL_LABEL).state == "loaded"
-    key = tools.keychain_item_exists(address, setup_mac.MAIL_SERVICE).state if address else "absent"
-    ui.say(f"Postfach: {info['address']}")
+    key = "present" if setup_mac.mail_secret_present(paths) else "absent"
+    ui.say(f"Postfach: {info['address'] or '…'}")
     ui.say("Hintergrunddienst: läuft alle 30 Minuten." if loaded else
            "Hintergrunddienst: nicht geladen. Neu einrichten: kassensturz yahoo einrichten")
-    ui.say({"present": "App-Passwort: liegt im Schlüsselbund.",
-            "absent": "App-Passwort: fehlt im Schlüsselbund. Neu einrichten: kassensturz yahoo einrichten"}.get(
-        key, "App-Passwort: ob es im Schlüsselbund liegt, ließ sich nicht prüfen."))
+    ui.say({"present": "App-Passwort: liegt im geschützten Ordner des Abholers.",
+            "absent": "App-Passwort: fehlt. Neu einrichten: kassensturz yahoo einrichten"}[key])
     ui.say("Sandbox: an." if info["sandbox"] else "Sandbox: aus (deine Entscheidung bei der Einrichtung).")
     ui.say(info["text"])
     waiting = mail_import.pending_count(paths.data)

@@ -96,16 +96,20 @@ def budget_total(items: list[dict]) -> dict:
     return {"available": available, "spent": spent, "left": available - spent, "count": len(top)}
 
 
+SUGGESTION_PERIODS = 6  # the one window for „üblich“ everywhere (lead decision 8): Ausgaben, Hilfe, budget sheet
+
+
 def suggestions(db: Database, today: Optional[date] = None) -> list[dict]:
     """Budget proposals for the largest spending groups without a budget: their average over the
-    last three complete periods (Gehaltsmonate) inside the imported history."""
+    last six complete periods (Gehaltsmonate) inside the imported history (fewer when the history is shorter) –
+    the same window as „üblich“ everywhere else."""
     today = today or date.today()
     first = first_booking(db)
     if first is None:
         return []
     classifier = Classifier(db)
     months = []
-    for period in period_list(db, today, 3)[1:4]:
+    for period in period_list(db, today, SUGGESTION_PERIODS)[1:SUGGESTION_PERIODS + 1]:
         if period.start < first:
             break
         summary = summarize(db, period.start, period.end, classifier)

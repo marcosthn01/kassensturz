@@ -216,7 +216,7 @@ def serve_target(config) -> str:
 
 @dataclass(frozen=True)
 class DeviceReport:
-    problems: tuple  # each blocks until `kassensturz geraete` or `kassensturz setup`
+    problems: tuple  # each blocks until `kassensturz geraete` or `kassensturz setup` (plain sentences, no command)
     new_nodes: tuple  # unpinned devices of the owner (warn)
     setup_needed: bool  # host or owner changed: `kassensturz setup`
 
@@ -227,14 +227,13 @@ def device_report(pins: Pins, status: macos.TailnetStatus) -> DeviceReport:
     problems: list = []
     setup_needed = False
     if pins.host != status.host:
-        problems.append(f"Dein Mac heißt in Tailscale jetzt {status.host} (eingerichtet war {pins.host}). "
-                        "Am Mac: kassensturz setup")
+        problems.append(f"Dein Mac heißt in Tailscale jetzt {status.host} (eingerichtet war {pins.host}).")
         setup_needed = True
     if pins.owner_login.casefold() != status.owner_login.casefold():
-        problems.append(f"Tailscale ist mit einem anderen Konto angemeldet ({status.owner_login}). Am Mac: kassensturz setup")
+        problems.append(f"Tailscale ist mit einem anderen Konto angemeldet ({status.owner_login}).")
         setup_needed = True
     if pins.self_stable_id and pins.self_stable_id != status.self_node.stable_id:
-        problems.append("Dieser Mac ist in Tailscale ein neues Gerät. Am Mac: kassensturz setup")
+        problems.append("Dieser Mac ist in Tailscale ein neues Gerät.")
         setup_needed = True
     owner_of_ip: dict = {}
     for node in (status.self_node, *status.peers):
@@ -248,21 +247,21 @@ def device_report(pins: Pins, status: macos.TailnetStatus) -> DeviceReport:
         node = status.by_stable_id(device.stable_id)
         label = device.name or device.stable_id
         if node is None:
-            problems.append(f"Das freigegebene Gerät „{label}“ gibt es in Tailscale nicht mehr. Am Mac: kassensturz geraete")
+            problems.append(f"Das freigegebene Gerät „{label}“ gibt es in Tailscale nicht mehr.")
             continue
         now_ips = {_ip(ip) for ip in node.ips}
         if not set(device.ips) <= now_ips:
-            problems.append(f"„{label}“ hat neue Tailscale-Adressen. Am Mac: kassensturz geraete")
+            problems.append(f"„{label}“ hat neue Tailscale-Adressen.")
         if node.user_id != status.owner_user_id or node.tagged or node.shared:
-            problems.append(f"„{label}“ gehört nicht mehr zu deinem Tailscale-Konto. Am Mac: kassensturz geraete")
+            problems.append(f"„{label}“ gehört nicht mehr zu deinem Tailscale-Konto.")
         for ip in device.ips:
             other = owner_of_ip.get(ip)
             if other is not None and other.stable_id != device.stable_id:
-                problems.append(f"Eine Adresse von „{label}“ gehört jetzt dem Gerät „{other.name}“. Am Mac: kassensturz geraete")
+                problems.append(f"Eine Adresse von „{label}“ gehört jetzt dem Gerät „{other.name}“.")
     if pins.mac_pinned:
         now_self = {_ip(ip) for ip in status.self_node.ips}
         if not set(pins.self_ips) <= now_self:
-            problems.append("Dieser Mac hat neue Tailscale-Adressen. Am Mac: kassensturz geraete")
+            problems.append("Dieser Mac hat neue Tailscale-Adressen.")
     new_nodes = tuple(n for n in status.owner_nodes(include_self=False) if n.stable_id not in pinned_ids)
     return DeviceReport(tuple(dict.fromkeys(problems)), new_nodes, setup_needed)
 

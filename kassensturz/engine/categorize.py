@@ -13,7 +13,7 @@ from typing import Optional
 from ..db import Database, utcnow
 from .merchants import Merchant, normalize_merchant
 from .taxonomy import FALLBACK_EXPENSE, FALLBACK_INCOME, Categories
-from .text import fold
+from .text import alnum_key, fold, mask_ibans_in_text, squash
 
 # Keyword lists run on the folded "counterparty purpose booking-text". First match wins.
 _INCOME_FIRST = [
@@ -129,6 +129,14 @@ def match_text(tx: dict) -> str:
     return fold(f"{tx.get('counterparty') or ''} {tx.get('purpose') or ''} {tx.get('booking_text') or ''}")
 
 
+def override_merchant(text: str) -> Merchant:
+    """The merchant the owner typed for one booking (api-contract §3.4), verbatim (spaces squeezed): its key is its
+    own letters and digits, its category guess the brand's (if the text names a brand), no payment service."""
+    name = squash(text)[:80]
+    brand = normalize_merchant(name, "")
+    return Merchant(name, alnum_key(name)[:40] or "unbekannt", brand.category, None)
+
+
 def normalize_and_categorize(db: Database, *, only_new: bool = False) -> int:
     """Fill merchant fields and categories. Returns the number of changed transactions.
 
@@ -150,10 +158,13 @@ def normalize_and_categorize(db: Database, *, only_new: bool = False) -> int:
     for tx in rows:
         before = (tx["merchant"], tx["merchant_key"], tx["category_id"], tx["category_src"])
         if tx["merchant_override"]:
-            # Named by the user or taken from a matching receipt e-mail.
-            merchant = normalize_merchant(tx["merchant_override"], "")
+            # Named by the owner (or, brand-normalised, by a matching receipt e-mail): used exactly as written.
+            # „Rossmann Drogerie“ stays „Rossmann Drogerie“; only the category guess comes from the brand table.
+            merchant = override_merchant(tx["merchant_override"])
         else:
             merchant = normalize_merchant(tx["counterparty"] or "", tx["purpose"] or "")
+        # A merchant name is shown in many places: an IBAN in a text it came from never appears there in full.
+        merchant = Merchant(mask_ibans_in_text(merchant.name), merchant.key, merchant.category, merchant.via)
         tx["merchant_key"] = merchant.key
         category_id, src = tx["category_id"], tx["category_src"]
         if src not in ("user", "transfer"):

@@ -23,13 +23,13 @@ import {
   api, ApiError, endEpoch, idleSince, lastContact, lockSession, logout, onApi, setPasswordPrompt, setSessionActive,
 } from "./lib/api.js";
 import {
-  $, busy, closeAllSheets, closeMenus, emptyState, html, icon, LOGO, mount, noteNavigation, segmented, sheet, shellState, showError,
+  $, busy, closeAllSheets, closeMenus, emptyState, html, icon, LOGO, menu, mount, noteNavigation, sheet, shellState, showError,
 } from "./lib/dom.js";
 import { timeHM } from "./lib/format.js";
 import { followJob } from "./lib/jobs.js";
 import { showWelcome, welcomeDue } from "./lib/onboarding.js";
 import { checkPushSubscription } from "./lib/push.js";
-import { invalidateCaches } from "./lib/shared.js";
+import { commandBlock, invalidateCaches } from "./lib/shared.js";
 
 // ---------------------------------------------------------------------------- routes (§2.3, §2.4)
 
@@ -145,6 +145,9 @@ let headerObserver = null;
 let firstRender = true;
 const tabMemory = {};
 const scrollMemory = new Map();
+/** What a page keeps for its next visit, in memory only (app.remember), e.g. how many rows were loaded. */
+const pageMemory = new Map();
+let welcomeShown = false;
 const reducedMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 const wide = () => window.matchMedia?.("(min-width: 1000px)").matches;
 
@@ -211,6 +214,13 @@ export const app = {
   },
   /** {demo, test_instance, has_data, intro_seen}, refreshed on every refresh(). */
   state: shellState,
+  /**
+   * Keep a little state for the page's next visit (in memory only, gone with every wipe): Buchungen
+   * keeps how many rows it had loaded, so going back to it restores the same rows and place.
+   */
+  remember(path, data) {
+    if (typeof path === "string" && data && typeof data === "object") pageMemory.set(path, { ...pageMemory.get(path), ...data });
+  },
 };
 
 // ---------------------------------------------------------------------------- shell markup
@@ -225,6 +235,8 @@ export function themeValue() {
   return theme === "light" || theme === "dark" ? theme : "auto";
 }
 
+const THEME_LABELS = Object.freeze({ auto: "Automatisch", light: "Hell", dark: "Dunkel" });
+
 function shell() {
   const sideLinks = TABS.map((t) => html`<a class="side-link" href="#/${t.key}" data-nav="${t.key}">${tabIcon(t.icon)}<span>${t.label}</span></a>`);
   const tabs = TABS.map((t) => html`<a href="#/${t.key}" data-nav="${t.key}">${tabIcon(t.icon)}<span>${t.label}</span></a>`);
@@ -236,14 +248,21 @@ function shell() {
         <div class="side-spacer"></div>
         <a class="side-link" href="#/einstellungen" data-nav="einstellungen">${icon("gear", { cls: "ti-line" })}${icon("gear", { cls: "ti-fill" })}<span>Einstellungen</span></a>
         <div class="side-foot">
-          ${segmented({ name: "theme", label: "Darstellung", fit: true, value: themeValue(), options: [{ value: "auto", label: "Automatisch" }, { value: "light", label: "Hell" }, { value: "dark", label: "Dunkel" }] })}
+          <button type="button" class="side-theme" data-side-theme aria-haspopup="menu" aria-expanded="false">
+            <span class="side-theme-label">Darstellung</span><span class="side-theme-value" data-side-theme-value>${THEME_LABELS[themeValue()]}</span>${icon("chevron-down", { size: 13, stroke: 2.4 })}</button>
           <div class="trust-line side-trust" data-trust></div>
         </div>
       </nav>
       <main class="main" id="main"><div class="page" id="view"></div></main>
       <nav class="tabbar" aria-label="Bereiche"><span class="tab-lens" aria-hidden="true"></span>${tabs}</nav>
     </div>`);
-  $("[data-seg=theme]").addEventListener("change", (event) => setTheme(event.detail.value));
+  // „Darstellung: Automatisch ⌄" – one menu row instead of three tiny segments (W48).
+  $("[data-side-theme]").addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    const now = themeValue();
+    const picked = await menu(button, Object.entries(THEME_LABELS).map(([value, label]) => ({ value, label, checked: value === now })), { label: "Darstellung" });
+    if (picked !== undefined) setTheme(picked);
+  });
   syncThemeColor();
   renderTrust();
 }
@@ -298,15 +317,8 @@ function syncThemeColor() {
     const value = theme === "dark" ? "#000000" : theme === "light" ? "#f2f2f7" : dark ? "#000000" : "#f2f2f7";
     meta.setAttribute("content", value);
   });
-  const seg = $("[data-seg=theme]");
-  if (seg) {
-    const index = ["auto", "light", "dark"].indexOf(themeValue());
-    seg.style.setProperty("--i", index);
-    seg.querySelectorAll("button").forEach((b, i) => {
-      b.setAttribute("aria-selected", i === index ? "true" : "false");
-      b.tabIndex = i === index ? 0 : -1;
-    });
-  }
+  const value = $("[data-side-theme-value]");
+  if (value) value.textContent = THEME_LABELS[themeValue()];
 }
 
 function markNav(route) {
@@ -340,7 +352,7 @@ function pageRoute(route, module) {
   const parts = legacy ? route.legacy : route.parts;
   return {
     name: parts[0] || "", parts, path: parts.join("/"), query: route.query, hash: route.hash,
-    tab: route.tab, params: route.params, parent: route.parent,
+    tab: route.tab, params: route.params, parent: route.parent, restore: route.restore || null,
   };
 }
 
@@ -457,7 +469,7 @@ async function renderRoute({ keepScroll = false, refresh = false } = {}) {
   const pathChanged = !prev || route.path !== prev.path;
   const dir = refresh ? null : direction(prev, route);
   if (pathChanged) {
-    closeAllSheets();
+    closeAllSheets(); // keeps a sheet that must be answered (the welcome sheet)
     closeMenus();
     if (!refresh) noteNavigation();
     if (prev && !prev.parent) scrollMemory.set(prev.path, window.scrollY);
@@ -471,12 +483,24 @@ async function renderRoute({ keepScroll = false, refresh = false } = {}) {
   markNav(route);
 
   const scrollY = window.scrollY;
-  const restore = restoreScrollNext && !route.parent;
+  // A tab tap back to a root page, or a pop (‹ back, browser back) to a page whose place was kept:
+  // the place comes back once the page has drawn its content, not at swap time (it would clamp).
+  // The page sees `route.restore` ({y, rows, skip}) and may set `skip` when it cannot draw the same
+  // content again (Buchungen: the rows it had loaded).
+  const restoreInfo = !keepScroll && !refresh && !route.parent && (restoreScrollNext || dir === "pop") && scrollMemory.has(route.path)
+    ? { y: scrollMemory.get(route.path) || 0, rows: Number(pageMemory.get(route.path)?.rows) || 0, skip: false, done: false }
+    : null;
   restoreScrollNext = false;
+  route.restore = restoreInfo;
   const view = document.createElement("div");
   view.className = "page is-pending";
   old.after(view);
   const record = { view, cleanup: null, settled: false, swapped: false, retired: false, dead: false };
+  const placeScroll = () => {
+    if (!restoreInfo || restoreInfo.done || !record.swapped || !record.settled || token !== renderToken) return;
+    restoreInfo.done = true;
+    if (!restoreInfo.skip) window.scrollTo(0, restoreInfo.y);
+  };
 
   let revealed = false;
   /** Put the new view on screen; the previous page's cleanup runs once its view is gone. */
@@ -495,8 +519,8 @@ async function renderRoute({ keepScroll = false, refresh = false } = {}) {
     view.id = "view";
     if (previous !== record) retire(previous);
     if (fromOutside && !wide()) view.classList.add("modal-enter");
-    const y = keepScroll ? scrollY : restore ? scrollMemory.get(route.path) || 0 : 0;
-    window.scrollTo(0, y);
+    window.scrollTo(0, keepScroll ? scrollY : 0);
+    placeScroll();
   };
   const reveal = () => {
     if (revealed || token !== renderToken) return;
@@ -577,6 +601,7 @@ async function renderRoute({ keepScroll = false, refresh = false } = {}) {
   legacyShim(view, route, module);
   wireHeader(view);
   reveal();
+  placeScroll(); // the view was put on screen by the 300 ms timer before its content was there
   firstRender = false;
   // A page that finished rendering after the swap may need the header wired again.
   requestAnimationFrame(() => token === renderToken && wireHeader(view));
@@ -657,11 +682,15 @@ async function loadState() {
 
 async function maybeWelcome() {
   if (mode !== "shell" || !welcomeDue()) return;
+  // Shown again (it was swept away by an idle lock before it was answered): the demo choice only
+  // marks it seen and keeps the page the person is on.
+  const again = welcomeShown;
+  welcomeShown = true;
   const choice = await showWelcome();
   if (mode !== "shell") return;
   if (choice === "connect") app.navigate("#/konten/verbinden");
   else if (choice === "demo") {
-    if (current?.path === "start") app.refresh();
+    if (again || current?.path === "start") app.refresh();
     else app.navigate("#/start");
   }
 }
@@ -680,7 +709,8 @@ function wipeDom() {
   headerObserver?.disconnect();
   headerObserver = null;
   try {
-    closeAllSheets();
+    // Every sheet, also the welcome; silently: a focused field that goes away must not save anything.
+    closeAllSheets({ all: true, silent: true });
     closeMenus();
   } catch {
     /* the elements go below anyway */
@@ -698,6 +728,7 @@ function wipeDom() {
   restoreScrollNext = false;
   for (const key of Object.keys(tabMemory)) delete tabMemory[key];
   scrollMemory.clear();
+  pageMemory.clear();
   invalidateCaches();
   shellState.attention = 0;
   window.scrollTo(0, 0);
@@ -756,7 +787,11 @@ function onVisible() {
 
 // ---------------------------------------------------------------------------- screens
 
-const TEST_NOTE = "Mit Beispieldaten zum Ausprobieren. Bankverbindungen sind hier aus. Nach 15 Minuten ohne Nutzung wird alles zurückgesetzt. Nimm hier nie dein echtes Passwort.";
+// The test copy's login notice (W25): one sentence for both timers; which password to type depends on
+// whether the server shows the public demo password or the owner chose one (KASSENSTURZ_INITIAL_PASSWORD).
+const TEST_NOTE = "Mit Beispieldaten zum Ausprobieren. Bankverbindungen sind hier aus. Nach 5 Minuten ohne Eingabe sperrt sie sich, nach 15 Minuten ohne Nutzung wird alles zurückgesetzt.";
+const TEST_OWN_PASSWORD = "Das Passwort für diese Testversion hast du beim Einrichten festgelegt. Nimm hier nie dein echtes Kassensturz-Passwort.";
+const TEST_DEMO_PASSWORD = "Nimm hier nie dein echtes Kassensturz-Passwort.";
 const WRONG_PASSWORD = "Das Passwort stimmt nicht.";
 
 function friendlyError(error) {
@@ -822,6 +857,7 @@ function showAuth({ setup = false, testInstance = false, demoPassword = null } =
   const demo = typeof demoPassword === "string" && demoPassword ? demoPassword : "";
   const note = testInstance ? html`<div class="callout warn auth-note">${icon("alert")}<div><div class="title">Testversion</div>
     <div class="text">${TEST_NOTE}</div>
+    <div class="text">${demo ? TEST_DEMO_PASSWORD : TEST_OWN_PASSWORD}</div>
     ${demo ? html`<div class="demo-pass"><span>Passwort der Testversion:<br><strong>${demo}</strong></span><button type="button" class="btn small" data-fill-demo>Einsetzen</button></div>` : ""}
     </div></div>` : "";
   const root = screen(html`<div class="card auth-card">
@@ -838,9 +874,9 @@ function showAuth({ setup = false, testInstance = false, demoPassword = null } =
         ${formError()}
         <button type="submit" class="btn primary block">${setup ? "Weiter" : "Anmelden"}</button>
       </form>
-      <p class="auth-foot">${icon("lock", { size: 14 })}<span>${setup
+      ${testInstance ? "" : html`<p class="auth-foot">${icon("lock", { size: 14 })}<span>${setup
         ? "Damit werden auch deine Bank-Zugänge verschlüsselt. Ohne das Passwort musst du sie neu einrichten."
-        : "Deine Bank-Zugänge sind mit diesem Passwort verschlüsselt. Nach 5 Minuten ohne Eingabe sperrt sich Kassensturz."}</span></p>
+        : "Deine Bank-Zugänge sind mit diesem Passwort verschlüsselt. Nach 5 Minuten ohne Eingabe sperrt sich Kassensturz."}</span></p>`}
     </div>`, setup ? "setup" : "login");
   const form = root.querySelector("[data-auth]");
   wireEyes(form);
@@ -924,17 +960,17 @@ const BLOCKED = {
   migration: {
     icon: "shield", tone: "warning", title: "Umstellung am Mac nötig",
     text: "Kassensturz zeigt erst wieder Daten, wenn die Umstellung auf die neue, sichere Version fertig ist.",
-    fix: "Am Mac im Terminal eingeben:", command: "kassensturz setup",
+    fix: "Die Umstellung machst du einmal am Mac. Aus Sicherheitsgründen geht das nur dort.", command: "kassensturz setup",
   },
   remote_lock: {
     icon: "lock", tone: "critical", title: "Notfall-Sperre ist aktiv",
     text: "Alle Anmeldungen sind beendet. Kassensturz zeigt auf keinem Gerät Daten.",
-    fix: "Aufheben kannst du sie nur am Mac im Terminal:", command: "kassensturz entsperren",
+    fix: "Aufheben kannst du sie nur am Mac – so kann sie niemand mit einem fremden Handy lösen.", command: "kassensturz entsperren",
   },
   password_change: {
     icon: "lock", tone: "warning", title: "Neues Passwort nötig",
     text: "Dein Kassensturz-Passwort ist zu schwach. Bis du es am Mac änderst, zeigt Kassensturz keine Daten.",
-    fix: "Am Mac im Terminal eingeben:", command: "kassensturz passwort",
+    fix: "Das neue Passwort legst du am Mac fest. Aus Sicherheitsgründen geht das nur dort.", command: "kassensturz passwort",
   },
   serve_unverified: {
     icon: "refresh", tone: "neutral", title: "Verbindung wird geprüft",
@@ -945,7 +981,7 @@ const BLOCKED = {
   unreachable: {
     icon: "phone", tone: "warning", title: "Von diesem Gerät nicht erreichbar",
     text: "Kassensturz ist von diesem Gerät aus nicht erreichbar.",
-    fix: "Ein Gerät freigeben kannst du nur am Mac im Terminal:", command: "kassensturz geraete hinzufuegen",
+    fix: "Ein neues Gerät lässt du am Mac zu. Aus Sicherheitsgründen geht das nur dort.", command: "kassensturz geraete hinzufuegen",
   },
   offline: {
     icon: "exclamation-circle", tone: "neutral", title: "Mac nicht erreichbar",
@@ -955,12 +991,12 @@ const BLOCKED = {
   self_check: {
     icon: "shield", tone: "critical", title: "Sicherheitsprüfung hat angeschlagen",
     text: "Kassensturz zeigt keine Daten, bis das Problem am Mac behoben ist.",
-    fix: "Mehr dazu am Mac im Terminal:", command: "kassensturz check",
+    fix: "Was los ist und wie du es behebst, zeigt dir der Mac.", command: "kassensturz check",
   },
   unknown: {
     icon: "shield", tone: "critical", title: "Kassensturz ist gesperrt",
     text: "Kassensturz zeigt gerade keine Daten.",
-    fix: "Mehr dazu am Mac im Terminal:", command: "kassensturz check",
+    fix: "Was los ist und wie du es behebst, zeigt dir der Mac.", command: "kassensturz check",
   },
 };
 
@@ -1085,7 +1121,7 @@ function showBlocked({ reason = "unknown", detail = "", emergency = null } = {})
       <p class="gate-text">${text}</p>
       ${result ? emergencySteps(result) : ""}
       ${bankPending ? bankForm() : ""}
-      ${fix ? html`<div class="gate-fix"><span class="gate-fix-label">So geht es weiter</span><span class="gate-fix-text">${fix}</span>${command ? html`<code class="gate-cmd">${command}</code>` : ""}</div>` : ""}
+      ${fix ? html`<div class="gate-fix"><span class="gate-fix-label">So geht es weiter</span><span class="gate-fix-text">${fix}</span>${command ? commandBlock(command, { lead: "" }) : ""}</div>` : ""}
       <button type="button" class="btn ${bankPending ? "plain" : "primary block"}" data-gate-retry>${spec.button || "Erneut prüfen"}</button>
       ${note ? html`<p class="gate-note">${note}</p>` : ""}
     </div>`, `blocked-${key}`);
@@ -1107,9 +1143,10 @@ function passwordSheet({ kind = "step_up", text = "" } = {}) {
   if (mode !== "shell") return Promise.resolve(false);
   const vault = kind === "vault";
   const title = vault ? "Passwort nötig" : "Mit Passwort bestätigen";
+  // Callers name the action („Einen neuen Apple-Pay-Link bestätigst du mit deinem Passwort."); no „ich" (W47).
   const lead = text || (vault
-    ? "Zum Entschlüsseln deiner Bank-Zugänge brauche ich einmal dein Passwort."
-    : "Zur Sicherheit brauche ich dafür noch einmal dein Passwort.");
+    ? "Um deine Bank-Zugänge zu entschlüsseln, gib einmal dein Passwort ein."
+    : "Bestätige das mit deinem Passwort.");
   const formId = `pw-sheet-${Date.now()}`;
   const s = sheet(title, html`<p class="sheet-lead-text">${lead}</p>
     <form id="${formId}" data-confirm method="post" action="/" novalidate>
@@ -1231,7 +1268,7 @@ async function start() {
     // The reason's German text comes with any data request: 503/423 {blocked, detail}.
     endEpoch();
     showBlocked({ reason: String(state.blocked) });
-    api.get("/api/onboarding", { passive: true }).then(() => start(), () => {});
+    api.get("/api/onboarding", { passive: true, outsideSession: true }).then(() => start(), () => {});
     return;
   }
   if (!state.setup) {

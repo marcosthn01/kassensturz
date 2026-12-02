@@ -21,7 +21,11 @@
 		<string>-D</string>
 		<string>SPOOL={SPOOL}</string>
 		<string>-D</string>
-		<string>KEYCHAINS={KEYCHAINS}</string>
+		<string>DATA={DATA}</string>
+		<string>-D</string>
+		<string>MAIL_SECRET={MAIL_SECRET}</string>
+		<string>-D</string>
+		<string>KEYCHAIN_FOLDER={KEYCHAIN_FOLDER}</string>
 		<string>-D</string>
 		<string>PYTHON={PYTHON}</string>
 		<string>-D</string>
@@ -44,6 +48,8 @@
 		<string>{ADDRESS}</string>
 		<key>KASSENSTURZ_MAIL_SPOOL</key>
 		<string>{SPOOL}</string>
+		<key>KASSENSTURZ_MAIL_SECRET_DIR</key>
+		<string>{MAIL_SECRET}</string>
 		<key>PATH</key>
 		<string>/usr/bin:/bin:/usr/sbin:/sbin</string>
 	</dict>

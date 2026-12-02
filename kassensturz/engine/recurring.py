@@ -307,10 +307,57 @@ def _typical_day(dates: list[date]) -> int:
     return int(statistics.median(plain))
 
 
+MANUAL_TOLERANCE = 0.2  # „Als Vertrag markieren“: later bookings within ±20 % of the contract amount belong to it
+
+
+def _manual_merchant_contracts(db: Database) -> list[dict]:
+    return db.all("SELECT * FROM contracts WHERE manual=1 AND merchant_key IS NOT NULL AND merchant_key<>'' "
+                  "AND user_state<>'ignored' ORDER BY id")
+
+
+def link_manual_contracts(db: Database, today: date) -> int:
+    """Contracts the owner made from a booking („Als Vertrag markieren“, api-contract §3.7) collect the later
+    bookings of the same account with the same merchant whose amount lies within ±20 % of the contract amount,
+    and then carry dates, payments and a price history like a detected contract. Returns the links made."""
+    linked = 0
+    for c in _manual_merchant_contracts(db):
+        interval = BY_KEY.get(c["interval"])
+        base = abs(c["amount_cents"])
+        where, params = "merchant_key=? AND status='booked' AND is_transfer=0 AND excluded=0", [c["merchant_key"]]
+        if c["account_id"]:
+            where += " AND account_id=?"
+            params.append(c["account_id"])
+        rows = db.all(f"SELECT id, booking_date, amount_cents, contract_id FROM transactions WHERE {where} "
+                      "ORDER BY booking_date, id", params)
+        for tx in rows:
+            same_way = (tx["amount_cents"] > 0) == (c["direction"] == "in")
+            if tx["contract_id"] is None and same_way and abs(abs(tx["amount_cents"]) - base) <= base * MANUAL_TOLERANCE:
+                db.execute("UPDATE transactions SET contract_id=? WHERE id=?", (c["id"], tx["id"]))
+                linked += 1
+        own = db.all("SELECT booking_date, amount_cents FROM transactions WHERE contract_id=? ORDER BY booking_date, id",
+                     (c["id"],))
+        if not own or interval is None:
+            continue
+        dates = [to_date(r["booking_date"]) for r in own]
+        amounts = [r["amount_cents"] for r in own]
+        history = _price_history(dates, amounts) if len(amounts) >= 2 else []
+        recent = sorted(amounts[-3:], key=abs)
+        due_day = c["due_day"] if interval.months else None
+        db.execute(
+            """UPDATE contracts SET first_date=?, last_date=?, occurrences=?, amount_cents=?, price_history=?, next_date=?,
+                                    status=? WHERE id=?""",
+            (dates[0].isoformat(), dates[-1].isoformat(), len(dates), recent[len(recent) // 2], json.dumps(history),
+             next_due(dates[-1], interval, due_day, c["direction"]).isoformat(), status_for(dates[-1], interval, today),
+             c["id"]))
+    return linked
+
+
 def detect_contracts(db: Database, today: Optional[date] = None) -> dict:
     """Detect and merge into the contracts table, link bookings. Returns counts."""
     today = today or date.today()
-    detected = detect(db, today)
+    # A merchant the owner marked as a contract himself is his: detection does not make a second one of it.
+    owned = {(c["direction"], c["merchant_key"]) for c in _manual_merchant_contracts(db)}
+    detected = [d for d in detect(db, today) if (d.direction, d.merchant_key) not in owned]
     existing = db.all("SELECT * FROM contracts WHERE manual=0")
     by_identity: dict[tuple[str, str, str], list[dict]] = {}
     for row in existing:
@@ -378,6 +425,7 @@ def detect_contracts(db: Database, today: Optional[date] = None) -> dict:
             "UPDATE transactions SET contract_id=NULL WHERE contract_id IS NOT NULL AND contract_id NOT IN (SELECT id FROM contracts WHERE manual=1)"
         )
         db.executemany("UPDATE transactions SET contract_id=? WHERE id=?", links)
+        link_manual_contracts(db, today)
         roll_manual_contracts(db, today)
     return {"contracts": len(detected), "new": new_count}
 

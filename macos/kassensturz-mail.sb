@@ -3,8 +3,8 @@
 ;;
 ;; The LaunchAgent de.kassensturz.mail (macos/de.kassensturz.mail.plist, filled in by
 ;; kassensturz/setup_mac.py) starts the fetcher every 30 minutes as
-;;   /usr/bin/sandbox-exec -D PROGRAM=… -D SPOOL=… -D KEYCHAINS=… -D PYTHON=… -D PYTHON_PREFIX=…
-;;       -D VENV_PYTHON=… -f <PROGRAM>/macos/kassensturz-mail.sb
+;;   /usr/bin/sandbox-exec -D PROGRAM=… -D SPOOL=… -D DATA=… -D MAIL_SECRET=… -D KEYCHAIN_FOLDER=…
+;;       -D PYTHON=… -D PYTHON_PREFIX=… -D VENV_PYTHON=… -f <PROGRAM>/macos/kassensturz-mail.sb
 ;;       <PROGRAM>/.venv/bin/python -I -B -c "<start code>" <PROGRAM> abholen
 ;; `kassensturz yahoo einrichten` runs its read-only login test the same way. Every parameter is an
 ;; absolute, resolved path; a missing parameter makes this profile invalid, so the fetcher does not
@@ -12,19 +12,22 @@
 ;;
 ;; Deny by default. Allowed are only:
 ;;   read          its own program files (the program folder with its .venv), the Python runtime,
-;;                 system libraries and certificates, and the login keychain files, which only
-;;                 /usr/bin/security reads to hand the fetcher its app password
+;;                 system libraries and certificates, and its own secret folder MAIL_SECRET
+;;                 (~/Library/Application Support/Kassensturz-Abholer: the app password, 0600)
 ;;   read + write  the spool folder ~/Kassensturz-Daten/mail-spool and nothing else: not the
 ;;                 Kassensturz database, not the vault, not the backups, not ~/.config
-;;   execute       Python itself and /usr/bin/security (reading the keychain item)
+;;   execute       Python itself; nothing else (no /usr/bin/security, no shell)
 ;;   network       outbound TCP to port 993 (IMAP over TLS) and name resolution; no listening
 ;;                 socket, no inbound connection, no other port (no mail can be sent: sending
 ;;                 would need port 465 or 587)
+;; Explicitly denied (security-model §3.24): the rest of the server's data folder DATA, the login
+;; keychains (KEYCHAIN_FOLDER, /Library/Keychains), the keychain service (securityd) and
+;; /usr/bin/security. So the fetcher cannot read the „Kassensturz Tresor" key, and the server's own
+;; profile cannot read the app password: neither process holds both secrets.
 ;;
-;; To verify on a real Mac (security-model §6 V23): this profile compiles; Python, TLS to
-;; imap.mail.yahoo.com:993 and /usr/bin/security find-generic-password work inside; the database,
-;; ~/.ssh and the canary are denied. If reading the keychain needs write access to KEYCHAINS on the
-;; real Mac, that is the one widening to make (like the server's profile, §3.22 as built).
+;; To verify on a real Mac (security-model §6 V23): this profile compiles; Python and TLS to
+;; imap.mail.yahoo.com:993 work inside; reading the app password file works; the database, ~/.ssh, the
+;; canary and `security find-generic-password -s "Kassensturz Tresor" -w` are denied.
 
 (version 1)
 (deny default)
@@ -33,11 +36,10 @@
 ;; Path lookups need stat() on parent folders. This reveals names and sizes, never file contents.
 (allow file-read-metadata)
 
-;; Read only: own program, runtime, system files, the keychain files for /usr/bin/security.
+;; Read only: own program, runtime, system files.
 (allow file-read*
     (subpath (param "PROGRAM"))
     (subpath (param "PYTHON_PREFIX"))
-    (subpath (param "KEYCHAINS"))
     (subpath "/System/Library")
     (subpath "/System/Cryptexes")
     (subpath "/System/Volumes/Preboot/Cryptexes")
@@ -45,12 +47,14 @@
     (subpath "/usr/share")
     (subpath "/private/etc")
     (subpath "/private/var/db/timezone")
-    (subpath "/private/var/db/mds")
-    (subpath "/Library/Keychains")
-    (literal "/usr/bin/security")
     (literal "/dev/null")
     (literal "/dev/random")
     (literal "/dev/urandom"))
+
+;; Read only: the fetcher's own secret folder with the app password (written by
+;; `kassensturz yahoo einrichten`; the server's profile denies it).
+(allow file-read*
+    (subpath (param "MAIL_SECRET")))
 
 ;; Python loads native modules (ssl, _hashlib) from its runtime.
 (allow file-map-executable
@@ -59,17 +63,25 @@
     (subpath "/System/Library")
     (subpath "/usr/lib"))
 
+;; Never: the server's data (database, vault, logs) and the login keychains. Comes before the spool
+;; rule below: the last matching rule wins, so only the spool inside DATA is open again.
+(deny file-read* file-write*
+    (subpath (param "DATA"))
+    (subpath (param "KEYCHAIN_FOLDER"))
+    (subpath "/Library/Keychains"))
+
 ;; Read and write: only the spool folder.
 (allow file-read* file-write*
     (subpath (param "SPOOL")))
 (allow file-write-data
     (literal "/dev/null"))
 
-;; Programs it may start: Python and /usr/bin/security. Nothing else, no shell.
+;; Programs it may start: Python only. Nothing else, no shell, never /usr/bin/security.
 (allow process-fork)
 (allow process-exec
     (literal (param "PYTHON"))
-    (literal (param "VENV_PYTHON"))
+    (literal (param "VENV_PYTHON")))
+(deny process-exec
     (literal "/usr/bin/security"))
 (allow process-info* (target self))
 (allow signal (target self))
@@ -82,10 +94,9 @@
     (remote tcp "*:993")
     (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
 
-;; System services for name resolution and for /usr/bin/security (exact list to confirm in V23).
+;; System services for name resolution and logging (exact list to confirm in V23). Not the keychain
+;; service: no keychain item can be read from inside, not even through the Security framework.
 (allow mach-lookup
-    (global-name "com.apple.SecurityServer")
-    (global-name "com.apple.securityd.xpc")
     (global-name "com.apple.system.opendirectoryd.libinfo")
     (global-name "com.apple.system.opendirectoryd.membership")
     (global-name "com.apple.dnssd.service")
@@ -94,5 +105,8 @@
     (global-name "com.apple.system.logger")
     (global-name "com.apple.cfprefsd.daemon")
     (global-name "com.apple.cfprefsd.agent"))
+(deny mach-lookup
+    (global-name "com.apple.SecurityServer")
+    (global-name "com.apple.securityd.xpc"))
 (allow ipc-posix-shm-read-data
     (ipc-posix-name "apple.shm.notification_center"))

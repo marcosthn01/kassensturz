@@ -73,7 +73,7 @@ export function showHomeScreenHelp() {
   return s.done.then((value) => value || "later");
 }
 
-function welcomeContent() {
+function welcomeContent(testInstance = false) {
   const salaryDay = new Date();
   salaryDay.setDate(salaryDay.getDate() + 23);
   return html`<div class="welcome">
@@ -94,7 +94,7 @@ function welcomeContent() {
     <ul class="welcome-points">
       <li>${icon("doc", { size: 28 })}<span><span class="p-title">Verträge im Blick</span><span class="p-text">Abos und feste Kosten erkennt Kassensturz von selbst – und hilft beim Kündigen.</span></span></li>
       <li>${icon("bell", { size: 28 })}<span><span class="p-title">Rechtzeitig Bescheid</span><span class="p-text">Gehalt da, Preiserhöhung, Kündigungsfrist: direkt aufs Handy.</span></span></li>
-      <li>${icon("lock", { size: 28 })}<span><span class="p-title">Nur lesen, nur für dich</span><span class="p-text">Kassensturz kann kein Geld bewegen. Deine Daten bleiben auf deinem Server.</span></span></li>
+      <li>${icon("lock", { size: 28 })}<span><span class="p-title">Nur lesen, nur für dich</span><span class="p-text">Kassensturz kann kein Geld bewegen. Deine Daten bleiben ${testInstance ? "in dieser Testversion" : "auf deinem Mac"}.</span></span></li>
     </ul>
   </div>`;
 }
@@ -116,7 +116,7 @@ function welcomeFoot({ testInstance, hasData }) {
 export function showWelcome({ replay = false } = {}) {
   const testInstance = Boolean(shellState.test_instance);
   const hasData = Boolean(shellState.has_data);
-  const s = sheet("", welcomeContent(), {
+  const s = sheet("", welcomeContent(testInstance), {
     detent: "large",
     dismissible: false,
     foot: welcomeFoot({ testInstance, hasData }),

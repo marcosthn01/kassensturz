@@ -90,7 +90,7 @@ def test_the_endpoint_pattern_reads_placeholders():
 # from the bank's name, so the web pattern has the placeholder.
 LABELS = [
     ("Bankverbindungen", (GUIDE, README), r'title: "Bankverbindungen"'),
-    ("„Bei der Bank freigeben“", (GUIDE, README), r'"Bei der Bank freigeben"'),
+    ("„Lesezugriff bei der Bank erlauben“", (GUIDE, README), r'"Lesezugriff bei der Bank erlauben"'),
     ("„Weiter zur DKB“", (GUIDE,), r">Weiter zur \$\{bank\}<"),
     ("„Zur DKB“", (GUIDE,), r">Zur \$\{bank\}</a>"),
     ("„Erneuern“", (GUIDE,), r'\? "Erneuern" :'),
@@ -157,7 +157,7 @@ TERMINAL_TEXTS = [
     "Deine Yahoo-Adresse",
     "App-Passwort von Yahoo",
     "Die Anmeldung klappt, und Yahoo hat das Postfach nur zum Lesen geöffnet.",
-    "Das App-Passwort liegt jetzt im Schlüsselbund deines Macs.",
+    "Das App-Passwort liegt jetzt im geschützten Ordner des Abholers.",
     "Yahoo hat die Anmeldung abgelehnt",
     "Den Abholer ohne Sandbox einrichten?",
     "Es gibt noch keine freigegebene Version von Kassensturz",

@@ -27,7 +27,7 @@
 
 .vt-results > .group-head:first-child { margin-top: 12px; }
 .vt-results > .group:first-child { margin-top: 12px; }
-.vt-group-head > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vt-group-head > :first-child { min-width: 0; overflow-wrap: break-word; }  /* wraps, never „…" (W08) */
 .vt-list-group + .group-head { margin-top: 24px; }
 
 /* one quiet line instead of an empty list */
@@ -59,16 +59,27 @@
 .vt-price-title svg { flex: none; margin-top: 2px; color: var(--warning-text); }
 .vt-price-text { margin: 6px 0 0; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink); }
 .vt-price-text + .vt-price-text { color: var(--ink-2); }
-.vt-price-btn { margin-top: 12px; background: var(--surface); color: var(--tint); }
+/* the plain „Wegen der Preiserhöhung kündigen" (W14): text button, the page has one Kündigungsschreiben button */
+.btn.plain.vt-price-btn { margin: 6px 0 -6px -8px; min-height: 44px; max-width: calc(100% + 8px); white-space: normal; text-align: left; }
+.vt-price-next { margin-top: 14px; }
+/* W29: the announcement's subject is third-party text, only under its own label */
+.vt-sender-label { margin: 8px 0 0; font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--ink-2); }
+.vt-sender-text { margin: 2px 0 0; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink); overflow-wrap: anywhere; }
 
-/* Kündigung */
-.vt-notice .form-group { margin-top: 0; }
-.vt-chiprow { padding-top: 12px; padding-bottom: 12px; }
-.vt-chiprow .chips { gap: 8px; }
+/* Kündigung: the question and the presets as an iOS radio list (W14) */
+.vt-notice .vt-question { margin-top: 4px; }
+.vt-notice .vt-question span { white-space: normal; }
+.item.vt-radio { cursor: pointer; }
+.item.vt-radio .title { white-space: normal; }
+.item.vt-radio > svg.icon.vt-check-mark:last-child { width: 20px; height: 20px; flex: none; color: var(--tint); visibility: hidden; }
+.item.vt-radio > input:checked + svg.icon.vt-check-mark:last-child { visibility: visible; }
+.item.vt-radio:has(input:focus-visible) { outline: 2px solid var(--tint); outline-offset: -2px; }
+.vt-notice .form-group.vt-notice-fields { margin-top: 12px; }
+.vt-notice .form-group[hidden] { display: none; }
 .vt-notice .form-row input[type="date"] { -webkit-appearance: none; appearance: none; min-width: 0; }
 .vt-computed { min-height: 52px; }
 .vt-computed .title { white-space: normal; }
-.vt-computed::before, .vt-notice .form-row + .vt-computed::before {
+.vt-notice .form-row:not([hidden]) ~ .vt-computed::before {
   content: ""; position: absolute; top: 0; left: 16px; right: 0; border-top: 0.5px solid var(--separator);
 }
 
@@ -125,6 +136,8 @@
 .vt-ph { background: var(--warning-soft); color: var(--ink); border-radius: var(--r-xs); padding: 0 2px; }
 .vt-letter .section-foot a { color: var(--tint); }
 .vt-letter-sheet .sheet-foot .btn svg { width: 18px; height: 18px; }
+.vt-mail-hint { margin: 4px 0 2px; text-align: center; font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--ink-2); }
+.vt-mail-hint[hidden] { display: none; }
 
 @media (forced-colors: active) {
   .vt-price { border: 1px solid CanvasText; }
@@ -141,7 +154,4 @@
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden;
   white-space: normal; overflow-wrap: break-word; -webkit-hyphens: auto; hyphens: auto;
 }
-.vt-tail { white-space: nowrap; }
-.vt-tail > .shared-glyph { display: inline-block; margin-left: 4px; vertical-align: -1px; color: var(--ink-2); }
-.vt-tail > .shared-glyph svg { display: block; width: 14px; height: 14px; }
 .vt-how .item .title { white-space: normal; }

@@ -689,7 +689,11 @@ def test_profile_writes_only_data_backups_and_keychains():
     writes = re.findall(r"\(allow file-read\* file-write\*(.*?)\)\n\(", rules, re.S)
     assert len(writes) == 1
     assert set(re.findall(r'\(param "([A-Z_]+)"\)', writes[0])) == {"DATA", "BACKUPS", "KEYCHAINS"}
-    assert "file-write*" not in rules.replace("(allow file-read* file-write*", "")
+    # The only other rule naming file-write*: the explicit deny of the Yahoo app password (security-model §3.24).
+    others = rules.replace("(allow file-read* file-write*", "").replace("(deny file-read* file-write*", "")
+    assert "file-write*" not in others
+    assert rules.count("(deny file-read* file-write*") == 1
+    assert rules.index("(allow file-read* file-write*") < rules.index("(deny file-read* file-write*")
 
 
 def test_profile_parameters_match_the_launchagent(mac):

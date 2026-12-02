@@ -225,8 +225,10 @@ const api = (page, method, path, body) => page.evaluate(async ({ method, path, b
     })));
     check("ausgaben_hero_only_fixed_costs", ausgaben.delta === "mehr als üblich – nur durch feste Kosten", JSON.stringify(ausgaben));
     check("ausgaben_row_only_fixed_costs", /1\.650 € mehr durch feste Kosten$/.test(ausgaben.firstRow || ""), JSON.stringify(ausgaben));
-    check("ausgaben_explain_running", /bis zum gleichen Tag, Verträge nach ganzen (Gehaltsmonaten|Monaten)\.$/.test(ausgaben.explain || ""), JSON.stringify(ausgaben));
-    check("ausgaben_budgets_total_from_server", ausgaben.budgets === "Noch 123 € in 3 Budgets", JSON.stringify(ausgaben));
+    // W09: the short explain (the Hilfe keeps the long one); lead:budget-count: every listed budget counts (4 rows,
+    // one nested), the sum stays the server's total.
+    check("ausgaben_explain_running", /^Üblich = Schnitt der letzten 6 (Gehaltsmonate|Monate) bis zum gleichen Tag\.$/.test(ausgaben.explain || ""), JSON.stringify(ausgaben));
+    check("ausgaben_budgets_total_from_server", ausgaben.budgets === "Noch 123 € in 4 Budgets", JSON.stringify(ausgaben));
     mode = "flexible";
     await go(page, "#/buchungen", ".tx-row, .empty-state");
     await go(page, "#/ausgaben", ".hero-delta");
@@ -301,7 +303,7 @@ const api = (page, method, path, body) => page.evaluate(async ({ method, path, b
     const settings = (await api(page, "GET", "/api/settings")).json || {};
     await go(page, "#/einstellungen", ".ms-footer");
     const footer = await text(page, "#view .ms-footer");
-    check("einstellungen_footer_version", typeof settings.version === "string" && footer.startsWith(`Kassensturz ${settings.version} · Deine Daten liegen nur auf deinem Server.`), footer);
+    check("einstellungen_footer_version", typeof settings.version === "string" && footer.startsWith(`Kassensturz ${settings.version} · Deine Daten liegen nur auf deinem Mac.`), footer);
     let offSettings = await rewrite(page, "/api/settings", (d) => Object.assign(d, { version: "<img src=x onerror=alert(1)>" }));
     await go(page, "#/buchungen", ".tx-row, .empty-state");
     await go(page, "#/einstellungen", ".ms-footer");
@@ -315,10 +317,45 @@ const api = (page, method, path, body) => page.evaluate(async ({ method, path, b
 
     // ------------------------------------------------------------------ Sicherheit: neutral checks and the read-only device list
     await go(page, "#/einstellungen/sicherheit", ".ms-summary");
+    // W02: the order, the Mac-only settings in one sheet, commands only in the shared block (lead decisions 6, 7).
+    const layout = norm(await page.evaluate(() => {
+      const heads = [...document.querySelectorAll("#view h2.group-head")].map((h) => h.textContent.trim());
+      const prose = [...document.querySelectorAll("#view .meta, #view .ms-fix, #view .section-foot, #view .ms-summary-text")].map((e) => e.textContent);
+      return {
+        heads,
+        notfallBeforeDevices: heads.indexOf("Notfall-Sperre") >= 0 && heads.indexOf("Notfall-Sperre") < heads.indexOf("Angemeldete Geräte"),
+        inlineCommand: prose.filter((t) => /kassensturz [a-z]/.test(t)),
+        blocks: [...document.querySelectorAll("#view .cmd-block code.cmd-text")].map((c) => c.textContent.trim()),
+        copy: [...document.querySelectorAll("#view .cmd-copy[data-cmd-copy]")].map((b) => b.getAttribute("aria-label")),
+        macRow: Boolean(document.querySelector("#view [data-action=ms-mac]")),
+        noChevron: !document.querySelector("#view [data-action=ms-mac] .chev"),
+      };
+    }));
+    check("sicherheit_order_notfall_first", layout.notfallBeforeDevices && layout.macRow && layout.noChevron, JSON.stringify(layout));
+    check("sicherheit_commands_only_in_blocks", layout.inlineCommand.length === 0 && layout.blocks.includes("kassensturz entsperren")
+      && layout.blocks.every((b) => /^kassensturz [a-z0-9 -]+$/.test(b)) && layout.copy.every((l) => /^Befehl kassensturz .+ kopieren$/.test(l || "")), JSON.stringify(layout));
+    const openMac = async () => {
+      await page.click("#view [data-action=ms-mac]");
+      await page.waitForSelector(".ms-mac-sheet .ms-mac");
+      await page.waitForTimeout(300);
+    };
+    const closeSheet = async () => {
+      await page.keyboard.press("Escape");
+      await page.waitForTimeout(400);
+    };
+    await openMac();
+    const macSheet = norm(await page.evaluate(() => ({
+      heads: [...document.querySelectorAll(".ms-mac-sheet h2.group-head")].map((h) => h.textContent.trim()),
+      blocks: [...document.querySelectorAll(".ms-mac-sheet code.cmd-text")].map((c) => c.textContent.trim()),
+      note: [...document.querySelectorAll(".ms-mac-sheet .item .meta")].map((m) => m.textContent.trim()).find((t) => /Freigegebene Geräte/.test(t)) || "",
+    })));
+    await closeSheet();
+    check("sicherheit_mac_sheet", macSheet.heads.join("|") === "Passwort ändern|Nach einem Neustart|Freigegebene Geräte|Selbstprüfung"
+      && macSheet.blocks.includes("kassensturz passwort") && macSheet.blocks.includes("kassensturz check"), JSON.stringify(macSheet));
     const real = norm(await page.evaluate(() => ({
       neutral: [...document.querySelectorAll("#view .ms-check")].filter((r) => r.querySelector(".ms-dot-neutral")).map((r) => r.querySelector(".title")?.textContent.trim()),
-      note: [...document.querySelectorAll("#view .item .meta")].map((m) => m.textContent.trim()).find((t) => /Freigegebene Geräte/.test(t)) || "",
     })));
+    real.note = macSheet.note;
     check("sicherheit_neutral_check_dash", real.neutral.length >= 1 && real.neutral.every((t) => /Yahoo/.test(t)), JSON.stringify(real));
     check("sicherheit_devices_note", real.note === "Freigegebene Geräte gibt es nur in der Installation auf deinem Mac.", JSON.stringify(real));
     const seen = await daysAgo(page, 1);
@@ -329,16 +366,33 @@ const api = (page, method, path, body) => page.evaluate(async ({ method, path, b
       return d;
     });
     await go(page, "#/buchungen", ".tx-row, .empty-state");
-    await go(page, "#/einstellungen/sicherheit", ".ms-device");
+    await go(page, "#/einstellungen/sicherheit", ".ms-summary");
+    await openMac();
     const devices = norm(await page.evaluate(() => ({
-      rows: [...document.querySelectorAll("#view .ms-device")].map((r) => ({ title: r.querySelector(".title")?.textContent.trim(), meta: r.querySelector(".meta")?.textContent.trim(),
+      rows: [...document.querySelectorAll(".ms-mac-sheet .ms-device")].map((r) => ({ title: r.querySelector(".title")?.textContent.trim(), meta: r.querySelector(".meta")?.textContent.trim(),
         controls: r.querySelectorAll("button, a, input").length })),
       probe: [...document.querySelectorAll("#view .ms-check")].find((r) => /Testprüfung/.test(r.textContent))?.querySelector(".status-dot")?.className || "",
     })));
+    await closeSheet();
     check("sicherheit_devices_listed_read_only", devices.rows.length === 2 && devices.rows[0].title === "iPhone von Max" && /^iOS · zuletzt /.test(devices.rows[0].meta || "")
       && devices.rows[1].meta === "Dieser Mac · macOS" && devices.rows.every((r) => r.controls === 0), JSON.stringify(devices));
     check("sicherheit_neutral_only_when_ok", /warning/.test(devices.probe) && !/neutral/.test(devices.probe), JSON.stringify(devices));
     await offStatus();
+
+    // ------------------------------------------------------------------ Import: no sample account as Zielkonto (W01, lead decision 10)
+    const allAccounts = (await api(page, "GET", "/api/accounts")).json || [];
+    const demoNames = allAccounts.filter((a) => a.demo === 1 || a.demo === true).map((a) => a.name);
+    await go(page, "#/einstellungen/import?account=1", "[data-action=ms-target]");
+    const preset = await text(page, "#view [data-action=ms-target] .value");
+    const importFoot = await text(page, "#view .ms-block .section-foot");
+    await page.click("#view [data-action=ms-target]");
+    await page.waitForSelector(".popover .menu-item");
+    const targets = await page.evaluate(() => [...document.querySelectorAll(".popover .menu-item")].map((b) => b.textContent.trim()));
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(300);
+    check("import_target_without_demo", demoNames.length > 0 && targets[0] === "Automatisch erkennen" && !targets.some((t) => demoNames.includes(t))
+      && preset === "Automatisch erkennen", JSON.stringify({ demoNames, targets, preset }));
+    check("import_demo_note", /nie in den Beispielkonten/.test(importFoot || ""), importFoot);
 
     // ------------------------------------------------------------------ Verbindungen: Aus / 6 / 12 / 24 h and the consent length
     const connection = {
@@ -443,6 +497,22 @@ const api = (page, method, path, body) => page.evaluate(async ({ method, path, b
       note: /In der Testversion sind Bankverbindungen aus/.test(document.querySelector("#view .vb-empty, #view .vb-list")?.textContent || ""),
     }));
     check("verbindungen_test_copy_not_primary", testConnect.primary === false, JSON.stringify(testConnect));
+    // Sicherheit on the test copy (lead decision 3): Notfall-Sperre and „Auf allen Geräten abmelden" are off, never sent.
+    await rewrite(test.page, "/api/security/status", (d) => Object.assign(d, { mode: "test-instance" }));
+    const sent = [];
+    test.page.on("request", (r) => {
+      if (/^\/api\/(emergency|logout-everywhere)/.test(new URL(r.url()).pathname) && r.method() === "POST") sent.push(r.url());
+    });
+    await go(test.page, "#/einstellungen/sicherheit", ".ms-summary");
+    const testSecurity = norm(await test.page.evaluate(() => ({
+      off: [...document.querySelectorAll("#view .ms-off")].map((r) => ({ text: r.textContent.trim(), disabled: r.getAttribute("aria-disabled") })),
+      actions: document.querySelectorAll("#view [data-action=ms-emergency], #view [data-action=ms-everywhere]").length,
+      foot: [...document.querySelectorAll("#view .section-foot")].map((f) => f.textContent.trim()).filter((t) => /In der Testversion ausgeschaltet/.test(t)).length,
+    })));
+    for (const row of await test.page.$$("#view .ms-off")) await row.click().catch(() => {});
+    await test.page.waitForTimeout(400);
+    check("sicherheit_test_copy_off", testSecurity.off.length === 2 && testSecurity.off.every((r) => r.disabled === "true") && testSecurity.actions === 0
+      && testSecurity.foot === 2 && sent.length === 0, JSON.stringify({ testSecurity, sent }));
     await collectCsp(test.page);
     await test.context.close();
   } catch (error) {

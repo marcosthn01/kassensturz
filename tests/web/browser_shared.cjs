@@ -3,7 +3,7 @@
 //      when its view leaves (sequential tab switches, fast double taps, a page shown before its render
 //      finished, skipped transitions, no transitions, refresh, wipe);
 //   2. a menu() popover opened inside a sheet lies above the topmost sheet and below toasts;
-//   3. sheets: a 44 × 44 grabber that leaves the lead/trail buttons alone, a long title that ends in „…"
+//   3. sheets: a 44 × 44 grabber that leaves the lead/trail buttons alone, a long title that wraps (never „…")
 //      and never runs into the buttons (also at 130 % text);
 //   4. dom.js / charts.js / shared.js helpers: searchField target, copyText result, removable chips,
 //      lazy „Als Tabelle", attention rows, booking rows and the receipts in the booking sheet.
@@ -285,7 +285,7 @@ const settled = (page, prefix) => page.waitForFunction((p) => {
     await page.waitForFunction(() => window.__menu !== "pending");
     check("popover_tap_in_sheet_picks", (await page.evaluate(() => window.__menu)) === "j");
 
-    // 3. sheet head: grabber 44 × 44 that leaves lead/trail alone, long title with „…"
+    // 3. sheet head: grabber 44 × 44 that leaves lead/trail alone, a long title wraps (never „…")
     const head = async () => page.evaluate(() => {
       const sheetEl = window.__s2.element;
       const grab = sheetEl.querySelector(".sheet-grabber");
@@ -308,7 +308,9 @@ const settled = (page, prefix) => page.waitForFunction((p) => {
         area, insideSheet: top >= s.top - 0.5,
         grabberHit: document.elementFromPoint(g.left + g.width / 2, g.top + 30) === grab,
         leadHit: lead.contains(centre(lead)), trailHit: trail.contains(centre(trail)),
-        ellipsis: title.scrollWidth > title.clientWidth, apart: t.left >= l.right - 0.5 && t.right <= tr.left + 0.5,
+        // a long title is never cut: it wraps onto more lines between lead and trail
+        wraps: title.scrollWidth <= title.clientWidth + 1 && title.scrollHeight <= title.clientHeight + 1 && t.height > parseFloat(getComputedStyle(title).lineHeight) * 1.5,
+        apart: t.left >= l.right - 0.5 && t.right <= tr.left + 0.5,
       };
     });
     await page.evaluate(() => {
@@ -319,11 +321,11 @@ const settled = (page, prefix) => page.waitForFunction((p) => {
     let h = await head();
     check("sheet_grabber_44", h.area.w >= 44 && h.area.h >= 44 && h.insideSheet && h.grabberHit, JSON.stringify(h));
     check("sheet_grabber_leaves_buttons", h.leadHit && h.trailHit, JSON.stringify(h));
-    check("sheet_long_title", h.ellipsis && h.apart, JSON.stringify(h));
+    check("sheet_long_title", h.wraps && h.apart, JSON.stringify(h));
     await page.addStyleTag({ content: "html { font-size: 130% !important; }" });
     await page.waitForTimeout(100);
     h = await head();
-    check("sheet_long_title_text130", h.ellipsis && h.apart && h.leadHit && h.trailHit, JSON.stringify(h));
+    check("sheet_long_title_text130", h.wraps && h.apart && h.leadHit && h.trailHit, JSON.stringify(h));
     await page.evaluate(() => {
       document.querySelectorAll("style").forEach((s) => s.textContent.includes("130%") && s.remove());
       window.__s2.close();
@@ -494,15 +496,30 @@ const settled = (page, prefix) => page.waitForFunction((p) => {
       });
     }
     check("booking_sheet_receipts", sheetInfo && sheetInfo.head === "Belege aus dem Postfach" && sheetInfo.label === "Betreff (Text des Absenders)"
-      && sheetInfo.subject === "Ihre Bestellung <img src=x> bei Amazon" && !sheetInfo.img && /^amazon\.de · 20\. Nov\.( 2026)?$/.test(sheetInfo.meta || ""), JSON.stringify(sheetInfo));
+      && sheetInfo.subject === "Ihre Bestellung <img src=x> bei Amazon" && !sheetInfo.img && /^E-Mail von amazon\.de · 20\. Nov\.( 2026)?$/.test(sheetInfo.meta || ""), JSON.stringify(sheetInfo));
     await collectCsp(page);
     await context.close();
 
     // desktop sidebar: „Automatisch" is not cut at 1360 px; settings cells at 160 % text neither
     ({ context, page } = await newPage(browser, { options: { viewport: { width: 1360, height: 900 }, isMobile: false, hasTouch: false } }));
     await login(page, "#/einstellungen");
-    const sidebar = await page.evaluate(() => [...document.querySelectorAll('.sidebar [data-seg="theme"] > button')].map((b) => ({ text: b.textContent.trim(), cut: b.scrollWidth > b.clientWidth })));
-    check("sidebar_theme_not_cut", sidebar.length === 3 && sidebar.every((b) => !b.cut), JSON.stringify(sidebar));
+    // W48: one menu row „Darstellung  Automatisch ⌄" (no 3-segment control that shrinks to 11 px)
+    const sidebar = await page.evaluate(() => {
+      const row = document.querySelector(".sidebar [data-side-theme]");
+      if (!row) return null;
+      const box = row.getBoundingClientRect();
+      return { text: row.textContent.replace(/\s+/g, " ").trim(), cut: [...row.querySelectorAll("span")].some((s) => s.scrollWidth > s.clientWidth + 1), height: box.height,
+        segments: document.querySelectorAll('.sidebar [data-seg="theme"]').length };
+    });
+    let options = [];
+    if (sidebar) {
+      await page.click(".sidebar [data-side-theme]");
+      await page.waitForSelector(".popover .menu-item");
+      options = await page.evaluate(() => [...document.querySelectorAll(".popover .menu-item")].map((b) => b.textContent.trim()));
+      await page.keyboard.press("Escape");
+    }
+    check("sidebar_theme_not_cut", Boolean(sidebar) && /^Darstellung ?(Automatisch|Hell|Dunkel)$/.test(sidebar.text) && !sidebar.cut && sidebar.height >= 44
+      && sidebar.segments === 0 && options.join("|") === "Automatisch|Hell|Dunkel", JSON.stringify({ sidebar, options }));
     await collectCsp(page);
     await context.close();
     ({ context, page } = await newPage(browser));

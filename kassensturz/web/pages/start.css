@@ -14,6 +14,8 @@
   .st-grid { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 0 24px; align-items: start; }
   .st-side > .section:first-child { margin-top: 20px; }
   .st-side > .trust-line:first-child { margin-top: 20px; }
+  /* „Beispieldaten" already stands in the sidebar: say it once (W48) */
+  .trust-line.st-demo-trust { display: none; }
 }
 
 /* ---------------- Prognose card ---------------- */
@@ -33,6 +35,8 @@
 }
 .hint-wrap > .hint-x { position: absolute; top: 8px; right: 6px; margin: 0; z-index: 1; }
 .hint .body { gap: 2px; }
+/* a Hinweis title is the app's own fixed wording: never „…", it wraps */
+.hint .title { white-space: normal; overflow-wrap: break-word; }
 .hint .subject { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hint-wrap.is-collapsing, .st-setup.is-collapsing {
   overflow: hidden;
@@ -55,6 +59,8 @@ button.section-link { border: 0; background: none; padding: 0; cursor: pointer; 
 /* ---------------- Budgets and Konten ---------------- */
 .st-budget-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
 .st-budget-head > .tag { flex: none; }
+/* the category name wraps beside its tag instead of ending in „…" (larger text sizes) */
+.st-budget-head > .title { white-space: normal; overflow-wrap: break-word; }
 .st-budget .body > .meta, .st-goal .body > .meta, .st-budget-sum .meta { white-space: normal; }
 .st-goal-new .title { color: var(--tint); }
 .st-goal-new .meta { white-space: normal; }
@@ -82,5 +88,7 @@ button.section-link { border: 0; background: none; padding: 0; cursor: pointer; 
 
 /* ---------------- Hinweise page (§5.4) ---------------- */
 .hn-list > .group-head:first-child { margin-top: 24px; }
+/* the whole answer on the Hinweise page; the 2-line clamp is only for the Übersicht (§4.21) */
+.hn-list .hint .text { display: block; -webkit-line-clamp: unset; line-clamp: none; overflow: visible; }
 .pg-chart-card table.data td:first-child { white-space: nowrap; }
 .pg-chart-card table.data td:last-child { min-width: 9rem; }

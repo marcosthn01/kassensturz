@@ -23,6 +23,7 @@ import inspect
 import json
 import os
 import plistlib
+import secrets
 import re
 import shlex
 import shutil
@@ -35,7 +36,7 @@ import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from stat import S_ISDIR
+from stat import S_ISDIR, S_ISLNK, S_ISREG
 from typing import Any, Callable, Optional, Sequence
 
 from . import macos, update_scan
@@ -61,7 +62,13 @@ MAIL_PLIST_TEMPLATE = "de.kassensturz.mail.plist"
 MAIL_SERVICE = "kassensturz-yahoo"
 MAIL_SPOOL_NAME = "mail-spool"
 MAIL_CONFIG_NAME = "yahoo.json"
-MAIL_PARAMS = ("PROGRAM", "SPOOL", "KEYCHAINS", "PYTHON", "PYTHON_PREFIX", "VENV_PYTHON")
+MAIL_PARAMS = ("PROGRAM", "SPOOL", "DATA", "MAIL_SECRET", "KEYCHAIN_FOLDER", "PYTHON", "PYTHON_PREFIX", "VENV_PYTHON")
+# The fetcher's app password (security-model §3.24): one 0600 file in a 0700 folder that lies outside every folder
+# the server's sandbox may read (program, data, backups, ~/.config/kassensturz, ~/Library/Keychains). The server's
+# profile denies the folder explicitly by its name (a regex, so no new -D parameter: an update never leaves the
+# installed server LaunchAgent without one); the fetcher's profile allows reading only it, its program and its spool.
+MAIL_SECRET_DIR_NAME = "Kassensturz-Abholer"
+MAIL_SECRET_NAME = "app-passwort"
 # How the LaunchAgent and the login test start the fetcher: isolated (-I), no bytecode files (-B), the
 # program folder as the only extra import path. kassensturz/ itself never imports kassensturz_mail.
 MAIL_START = ("import sys; sys.path.insert(0, sys.argv[1]); "
@@ -199,6 +206,14 @@ class Paths:
     @property
     def mail_config(self) -> Path:
         return self.config / MAIL_CONFIG_NAME
+
+    @property
+    def mail_secret_dir(self) -> Path:
+        return self.home / "Library" / "Application Support" / MAIL_SECRET_DIR_NAME
+
+    @property
+    def mail_secret(self) -> Path:
+        return self.mail_secret_dir / MAIL_SECRET_NAME
 
     @property
     def private_dirs(self) -> tuple:
@@ -1144,6 +1159,13 @@ def sandbox_params(paths: Paths, tailscale_cli: str) -> dict:
             raise SetupError(f"Ungültiger Pfad für die Sandbox ({key}).")
         if key not in ("PYTHON", "VENV_PYTHON", "TAILSCALE", "SOCKET") and _is_ancestor_or_same(Path(value), home):
             raise SetupError(f"Die Sandbox würde deinen ganzen Benutzerordner freigeben ({key}). Abgebrochen.")
+    # The Yahoo fetcher's app password must lie outside everything the server may read (security-model §3.24); the
+    # profile also denies its folder by name, so this holds even if a folder above were ever widened.
+    secret = Path(os.path.realpath(paths.mail_secret_dir))
+    for key in ("PROGRAM", "DATA", "BACKUPS", "CONFIG", "KEYCHAINS", "PYTHON_PREFIX", "TAILSCALE_ROOT"):
+        if _is_ancestor_or_same(Path(params[key]), secret):
+            raise SetupError(f"Der Ordner des Yahoo-App-Passworts läge in einem Ordner, den Kassensturz lesen darf ({key}). "
+                             "Abgebrochen.")
     return params
 
 
@@ -1649,12 +1671,16 @@ def _start_agent(ctx: Context, params: dict, transport: str, sandbox: bool) -> b
 
 
 def mail_sandbox_params(paths: Paths) -> dict:
-    """The -D parameters of macos/kassensturz-mail.sb: absolute, resolved, none containing the home folder."""
+    """The -D parameters of macos/kassensturz-mail.sb: absolute, resolved, none containing the home folder.
+    DATA and KEYCHAIN_FOLDER are only ever denied in that profile (the spool inside DATA is allowed after the deny);
+    MAIL_SECRET is the one folder it may read besides its program and runtime."""
     python, prefix = resolved_python(paths)
     params = {
         "PROGRAM": os.path.realpath(paths.program),
         "SPOOL": os.path.join(os.path.realpath(paths.data), MAIL_SPOOL_NAME),
-        "KEYCHAINS": os.path.realpath(paths.keychains),
+        "DATA": os.path.realpath(paths.data),
+        "MAIL_SECRET": os.path.realpath(paths.mail_secret_dir),
+        "KEYCHAIN_FOLDER": os.path.realpath(paths.keychains),
         "PYTHON": os.fspath(python),
         "PYTHON_PREFIX": os.fspath(prefix),
         "VENV_PYTHON": os.fspath(paths.venv_python),
@@ -1743,6 +1769,18 @@ def mail_settings(paths: Paths) -> Optional[dict]:
     return data if isinstance(data, dict) and data.get("format") == "kassensturz-yahoo" else None
 
 
+MAIL_SECRET_MOVED = ("Abholer für Yahoo-Belege: Das App-Passwort liegt jetzt in einem eigenen Ordner, den nur der "
+                     "Abholer lesen kann – nicht mehr im Schlüsselbund. Gib es dafür bitte einmal neu ein: "
+                     "kassensturz yahoo einrichten")
+
+
+def mail_secret_missing(paths: Paths) -> bool:
+    """The fetcher is set up, but its app password file is missing (an installation from before the app password
+    moved out of the login keychain, security-model §3.24). The owner enters it once more; the old keychain item is
+    never read for this (the fetcher has no keychain access any more)."""
+    return mail_settings(paths) is not None and not mail_secret_present(paths)
+
+
 def refresh_mail_agent(ctx: Context) -> None:
     """`kassensturz setup` and updates: rewrite the fetcher's LaunchAgent with the current paths (a new
     Python runtime changes them), if the fetcher is set up. Nothing happens when it is not."""
@@ -1755,10 +1793,100 @@ def refresh_mail_agent(ctx: Context) -> None:
             ctx.ui.say("Abholer für Yahoo-Belege: Hintergrunddienst aktualisiert.")
     except SetupError as exc:
         ctx.ui.say(f"Abholer für Yahoo-Belege: {exc}")
+    if mail_secret_missing(ctx.paths):
+        ctx.ui.say(MAIL_SECRET_MOVED)
+
+
+class SecretError(Exception):
+    """The fetcher's secret folder or file is not what Kassensturz made (a link, someone else's, not a folder)."""
+
+
+def _secret_folder(paths: Paths) -> Path:
+    """The fetcher's 0700 secret folder, made if missing. Refuses a link, a non-folder and another owner."""
+    folder = paths.mail_secret_dir
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.mkdir(folder, 0o700)
+    except FileExistsError:
+        pass
+    info = os.lstat(folder)
+    if S_ISLNK(info.st_mode) or not S_ISDIR(info.st_mode):
+        raise SecretError("not a folder")
+    if hasattr(os, "getuid") and info.st_uid != os.getuid():
+        raise SecretError("foreign owner")
+    os.chmod(folder, 0o700)  # checked above: a real folder of this user, not a link
+    return folder
+
+
+def write_mail_secret(paths: Paths, password: str) -> bool:
+    """Store the Yahoo app password for the fetcher (security-model §3.24): written atomically into a new 0600
+    file (O_CREAT|O_EXCL|O_NOFOLLOW) inside the fetcher's 0700 folder, then renamed over ``app-passwort``. A link
+    in place of the folder or the file is refused, never followed. Only `kassensturz yahoo einrichten` calls this;
+    the fetcher alone reads the file, and the server's sandbox denies the whole folder."""
+    from .cli_yahoo import APP_PASSWORD
+
+    if not isinstance(password, str) or not APP_PASSWORD.fullmatch(password):
+        return False
+    try:
+        folder = _secret_folder(paths)
+        target = folder / MAIL_SECRET_NAME
+        if os.path.islink(target) or (os.path.lexists(target) and not target.is_file()):
+            raise SecretError("not a file")
+        temp = folder / f".{MAIL_SECRET_NAME}-{secrets.token_hex(6)}"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(temp, flags, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, (password + "\n").encode("ascii"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temp, target)
+    except (OSError, SecretError):
+        for leftover in paths.mail_secret_dir.glob(f".{MAIL_SECRET_NAME}-*") if paths.mail_secret_dir.is_dir() else ():
+            try:
+                leftover.unlink()
+            except OSError:
+                pass
+        return False
+    return mail_secret_present(paths)
+
+
+def mail_secret_present(paths: Paths) -> bool:
+    """The app password file is there: a regular 0600 file of this user in the 0700 folder (never followed)."""
+    try:
+        folder = os.lstat(paths.mail_secret_dir)
+        info = os.lstat(paths.mail_secret)
+    except OSError:
+        return False
+    own = (lambda st: not hasattr(os, "getuid") or st.st_uid == os.getuid())
+    return (S_ISDIR(folder.st_mode) and not S_ISLNK(folder.st_mode) and own(folder) and folder.st_mode & 0o077 == 0
+            and S_ISREG(info.st_mode) and own(info) and info.st_mode & 0o077 == 0)
+
+
+def remove_mail_secret_file(paths: Paths) -> str:
+    """Delete the fetcher's app password file and its folder (a link is removed itself, never followed).
+    deleted / absent / unknown."""
+    folder = paths.mail_secret_dir
+    try:
+        info = os.lstat(folder)
+    except FileNotFoundError:
+        return "absent"
+    except OSError:
+        return "unknown"
+    try:
+        if S_ISDIR(info.st_mode) and not S_ISLNK(info.st_mode):
+            shutil.rmtree(folder)
+        else:
+            os.unlink(folder)
+    except OSError:
+        return "unknown"
+    return "unknown" if os.path.lexists(folder) else "deleted"
 
 
 def delete_mail_secret(tools: macos.Tools, address: Optional[str] = None) -> str:
-    """Delete the app password from the login keychain (every matching item). deleted / absent / unknown."""
+    """Delete an app password of an older installation from the login keychain (every matching item; since the
+    app password lives in the fetcher's own file this only cleans up). deleted / absent / unknown."""
     deleted = False
     for _ in range(10):
         argv = [macos.SECURITY, "delete-generic-password", "-s", MAIL_SERVICE]
@@ -1794,8 +1922,9 @@ def remove_spool(paths: Paths) -> bool:
 
 
 def remove_mail(ctx: Context, *, quiet: bool = False) -> list:
-    """Remove the fetcher: LaunchAgent, keychain item, spool folder, yahoo.json. Returns German lines;
-    with ``quiet`` (Kassensturz is being removed) only lines about something that was there or failed."""
+    """Remove the fetcher: LaunchAgent, its app password file (and a keychain item of an older installation),
+    spool folder, yahoo.json. Returns German lines; with ``quiet`` (Kassensturz is being removed) only lines
+    about something that was there or failed."""
     paths, tools = ctx.paths, ctx.tools
     lines = []
     address = mail_agent_address(paths)
@@ -1803,16 +1932,23 @@ def remove_mail(ctx: Context, *, quiet: bool = False) -> list:
     if paths.mail_plist.exists() or paths.mail_plist.is_symlink():
         paths.mail_plist.unlink()
         lines.append("Hintergrunddienst des Abholers für Yahoo-Belege entfernt.")
+    secret_state = remove_mail_secret_file(paths)
+    if secret_state == "deleted":
+        lines.append("Das Yahoo-App-Passwort ist gelöscht.")
+    elif secret_state == "unknown":
+        lines.append(f"Das Yahoo-App-Passwort ließ sich nicht löschen. Lege den Ordner {paths.mail_secret_dir} von Hand "
+                     "in den Papierkorb und leere ihn.")
+    # An app password of an older installation in the login keychain: nothing may linger.
     state = delete_mail_secret(tools, address)
     if state == "absent" and address:
         state = delete_mail_secret(tools)
     if state == "deleted":
-        lines.append("Das Yahoo-App-Passwort ist aus dem Schlüsselbund gelöscht.")
+        lines.append("Ein älteres Yahoo-App-Passwort ist aus dem Schlüsselbund gelöscht.")
     elif state == "absent":
-        if not quiet:
-            lines.append("Im Schlüsselbund lag kein App-Passwort für Yahoo.")
+        if not quiet and secret_state == "absent":
+            lines.append("Es lag kein App-Passwort für Yahoo auf diesem Mac.")
     else:
-        lines.append(f"Das Yahoo-App-Passwort ließ sich nicht aus dem Schlüsselbund löschen. Öffne "
+        lines.append(f"Ein älteres Yahoo-App-Passwort ließ sich nicht aus dem Schlüsselbund löschen. Öffne "
                      f"„Schlüsselbundverwaltung“ und lösche „{MAIL_SERVICE}“ von Hand.")
     had_spool = os.path.lexists(paths.spool)
     if not remove_spool(paths):

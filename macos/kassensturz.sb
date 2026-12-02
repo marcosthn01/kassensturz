@@ -13,6 +13,7 @@
 ;;                 the Tailscale CLI and its local API files
 ;;   read + write  ~/Kassensturz-Daten, ~/Kassensturz-Sicherungen, ~/Library/Keychains (for
 ;;                 /usr/bin/security: reading and, for the emergency lock, deleting the vault key)
+;;   never         the Yahoo fetcher's app password folder (explicit deny, security-model §3.24)
 ;;   execute       Python itself and the tools listed in §3.22 (plus /bin/ps for the process list)
 ;;   network       listening on our Unix socket or on localhost:48484; outbound TCP to port 443,
 ;;                 name resolution and Tailscale's local API on localhost
@@ -78,6 +79,14 @@
     (subpath (param "KEYCHAINS")))
 (allow file-write-data
     (literal "/dev/null"))
+
+;; Never: the Yahoo fetcher's app password (security-model §3.24), kept in
+;; ~/Library/Application Support/Kassensturz-Abholer/app-passwort, which only the fetcher reads. The folder
+;; lies outside every folder allowed above; this deny also holds if one of them were ever widened. It
+;; comes after the allows (the last matching rule wins) and names the folder itself, so it needs no
+;; parameter (an update never leaves the installed LaunchAgent without one).
+(deny file-read* file-write*
+    (regex #"/Library/Application Support/Kassensturz-Abholer(/|$)"))
 
 ;; Programs the server may start (security model §3.22). Nothing else, no shell.
 (allow process-fork)

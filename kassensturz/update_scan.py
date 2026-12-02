@@ -118,6 +118,69 @@ MAIL_WRITE_METHODS = frozenset({
 MAIL_NET_MODULES = frozenset({"http", "urllib", "urllib3", "requests", "httpx", "aiohttp", "ftplib", "telnetlib",
                               "xmlrpc", _j("smtp", "lib"), _j("pop", "lib"), "websocket", "websockets", "nntplib"})
 MAIL_KASSENSTURZ_HELPERS = ("kassensturz.engine.receipts", "kassensturz.engine.text")
+# FETCH items that mark a mail as read: any BODY[…]/BINARY[…] not written BODY.PEEK[…], any RFC822 other than
+# RFC822.SIZE (a regex may escape the dot or the bracket).
+MAIL_FETCH_NOT_PEEK = re.compile(r"(?i)(?:BODY|BINARY)\\?\[")
+MAIL_FETCH_NOT_SIZE = re.compile(r"(?i)RFC822(?!\\?\.SIZE)")
+# Ways around imaplib's commands straight onto the connection; refused as attribute names in the fetcher.
+MAIL_RAW_ATTRS = frozenset({"send", "sendall", "write", "sock", "sslobj", "_new_tag", "readline", "file"})
+# The explicit exceptions: imap.py's own allowlisted `_send` (the one place a command leaves the program) and the
+# spool writing its own files with `os.write` (file, enclosing function or None, the attribute as written).
+MAIL_RAW_ALLOWED = (("imap.py", "_send", None), ("spool.py", None, "os.write"))
+# Escapes that can hide a word inside a literal („\x53TORE“ is STORE).
+MAIL_ESCAPE_ANY = re.compile(r"\\(?:x|u|U|N\{)")
+MAIL_ESCAPE_OCTAL = re.compile(r"\\[0-7]")
+
+
+def _raw_allowed(rel: str, function: Optional[str], dotted: str) -> bool:
+    name = rel.rsplit("/", 1)[-1]
+    return any(name == f and (fn is None or fn == function) and (attr is None or attr == dotted)
+               for f, fn, attr in MAIL_RAW_ALLOWED)
+
+
+def mail_structure_findings(source: str, tree: ast.AST, rel: str = "") -> list:
+    """Guard rails of the fetcher that look at the parsed code, not at its text (security-model §1.1): shared by the
+    update check and the test suite. German texts, empty = fine. A static scan finds the known write and send
+    commands; it is no proof (the runtime allowlist of `_send` is the second wall)."""
+    out = []
+    # Every literal as the parser joined it („STO“ „RE“ is one constant „STORE“), f-string parts included.
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Constant) or not isinstance(node.value, (str, bytes)):
+            continue
+        value = node.value.decode("latin-1") if isinstance(node.value, bytes) else node.value
+        words = sorted(set(MAIL_WRITE_WORDS.findall(value)))
+        if words:
+            out.append("Text mit einem IMAP-Befehl, der das Postfach ändert: " + ", ".join(words))
+        if MAIL_FETCH_NOT_PEEK.search(value):
+            out.append("FETCH mit BODY[…] statt BODY.PEEK[…] (würde Mails als gelesen markieren).")
+        if MAIL_FETCH_NOT_SIZE.search(value):
+            out.append("FETCH mit RFC822 außer RFC822.SIZE (würde Mails als gelesen markieren).")
+    # Attribute names that reach the connection below imaplib's commands.
+    def visit(node: ast.AST, function: Optional[str]) -> None:
+        for child in ast.iter_child_nodes(node):
+            inner = child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else function
+            if isinstance(child, ast.Attribute) and child.attr in MAIL_RAW_ATTRS:
+                base = child.value.id if isinstance(child.value, ast.Name) else ""
+                dotted = f"{base}.{child.attr}" if base else child.attr
+                if not _raw_allowed(rel, function, dotted):
+                    out.append(f"Greift mit „.{child.attr}“ direkt auf die Verbindung zu (an IMAP vorbei).")
+            visit(child, inner)
+    visit(tree, None)
+    # Escapes inside literals (\x, \u, \U, \N{…}, and octal outside raw strings).
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+    except (tokenize.TokenError, SyntaxError, IndentationError):
+        tokens = []
+    kinds = {tokenize.STRING} | ({tokenize.FSTRING_MIDDLE} if hasattr(tokenize, "FSTRING_MIDDLE") else set())
+    for token in tokens:
+        if token.type not in kinds:
+            continue
+        text = token.string
+        prefix = re.match(r"(?i)[rbuf]*", text).group(0).lower() if token.type == tokenize.STRING else ""
+        if MAIL_ESCAPE_ANY.search(text) or ("r" not in prefix and token.type == tokenize.STRING
+                                            and MAIL_ESCAPE_OCTAL.search(text)):
+            out.append(f"Zeile {token.start[0]}: Text mit einer Escape-Folge (\\x, \\u, oktal), die Wörter verstecken kann.")
+    return list(dict.fromkeys(out))
 
 
 def _mail_helper_import(name: str) -> bool:
@@ -330,9 +393,9 @@ def _in_scope_code(rel: str) -> bool:
     return rel.endswith(".py") and (parts[0] in ("kassensturz", MAIL_PACKAGE, "macos") or len(parts) == 1)
 
 
-def mail_rule_findings(source: str, tree: ast.AST) -> list:
+def mail_rule_findings(source: str, tree: ast.AST, rel: str = "") -> list:
     """The read-only rules for a file of the Yahoo fetcher (build plan §4.3). German texts, empty = fine."""
-    out = []
+    out = mail_structure_findings(source, tree, rel)
     found = sorted(set(MAIL_WRITE_WORDS.findall(source)))
     if found:
         out.append("IMAP-Befehl, der das Postfach ändert oder zum Schreiben öffnet: " + ", ".join(found))
@@ -500,7 +563,7 @@ def check_python(entries: dict, report: ScanReport, installed: Optional[dict]) -
                 "Lädt den Yahoo-Abholer in Kassensturz selbst – er muss ein eigener, abgeschotteter Prozess bleiben."
             ), rel)
         if in_mail:
-            for text in mail_rule_findings(source, tree):
+            for text in mail_rule_findings(source, tree, rel):
                 report.add(VERBOTEN, "mail_write", text, rel)
         if rel.startswith("kassensturz/") and "tests" in tops:
             report.add(VERBOTEN, "imports_tests", "Programmcode lädt Testcode, der nicht geprüft wird.", rel)

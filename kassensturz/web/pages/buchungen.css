@@ -17,9 +17,15 @@
 
 /* ---------- chips: kind chips scroll, the filter chip stays in view ---------- */
 .bk-controls { margin-top: 2px; }
-.bk-chipbar { display: flex; align-items: center; gap: 4px; min-width: 0; }
+/* „Filter" has its own slot after the scroller: the kind chips end in a soft fade well before it, so no
+   chip ever looks covered by the button (scroll for the rest) */
+.bk-chipbar { display: flex; align-items: center; gap: 12px; min-width: 0; }
 /* scroll-padding: the snap must keep the first chip at the gutter, not at the screen edge */
-.bk-chipbar > .chips { flex: 1 1 auto; min-width: 0; margin-right: 0; padding-right: 24px; scroll-padding-inline: var(--gutter) 28px; }
+.bk-chipbar > .chips {
+  flex: 1 1 auto; min-width: 0; margin-right: 0; padding-right: 32px; scroll-padding-inline: var(--gutter) 36px;
+  -webkit-mask-image: linear-gradient(to right, black calc(100% - 40px), transparent);
+  mask-image: linear-gradient(to right, black calc(100% - 40px), transparent);
+}
 .bk-filter-chip { flex: none; gap: 6px; }
 .bk-filter-chip svg { width: 16px; height: 16px; flex: none; }
 .bk-active { margin-top: 2px; min-width: 0; }

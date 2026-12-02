@@ -364,9 +364,10 @@ def test_old_manuell_rows_are_migrated(tmp_path):
     con.commit()
     con.close()
     db = Database(path)
-    assert db.version == len(MIGRATIONS) == 6
+    assert db.version == len(MIGRATIONS) == 7
     assert [r["institution"] for r in db.all("SELECT institution FROM accounts ORDER BY id")] == ["", "Manuell", "Comdirect"]
     assert "cancelled_at" in db.columns("contracts")
+    assert {"tx_id", "category_id", "amount_cents", "sort"} <= db.columns("splits")
     db.close()
 
 

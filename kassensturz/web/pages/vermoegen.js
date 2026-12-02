@@ -15,7 +15,7 @@ import { lineChart, meter, tableView } from "../lib/charts.js";
 import {
   avatar, busy, emptyState, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section, sheet, showError, skeleton, tag, toast,
 } from "../lib/dom.js";
-import { ACCOUNT_TYPES, agoShort, eur, eurWhole, isoDate, MONTHS, parseEuro, relDay, todayISO } from "../lib/format.js";
+import { ACCOUNT_TYPES, agoShort, dateShortDE, eur, eurWhole, isoDate, parseEuro, relDay, todayISO } from "../lib/format.js";
 import { attentionRows, needsAttention } from "../lib/shared.js";
 import { goalRow, openGoalSheet } from "./ziele.js";
 
@@ -63,7 +63,9 @@ export function accountState(a) {
   if (a.connection_status === "needs_login") return { problem: "Freigabe nötig" };
   if (a.connection_status === "error") return { problem: "Abruf fehlgeschlagen" };
   const parts = [typeLabel(a)];
-  if (a.type === "credit" && isCents(a.balance_cents) && a.balance_cents < 0) parts.push("offen");
+  // Sample accounts never sync (W18): „Girokonto · Beispiel" instead of a sync time that looks live.
+  if (flag(a.demo) || a.connection_type === "demo") parts.push("Beispiel");
+  else if (a.type === "credit" && isCents(a.balance_cents) && a.balance_cents < 0) parts.push("offen");
   else if (a.manual || !a.connection_id) parts.push(a.balance_date ? `Stand ${relDay(a.balance_date)}` : "von Hand");
   else if (a.connection_last_sync_at) parts.push(agoShort(a.connection_last_sync_at));
   return { text: parts.join(" · ") };
@@ -108,11 +110,10 @@ function pointDate(iso) {
   return { y, m };
 }
 
-/** „Ende Juni", „Ende Dez. 2025" for month ends, „Heute" for today. */
+/** „Heute", else the point's day („2. Nov.", „2. Dez. 2025"): the history is sampled on today's day of month (B14). */
 function pointTitle(point) {
   if (point.date === todayISO()) return "Heute";
-  const { y, m } = pointDate(point.date);
-  return `Ende ${MONTHS[m - 1]}${y !== new Date().getFullYear() ? ` ${y}` : ""}`;
+  return dateShortDE(point.date);
 }
 
 function axisLabel(point) {
@@ -122,22 +123,48 @@ function axisLabel(point) {
   return y !== new Date().getFullYear() ? `${text} ${String(y).slice(2)}` : text;
 }
 
-function heroBlock(w) {
-  const change = isCents(w.change_30) ? w.change_30 : null;
-  let delta;
-  if (change !== null && change !== 0) {
-    delta = change > 0
-      ? { dir: "up", good: true, text: `${eur(change)} in 30 Tagen` }
-      : { dir: "down", good: null, text: `${eur(-change)} in 30 Tagen` };
-  } else if (change === 0) {
-    delta = { dir: "flat", good: null, text: "Unverändert in 30 Tagen" };
+/**
+ * The hero change matches the chart's last segment (W17): history[-1] (today) minus history[-2] (the same
+ * day a month earlier, B14) „seit {Datum}"; with fewer than two points the server's 30-day change.
+ */
+function heroDelta(w, points) {
+  if (points.length >= 2) {
+    const before = points[points.length - 2];
+    const change = points[points.length - 1].value - before.value;
+    const since = `seit ${dateShortDE(before.date)}`;
+    if (change > 0) return { dir: "up", good: true, text: `${eur(change)} ${since}` };
+    if (change < 0) return { dir: "down", good: null, text: `${eur(-change)} ${since}` };
+    return { dir: "flat", good: null, text: `Unverändert ${since}` };
   }
+  const change = isCents(w.change_30) ? w.change_30 : null;
+  if (change === null) return undefined;
+  if (change > 0) return { dir: "up", good: true, text: `${eur(change)} in 30 Tagen` };
+  if (change < 0) return { dir: "down", good: null, text: `${eur(-change)} in 30 Tagen` };
+  return { dir: "flat", good: null, text: "Unverändert in 30 Tagen" };
+}
+
+/** „Depotwert vom 1. Mai." when a counted depot's value is older than 7 days (W30: CSV depots). */
+function depotStamp(accounts) {
+  const weekAgo = new Date();
+  weekAgo.setDate(weekAgo.getDate() - 7);
+  const limit = isoDate(weekAgo);
+  const old = accounts
+    .filter((a) => a.type === "depot" && !flag(a.hidden) && flag(a.include_networth) && /^\d{4}-\d{2}-\d{2}/.test(String(a.balance_date || "")))
+    .map((a) => String(a.balance_date).slice(0, 10))
+    .filter((day) => day < limit)
+    .sort();
+  const day = old.length ? dateShortDE(old[0]) : "";
+  return day ? `Depotwert vom ${day}${day.endsWith(".") ? "" : "."}` : "";
+}
+
+function heroBlock(w, points, accounts) {
+  const stamp = depotStamp(accounts);
   return hero({
     label: "Vermögen",
     cents: isCents(w.total) ? w.total : 0,
     size: "md",
-    delta,
-    explain: "Alles, was du hast: Konten, Tagesgeld und Depot, minus offene Kreditkarte.",
+    delta: heroDelta(w, points),
+    explain: `Alles, was du hast: Konten, Tagesgeld und Depot, minus offene Kreditkarte.${stamp ? ` ${stamp}` : ""}`,
   });
 }
 
@@ -151,7 +178,7 @@ function chartCard(points) {
   return html`<div class="card kt-chart-card"><figure class="chart-card">
     <figcaption><span class="chart-title">Vermögen</span><span class="chart-sub">${sub}</span></figcaption>
     <div class="chart" data-kt-chart></div>
-    ${tableView(["Monat", "Vermögen"], points.map((p) => [pointTitle(p), eur(p.value)]), [1])}
+    ${tableView(["Stand", "Vermögen"], points.map((p) => [pointTitle(p), eur(p.value)]), [1])}
   </figure></div>`;
 }
 
@@ -161,7 +188,7 @@ function drawChart(view, points) {
   const first = points[0];
   const last = points[points.length - 1];
   const diff = last.value - first.value;
-  const compare = diff === 0 ? `genauso viel wie ${pointTitle(first)}` : `${eurWhole(Math.abs(diff))} ${diff > 0 ? "mehr" : "weniger"} als ${pointTitle(first)}`;
+  const compare = diff === 0 ? `genauso viel wie am ${pointTitle(first)}` : `${eurWhole(Math.abs(diff))} ${diff > 0 ? "mehr" : "weniger"} als am ${pointTitle(first)}`;
   lineChart(host, {
     points: points.map((p) => ({ x: p.date, y: p.value, title: pointTitle(p) })),
     height: 140,
@@ -267,6 +294,7 @@ function goalsSection(goals, failed) {
     <div class="section-head"><h2 id="kt-goals-title">Sparziele</h2>
       <button type="button" class="section-link kt-new" data-goal-new aria-label="Neues Sparziel">${icon("plus", { size: 17, stroke: 2.2 })}<span>Neu</span></button></div>
     ${group(rows, { cls: "kt-goal-list" })}
+    ${active.length && active.some((g) => g.deadline_month && g.status !== "done") ? html`<p class="section-foot">Der Strich zeigt, wo du heute stehen solltest.</p>` : ""}
   </section>`;
 }
 
@@ -309,7 +337,7 @@ function capitalRow(w) {
   const year = Number.isInteger(w.capital_income_year) ? w.capital_income_year : new Date().getFullYear();
   const over = allowance > 0 && ytd > allowance;
   return html`<div class="item no-lead kt-reserve"><span class="body">
-    <span class="kt-head"><span class="title">Kapitalerträge ${year}</span>${over ? tag("warning", "über dem Freibetrag") : html`<span class="kt-head-value">${eurWhole(ytd)}</span>`}</span>
+    <span class="kt-head"><span class="title">Kapitalerträge ${year}</span>${over ? tag("warning", "über dem Sparer-Pauschbetrag") : html`<span class="kt-head-value">${eurWhole(ytd)}</span>`}</span>
     ${allowance ? meter(Math.max(0, ytd) / allowance, "neutral", null, { valuetext: `${eurWhole(ytd)} von ${eurWhole(allowance)}` }) : ""}
     <span class="meta wrap">${allowance ? `${eurWhole(ytd)} von ${eurWhole(allowance)} steuerfrei (Sparer-Pauschbetrag)` : `${eurWhole(ytd)} Zinsen und Dividenden`}</span>
   </span></div>`;
@@ -320,7 +348,7 @@ function reservesSection(w) {
     <div class="section-head"><h2 id="kt-reserves-title">Rücklagen</h2></div>
     ${group([emergencyRow(w.emergency), capitalRow(w)])}
     <p class="section-foot">Notgroschen = Alltagskonten und Rücklagen geteilt durch deine üblichen Ausgaben pro Monat.
-      Ziel und Freibetrag stellst du unter <a href="#/einstellungen/berechnung">Einstellungen › Berechnung</a> ein.</p>
+      Ziel und Sparer-Pauschbetrag stellst du unter <a href="#/einstellungen/berechnung">Einstellungen › Berechnung</a> ein.</p>
   </section>`;
 }
 
@@ -335,7 +363,7 @@ function emptyBlock(state) {
     title: "Noch keine Konten",
     text: state.test_instance
       ? "In der Testversion probierst du Kassensturz mit Beispieldaten aus. Bankverbindungen sind hier aus."
-      : "Verbinde DKB, Trade Republic und Co. Kassensturz kann nur lesen, nie Geld bewegen.",
+      : "Einmal am Mac einrichten – Kassensturz kann nur lesen. Trade Republic und andere Banken kommen per CSV-Datei dazu.",
     action,
   })}</div>`;
 }
@@ -361,7 +389,7 @@ export async function render(view, _route, app) {
     [wealth, accounts] = await Promise.all([api.get("/api/wealth"), api.get("/api/accounts")]);
   } catch (error) {
     if (error?.cancelled) return null;
-    mount(view, html`${pageHeader({ title: "Konten", actions: [{ icon: "plus", label: "Konto verbinden", href: "#/konten/verbinden" }] })}
+    mount(view, html`${pageHeader({ title: "Konten" })}
       ${errorCard("Die Konten konnten nicht geladen werden.", error)}`);
     on(view, "click", "[data-retry]", () => app.refresh());
     return null;
@@ -378,7 +406,7 @@ export async function render(view, _route, app) {
   const header = pageHeader({
     title: "Konten",
     subtitle: subtitle(accounts, connections),
-    actions: [{ icon: "plus", label: "Konto verbinden", href: "#/konten/verbinden" }],
+    // No title-row plus: „Konto verbinden" is a row on the page (design-spec §2.2, W19).
     attention: connOut.error ? undefined : attention,
   });
 
@@ -392,7 +420,7 @@ export async function render(view, _route, app) {
       ${attentionRows(connections)}
       <div class="kt-grid">
         <div class="kt-main">
-          ${heroBlock(wealth)}
+          ${heroBlock(wealth, points, accounts)}
           ${chartCard(points)}
           ${walletBlock(accounts)}
         </div>

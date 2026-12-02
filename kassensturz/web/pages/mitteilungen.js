@@ -76,13 +76,17 @@ export async function render(view, route, app) {
   mount(view, html`
     ${header(route, "Mitteilungen", "Kassensturz sagt dir Bescheid, wenn etwas Wichtiges passiert – auf dem Sperrbildschirm nur mit festen Texten.")}
     <div data-ms-device></div>
-    ${KINDS.map(([title, rows], index) => block(title, rows.map(([kind, label, sample]) => kindRow(kind, label, sample, state.types[kind] === true)),
-      index === KINDS.length - 1 ? { footer: "Gilt für alle Geräte mit Mitteilungen. Immer an, weil sie dich schützen: Bankfreigabe läuft ab, unbekannte Lastschrift, Mini-Überweisung mit Text, viele Fehlversuche bei der Anmeldung, Sicherheitsprüfung und ein neues Gerät für Mitteilungen." } : {}))}
+    <div class="ms-kinds" data-ms-kinds>
+      <p class="section-foot ms-kinds-note" data-ms-kinds-note hidden>Gilt, sobald Mitteilungen auf diesem Gerät an sind.</p>
+      ${KINDS.map(([title, rows], index) => block(title, rows.map(([kind, label, sample]) => kindRow(kind, label, sample, state.types[kind] === true)),
+        index === KINDS.length - 1 ? { footer: "Gilt für alle Geräte mit Mitteilungen. Immer an, weil sie dich schützen: Bankfreigabe läuft ab, unbekannte Lastschrift, Mini-Überweisung mit Text, viele Fehlversuche bei der Anmeldung, Sicherheitsprüfung und ein neues Gerät für Mitteilungen." } : {}))}
+    </div>
     <div data-ms-alarm></div>
     <div data-ms-privacy></div>
     ${foot("Höchstens 3 Mitteilungen auf einmal. Alle Hinweise siehst du auch in der Übersicht.", "ms-footer")}`);
 
   const deviceSlot = $("[data-ms-device]", view);
+  const kindsBox = $("[data-ms-kinds]", view);
   const alarmSlot = $("[data-ms-alarm]", view);
   const privacySlot = $("[data-ms-privacy]", view);
 
@@ -99,6 +103,18 @@ export async function render(view, route, app) {
     if (state.status === "on") rows.push(row({ title: "Probe-Mitteilung senden", action: "ms-test", kind: "setting", cls: "ms-tint" }));
     mount(deviceSlot, html`<div class="ms-block">${head("Dieses Gerät")}${group(rows, { footer: help })}
       ${isIOS() || state.status === "needs-install" ? foot("Tipp fürs iPhone: Einstellungen › Mitteilungen › Kassensturz › Vorschauen zeigen: „Wenn entsperrt“. Dann sieht auf dem gesperrten Bildschirm niemand etwas.", "ms-foot-more") : ""}</div>`);
+    paintKinds();
+  };
+
+  // While this device gets no Mitteilungen, the kinds are shown dimmed and cannot be switched (W38, like iOS).
+  const paintKinds = () => {
+    const off = state.status !== "on";
+    kindsBox.classList.toggle("is-off", off);
+    $("[data-ms-kinds-note]", kindsBox).hidden = !off;
+    kindsBox.querySelectorAll("input[data-kind]").forEach((input) => {
+      input.disabled = off;
+      input.closest(".item")?.setAttribute("aria-disabled", off ? "true" : "false");
+    });
   };
 
   const paintAlarm = () => mount(alarmSlot, block("Kontowecker", [
@@ -174,7 +190,7 @@ export async function render(view, route, app) {
       input.checked = !value;
       if (!error?.cancelled) showError(error);
     } finally {
-      input.disabled = false;
+      input.disabled = state.status !== "on";
     }
   });
 

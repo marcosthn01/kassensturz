@@ -25,7 +25,7 @@ from typing import Optional
 
 from ..db import Database
 from . import recurring
-from .analysis import Classifier, first_booking, load_transactions, summarize
+from .analysis import Classifier, first_booking, load_transactions, merge_parts, summarize
 from .budgets import budget_status
 from .forecast import Period, first_offset, period_for_month, period_list
 from .text import month_short_de, to_date
@@ -76,8 +76,10 @@ def _index_of(periods: list[Period], period: Period) -> int:
     raise ValueError("Kein Zeitraum mit Daten.")
 
 
-def _top_merchants(classifier: Classifier, txs: list[dict], limit: int) -> list[dict]:
-    """The merchants with the most spending in these bookings: {name, key, total, count, group_key, icon}."""
+def _top_merchants(classifier: Classifier, txs: list[dict], limit: Optional[int]) -> list[dict]:
+    """The merchants with the most spending in these bookings: {name, key, total, count, group_key, icon}, highest
+    total first (then by name). Only spending counts (no transfers, no savings; refunds lower it); a split booking
+    counts by its parts and once in `count`. Without `limit` every merchant whose total is above 0."""
     cats = classifier.categories
     merchants: dict[str, dict] = {}
     for tx in txs:
@@ -86,18 +88,43 @@ def _top_merchants(classifier: Classifier, txs: list[dict], limit: int) -> list[
         name = tx["merchant"] or "Unbekannt"
         key = tx["merchant_key"] or name
         entry = merchants.setdefault(key, {"name": name, "key": tx["merchant_key"], "total": 0, "count": 0,
-                                           "groups": defaultdict(int)})
+                                           "groups": defaultdict(int), "ids": set()})
         entry["total"] -= tx["amount_cents"]
-        entry["count"] += 1
+        if tx["id"] not in entry["ids"]:
+            entry["count"] += 1
+            entry["ids"].add(tx["id"])
         group = cats.group(tx["category_id"])
         entry["groups"][group["key"] if group else "ohne"] -= tx["amount_cents"]
+    ranked = sorted(merchants.values(), key=lambda m: (-m["total"], m["name"].casefold()))
+    ranked = ranked[:limit] if limit is not None else [m for m in ranked if m["total"] > 0]
     out = []
-    for entry in sorted(merchants.values(), key=lambda m: m["total"], reverse=True)[:limit]:
+    for entry in ranked:
         group_key = max(entry["groups"].items(), key=lambda kv: kv[1])[0] if entry["groups"] else "ohne"
         group = cats.by_key.get(group_key)
         out.append({"name": entry["name"], "key": entry["key"], "total": entry["total"], "count": entry["count"],
                     "group_key": group_key, "icon": group["icon"] if group else "dots"})
     return out
+
+
+def merchant_ranking(db: Database, period: Period, account_ids: Optional[list[int]], today: date) -> dict:
+    """GET /api/analysis/merchants (api-contract §3.5): every merchant with spending in the period's counted days,
+    with the period report's selection and exclusions."""
+    classifier = Classifier(db)
+    end = _end_for(period, today)
+    items = _top_merchants(classifier, load_transactions(db, period.start, end, account_ids), None)
+    return {"period": period.as_dict(today), "total": sum(i["total"] for i in items), "items": items}
+
+
+def transfers_in(db: Database, start: date, end: date, account_ids: list[int]) -> int:
+    """Money that came into the scoped accounts from the owner's other accounts (api-contract §3.5): incoming
+    bookings marked as „Zwischen deinen Konten“ whose other side is outside the scope or unknown. Cents, ≥ 0."""
+    scope = set(account_ids)
+    total = 0
+    for tx in load_transactions(db, start, end, account_ids, parts=False):
+        if tx["is_transfer"] and tx["amount_cents"] > 0 and tx["status"] == "booked" \
+                and tx["transfer_account_id"] not in scope:
+            total += tx["amount_cents"]
+    return total
 
 
 def period_report(db: Database, period: Period, account_ids: Optional[list[int]], today: date,
@@ -161,6 +188,8 @@ def period_report(db: Database, period: Period, account_ids: Optional[list[int]]
         "typical_income": _avg([s["income"] for s in cut_summaries]) if enough else None,
         "history_periods": len(pairs),
         "merchants": _top_merchants(classifier, load_transactions(db, period.start, end, account_ids), 10),
+        # The owner's own money moved into the scoped accounts (e.g. the monthly share into the joint account).
+        "transfers_in": transfers_in(db, period.start, end, account_ids) if account_ids else None,
         # Compatibility with /api/analysis/month.
         "month": period.label_month,
         "history_months": len(pairs),
@@ -263,10 +292,16 @@ def category_period_report(db: Database, category_id: int, today: date, count: i
     merchants: dict[str, dict] = {}
     for tx in in_selected:
         name = tx["merchant"] or "Unbekannt"
-        entry = merchants.setdefault(tx["merchant_key"] or name, {"name": name, "key": tx["merchant_key"], "total": 0, "count": 0})
+        entry = merchants.setdefault(tx["merchant_key"] or name, {"name": name, "key": tx["merchant_key"], "total": 0,
+                                                                   "count": 0, "ids": set()})
         entry["total"] += value(tx)
-        entry["count"] += 1
-    bookings = sorted(in_selected, key=lambda tx: (tx["booking_date"], tx["id"]), reverse=True)[:5]
+        if tx["id"] not in entry["ids"]:  # a split booking counts once, with its parts in this category
+            entry["count"] += 1
+            entry["ids"].add(tx["id"])
+    for entry in merchants.values():
+        entry.pop("ids")
+    # A split booking once, its whole amount in `amount_cents`, its part in this category in `part_amount_cents`.
+    bookings = sorted(merge_parts(in_selected), key=lambda tx: (tx["booking_date"], tx["id"]), reverse=True)[:5]
     budget = None
     if selected.running(today):
         budget = next((b for b in budget_status(db, today, selected) if b["category_id"] == category_id), None)

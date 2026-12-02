@@ -54,6 +54,7 @@ test("api.js", async (t) => {
   });
 
   await t.test("no activity header without real input", async () => {
+    setSessionActive(true); // the shell opens the session after login or unlock
     calls.length = 0;
     await api.get("/api/overview");
     assert.equal(last().headers["X-Kassensturz-Activity"], undefined);
@@ -114,6 +115,23 @@ test("api.js", async (t) => {
     input("wheel");
     await new Promise((r) => setTimeout(r, 5));
     assert.equal(calls.length, 1, "no ping without an open session");
+  });
+
+  await t.test("without an open session only login, unlock, the Notfall-Sperre and logout go out", async () => {
+    setSessionActive(false);
+    calls.length = 0;
+    // e.g. the note field of an open booking sheet fires „change" while the idle lock wipes the sheet
+    for (const run of [() => api.patch("/api/transactions/648", { note: "x" }), () => api.get("/api/overview"), () => api.post("/api/sync-all"),
+      () => api.del("/api/sessions/0123456789abcdef"), () => api.get("/api/authx")]) {
+      assert.equal(await pending(run()), "pending", "never settles");
+    }
+    assert.equal(calls.length, 0, "nothing was sent");
+    for (const run of [() => api.get("/api/auth/state"), () => api.post("/api/auth/unlock", {}), () => api.post("/api/auth/login", {}),
+      () => api.post("/api/emergency/bank", {}), () => api.get("/api/onboarding", { outsideSession: true })]) {
+      await run();
+    }
+    assert.deepEqual(calls.map((c) => c.path), ["/api/auth/state", "/api/auth/unlock", "/api/auth/login", "/api/emergency/bank", "/api/onboarding"]);
+    setSessionActive(true);
   });
 
   await t.test("401 login, 401 locked, 503/423 blocked and an empty 403 raise shell events and never settle", async () => {
@@ -244,6 +262,7 @@ test("api.js", async (t) => {
   });
 
   await t.test("ending another session does not wipe this device", async () => {
+    setSessionActive(true); // the wipes above ended the session; the session list is a page of an open one
     respond = () => json(200, { ok: true, current: false });
     assert.deepEqual(await mod.endSession("0123456789abcdef"), { ok: true, current: false });
     assert.equal(device.replaced.length, 0);
@@ -258,6 +277,7 @@ test("api.js", async (t) => {
   ]) {
     await t.test(`${label} wipes the device and reloads`, async () => {
       Object.assign(device, { cachesDeleted: [], local: 0, session: 0, unregistered: 0, unsubscribed: 0, replaced: [] });
+      setSessionActive(true); // each of these starts from an open session (the one before wiped it)
       const wipes = events.wipe.length;
       respond = () => json(200, { ok: true, current: true, wallet: "rotated" });
       assert.equal(await pending(run(), 200), "pending");

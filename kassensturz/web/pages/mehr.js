@@ -23,7 +23,7 @@ import {
 import { ACCOUNT_TYPES, agoShort, centsToInput, dateShortDE, eur, isoDate, maskIban, parseEuro, timeHM } from "../lib/format.js";
 import { showWelcome } from "../lib/onboarding.js";
 import { pushStatus } from "../lib/push.js";
-import { categories as loadCategories, invalidateCaches, pickCategory } from "../lib/shared.js";
+import { categories as loadCategories, commandBlock, invalidateCaches, macCommand, macHelpButton, pickCategory } from "../lib/shared.js";
 
 export const css = "mehr";
 export const shell = 2;
@@ -89,11 +89,10 @@ function menuRow({ title, value, action, lead = null }) {
     ${lead || ""}<span class="body"><span class="title">${title}</span></span><span class="value">${value}</span>${icon("chevron-down", { size: 13, stroke: 2.4, cls: "ms-menu-chev" })}</button>`;
 }
 
-/** A Terminal command as copyable text („Am Mac im Terminal eingeben"); never a button that runs it. */
-function cmdRow(command, hint = "Am Mac im Terminal eingeben:") {
-  return html`<div class="item no-lead ms-cmd-row"><span class="body">
-      <span class="ms-cmd-head"><span class="meta wrap">${hint}</span><button type="button" class="btn small" data-ms-copy="${command}" aria-label="Befehl kopieren: ${command}">Kopieren</button></span>
-      <code class="ms-cmd">${command}</code></span></div>`;
+/** A Mac command inside a group: the shared block (lead decision 6); never a button that runs it. */
+function cmdItem(command, lead, { help = true } = {}) {
+  const markup = commandBlock(command, { lead, help });
+  return markup ? html`<div class="item no-lead ms-cmd-item"><span class="body">${markup}</span></div>` : "";
 }
 
 /** Swap one row for a fresh one in place (no wrapper, so the group's separators stay) and keep the focus. */
@@ -192,9 +191,9 @@ async function renderRoot(view, route, app) {
   mount(view, html`
     ${pageHeader({ title: "Einstellungen", modal: true, subtitle: "Was Kassensturz mitzählt, wann es sich meldet und wie es deine Daten schützt." })}
     ${block("Konten & Daten", [
-      row({ lead: iconTile("link", { tint: true }), title: "Bankverbindungen", value: bankValue, end: bankTag || undefined, href: "#/konten/verbindungen", kind: "setting" }),
+      row({ lead: iconTile("link"), title: "Bankverbindungen", value: bankValue, end: bankTag || undefined, href: "#/konten/verbindungen", kind: "setting" }),
       row({ lead: iconTile("bank"), title: "Konten", value: accountValue, href: "#/einstellungen/konten", kind: "setting" }),
-      row({ lead: iconTile("card"), title: "Apple Pay", value: walletValue, href: "#/einstellungen/applepay", kind: "setting" }),
+      row({ lead: iconTile("wallet"), title: "Apple Pay", value: walletValue, href: "#/einstellungen/applepay", kind: "setting" }),
       row({ lead: iconTile("upload"), title: "Import & Export", href: "#/einstellungen/import", kind: "setting" }),
     ])}
     ${block("Auswertung", [
@@ -220,7 +219,7 @@ async function renderRoot(view, route, app) {
       state.demo ? row({ title: "Beispieldaten entfernen", action: "ms-demo-remove", kind: "danger", cls: "center" }) : "",
       row({ title: "Abmelden", action: "ms-logout", kind: "danger", cls: "center" }),
     ])}</div>
-    ${foot(`${versionName(settings)} · Deine Daten liegen nur auf deinem Server. Die App lädt nichts von fremden Servern.`, "ms-footer")}`);
+    ${foot(`${versionName(settings)} · Deine Daten liegen nur ${state.test_instance || security?.mode === "test-instance" ? "in dieser Testversion" : "auf deinem Mac"}. Die App lädt nichts von fremden Servern.`, "ms-footer")}`);
 
   const seg = $('[data-seg="ms-theme"]', view);
   seg?.addEventListener("change", (event) => setTheme(event.detail?.value));
@@ -284,10 +283,10 @@ async function renderKonten(view, route, app) {
       : "Alle deine Konten – auch ausgeblendete und von Hand angelegte.")}
     ${accounts.length ? html`
       ${everyday.length ? block("Alltagskonten", everyday.map(accountRow), { footer: "Alltagskonten sind die Konten, von denen du im Alltag bezahlst. Sie zählen für ‚Noch frei‘." }) : ""}
-      ${reserves.length ? block("Rücklagen und Depots", reserves.map(accountRow), { footer: "Rücklagen und Depots zählen nur zum Vermögen." }) : ""}
+      ${reserves.length ? block("Rücklagen & Depots", reserves.map(accountRow), { footer: "Rücklagen und Depots zählen nur zum Vermögen." }) : ""}
       ${hidden.length ? block("Ausgeblendet", hidden.map(accountRow), { footer: "Ausgeblendete Konten zählen nirgends mit. Ihre Buchungen bleiben gespeichert." }) : ""}
       ${addButton}
-      ${foot("Überweisungen zwischen deinen Konten zählen weder als Einnahme noch als Ausgabe.", "ms-footer")}`
+      ${foot("Geld, das zwischen deinen Konten wandert, zählt weder als Einnahme noch als Ausgabe.", "ms-footer")}`
     : html`<div class="ms-block">${emptyState({ icon: "bank", title: "Noch keine Konten", text: "Verbinde deine Bank unter Konten oder lege hier ein Konto von Hand an, zum Beispiel für Bargeld.", action: { label: "Konto von Hand anlegen", action: "ms-new-account" } })}</div>`}`);
 
   on(view, "click", "[data-action=ms-new-account]", () => newAccountSheet(app));
@@ -427,7 +426,7 @@ async function renderKategorien(view, route, app) {
     const other = groups.filter((g) => g.kind !== "expense");
     return html`
       ${expense.length ? html`<div class="ms-block">${head("Ausgaben")}<div class="group ms-cats">${expense.map(catGroup)}</div></div>` : ""}
-      ${other.length ? html`<div class="ms-block">${head("Einnahmen und Umbuchungen")}<div class="group ms-cats">${other.map(catGroup)}</div></div>` : ""}
+      ${other.length ? html`<div class="ms-block">${head("Einnahmen & Sparen")}<div class="group ms-cats">${other.map(catGroup)}</div></div>` : ""}
       ${foot("Eingebaute Kategorien sind fest. Eigene Unterkategorien kannst du umbenennen und löschen.", "ms-footer")}`;
   };
 
@@ -693,9 +692,18 @@ function ruleSheet({ info, onSaved }) {
 
 // ---------------------------------------------------------------------------- Import & Export
 
+/** A server text without the sentence that names a Terminal command (older servers wrote it inline). */
+function withoutCommand(value) {
+  return text(value).split(/(?<=[.!?])\s+/).filter((sentence) => !/\bkassensturz [a-z]|Terminal/.test(sentence)).join(" ").trim();
+}
+
 async function renderImport(view, route, app) {
   const [accountsRaw, backup] = await Promise.all([api.get("/api/accounts"), api.get("/api/backup/status").catch(() => null)]);
-  let accounts = list(accountsRaw).filter((a) => a && ID.test(String(a.id)) && !flag(a.hidden));
+  // Real bookings never go into a sample account (lead decision 10, api-contract §2.2 `demo`): the menu
+  // leaves them out, and a remembered or linked sample account falls back to „Automatisch erkennen".
+  const own = (items) => list(items).filter((a) => a && ID.test(String(a.id)) && !flag(a.hidden) && !flag(a.demo));
+  const hasDemo = list(accountsRaw).some((a) => a && flag(a.demo));
+  let accounts = own(accountsRaw);
   const wanted = String(route.query?.account || "");
   let target = ID.test(wanted) && accounts.some((a) => String(a.id) === wanted) ? Number(wanted) : null;
   const test = Boolean(app.state?.test_instance);
@@ -704,19 +712,36 @@ async function renderImport(view, route, app) {
 
   const backupRows = [];
   if (backup && typeof backup === "object") {
-    // `text` is shown as the server wrote it (it names the Terminal command when backups are not set up).
+    // `text` as the server wrote it; the command comes as `command` (api-contract §3.15) and goes into the
+    // shared block. An older server named it inside `text`: that sentence is left out here.
+    const command = test ? null : macCommand(backup.command) || (backup.set_up === true || backup.command === null ? null : "kassensturz sicherung");
     backupRows.push(row({
-      lead: iconTile("shield", { tone: backup.set_up === true ? "" : "warning" }),
-      title: backup.set_up === true ? "Sicherungen" : "Sicherungen fehlen noch",
-      meta: text(backup.text) || "Kein Stand verfügbar.",
+      lead: iconTile("shield", { tone: backup.set_up === true || test ? "" : "warning" }),
+      title: backup.set_up === true || test ? "Sicherungen" : "Sicherungen fehlen noch",
+      meta: withoutCommand(backup.text) || "Kein Stand verfügbar.",
       cls: "ms-multi",
     }));
+    if (command) backupRows.push(cmdItem(command, "Einmal am Mac – aus Sicherheitsgründen geht das nur dort."));
     if (Number(backup.old_password_count) > 0) {
       backupRows.push(row({ lead: iconTile("lock", { tone: "warning" }), title: "Mit altem Passwort", meta: `${plural(Number(backup.old_password_count), "Sicherung öffnet", "Sicherungen öffnen")} nur dein früheres Passwort.`, cls: "ms-multi" }));
     }
   } else {
     backupRows.push(row({ lead: iconTile("shield"), title: "Sicherungen", meta: "Der Stand lässt sich gerade nicht abrufen.", cls: "ms-multi" }));
   }
+  const exportCommand = macCommand(backup?.export_command) || "kassensturz export";
+  const macRows = test
+    ? [...backupRows, row({ lead: iconTile("download"), title: "Buchungen exportieren", meta: "Exportieren gibt es nur in deinem Kassensturz am Mac.", cls: "ms-multi" })]
+    : [
+      ...backupRows,
+      row({ lead: iconTile("download"), title: "Buchungen exportieren", meta: withoutCommand(backup?.export_text) || "Alle Buchungen als CSV-Datei.", cls: "ms-multi" }),
+      cmdItem(exportCommand, "Exportieren geht nur am Mac – so kann niemand mit deinem Handy alle Umsätze auf einmal herunterladen."),
+      cmdItem(`${exportCommand} --jahr ${year}`, "Nur ein Jahr, zum Beispiel für die Steuer:", { help: false }),
+      row({ lead: iconTile("refresh"), title: "Sicherung zurückspielen", meta: "Das ersetzt die jetzigen Daten.", cls: "ms-multi" }),
+      cmdItem("kassensturz wiederherstellen", "Nur am Mac: Befehl einfügen, ein Leerzeichen tippen, die Sicherungsdatei ins Terminal-Fenster ziehen, Enter."),
+    ];
+  const importFoot = test
+    ? "In der Testversion lassen sich keine Kontoauszüge einlesen. Deine echten Umsätze importierst du in Kassensturz auf deinem Mac."
+    : `Doppelte Buchungen erkennt Kassensturz und überspringt sie. Passt kein Konto, entsteht ein neues.${hasDemo ? " Echte Umsätze landen in einem eigenen Konto, nie in den Beispielkonten – „Beispieldaten entfernen“ löscht sie nicht." : ""}`;
 
   mount(view, html`
     ${header(route, "Import & Export", "Umsätze aus einer CSV-Datei übernehmen. Exportieren und Sichern geht nur am Mac.")}
@@ -726,15 +751,13 @@ async function renderImport(view, route, app) {
         <label class="item no-lead ms-add ms-file ${test ? "is-disabled" : ""}" ${test ? raw('aria-disabled="true"') : ""}>${icon("upload", { size: 20 })}<span class="body"><span class="title">CSV-Datei wählen</span></span>
           <input type="file" class="sr-only" accept=".csv,.txt,text/csv,text/plain" multiple data-ms-file ${test ? raw("disabled") : ""}></label>
       </div>
-      ${foot(test ? "In der Testversion lassen sich keine Kontoauszüge einlesen. Deine echten Umsätze importierst du in Kassensturz auf deinem Mac." : "Doppelte Buchungen erkennt Kassensturz und überspringt sie. Passt kein Konto, entsteht ein neues.")}
+      ${foot(importFoot)}
     </div>
     <div class="ms-results" data-ms-results aria-live="polite"></div>
     ${block("", [row({ lead: iconTile("info"), title: "So bekommst du die CSV-Datei", action: "ms-guide", kind: "setting" })])}
-    ${block("Exportieren und Sichern", [
-      ...backupRows,
-      row({ lead: iconTile("download"), title: "Buchungen exportieren", meta: text(backup?.export_text) || "Export am Mac: Terminal → kassensturz export", cls: "ms-multi" }),
-      cmdRow(`kassensturz export --jahr ${year}`, "Nur ein Jahr, zum Beispiel für die Steuer:"),
-    ], { footer: "Exportierte CSV-Dateien sind nicht verschlüsselt. In der App gibt es keinen Export und keinen Download der Sicherung – so kann niemand mit deinem Handy alle Umsätze auf einmal herunterladen. Eine Sicherung spielst du am Mac zurück: kassensturz wiederherstellen." })}`);
+    ${block("Sichern und Exportieren", macRows, {
+      footer: test ? "" : "Exportierte CSV-Dateien sind nicht verschlüsselt. In der App gibt es keinen Export und keinen Download der Sicherung.",
+    })}`);
 
   const results = $("[data-ms-results]", view);
   const input = $("[data-ms-file]", view);
@@ -793,7 +816,7 @@ async function renderImport(view, route, app) {
         const warnings = list(result?.warnings).filter((w) => typeof w === "string");
         let accountName = "";
         try {
-          accounts = list(await api.get("/api/accounts")).filter((a) => a && ID.test(String(a.id)) && !flag(a.hidden));
+          accounts = own(await api.get("/api/accounts"));
           accountName = text(accounts.find((a) => a.id === result?.account_id)?.name);
         } catch {
           /* the notice works without the name */
@@ -866,7 +889,7 @@ async function renderBerechnung(view, route, app) {
         ${foot("So viel Kapitalertrag im Jahr ist steuerfrei. 2.000 € bei Zusammenveranlagung.")}
       </div>
       ${block("", [row({ title: "Alles neu einordnen", action: "ms-refresh", kind: "setting", cls: "ms-tint" })],
-        { footer: "Ordnet alle Buchungen neu ein und erkennt Verträge, Umbuchungen und Hinweise noch einmal. Hilft, wenn etwas falsch zugeordnet wirkt." })}`);
+        { footer: "Ordnet alle Buchungen neu ein und erkennt Verträge, Geld zwischen deinen Konten und Hinweise noch einmal. Hilft, wenn etwas falsch zugeordnet wirkt." })}`);
     if (focus) $(focus, content)?.focus({ preventScroll: true });
     $('[data-seg="ms-saver"]', content)?.addEventListener("change", (event) => {
       const value = Number(event.detail?.value) === 200000 ? 200000 : 100000;
@@ -984,14 +1007,14 @@ async function renderAngaben(view, route) {
   const settings = await api.get("/api/settings");
   const saved = { owner_name: text(settings?.owner_name), partner_name: text(settings?.partner_name) };
   mount(view, html`
-    ${header(route, "Angaben", "Damit erkennt Kassensturz Überweisungen an dich und deine Partnerin oder deinen Partner.")}
+    ${header(route, "Angaben", "Damit erkennt Kassensturz Zahlungen an dich und deine Partnerin oder deinen Partner.")}
     <div class="ms-block">
       <div class="form-group"><div class="form-row"><label for="ms-owner">Dein Name</label><input id="ms-owner" name="owner_name" maxlength="80" value="${saved.owner_name}" placeholder="Vor- und Nachname" autocomplete="name" enterkeyhint="done"></div></div>
       ${foot("Steht unter deinen Kündigungsschreiben. Deine Adresse trägst du dort selbst ein – Kassensturz speichert sie nicht.")}
     </div>
     <div class="ms-block">
       <div class="form-group"><div class="form-row"><label for="ms-partner">Partner/in</label><input id="ms-partner" name="partner_name" maxlength="80" value="${saved.partner_name}" placeholder="Optional" autocomplete="off" enterkeyhint="done"></div></div>
-      ${foot("Daran erkennt Kassensturz Überweisungen deiner Partnerin oder deines Partners aufs Gemeinschaftskonto. Mehrere Namen trennst du mit Komma.")}
+      ${foot("Daran erkennt Kassensturz Zahlungen deiner Partnerin oder deines Partners aufs Gemeinschaftskonto. Mehrere Namen trennst du mit Komma.")}
     </div>`);
 
   on(view, "keydown", "input", (event, input) => {
@@ -1024,6 +1047,9 @@ async function renderAngaben(view, route) {
 // ---------------------------------------------------------------------------- Sicherheit
 
 const IDLE_CHOICES = [1, 2, 3, 5, 10, 15];
+const TEST_OFF_EMERGENCY = "In der Testversion ausgeschaltet. In deinem Kassensturz am Mac beendet sie sofort alle Anmeldungen.";
+const TEST_OFF_EVERYWHERE = "In der Testversion ausgeschaltet. In deinem Kassensturz am Mac meldet das sofort alle Geräte ab.";
+const MAC_ONLY = "Aus Sicherheitsgründen geht das nur am Mac.";
 
 function checkDot(state, neutral = false) {
   // A note with nothing to do (api-contract §3.19 `neutral`, only with status ok): „–" instead of ✓.
@@ -1034,27 +1060,51 @@ function checkDot(state, neutral = false) {
   return html`<span class="status-dot ms-dot-unknown" aria-hidden="true">?</span>`;
 }
 
+// An older server writes the command into the fix sentence („… Am Mac im Terminal: kassensturz check").
+const FIX_WITH_COMMAND = /\s*(?:Am Mac(?: im Terminal)?|Im Terminal|Terminal)[^:.]*:\s*(kassensturz(?: [a-z0-9-]{1,24}){1,4})\.?\s*$/;
+
+/**
+ * One check (api-contract §3.19): `detail` (what it means), `fix` (one plain sentence), `command` (the
+ * shared Mac block) and the technical `details` behind „Details" (lead decision 7). Fields from an older
+ * server are tolerated: a command inside the fix sentence moves into the block.
+ */
 function checkRow(c) {
   const state = checkState(c);
   const detail = text(c.detail);
-  const fix = state === "ok" ? "" : text(c.fix);
+  let fix = state === "ok" ? "" : text(c.fix);
+  let command = state === "ok" ? null : macCommand(c.command);
+  if (state !== "ok" && c.command === undefined) {
+    const inline = FIX_WITH_COMMAND.exec(fix);
+    if (inline) {
+      command = macCommand(inline[1]);
+      fix = fix.slice(0, inline.index).trim();
+    }
+  }
+  const details = text(c.details).trim();
   const neutral = state === "ok" && c.neutral === true;
   const word = neutral ? "Nichts zu tun" : { ok: "In Ordnung", warn: "Zum Ansehen", fail: "Problem", unknown: "Unklar" }[state];
+  const detailsId = `ms-details-${++seq}`;
+  // „So geht das am Mac" and „Details" share one line: the page stays short (W02).
+  const links = [command ? macHelpButton() : "", details ? html`<button type="button" class="btn plain ms-details-btn" data-ms-details aria-expanded="false" aria-controls="${detailsId}">Details</button>` : ""];
   return html`<div class="item ms-check" role="listitem">${checkDot(state, neutral)}<span class="body">
       <span class="title">${c.title}<span class="sr-only">: ${word}</span></span>
-      ${detail ? html`<span class="meta wrap">${detail}</span>` : ""}
+      ${detail ? html`<span class="meta wrap ms-detail">${detail}</span>` : ""}
       ${fix ? html`<span class="ms-fix"><span class="ms-fix-label">Lösung:</span> ${fix}</span>` : ""}
+      ${command ? commandBlock(command, { lead: "", help: false, cls: "ms-check-cmd" }) : ""}
+      ${command || details ? html`<span class="ms-check-links">${links}</span>` : ""}
+      ${details ? html`<span class="ms-details-text" id="${detailsId}" hidden>${details}</span>` : ""}
     </span></div>`;
 }
 
 function summaryCard(s, mode) {
+  const modeListed = s.checks.some((c) => c.id === "mode" && checkState(c) !== "ok");
   let tone;
   let title;
   let line;
   if (!s.readable) {
     tone = "warning";
     title = "Selbstprüfung nicht lesbar";
-    line = "Kassensturz konnte das Ergebnis gerade nicht anzeigen. Am Mac zeigt es dir „kassensturz check“.";
+    line = "Kassensturz konnte das Ergebnis gerade nicht anzeigen. Am Mac zeigt es dir die Selbstprüfung unter „Am Mac einstellen“.";
   } else if (s.fails.length) {
     tone = "critical";
     title = plural(s.fails.length, "Problem", "Probleme");
@@ -1068,7 +1118,7 @@ function summaryCard(s, mode) {
     title = "Alles in Ordnung";
     line = `Alle ${count(s.oks.length)} Prüfungen ohne Befund.`;
   }
-  const modeLine = mode === "mac" ? "" : mode === "test-instance"
+  const modeLine = mode === "mac" || modeListed ? "" : mode === "test-instance"
     ? "Das ist die Testversion mit Beispieldaten. Die Schutzmaßnahmen des Macs gelten hier nicht."
     : "Das ist eine Entwicklungsversion. Die Schutzmaßnahmen des Macs gelten hier nicht.";
   return html`<section class="card ms-summary ${tone}" aria-labelledby="ms-summary-title">
@@ -1077,7 +1127,12 @@ function summaryCard(s, mode) {
   </section>`;
 }
 
-function emergencyBlock(emergency) {
+/** A protective row that the test copy switches off (lead decision 3): shown, greyed, never sent. */
+function offRow(title) {
+  return html`<div class="item no-lead center ms-off" aria-disabled="true"><span class="body"><span class="title">${title}</span></span></div>`;
+}
+
+function emergencyBlock(emergency, test) {
   const last = emergency && typeof emergency === "object" ? emergency.last : null;
   const rows = [];
   let warning = "";
@@ -1092,10 +1147,11 @@ function emergencyBlock(emergency) {
         <a class="btn small ms-callout-link" href="#/konten/verbindungen">Zu den Bankverbindungen</a></div></div>`;
     }
   }
-  rows.push(row({ title: "Notfall-Sperre auslösen", action: "ms-emergency", kind: "danger", cls: "center" }));
-  return html`<div class="ms-block">${head("Notfall-Sperre")}${warning}${group(rows, {
-    footer: "Für den Notfall: Handy verloren, Verdacht auf Schadsoftware oder eine Anfrage in deiner Bank-App, die du nicht selbst ausgelöst hast. Sie beendet alle Anmeldungen und Mitteilungen, sperrt den Tresor und beendet die Bankfreigabe. Aufheben geht nur am Mac: kassensturz entsperren.",
-  })}</div>`;
+  rows.push(test ? offRow("Notfall-Sperre auslösen") : row({ title: "Notfall-Sperre auslösen", action: "ms-emergency", kind: "danger", cls: "center" }));
+  return html`<div class="ms-block ms-emergency">${head("Notfall-Sperre")}${warning}${group(rows, {
+    footer: test ? TEST_OFF_EMERGENCY
+      : "Handy verloren oder eine Anfrage in deiner Bank-App, die nicht von dir kommt? Die Notfall-Sperre beendet sofort alle Anmeldungen und Mitteilungen und sperrt deine Bank-Zugänge. Aufheben kannst du sie nur am Mac.",
+  })}${test ? "" : commandBlock("kassensturz entsperren", { lead: "", cls: "ms-foot-cmd" })}</div>`;
 }
 
 /**
@@ -1119,6 +1175,36 @@ function deviceRows(status, devicesCheck, mode) {
   return [row({ lead: iconTile("shield"), title: "Wer Kassensturz erreicht", meta: note, cls: "ms-multi" })];
 }
 
+/**
+ * „Am Mac einstellen" (W02): what only the Mac's Terminal changes – the password, automatic unlocking after
+ * a restart, the devices that may open Kassensturz and the self-check. Each with one plain sentence and the
+ * shared command block (lead decision 6). The test copy has none of it.
+ */
+function macSheet({ test, mode, status, devicesCheck, settings }) {
+  if (test) {
+    return sheet("Am Mac einstellen", html`<p class="ms-sheet-text">Das stellst du in deinem Kassensturz am Mac ein – in der Testversion gibt es das nicht.</p>`, { detent: "auto", className: "ms-mac-sheet" });
+  }
+  const mac = mode === "mac";
+  const autoUnlock = settings?.auto_unlock === true;
+  const autoText = text(settings?.auto_unlock_text);
+  return sheet("Am Mac einstellen", html`<div class="ms-mac">
+      <p class="ms-sheet-text">Diese Einstellungen ändert nur der Mac. So kann sie niemand mit einem fremden Handy umstellen.</p>
+      ${head("Passwort ändern")}
+      <div class="group ms-cmd-group">${cmdItem("kassensturz passwort", MAC_ONLY)}</div>
+      ${head("Nach einem Neustart")}
+      ${group([
+        row({ lead: iconTile("refresh"), title: "Automatisch entsperren", value: autoUnlock ? "An" : "Aus", kind: "setting" }),
+        autoText ? html`<div class="item no-lead ms-note"><span class="body"><span class="meta wrap">${autoText}</span></span></div>` : "",
+        mac ? cmdItem(`kassensturz auto-entsperren ${autoUnlock ? "aus" : "an"}`, `Umstellen: ${MAC_ONLY}`) : "",
+      ])}
+      ${head("Freigegebene Geräte")}
+      ${group([...deviceRows(status, devicesCheck, mode), mac ? cmdItem("kassensturz geraete", `Geräte zulassen oder entfernen: ${MAC_ONLY}`) : ""],
+        { footer: "Nur Geräte, die du am Mac zugelassen hast, erreichen Kassensturz überhaupt." })}
+      ${head("Selbstprüfung")}
+      <div class="group ms-cmd-group">${cmdItem("kassensturz check", "Dieselbe Prüfung wie hier, mit allen Einzelheiten.")}</div>
+    </div>`, { detent: "large", className: "ms-mac-sheet" });
+}
+
 async function renderSicherheit(view, route, app) {
   // The self-check, the sessions and the settings must load: no guessing on this page.
   const [status, sessionsRaw, settings, emergency, push] = await Promise.all([
@@ -1130,12 +1216,13 @@ async function renderSicherheit(view, route, app) {
   ]);
   const s = checkSummary(status);
   const mode = text(status?.mode);
+  // The public test copy (lead decision 3): the Notfall-Sperre and „Auf allen Geräten abmelden" stay off.
+  const test = mode === "test-instance" || app.state?.test_instance === true;
   const sessions = list(sessionsRaw).filter((x) => x && SESSION_ID.test(String(x.id)));
   const devicesCheck = s.checks.find((c) => c.id === "devices");
   const pushList = list(push?.devices);
   const unconfirmed = pushList.filter((d) => d && d.confirmed !== true).length;
   let idle = Number.isInteger(settings?.idle_lock_minutes) ? settings.idle_lock_minutes : 5;
-  const autoUnlock = settings?.auto_unlock === true;
 
   const sessionRow = (x) => {
     const meta = [x.current === true ? "Dieses Gerät" : "", text(x.device), x.last_used ? `zuletzt ${agoShort(x.last_used)}` : "", x.locked === true ? "gesperrt" : ""].filter(Boolean).join(" · ");
@@ -1145,8 +1232,9 @@ async function renderSicherheit(view, route, app) {
 
   const idleRow = () => menuRow({ title: "Automatisch sperren", value: plural(idle, "Minute", "Minuten"), action: "ms-idle", lead: iconTile("clock") });
 
+  // Order (W02): self-check, Notfall-Sperre, devices, automatic lock, the Mac-only settings, Mitteilungen.
   mount(view, html`
-    ${header(route, "Sicherheit", "Kassensturz prüft sich selbst. Was hier fehlt, behebst du am Mac – die App kann nichts davon ändern.")}
+    ${header(route, "Sicherheit", "Kassensturz prüft sich selbst. Was fehlt, behebst du am Mac – die App ändert daran nichts.")}
     ${summaryCard(s, mode)}
     ${s.fails.length ? html`<div class="ms-block">${head("Muss behoben werden")}<div class="group" role="list">${s.fails.map(checkRow)}</div></div>` : ""}
     ${s.looks.length ? html`<div class="ms-block">${head("Zum Ansehen")}<div class="group" role="list">${s.looks.map(checkRow)}</div></div>` : ""}
@@ -1157,38 +1245,38 @@ async function renderSicherheit(view, route, app) {
       body: html`<div role="list">${s.oks.map(checkRow)}</div>`,
       id: "ms-oks",
     })}</div></div>` : ""}
-    ${foot("Kassensturz prüft das alle 10 Minuten. Dieselbe Prüfung zeigt dir der Mac mit „kassensturz check“.", "ms-footer-tight")}
+    ${foot("Kassensturz prüft das alle 10 Minuten.", "ms-footer-tight")}
 
-    <div class="ms-block">${head("Anmeldung")}${group([
-      idleRow(),
-      row({ lead: iconTile("lock"), title: "Passwort ändern", value: "Am Mac", kind: "setting" }),
-      cmdRow("kassensturz passwort", "Im Terminal eingeben:"),
-    ], { footer: "Ohne Eingabe sperrt sich Kassensturz nach dieser Zeit und löscht die Anzeige. Eine längere Zeit bestätigst du mit deinem Passwort. Dein Passwort änderst du nur am Mac – so kann es niemand mit deinem Handy ändern." })}</div>
+    ${emergencyBlock(emergency, test)}
 
-    ${block("Nach einem Neustart", [
-      row({ lead: iconTile("refresh"), title: "Automatisch entsperren", value: autoUnlock ? "An" : "Aus", kind: "setting" }),
-      settings?.auto_unlock_text ? html`<div class="item no-lead ms-note"><span class="body"><span class="meta wrap">${text(settings.auto_unlock_text)}</span></span></div>` : "",
-      mode === "mac" ? cmdRow(`kassensturz auto-entsperren ${autoUnlock ? "aus" : "an"}`, "Umstellen nur am Mac:") : "",
+    <div class="ms-block">${head("Angemeldete Geräte")}${group([
+      ...(sessions.length ? sessions.map(sessionRow) : [html`<div class="item no-lead"><span class="body"><span class="meta">Keine Anmeldung gefunden.</span></span></div>`]),
+      test ? offRow("Auf allen Geräten abmelden") : row({ title: "Auf allen Geräten abmelden", action: "ms-everywhere", kind: "danger", cls: "center" }),
     ])}
-
-    <div class="ms-block">${head("Angemeldete Geräte")}${group(sessions.length ? sessions.map(sessionRow) : [html`<div class="item no-lead"><span class="body"><span class="meta">Keine Anmeldung gefunden.</span></span></div>`])}
-      <div class="group ms-gap">${row({ title: "Auf allen Geräten abmelden", action: "ms-everywhere", kind: "danger", cls: "center" })}</div>
-      ${foot("Nach 30 Tagen meldet sich jedes Gerät von selbst ab. Abmelden löscht auf dem Gerät alles, was Kassensturz dort hatte.")}
+      ${foot(test ? TEST_OFF_EVERYWHERE : "Nach 30 Tagen meldet sich jedes Gerät von selbst ab.")}
     </div>
 
-    ${block("Freigegebene Geräte", [
-      ...deviceRows(status, devicesCheck, mode),
-      mode === "mac" ? cmdRow("kassensturz geraete", "Liste und Freigaben am Mac:") : "",
-    ], { footer: "Nur Geräte, die du am Mac freigegeben hast, erreichen Kassensturz überhaupt. Freigeben und entfernen geht nur am Mac: kassensturz geraete hinzufuegen oder entfernen." })}
+    ${block("", [
+      idleRow(),
+      row({ lead: iconTile("laptop"), title: "Am Mac einstellen", meta: "Passwort, Neustart, Geräte", action: "ms-mac", kind: "setting", chevron: false, cls: "ms-mac-row" }),
+    ], { footer: "Eine längere Sperrzeit bestätigst du mit deinem Passwort. Passwort, Neustart und Geräte stellst du nur am Mac ein." })}
 
     ${block("Mitteilungen", [
       row({ lead: iconTile("bell"), title: "Geräte", value: unconfirmed ? "" : pushList.length ? count(pushList.length) : "Keine", end: unconfirmed ? tag("warning", `${count(unconfirmed)} unbestätigt`) : undefined, href: "#/einstellungen/mitteilungen", kind: "setting" }),
-    ], { footer: "Beträge zeigen nur Geräte, die du dort bestätigt hast." })}
+    ], { footer: "Beträge in Mitteilungen siehst du nur auf Geräten, die du unter Einstellungen › Mitteilungen bestätigt hast." })}
 
-    ${emergencyBlock(emergency)}
-
-    ${settings?.data_dir ? html`<div class="ms-block ms-desktop">${head("Datenordner")}${group([html`<div class="item no-lead ms-cmd-row"><span class="body"><span class="ms-cmd-head"><span class="meta wrap">Ordner auf deinem Mac:</span><button type="button" class="btn small" data-ms-copy="${text(settings.data_dir)}" aria-label="Pfad kopieren">Kopieren</button></span><code class="ms-cmd">${text(settings.data_dir)}</code></span></div>`],
+    ${settings?.data_dir ? html`<div class="ms-block ms-desktop">${head("Datenordner")}${group([html`<div class="item no-lead ms-cmd-item"><span class="body">
+        <span class="meta wrap">Ordner auf deinem Mac:</span>
+        <span class="cmd-row"><code class="cmd-text">${text(settings.data_dir)}</code><button type="button" class="btn small cmd-copy" data-ms-copy="${text(settings.data_dir)}" aria-label="Pfad kopieren">Kopieren</button></span></span></div>`],
       { footer: "Hier liegen deine Datenbank und die Protokolle, nur auf deinem Mac." })}</div>` : ""}`);
+
+  on(view, "click", "[data-action=ms-mac]", () => macSheet({ test, mode, status, devicesCheck, settings }));
+  on(view, "click", "[data-ms-details]", (_event, button) => {
+    const box = document.getElementById(button.getAttribute("aria-controls") || "");
+    if (!box) return;
+    box.hidden = !box.hidden;
+    button.setAttribute("aria-expanded", box.hidden ? "false" : "true");
+  });
 
   on(view, "click", "[data-action=ms-idle]", async (_event, button) => {
     const options = IDLE_CHOICES.includes(idle) ? IDLE_CHOICES : [...IDLE_CHOICES, idle].sort((a, b) => a - b);
@@ -1229,23 +1317,25 @@ async function renderSicherheit(view, route, app) {
     });
   });
 
-  on(view, "click", "[data-action=ms-everywhere]", () => everywhereSheet());
-
-  on(view, "click", "[data-action=ms-emergency]", async (_event, button) => {
-    const answer = await actionSheet({
-      title: "Notfall-Sperre auslösen?",
-      message: "Beendet sofort alle Anmeldungen und Mitteilungen auf allen Geräten, sperrt den Tresor und beendet die Bankfreigabe. Aufheben kannst du sie nur am Mac im Terminal.",
-      actions: [{ label: "Notfall-Sperre auslösen", value: true, danger: true }],
+  // On the test copy both rows are plain text: nothing here calls the endpoints (a 403 would show its detail).
+  if (!test) {
+    on(view, "click", "[data-action=ms-everywhere]", () => everywhereSheet());
+    on(view, "click", "[data-action=ms-emergency]", async (_event, button) => {
+      const answer = await actionSheet({
+        title: "Notfall-Sperre auslösen?",
+        message: "Beendet sofort alle Anmeldungen und Mitteilungen auf allen Geräten, sperrt deine gespeicherten Bank-Zugänge und beendet die Bankfreigabe. Aufheben kannst du sie nur am Mac.",
+        actions: [{ label: "Notfall-Sperre auslösen", value: true, danger: true }],
+      });
+      if (answer !== true) return;
+      await busy(button, async () => {
+        try {
+          await emergencyLock(); // on success the shell shows the result with every step; never settles
+        } catch (error) {
+          if (!error?.cancelled) showError(error);
+        }
+      });
     });
-    if (answer !== true) return;
-    await busy(button, async () => {
-      try {
-        await emergencyLock(); // on success the shell shows the result with every step; never settles
-      } catch (error) {
-        if (!error?.cancelled) showError(error);
-      }
-    });
-  });
+  }
   return null;
 }
 
@@ -1270,7 +1360,8 @@ function everywhereSheet() {
 // ---------------------------------------------------------------------------- Hilfe
 
 const TERMS = [
-  ["Noch frei", "Was bis zum nächsten Gehalt übrig ist, nachdem Miete, Abos und Sparraten bis dahin abgezogen sind."],
+  ["Noch frei", "Was du bis zum nächsten Gehalt noch ausgeben kannst, nachdem Miete, Abos und Sparraten bis dahin abgezogen sind."],
+  ["Bilanz", "Was in einem Gehaltsmonat reinkam minus was rausging. Gespartes zählt nicht als Ausgabe."],
   ["Gehaltsmonat", "Die Zeit von einem Gehaltseingang bis zum Tag vor dem nächsten, zum Beispiel 27. Nov. – 23. Dez."],
   ["Alltagskonten", "Die Konten, von denen du im Alltag bezahlst. Sie zählen für ‚Noch frei‘."],
   ["Rücklagen", "Tagesgeld und anderes Erspartes. Es zählt zum Vermögen, aber nicht zu ‚Noch frei‘."],
@@ -1282,6 +1373,14 @@ const TERMS = [
   ["Gemeinschaftskonto", "Ein Konto, das du mit deiner Partnerin oder deinem Partner teilst. Es trägt das Zeichen ‚Gemeinsam‘."],
   ["üblich", "Der Schnitt der letzten 6 Gehaltsmonate. Im laufenden Gehaltsmonat zählen flexible Ausgaben bis zum gleichen Tag und Verträge nach ganzen Gehaltsmonaten."],
   ["vorgemerkt", "Eine Buchung, die die Bank schon kennt, aber noch nicht abgeschlossen hat."],
+  ["nicht mitgezählt", "Eine Buchung, die du aus allen Summen genommen hast – sie bleibt sichtbar, aber grau."],
+  ["Hinweise", "Was Kassensturz dir auffällt, zum Beispiel eine Preiserhöhung oder eine doppelte Abbuchung. Du findest sie in der Übersicht."],
+  ["Kontowecker", "Kassensturz sagt dir Bescheid, wenn ein Alltagskonto unter eine Grenze fällt – im Konto einstellen."],
+  ["Stichwörter", "Eigene Etiketten wie „Urlaub Kreta“; ein Tipp zeigt alle Buchungen damit und die Summe."],
+  ["Notgroschen", "Wie viele Monate deine Alltagskonten und Rücklagen deine üblichen Ausgaben decken."],
+  ["Sparer-Pauschbetrag", "So viel Zinsen und Dividenden im Jahr bleiben steuerfrei: 1.000 €, zusammen veranlagt 2.000 €."],
+  ["Kündigungsfrist", "Bis wann du spätestens kündigen musst, damit ein Vertrag zum Ende der Laufzeit ausläuft."],
+  ["Sonderkündigungsrecht", "Nach einer Preiserhöhung darfst du meist kündigen, bis die neuen Preise gelten – auch vor dem Laufzeitende."],
 ];
 
 async function renderHilfe(view, route) {
@@ -1289,7 +1388,7 @@ async function renderHilfe(view, route) {
   mount(view, html`
     ${header(route, "So funktioniert Kassensturz", "Drei Regeln und die wichtigsten Begriffe. Mehr musst du nicht wissen.")}
     ${block("Die drei Regeln", [
-      rule(html`<button type="button" class="btn small" data-ms-sample>Tippen</button>`, "Blau heißt: Hier kannst du tippen.", "Knöpfe, Links, Schalter und der aktive Tab sind blau – sonst nichts."),
+      rule(html`<button type="button" class="btn small" data-ms-sample>Tippen</button>`, "Blau heißt: Hier kannst du tippen.", "Knöpfe, Links, Schalter und der aktive Tab sind blau. In Diagrammen zeigt Blau nur Werte."),
       rule(tag("good", "im Plan"), "Ein Symbol mit einem Wort zeigt einen Zustand.", "Zum Beispiel ✓ „Reicht bis zum Gehalt“ oder ! „wird knapp“. Nie nur eine Farbe."),
       rule(html`<span class="ms-sample-row"><span>Mehr</span>${CHEVRON}</span>`, "Ein Pfeil › heißt: Dahinter gibt es mehr.", "Eine Zeile ohne Pfeil öffnet ein Fenster über der Seite."),
     ], { footer: "Ein Betrag mit „−“ ist Geld, das rausgeht, ein grüner mit „+“ Geld, das reinkommt. Graue Beträge zählen nicht mit, etwa Geld zwischen deinen Konten. Rot ist ein Betrag nur, wenn ein Konto im Minus ist oder ein Budget überschritten ist." })}
@@ -1306,4 +1405,4 @@ async function renderHilfe(view, route) {
 }
 
 // Exported for pages/mitteilungen.js (same package): the shared look of this package.
-export { block, cmdRow, foot, head, header, menuRow };
+export { block, cmdItem, foot, head, header, menuRow };

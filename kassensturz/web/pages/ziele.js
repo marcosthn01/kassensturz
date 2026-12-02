@@ -59,7 +59,7 @@ function pastDeadline(goal) {
 
 /**
  * One Sparziel row (§5.11 item 7): avatar, title with the percentage (or the state tag), meter with
- * the „heute"-tick, meta „1.240 von 2.000 € · noch 109 € im Monat bis Juni 2027".
+ * the „heute"-tick, meta „1.240 von 2.000 € · 109 € pro Monat bis Juni 2027" (W21: not „noch … im Monat").
  */
 export function goalRow(goal) {
   const saved = isCents(goal.saved) ? goal.saved : 0;
@@ -69,7 +69,7 @@ export function goalRow(goal) {
   if (behind) meta.push(percentText(goal));
   meta.push(`${wholeNumber(saved)} von ${eurWhole(goal.target)}`);
   if (!done && goal.deadline_month && isCents(goal.per_month_needed) && goal.per_month_needed > 0) {
-    meta.push(`noch ${eurWhole(goal.per_month_needed)} im Monat bis ${monthLabel(goal.deadline_month)}`);
+    meta.push(`${eurWhole(goal.per_month_needed)} pro Monat bis ${monthLabel(goal.deadline_month)}`);
   } else if (!done && !goal.deadline_month) {
     meta.push(`noch ${eurWhole(Math.max(0, goal.target - saved))} bis zum Ziel`);
   }
@@ -145,7 +145,7 @@ export function openGoalSheet(goal, { onSaved, onClose } = {}) {
     <div class="kt-where" data-where="selbst" ${st.mode === "selbst" ? "" : "hidden"}>
       <div class="form-group"><div class="form-row"><label for="kt-g-saved-${uid}">Schon gespart</label>${amountInput("saved", goal ? goal.saved_manual ?? null : null, { label: "Schon gespart", placeholder: "0" })}<span class="kt-unit" aria-hidden="true">€</span></div></div>
       ${err("saved", "Bitte einen Betrag eingeben, z. B. 250.")}
-      <p class="section-foot">Diesen Betrag trägst du selbst ein, wenn du etwas zur Seite legst.</p>
+      <p class="section-foot">Diesen Betrag trägst du selbst ein, wenn du etwas zurücklegst.</p>
     </div>
     <p class="kt-live" data-live aria-live="polite"></p>
   </form>`;
@@ -154,9 +154,9 @@ export function openGoalSheet(goal, { onSaved, onClose } = {}) {
   const s = sheet(editing ? "Sparziel bearbeiten" : "Neues Sparziel", content, {
     detent: "large",
     className: `kt-sheet kt-goal-sheet ${editing ? "" : "kt-new-goal"}`,
+    // One pattern for new and edit (design-spec §4.18): „Abbrechen" leading, the action trailing.
     lead: { label: "Abbrechen" },
-    trail: editing ? { label: "Sichern", strong: true, action: () => save() } : null,
-    foot: editing ? null : html`<button type="button" class="btn primary block" data-kt-goal-save>Sparziel anlegen</button>`,
+    trail: { label: editing ? "Sichern" : "Anlegen", strong: true, action: () => save() },
     onClose: (value) => onClose?.(value),
   });
   const form = $("[data-kt-goal]", s.element);
@@ -168,7 +168,7 @@ export function openGoalSheet(goal, { onSaved, onClose } = {}) {
   euroField(field("target"));
   euroField(field("saved"));
   const live = $("[data-live]", form);
-  const saveButton = editing ? $("[data-sheet-trail]", s.element) : $("[data-kt-goal-save]", s.element);
+  const saveButton = $("[data-sheet-trail]", s.element);
 
   const showErr = (key, show, input) => {
     const line = $(`[data-err=${key}]`, form);
@@ -197,7 +197,7 @@ export function openGoalSheet(goal, { onSaved, onClose } = {}) {
     return value >= thisMonth || (editing && value === goal.deadline_month);
   };
 
-  /** The live line: „Dafür legst du etwa 109 € im Monat zur Seite." (only with a deadline). */
+  /** The live line: „Dafür müsstest du etwa 109 € im Monat zurücklegen." (only with a deadline). */
   const updateLive = () => {
     const target = targetCents();
     const saved = st.mode === "konto" ? st.accountBalance : savedCents();
@@ -208,7 +208,7 @@ export function openGoalSheet(goal, { onSaved, onClose } = {}) {
     const left = Math.max(0, target - Math.max(0, saved));
     live.textContent = left === 0
       ? "Das Ziel ist damit schon erreicht."
-      : `Dafür legst du etwa ${eurWhole(Math.ceil(left / monthsLeft(monthValue())))} im Monat zur Seite.`;
+      : `Dafür müsstest du etwa ${eurWhole(Math.ceil(left / monthsLeft(monthValue())))} im Monat zurücklegen.`;
   };
 
   form.addEventListener("submit", (event) => event.preventDefault());
@@ -266,7 +266,6 @@ export function openGoalSheet(goal, { onSaved, onClose } = {}) {
     s.markDirty();
     updateLive();
   });
-  if (saveButton && !editing) on(s.element, "click", "[data-kt-goal-save]", () => save());
   updateLive();
 
   async function save() {
@@ -314,10 +313,10 @@ export function openGoalSheet(goal, { onSaved, onClose } = {}) {
 
 function openSavedSheet(goal, { onSaved }) {
   const uid = ++seq;
-  const s = sheet("Schon gespart", html`<form class="kt-amount-form" data-kt-saved novalidate>
+  const s = sheet("Gesparten Betrag eintragen", html`<form class="kt-amount-form" data-kt-saved novalidate>
       <div class="kt-amount">${amountInput("saved", goal.saved_manual ?? goal.saved, { label: "Schon gespart" })}</div>
       <p class="field-error kt-center" id="kt-saved-err-${uid}" data-err hidden>${icon("exclamation-circle", { size: 13 })}<span>Bitte einen Betrag eingeben, z. B. 250.</span></p>
-      <p class="section-foot kt-center">Trag ein, was du für „${goal.name || "dieses Ziel"}“ schon zur Seite gelegt hast.</p>
+      <p class="section-foot kt-center">Trag ein, was du für „${goal.name || "dieses Ziel"}“ schon zurückgelegt hast.</p>
     </form>`, {
     detent: "auto",
     className: "kt-sheet",
@@ -388,7 +387,8 @@ function heroFor(goal) {
   else if (goal.deadline_month && isCents(goal.per_month_needed)) explain = `Noch ${eurWhole(left)} – etwa ${eurWhole(goal.per_month_needed)} pro Monat bis ${monthLabel(goal.deadline_month)}.`;
   else explain = `Noch ${eurWhole(left)} bis zum Ziel.`;
   return hero({
-    label: `Gespart für ${goal.name || "dein Ziel"}`,
+    // The header above already names the goal (W43): the hero only says „Gespart" and follows its centring.
+    label: "Gespart",
     cents: saved,
     size: "md",
     status: state ? { tone: state[0], text: state[1], extra } : undefined,
@@ -432,7 +432,7 @@ function actionsBlock(goal) {
   const manual = !goal.account_id;
   const done = goal.status === "done";
   return html`<div class="kt-actions">
-    ${manual && !goal.archived ? html`<button type="button" class="btn block" data-kt-amount>Betrag ändern</button>` : ""}
+    ${manual && !goal.archived ? html`<button type="button" class="btn block" data-kt-amount>Gesparten Betrag eintragen</button>` : ""}
     ${goal.archived ? html`<button type="button" class="btn block" data-kt-unarchive>Zurückholen</button>`
       : done ? html`<button type="button" class="btn block" data-kt-archive>Archivieren</button>` : ""}
     <button type="button" class="btn plain" data-kt-edit>Bearbeiten</button>
@@ -471,7 +471,7 @@ async function renderDetail(view, route, app) {
     <div class="kt-goal-top" aria-hidden="true">${avatar("", goalIcon(goal.icon), { size: 56 })}
       <p class="kt-goal-name">${goal.name || "Sparziel"}</p>
       ${goal.archived ? tag("neutral", "Archiviert", "check") : ""}</div>
-    ${heroFor(goal)}
+    <div class="kt-goal-hero">${heroFor(goal)}</div>
     ${factsGroup(goal)}
     ${actionsBlock(goal)}`);
   placeMeter(view, goal);

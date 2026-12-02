@@ -4,8 +4,8 @@
 # Öffnen: Doppelklick. Oder im Terminal: bash uninstall-mac.command
 #
 # Was passiert (docs/security-model.md §4.5): Der Hintergrunddienst wird angehalten und entfernt,
-# die Freigabe in Tailscale gelöscht, der Tresor-Schlüssel und das Yahoo-App-Passwort (falls der
-# Abholer für Yahoo-Belege eingerichtet war) aus dem Schlüsselbund gelöscht und das
+# die Freigabe in Tailscale gelöscht, der Tresor-Schlüssel aus dem Schlüsselbund und das Yahoo-App-Passwort
+# (falls der Abholer für Yahoo-Belege eingerichtet war) aus seinem Ordner gelöscht und das
 # Programm in den Papierkorb gelegt. Deine Daten und Sicherungen bleiben, außer du tippst „löschen“.
 #
 # Der ganze Ablauf steht in Funktionen; erst die letzte Zeile startet ihn. Ist die Datei nur halb
@@ -60,6 +60,7 @@ fallback_uninstall() {
     count=$((count + 1))
   done
   rm -rf "$HOME/Kassensturz-Daten/mail-spool"
+  rm -rf "$HOME/Library/Application Support/Kassensturz-Abholer"
   say "Abholer für Yahoo-Belege entfernt (falls eingerichtet). Widerrufe sein App-Passwort auch bei Yahoo."
   if [ -f "$HOME/.local/bin/kassensturz" ] && grep -q "kassensturz-wrapper" "$HOME/.local/bin/kassensturz"; then
     rm -f "$HOME/.local/bin/kassensturz"

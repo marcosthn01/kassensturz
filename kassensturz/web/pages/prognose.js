@@ -1,6 +1,6 @@
 // Prognose `#/start/prognose` (design-spec §5.3): how the everyday accounts develop until the
 // salary and afterwards. Also home of the pieces the Übersicht shares with it: the period words,
-// the hero status, the „So rechne ich" group and its sheet.
+// the hero status, the „So rechnet Kassensturz" group and its sheet.
 //
 // One source of truth for dates: `forecast.period` from GET /api/overview. The salary day is
 // always `period.salary_date` (the day after the period ends), never `period.end` and never a
@@ -81,7 +81,7 @@ export function heroStatus(f, words) {
   return { tone: "good", text: words.ok, extra };
 }
 
-/** The „So rechne ich" group (§5.3): label left, amount right; it is also the hero's table view. */
+/** The „So rechnet Kassensturz" group (§5.3): label left, amount right; it is also the hero's table view. */
 export function calcGroup(f, words) {
   const rows = [
     { label: "Kontostand Alltagskonten", cents: f.balance },
@@ -92,7 +92,7 @@ export function calcGroup(f, words) {
   if (f.buffer > 0) rows.push({ label: "Puffer", cents: -f.buffer });
   if (f.reserve > 0) rows.push({ label: "Rücklage für Jahresverträge", cents: -f.reserve });
   const amount = (r) => html`<span class="amount ${r.income && r.cents > 0 ? "pos" : ""}" role="cell">${eur(r.cents, { sign: Boolean(r.income) })}</span>`;
-  return html`<div class="group calc" role="table" aria-label="So rechne ich">
+  return html`<div class="group calc" role="table" aria-label="So rechnet Kassensturz">
     ${rows.map((r) => html`<div class="form-row" role="row"><span class="label" role="rowheader">${r.label}</span>${amount(r)}</div>`)}
     <div class="form-row total" role="row"><span class="label" role="rowheader">Noch frei</span><span class="amount ${f.free < 0 ? "alert" : ""}" role="cell">${eur(f.free)}</span></div>
   </div>`;
@@ -105,12 +105,12 @@ function paceSentence(f, words) {
   return `Ob es ${words.until} reicht, schätzt Kassensturz mit deinen üblichen Ausgaben außerhalb von Verträgen: etwa ${eurWhole(f.pace)} pro Tag.`;
 }
 
-/** „So rechne ich" sheet (§5.3): medium, read-only, close circle; foot „Prognose ansehen". */
+/** „So rechnet Kassensturz" sheet (§5.3): medium, read-only, close circle; foot „Prognose ansehen". */
 export function openCalcSheet(f, app) {
   const words = periodText(f.period);
   const pace = paceSentence(f, words);
-  const s = sheet("So rechne ich", html`
-    <p class="sheet-sub">‚Noch frei‘ ist, was auf deinen Alltagskonten übrig bleibt, wenn ${words.until} alle erwarteten Zahlungen gebucht sind.</p>
+  const s = sheet("So rechnet Kassensturz", html`
+    <p class="sheet-sub">‚Noch frei‘ ist, was du von deinen Alltagskonten noch ausgeben kannst, wenn ${words.until} alle erwarteten Zahlungen gebucht sind.</p>
     ${calcGroup(f, words)}
     ${pace ? html`<p class="section-foot">${pace}</p>` : ""}
     <p class="section-foot">${CALC_FOOT}</p>`, {
@@ -134,8 +134,9 @@ function longRun(f) {
     return `Wenn du so weitermachst, reicht dein Geld bis zum ${dateShortDE(runway.date)} (${when}).`;
   }
   if (!isCents(f.monthly_net)) return "";
-  if (f.monthly_net >= 0) return `Auf Dauer reicht es: Im Schnitt bleiben dir ${eurWhole(f.monthly_net)} pro Monat übrig.`;
-  return `Dein Geld reicht über ein Jahr. Im Schnitt gibst du aber ${eurWhole(-f.monthly_net)} pro Monat mehr aus, als reinkommt.`;
+  // The section head says „Auf Dauer"; the sentence does not repeat it, and „übrig" is only for budgets.
+  if (f.monthly_net >= 0) return `Im Schnitt kommt jeden Monat ${eurWhole(f.monthly_net)} mehr rein, als rausgeht.`;
+  return `Dein Geld reicht über ein Jahr. Im Schnitt geht aber jeden Monat ${eurWhole(-f.monthly_net)} mehr raus, als reinkommt.`;
 }
 
 function dueRows(f, words) {
@@ -185,7 +186,8 @@ function drawChart(host, f, words, days) {
   if (salaryIndex > 0) markers.push({ index: salaryIndex, label: "Gehalt" });
   if (lowIndex >= 0 && lowIndex !== salaryIndex) markers.push({ index: lowIndex, label: "Tiefster Stand" });
   const last = points.length - 1;
-  if (last > 0 && last !== salaryIndex && last !== lowIndex) markers.push({ index: last, label: eurWhole(points[last].y) });
+  // The end of the line with its date, so the amount never reads like a total („31. Jan.: 9.854 €").
+  if (last > 0 && last !== salaryIndex && last !== lowIndex) markers.push({ index: last, label: `${axisDay(points[last], last)}: ${eurWhole(points[last].y)}` });
   const buffer = Number(f.buffer) || 0;
   const threshold = buffer > 0 ? { value: buffer, label: `Puffer ${eurWhole(buffer)}` } : { value: 0, label: "0 €" };
   const answer = lowIndex >= 0
@@ -264,7 +266,7 @@ export async function render(view, route, app) {
       </figure>
     </div>
     <div class="pg-pair">
-      ${section({ title: "So rechne ich", body: calcGroup(f, words), foot: CALC_FOOT })}
+      ${section({ title: "So rechnet Kassensturz", body: calcGroup(f, words), foot: CALC_FOOT })}
       ${section({ title: words.due, count: String(due.count), body: due.body })}
     </div>
     ${run ? section({ title: "Auf Dauer", body: html`<div class="card"><p class="pg-sentence">${run}</p></div>` }) : ""}

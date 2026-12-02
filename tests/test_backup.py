@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 import os
 import sqlite3
 import stat
@@ -324,11 +325,16 @@ def test_the_app_shows_only_the_status(home):
     with TestClient(app) as c:
         c.post("/api/auth/login", json={"password": PASSWORD}, headers=H)
         status = c.get("/api/backup/status").json()
-        assert status["set_up"] is False and "kassensturz sicherung" in status["text"]
+        assert status["set_up"] is False and status["command"] == "kassensturz sicherung"
+        assert "kassensturz" not in status["text"] and "Terminal" not in status["text"]
         backup.setup_interactive(db, data, password=PASSWORD, say=lambda _t: None)
         status = c.get("/api/backup/status").json()
-        assert set(status) == {"set_up", "last_at", "count", "old_password_count", "text", "export_text"}
+        assert set(status) == {"set_up", "last_at", "count", "old_password_count", "text", "command", "export_text",
+                               "export_command"}
         assert status["set_up"] is True and status["count"] == 1 and "Letzte:" in status["text"]
+        assert status["command"] is None and status["export_command"] == "kassensturz export"
+        assert not re.search(r"\d{2}\.\d{2}\.\d{4}", status["text"]) and " Uhr." in status["text"]  # „1. Dez., 3:02 Uhr“
+        assert "kassensturz" not in status["export_text"]
         assert ".kbak" not in json.dumps(status) and str(home) not in json.dumps(status)
         assert c.get("/api/export/backup").status_code == 404
     db.close()

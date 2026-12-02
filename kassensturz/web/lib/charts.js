@@ -44,15 +44,33 @@ function niceCeil(value) {
   return Math.round(nice * power);
 }
 
-/** Nice ticks covering [min, max] (cents): 3–4 values, whole euros. */
+/** Nice ticks covering [min, max] (cents): 3–4 values, whole euros, steps of 1/2/2,5/5 × 10^n. */
 function niceTicks(min, max, count = 3) {
   if (!(max > min)) max = min + 10000;
   const step = Math.max(100, niceStep(max - min, count));
-  const start = Math.floor(min / step) * step;
-  const end = Math.ceil(max / step) * step;
-  const out = [];
-  for (let v = start; v <= end + step * 0.01; v += step) out.push(Math.round(v));
+  const ticks = (size) => {
+    const out = [];
+    const end = Math.ceil(max / size) * size;
+    for (let v = Math.floor(min / size) * size; v <= end + size * 0.01; v += size) out.push(Math.round(v));
+    return out;
+  };
+  const out = ticks(step);
+  // In „Tsd. €" a 2,5 step gives „22,5 / 27,5": take the 5 step then, „20 / 25 / 30 Tsd. €" (W48).
+  const power = Math.pow(10, Math.floor(Math.log10(step)));
+  const halfStep = Math.abs(step / power - 2.5) < 1e-9;
+  if (halfStep && out.some((t) => Math.abs(t) >= 1000000) && out.some((t) => t % 100000 !== 0)) return ticks(step * 2);
   return out;
+}
+
+/**
+ * One unit per axis (W48): once the largest tick reaches 10.000 €, every tick reads „Tsd. €" (with one
+ * decimal only when a tick needs it), else whole euros. → (cents) => label
+ */
+function axisFormat(ticks) {
+  if (!ticks.some((t) => Math.abs(t) >= 1000000)) return (t) => eurAxis(t);
+  const decimals = ticks.some((t) => Math.round(Math.abs(t) / 100) % 1000 !== 0) ? 1 : 0;
+  const number = new Intl.NumberFormat("de-DE", { minimumFractionDigits: 0, maximumFractionDigits: decimals });
+  return (t) => `${t < 0 ? "\u2212" : ""}${number.format(Math.abs(t) / 100000)}\u00a0Tsd.\u00a0€`;
 }
 
 function rootFontPx() {
@@ -198,8 +216,8 @@ function scrubText(point, format) {
  *   height (96 compact, 140, 200), axis "right" | "none", markers [{index, label}] (<= 3),
  *   threshold {value, label} (compat: a number), format, onScrub(point|null, index), onTap(),
  *   ariaLabel (the answer sentence), xLabel(point, i) (compat), zero (compat: include 0).
- * Compact mode (axis "none"): no ticks or labels inside the SVG; the marker labels become HTML
- * captions below the chart, the first left-aligned and the last right-aligned.
+ * Compact mode (axis "none"): no ticks or labels inside the SVG; the marker labels become one
+ * left-aligned HTML caption line below the chart, in time order, joined by „ · ".
  */
 export function lineChart(element, options = {}) {
   const {
@@ -255,7 +273,8 @@ export function lineChart(element, options = {}) {
       lo = Math.min(...ticksY);
       hi = Math.max(...ticksY);
     }
-    const band = compact ? 0 : Math.min(76, Math.max(44, Math.max(...ticksY.map((t) => captionWidth(eurAxis(t)))) + 10));
+    const tickText = axisFormat(ticksY);
+    const band = compact ? 0 : Math.min(76, Math.max(44, Math.max(...ticksY.map((t) => captionWidth(tickText(t)))) + 10));
     const xBand = compact ? 0 : 22;
     const top = compact ? 6 : 10;
     const plotW = width - band - (compact ? 0 : 6);
@@ -267,7 +286,7 @@ export function lineChart(element, options = {}) {
       for (const t of ticksY) {
         const ty = y(t);
         svg += `<line class="${t === 0 ? "axis-line" : "grid-line"}" x1="0" x2="${fmt(plotW)}" y1="${fmt(ty)}" y2="${fmt(ty)}"/>`;
-        svg += textEl("tick-label", width, ty + 4, "end", eurAxis(t));
+        svg += textEl("tick-label", width, ty + 4, "end", tickText(t));
       }
     } else if (lo < 0 && hi > 0) {
       svg += `<line class="axis-line" x1="0" x2="${fmt(plotW)}" y1="${fmt(y(0))}" y2="${fmt(y(0))}"/>`;
@@ -329,8 +348,9 @@ export function lineChart(element, options = {}) {
     svg += `<line class="crosshair" x1="0" x2="0" y1="${fmt(top)}" y2="${fmt(baseY)}" visibility="hidden"/>`;
     svg += `<circle class="cross-dot" r="4" fill="${color}" visibility="hidden"/>`;
     svg += `<rect class="hit" x="0" y="0" width="${fmt(plotW)}" height="${height}"/>`;
+    // One left-aligned line in time order, so the captions never read like the ends of an axis.
     const captionHtml = compact && captions.length
-      ? `<div class="chart-captions"><span>${esc(captions[0].label)}</span>${captions.length > 1 ? `<span>${esc(captions[captions.length - 1].label)}</span>` : ""}</div>`
+      ? `<div class="chart-captions"><span>${esc([...captions].sort((a, b) => a.index - b.index).map((c) => c.label).join(" · "))}</span></div>`
       : "";
     element.innerHTML = `<svg viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="${esc(ariaLabel || "Verlauf")}" preserveAspectRatio="none">${svg}</svg>${captionHtml}`;
     const svgEl = element.querySelector("svg");
@@ -497,7 +517,8 @@ export function columnChart(element, options = {}) {
     // A tight, round top (4.066 € → 5.000 €, not 6.000 €), so the columns use the height.
     const topValue = maxValue > 0 ? niceCeil(maxValue) : minValue < 0 ? 0 : 10000;
     const bottomValue = minValue < 0 ? -niceCeil(-minValue) : 0;
-    const band = Math.min(64, Math.max(40, captionWidth(eurAxis(topValue)) + 8));
+    const tickText = axisFormat([bottomValue, topValue]);
+    const band = Math.min(64, Math.max(40, captionWidth(tickText(topValue)) + 8));
     const labelBand = 22;
     const top = 20;
     const plotW = width - band;
@@ -508,7 +529,7 @@ export function columnChart(element, options = {}) {
     let svg = "";
     for (const t of [bottomValue, topValue].filter((v, i, a) => a.indexOf(v) === i)) {
       svg += `<line class="${t === 0 ? "axis-line" : "grid-line"}" x1="0" x2="${fmt(plotW)}" y1="${fmt(y(t))}" y2="${fmt(y(t))}"/>`;
-      svg += textEl("tick-label", width, y(t) + 4, "end", eurAxis(t));
+      svg += textEl("tick-label", width, y(t) + 4, "end", tickText(t));
     }
     if (bottomValue < 0) svg += `<line class="axis-line" x1="0" x2="${fmt(plotW)}" y1="${fmt(y(0))}" y2="${fmt(y(0))}"/>`;
     let valueLabel = null;
@@ -602,7 +623,8 @@ function groupedColumns(element, { data = [], series = [], height = 200, selecte
     const ticksY = niceTicks(min, max, 3);
     const lo = Math.min(...ticksY);
     const hi = Math.max(...ticksY);
-    const band = Math.min(70, Math.max(40, Math.max(...ticksY.map((t) => captionWidth(eurAxis(t)))) + 8));
+    const tickText = axisFormat(ticksY);
+    const band = Math.min(70, Math.max(40, Math.max(...ticksY.map((t) => captionWidth(tickText(t)))) + 8));
     const top = 10;
     const plotW = width - band;
     const plotH = height - top - 22;
@@ -613,7 +635,7 @@ function groupedColumns(element, { data = [], series = [], height = 200, selecte
     let svg = "";
     for (const t of ticksY) {
       svg += `<line class="${t === 0 ? "axis-line" : "grid-line"}" x1="0" x2="${fmt(plotW)}" y1="${fmt(y(t))}" y2="${fmt(y(t))}"/>`;
-      svg += textEl("tick-label", width, y(t) + 4, "end", eurAxis(t));
+      svg += textEl("tick-label", width, y(t) + 4, "end", tickText(t));
     }
     const labelStep = Math.ceil(data.length / Math.max(1, Math.floor(plotW / 44)));
     data.forEach((d, i) => {

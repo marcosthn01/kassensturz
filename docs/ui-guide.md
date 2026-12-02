@@ -34,7 +34,12 @@ export async function render(view, route, app) {
   // route : {name, parts, path, query, hash, tab, params: {id, month, section}, parent: {label, href} | null}
   //         e.g. #/ausgaben/kategorie/12?p=-1 -> parts ["ausgaben","kategorie","12"], params.id "12"
   // app   : navigate(hash, {replace}), refresh() (keeps scroll, re-reads app.state), setQuery(obj),
-  //         back(), closeModal(), state {demo, test_instance, has_data, intro_seen}
+  //         back(), closeModal(), state {demo, test_instance, has_data, intro_seen},
+  //         remember(route.path, {rows}) (in memory only, gone with every wipe: what the page needs to
+  //         draw the same content on its next visit)
+  // route.restore: {y, rows, skip} | null – set when the shell will put the old scroll place back
+  //         (a tab tap back to a root page, or a pop via ‹ / browser back). The shell scrolls to `y`
+  //         only after render resolved; set `skip = true` when the same content cannot come back.
   //         (refresh/setQuery do nothing while the lock, login or a blocked screen shows)
   return () => {};             // optional cleanup (timers, observers, window listeners)
 }
@@ -81,7 +86,18 @@ export async function render(view, route, app) {
 - **CSP** (security-model §3.8): no inline `on…=` handlers, no inline `<script>`, nothing from other
   servers. `style="…"` attributes are allowed. Build markup with `` html`…` `` (escapes); use `raw()`
   only for markup you built yourself. Third-party text (merchants, purpose, hint subjects) is data:
-  never in a sentence that reads like a system message; the purpose is shown as „Text des Absenders".
+  never in a sentence that reads like a system message; the purpose is shown as „Verwendungszweck (Text des
+  Absenders)", a receipt subject as „Betreff (Text des Absenders)" with the meta „E-Mail von {domain} · {date}".
+- **Words** (design-spec §1.4, lead decisions 5 and 8): „übrig" only for budgets („noch 122 € übrig"); income
+  minus expenses is the „Bilanz". Nothing may sound like moving money: „Lesezugriff bei der Bank erlauben",
+  „In Mail öffnen", „Als Budget", „zurücklegen" – never „freigeben", „übertragen", „senden" or a button „+ 170 €".
+- **Colours**: blue only for what can be tapped (and chart lines, which show values); meters are graphite
+  (`--meter-fill` = `--data-ink`); amber (`--warning-text`) for „mehr als üblich", red (`--critical-text`) only
+  below zero or over budget (`hero` delta / stat tile `.delta.alert`).
+- **No „…" on primary labels** (W08): tab labels shrink (to 10 px) and wrap, sheet titles wrap between words,
+  settings row titles and category names wrap. Only the intended list-row truncation ends in „…": a row's
+  single-line meta, the name in booking, contract and coming-payment rows, a settings row's value and the
+  booking sheet's value rows. The gate (`tools/gate.js`) checks this at 100 % and 130 % text.
 - **Storage** (security-model §3.12): `localStorage` holds only `ks-theme` (`ks-intro-seen` is only *read*,
   for screenshot scripts). No deep link is stored: the address stays in the URL during login and unlock.
   No IndexedDB, no `caches.open` outside `sw.js`, no `document.cookie`. Pages store nothing; per-session
@@ -110,17 +126,18 @@ Unchanged: `html`, `raw`, `esc`, `mount`, `on(root, type, selector, fn)`, `$`, `
 | `group(rows, {footer, tag, cls})` | inset grouped list |
 | `row({lead, title, titleGlyph, meta, amount, amountTone, end, endMeta, href, action, data, chevron, kind, value, cls, label})` | `.item`: `<a>` with `href`, `<button data-action>` with `action`, else `<div>`. `amount` = cents (signed, income green) or text; `kind`: `data`\|`setting`\|`plain`\|`danger`; chevron defaults to on for `href` |
 | `avatar(groupKey, icon, {size: 29\|36\|56})` (compat `avatar(g, i, true)`) | tinted category squircle |
-| `monogram("DKB", {size})`, `iconTile(name, {tint, tone})`, `dateTile(iso)`, `statusDot(tone)` | row leads |
+| `monogram("DKB", {size})`, `iconTile(name, {tint, tone})`, `dateTile(iso)`, `statusDot(tone)` | row leads; icon tiles are grey (`tint: true` only for an action row such as Konten › „Konto verbinden") |
 | `tag(tone, text, iconName)` | `good`\|`warning`\|`critical`\|`neutral`\|`shared`, glyph + word |
 | `disclosure({title, lead, meta, amount, body, open, id})` | disclosure row + collapsible body |
-| `segmented({name, options: [{value, label}], value, label, fit})` | emits bubbling `change` CustomEvent (`event.detail.value`) on `[data-seg=name]`; ←/→ work. `fit: true`: the labels shrink (to 11 px at most, like iOS) so the longest one fits its segment instead of ending in „…" (sidebar „Darstellung", settings cells); the control must take its width from its container (block, grid cell, stretched flex item). `--seg-fs` caps the size (default 15 px) |
+| `segmented({name, options: [{value, label}], value, label, fit})` | emits bubbling `change` CustomEvent (`event.detail.value`) on `[data-seg=name]`; ←/→ work. `fit: true`: the labels shrink (to 11 px at most, like iOS) so the longest one fits its segment instead of ending in „…" (settings cells; the desktop sidebar uses a menu row „Darstellung  Automatisch ⌄" instead); the control must take its width from its container (block, grid cell, stretched flex item). `--seg-fs` caps the size (default 15 px) |
 | `chips(items, {name, radio, label, wrap})` | items `{label, value, active, menu, removable}`; radio chips emit `change` on `[data-chips=name]`. A chip's `<span>` label is inline-flex with a 6 px gap (glyph + word). Removable chips (active filters) are calm: fill background, ink text, ✕ in `--ink-2`; the label is `button.chip-main[data-value]` (≥ 44 px wide), the ✕ `button.chip-x[data-remove=value]` (44 × 44) |
 | `menu(anchorEl, [{value, label, checked, danger, separatorBefore}], {label})` | popover → Promise<value \| undefined>. Inside a sheet it lies above the topmost sheet (and below toasts), so it can be used in sheets |
 | `switchRow({name, label, help, checked, disabled})`, `amountInput(name, cents, {label})`, `searchField({name, placeholder, value, cancel})` | form pieces (§4.19); the search field has clear + phone „Abbrechen" built in. The field sits in a `label.search-hit` that is a 44 px target (no band needed around it), the ✕ is 44 × 44 |
-| `sheet(title, content, {detent = "auto", lead, trail, foot, onClose, wide, dismissible, className, ariaLabel})` | → `{element, body, foot, close(value), done, setTitle, setDetent, markClean, markDirty}`. `lead`/`trail` = `{label, action(sheetApi) \| "close", strong, disabled}`; no trail = close circle. With a `lead`, edits make an overlay tap ask „Änderungen verwerfen?". Old content keeps working: `[data-close]` closes, `.sheet-actions` is styled. The grabber is a 44 × 44 target (sheet edge into the middle of the title row; lead/trail buttons stay on top); lead and trail keep their width and a long title ends in „…" (also at 130 % text) – pages need no head or grabber rules |
+| `sheet(title, content, {detent = "auto", lead, trail, foot, onClose, wide, dismissible, className, ariaLabel})` | → `{element, body, foot, close(value), done, setTitle, setDetent, markClean, markDirty}`. `lead`/`trail` = `{label, action(sheetApi) \| "close", strong, disabled}`; no trail = close circle. With a `lead`, edits make an overlay tap, Escape and a lead without its own action („Abbrechen") ask „Änderungen verwerfen?". Old content keeps working: `[data-close]` closes, `.sheet-actions` is styled. The grabber is a 44 × 44 target (sheet edge into the middle of the title row; lead/trail buttons stay on top); lead and trail keep their width and a long title wraps between words onto a second, balanced line (never „…", also at 130 % text) – pages need no head or grabber rules |
+| `closeAllSheets({all, silent})` | the shell's: a route change keeps a sheet with `dismissible: false` (the welcome sheet must be answered); `all: true` closes every sheet (wipe, logout); `silent: true` (idle-lock wipe) swallows the events the removal fires, so no „change" handler of an open sheet saves anything |
 | `actionSheet({title, message, actions: [{label, value, danger, bold}], cancel})` | → Promise<value \| undefined>; desktop: centred alert |
 | `confirmDialog(title, text, {confirm, danger})` | → Promise<boolean> (compat) |
-| `toast(message, {error, action: {label, onClick}, timeout})`, `showError(error)` | glass toast, at most 2 |
+| `toast(message, {error, action: {label, onClick}, timeout})`, `showError(error)` | glass toast, at most 2; a new toast with an action removes every older one with an action (only the newest „Rückgängig" can be tapped) |
 | `busy(button, asyncFn)` | spinner replaces the leading glyph, width locked, `aria-busy` |
 | `copyText(text, {message = "Kopiert.", error = COPY_FAILED})` | clipboard (fallback: `execCommand`) → Promise<boolean>: `true` only when it was copied, never a success toast when it was not. Toasts `message` on success and `error` (an error toast) on failure; `null` leaves the toast to you. Call it from a tap |
 | `emptyState({icon, title, text, action})` | `action` = markup or `{label, href \| action, primary}`; compat positional form |
@@ -128,8 +145,13 @@ Unchanged: `html`, `raw`, `esc`, `mount`, `on(root, type, selector, fn)`, `$`, `
 
 Class rules that pages no longer repeat: `.section-link` is ≥ 44 px wide (short „Alle"); `.item.date-lead`
 rows are 60 px (8 px padding); in `.item.setting` the title keeps its width and a long `.value` gives way
-first (ellipsis); callout links are underlined only when they are not `.btn`; `.chips` snap at the gutter
-(`scroll-padding-inline`); `.chart-captions` with one caption uses the whole line; `.item.current` is gone.
+first (ellipsis), and the title itself wraps instead of ending in „…". The settings-row wrap rule: a
+settings row **without** a `.value` (a lead, a check, a radio or a chevron only) gives its body normal
+flex-shrink (`.item.setting:not(:has(> .value)) > .body { flex: 1 1 auto }`), so a long meta wraps inside
+the row instead of running out of it; with a value, the body keeps its width (shrink weight 0.001) and the
+value gives way. Callout links are underlined only when they are not `.btn`; `.chips` snap at the gutter
+(`scroll-padding-inline`); `.chart-captions` is one left-aligned line; `button.section-link` is a section
+head link that opens a sheet (Ausgaben › „Häufigste Händler" › „Alle"); `.item.current` is gone.
 
 ## 4a. API client, security helpers, jobs and push (F2)
 
@@ -146,6 +168,7 @@ import { api, qs, ApiError, onApi, confirmPassword, logout, logoutEverywhere, en
 | `api.get(path, opts)`, `api.post(path, body, opts)`, `api.patch(…)`, `api.put(…)`, `api.del(path, opts)`, `api.upload(path, formData, opts)` | → Promise of the parsed JSON (or `null`). Adds `X-Kassensturz: 1` to every non-GET. Adds `X-Kassensturz-Activity: 1` only if a real (trusted) tap, key, touch or wheel happened in the last 2.5 s, and never on `/api/jobs*`, `/api/auth/state`, `/api/health`, `/api/push/check` |
 | `opts.passive: true` | for anything the person did not start: timers, auto-refresh, prefetch, polling. Never sends the activity header |
 | `opts.stepUp: false` | hand 403 `{step_up}` / 423 `{locked}` to you as an `ApiError` instead of the password sheet |
+| no open session | while the lock, login or a blocked screen shows (and during a wipe) nothing goes out except `/api/auth/*`, `/api/emergency*` and `/api/logout-everywhere`; every other request never settles. `opts.outsideSession: true` is only for the shell's own read on the blocked screen |
 | `opts.confirmText` | the sentence the password sheet shows for this action („Neue Geräte für Mitteilungen bestätigst du mit deinem Passwort.") |
 | `ApiError` | `{message (German, show as is), status, data, offline, cancelled, stepUp}`. `status 0` + `offline`: no connection. `cancelled`: the person closed the password sheet, nothing changed (show nothing, or the message) |
 | `qs(params)` | query string, skips empty values |
@@ -262,10 +285,14 @@ groupColor(key);                    // "var(--cat-…)"; GROUP_COLORS, OTHER_COL
   under the line when both would. Chart texts never catch taps.
 - `tableView()` keeps its rows in an inert `<template>` and fills them in when „Als Tabelle" is opened; a
   closed table has no layout box. Pass all rows – no page needs its own `toggle` code.
-- `meter(…, "over")` fills its whole track; inside `meterPair` an „over" Geld bar keeps its own width.
+- `meter(…, "over")` fills its whole track; inside `meterPair` an „over" Geld bar keeps its own width. „ok" and
+  „neutral" meters are graphite on `--data-track` (9:1); the tick has a surface ring, so it shows on the fill too.
+- `rankBar(ratio)`: a 4 px `--data-track` track with a lighter graphite value (`--data-soft`, ≥ 3:1 on the
+  surface), at least 24 px for any value above zero.
 - Tooltip labels (`.chart-tip .tip-label`) wrap instead of running out of the 240 px box.
 
-- Compact line (`axis: "none"`): no ticks; the first and last marker labels become captions under it.
+- Compact line (`axis: "none"`): no ticks; the marker labels become one left-aligned caption line under it, in
+  time order and joined by „ · " (no amounts there: „Tiefster Stand am 23. Dez. · Gehalt am 24. Dez.").
   The threshold is drawn only when the data comes within 10 % of it.
 - Pass 6 columns below 1000 px, 12 above (each slot must stay ≥ 44 px wide).
 - Markup: `<div class="card"><figure class="chart-card"><figcaption><span class="chart-title">…</span>
@@ -287,12 +314,28 @@ Unchanged: `eur(cents, {sign, round})`, `eurParts`, `dateDE`, `dateShort`, `dayL
 
 - `txRow(tx, {showDate, showAccount})` – `<button class="item tx-row" data-tx>`. Income green with „+";
   transfers and not-counted bookings grey **without** „+"; a 13 px receipt glyph (`role="img"`,
-  „Beleg vorhanden") under the amount when `tx.emails > 0`. `txListByDay(items)` – `.group-head.day-head`
-  + `.group` per day (make the heads sticky in your page CSS).
-- `openTransaction(id, {onChange})` – the booking sheet of §5.5.2 (category with the learning card,
-  note, tags, „Belege aus dem Postfach", „Text des Absenders", details with masked IBAN, switches, rename,
-  delete). Receipts (`tx.emails[]`): receipt glyph, the `subject_text` under the label „Betreff (Text des
-  Absenders)" (third-party text, as text only), meta „{sender_domain} · {date}". Resolves on close.
+  „Beleg vorhanden") under the amount when `tx.emails > 0`. A joint-account booking says „Gemeinsam" in the
+  meta (instead of the account name; never a bare glyph). A split booking (`split`) shows the split glyph and
+  „aufgeteilt"; in a list about one category (`part_amount_cents`) the row amount is the part, with „Teil von
+  {Betrag}" under it. `txListByDay(items)` – `.group-head.day-head` + `.group` per day (make the heads sticky in
+  your page CSS).
+- `openTransaction(id, {onChange})` – the booking sheet of §5.5.2: Kategorie (with the learning card; a split
+  booking shows „Aufgeteilt auf n" and one row per part), „Aufteilen" (only with `can_split`; the parts sheet:
+  category + amount per part, the last part takes the rest, „Sichern" only when it adds up, „Aufteilung
+  entfernen"; PUT/DELETE `/api/transactions/{id}/split`), Vertrag (or „Als Vertrag merken" for an outgoing,
+  counted booking: the Verträge page's „Vertrag hinzufügen" sheet with `from_transaction`), note, tags, then
+  the switches „Zwischen deinen Konten" and „Nicht mitzählen" as their own group, „Belege aus dem Postfach",
+  „Verwendungszweck (Text des Absenders)", details with masked IBAN, and „Weitere Optionen" (rename – „Nur diese
+  Buchung heißt dann so." –, all bookings of the merchant, delete). Receipts (`tx.emails[]`): receipt glyph, the
+  `subject_text` under the label „Betreff (Text des Absenders)" (third-party text, as text only), meta „E-Mail
+  von {sender_domain} · {date}". Resolves on close.
+- `budgetTotal(data)` → `{available, spent, left, count}`: the budget sum exactly as `GET /api/budgets` `total`
+  gives it (nested budgets once); counts only the budgets that stand on their own when `total` is missing.
+  `budgetWords(b)` → `{left, leftText: „noch 122 € übrig" | „33 € drüber", ofText: „487 von 650 €", meta}`:
+  the words of one budget, the same on every page (whole euros).
+- `staleText(lastSyncAt)` → „Umsätze seit 3 Tagen nicht aktualisiert." / „… seit gestern …" / „Zuletzt
+  aktualisiert: heute, 9:12." (calendar days, local time; "" for a missing or future time) ·
+  `attentionMeta(connection)` → `staleText(last_sync_at)`, else the server's `error` / `error_text`.
 - `pickCategory({title, current, kind, groups, strict})` → id. `groups: true` adds a selectable „Ganze
   Kategorie" row per group (the group's own id, e.g. for budgets) and implies `strict`: only groups of
   exactly `kind`, no neutral group (Sparen & Umbuchungen). Without `strict` the neutral groups stay listed,
@@ -301,10 +344,17 @@ Unchanged: `eur(cents, {sign, round})`, `eurParts`, `dateDE`, `dateShort`, `dayL
   `""`\|`"shared"`\|`"private"`\|`"<id>"`\|undefined.
 - `attentionRows(attention)` – `.group.attention`, one row per connection whose `status_kind` is
   `auth_needed`, `error` or `setup` (`GET /api/overview` `attention` or `GET /api/connections` items):
-  „{name}: Freigabe nötig" / „… Abruf fehlgeschlagen" / „… Einrichtung fehlt" (the name as text), meta = the
-  server's `error` / `error_text`, button „Ansehen" → `#/konten/verbindungen?login={id}`. Never „Anmelden".
+  „{name}: Freigabe nötig" / „… Abruf fehlgeschlagen" / „… Einrichtung fehlt" (the name as text), meta =
+  `attentionMeta(c)`, button „Ansehen" → `#/konten/verbindungen?login={id}`. Never „Anmelden".
   `ATTENTION_TITLES`, `needsAttention(connection)` for counts and filters.
 - `categories()`, `accounts()`, `invalidateCaches()`, `accountOptions()` – unchanged.
+- **Mac commands** (lead decision 6, design-spec §4.29a): `commandBlock(cmd, {lead, help = true, cls})` – one plain
+  sentence (`lead`, default `MAC_LEAD` „Das machst du einmal am Mac. Aus Sicherheitsgründen geht das nur dort.";
+  `""` when your own sentence stands right above), the command in monospace on `--fill` with „Kopieren" in the same
+  row (aria-label „Befehl … kopieren") and the plain „So geht das am Mac" (`macHelpSheet()`, the three Terminal
+  steps). `macHelpButton()` is that button alone, `macCommand(value)` → the command or `null` (only
+  `kassensturz …` words). One delegated listener copies and opens the sheet, also on the shell's blocked screens.
+  Never write a command into a sentence, a footer or a row meta.
 - `showWelcome({replay})` → `"connect"`\|`"demo"`\|`"later"` · `showHomeScreenHelp()` → `"now"`\|`"later"` ·
   `isIOSSafariNotInstalled()`. The shell shows the welcome once after login (server flag `intro_seen`).
 
@@ -312,9 +362,10 @@ Unchanged: `eur(cents, {sign, round})`, `eurParts`, `dateDE`, `dateShort`, `dayL
 
 - Card header link (Prognose card): `<a class="card-link" href><span><span class="t">Prognose</span><span class="s"> · Alltagskonten, 60 Tage</span></span>${CHEVRON}</a>`
 - Hint row (§4.21): `<a class="item hint" href><span class="hint-tile warn|alert|good">${icon}</span><span class="body"><span class="title">…</span><span class="text">…</span></span><button class="hint-x" aria-label="Hinweis ausblenden">${icon("close")}</button></a>`
-- Checklist (§4.24): `.group.checklist` with `.item` (`.done` for finished steps), lead `<span class="check-circle [done]">${icon("check", {stroke: 3})}</span>`, current step ends with `.btn.small`.
+- Checklist (§4.24): `.group.checklist` with `.item` (`.done` for finished steps), lead `<span class="check-circle [done|na]">${icon("check", {stroke: 3})}</span>` (`na`: a grey dash for a step that is not possible on this device; it counts as done), current step ends with `.btn.small`, every other open step with the chevron.
 - Trust line: `<p class="trust-line">Stand: heute, 9:12 · alle Konten aktuell <button class="btn plain">Aktualisieren</button></p>`
-- Stat tiles: `.tiles[.three] > .tile > .label + .value + .delta[.good|.bad]`.
+- Stat tiles: `.tiles[.three] > .tile > .label + .value + .delta[.good|.bad|.alert]` (`.bad` amber: worse than
+  usual; `.alert` red: only a minus).
 - Wallet strips (Konten only): `.wallet[role=list] > a.wallet-strip[style="--acct: var(--acct-giro); z-index: n"] > .ws-top (icon, .ws-name, .ws-balance) + .ws-sub`.
 - Forms in sheets: `.form-group > .form-row` (`label` + control, or `button.form-row.as-button` with `.label` + `.form-value`), `.section-foot` for explanations, `.field-error` for validation (with `aria-invalid`).
 - Sheet hero (booking/contract): `.sheet-hero` > `avatar(…, {size: 56})`, `.merchant`, `.sheet-amount[.pos]`, `.meta`, `.tag-row`.

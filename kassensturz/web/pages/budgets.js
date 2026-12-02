@@ -151,7 +151,7 @@ function leftText(b) {
   return b.left >= 0 ? `noch ${eurWhole(b.left)}` : `${eurWhole(-b.left)} drüber`;
 }
 
-function budgetRow(b, tick, items = []) {
+function budgetRow(b, tick, items = [], w = words(null)) {
   const ratio = b.available > 0 ? Math.max(0, b.spent) / b.available : b.spent > 0 ? 1 : 0;
   const end = b.state === "over" ? tag("critical", "überschritten") : b.state === "warn" ? tag("warning", "wird knapp") : html`<span class="bu-left">${leftText(b)}</span>`;
   // Each part stays on one line („31,11 € pro Tag"); the lines may only break at the dots.
@@ -160,12 +160,15 @@ function budgetRow(b, tick, items = []) {
   meta.push(`${wholeNumber(Math.max(0, b.spent))} von ${eurWhole(b.available)}`);
   if (b.spent < 0) meta.push(`${eurWhole(-b.spent)} erstattet`);
   if (b.per_day > 0) meta.push(`${eur(b.per_day)} pro Tag`);
-  if (b.rollover && b.carry !== 0) meta.push(`mit Übertrag ${eurWhole(b.carry)}`);
+  // The carried rest in plain words: what came from the last period, or what was overspent there.
+  // (only the amount is kept together: the sentence may break, a whole line must never end in „…")
+  if (b.rollover && b.carry > 0) meta.push(`${keep(`inkl. ${eurWhole(b.carry)}`)} aus dem letzten ${w.one}`);
+  else if (b.rollover && b.carry < 0) meta.push(`${keep(`abzgl. ${eurWhole(-b.carry)}`)} Überziehung aus dem letzten ${w.one}`);
   // A sub-category budget inside a main-category budget: its spending already counts there (the hero
   // adds it once). Say so, so the sum above never looks wrong.
   const main = b.nested_in !== null ? items.find((x) => x.id === b.nested_in) : null;
   if (main) meta.push(`zählt bei ${main.name} mit`);
-  const metaText = meta.map(keep).join(" · ");
+  const metaText = meta.map((part) => (part.length > 24 ? part : keep(part))).join(" · ");
   const spoken = `${wholeNumber(Math.max(0, b.spent))} von ${eurWhole(b.available)} ausgegeben, ${b.left >= 0 ? `noch ${eurWhole(b.left)} übrig` : `${eurWhole(-b.left)} drüber`}`;
   const stateWord = b.state === "over" ? "überschritten. " : b.state === "warn" ? "wird knapp. " : "";
   return html`<button type="button" class="item bu-row" data-action="bu-edit" data-cat="${b.id}" aria-label="${b.name}: ${stateWord}${spoken}. Bearbeiten">
@@ -178,11 +181,11 @@ function budgetRow(b, tick, items = []) {
   </button>`;
 }
 
-function budgetsSection(items, period) {
+function budgetsSection(items, period, w) {
   const tick = period.total && period.elapsed !== null ? clamp01(period.elapsed / period.total) : null;
   return section({
     title: "Deine Budgets",
-    body: group(items.map((b) => budgetRow(b, tick, items)), { cls: "bu-list" }),
+    body: group(items.map((b) => budgetRow(b, tick, items, w)), { cls: "bu-list" }),
     foot: tick !== null ? "Der Strich zeigt, wo du heute stehen dürftest." : "",
     id: "bu-budgets",
   });
@@ -199,14 +202,15 @@ function emptyBlock() {
 
 // ---------------------------------------------------------------------------- Vorschläge (§5.9.4)
 
+// Calm words (lead decision 5): the amount stands in the row, the button only says what it does.
 function suggestionRow(s, w) {
+  const meta = [s.average !== null ? keep(`üblich ${eurWhole(s.average)}`) : "", `${keep(`Vorschlag ${eurWhole(s.suggested)}`)} ${w.per}`].filter(Boolean).join(" · ");
   return html`<div class="item bu-sg" data-sg="${s.id}">
     <button type="button" class="bu-sg-main" data-action="bu-custom" data-cat="${s.id}" aria-label="${s.name}: eigenen Betrag festlegen">
       ${avatar(s.group_key, s.icon)}
-      <span class="body"><span class="title">${s.name}</span>
-        ${s.average !== null ? html`<span class="meta">üblich ${eurWhole(s.average)} ${keep("im Monat")}</span>` : ""}</span>
+      <span class="body"><span class="title">${s.name}</span><span class="meta">${meta}</span></span>
     </button>
-    <button type="button" class="btn small bu-adopt" data-action="bu-adopt" data-cat="${s.id}" aria-label="Budget für ${s.name}: ${eurWhole(s.suggested)} ${w.per}">+ ${eurWhole(s.suggested)}</button>
+    <button type="button" class="btn small bu-adopt" data-action="bu-adopt" data-cat="${s.id}" aria-label="Budget für ${s.name} festlegen: ${eurWhole(s.suggested)}">Als Budget</button>
   </div>`;
 }
 
@@ -215,7 +219,7 @@ function suggestionsSection(suggestions, w) {
   return section({
     title: "Vorschläge",
     body: group(suggestions.map((s) => suggestionRow(s, w)), { cls: "bu-sgs" }),
-    foot: `Üblich = Schnitt deiner letzten 3 ${w.many}. Ein Tipp auf den Betrag legt das Budget an.`,
+    foot: `Üblich = Schnitt deiner letzten 6 ${w.many}. „Als Budget“ legt es mit dem Vorschlag an.`,
     id: "bu-suggestions",
   });
 }
@@ -320,7 +324,7 @@ export async function render(view, route, app) {
   function content() {
     const { items, total, suggestions, period, w } = state;
     if (noData()) return noDataBlock(Boolean(app.state?.test_instance));
-    return html`${items.length ? html`${heroBlock(items, total, period)}${budgetsSection(items, period)}` : emptyBlock()}
+    return html`${items.length ? html`${heroBlock(items, total, period)}${budgetsSection(items, period, w)}` : emptyBlock()}
       ${suggestionsSection(suggestions, w)}`;
   }
 
@@ -410,7 +414,7 @@ export async function render(view, route, app) {
     });
   }
 
-  /** „+ 170 €" on a suggestion: one tap makes the budget; the row moves into „Deine Budgets" (§7.9 AC). */
+  /** „Als Budget" on a suggestion: one tap makes the budget; the row moves into „Deine Budgets" (§7.9 AC). */
   function adopt(button) {
     const id = Number(button.dataset.cat);
     const s = state.suggestions.find((x) => x.id === id);
@@ -488,12 +492,12 @@ export async function render(view, route, app) {
     const period = state.period;
     const s = sheet(name, html`<form class="bu-form" data-bu-form novalidate>
         <p class="bu-amount-label" aria-hidden="true">${w.Per}</p>
-        <div class="bu-amount">${amountInput("amount", start, { label: w.Per, placeholder: "0 €" })}</div>
+        <div class="bu-amount">${amountInput("amount", start, { label: w.Per, placeholder: "0" })}<span class="bu-unit" aria-hidden="true">€</span></div>
         <p class="field-error bu-amount-error" id="${errorId}" data-bu-error hidden>${icon("exclamation-circle", { size: 13 })}<span>Bitte einen Betrag über 0 € eingeben, z. B. 250.</span></p>
         <p class="bu-usual" data-bu-usual aria-live="polite">Üblich: wird berechnet …</p>
         ${group([switchRow({
           name: "rollover",
-          label: "Rest in den nächsten Monat übertragen",
+          label: "Rest ins nächste Budget mitnehmen",
           help: `Was du nicht ausgibst, kommt im nächsten ${w.one} dazu – Überzogenes wird abgezogen.`,
           checked: existing ? existing.rollover : false,
         })])}
@@ -563,7 +567,8 @@ export async function render(view, route, app) {
     };
     if (suggestion && suggestion.average !== null) showUsual(suggestion.average);
     else {
-      api.get(`/api/analysis/category/${Number(id)}?by=period&months=6`)
+      // 7 periods: the running one plus the last 6 whole ones, the same window as the suggestions (B13).
+      api.get(`/api/analysis/category/${Number(id)}?by=period&months=7`)
         .then((report) => showUsual(report && isCents(report.average) ? report.average : null))
         .catch((error) => {
           if (usual.isConnected && !error?.cancelled) usual.textContent = "";

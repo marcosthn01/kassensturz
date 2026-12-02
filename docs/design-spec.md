@@ -30,7 +30,9 @@ Hard constraints (repeated so nobody has to look them up): German UI with „du"
 1. **One screen, one money question, answered above the fold.** Every root tab opens with exactly one hero number and one permanent plain-German line that explains it. Everything else is ordered by importance below.
 2. **Calm, Apple-grade surfaces.** Page `#F2F2F7` (true black in dark mode), flat white cards with no border and no shadow, the system font (SF Pro on Apple devices). Glass (blur) only on chrome that floats: tab bar, collapsed nav bar, title-row buttons, popovers, toasts. Content is always opaque.
 3. **One meaning per colour.**
-   - The tint (blue) only means „you can tap this".
+   - The tint (blue) only means „you can tap this". Non-tappable things are never blue: meters are graphite (W07: fill
+     `--data-ink` on `--data-track`, warn/over keep their colours), step numbers grey, the test-copy pill grey, every
+     settings icon tile grey. Chart lines stay blue as data marks; the Hilfe says „In Diagrammen zeigt Blau nur Werte."
    - Status colours (green, amber, red) only mean state, and always come with a glyph and a word.
    - The 8 category colours only mean identity, and only appear in the category avatar.
    - Data marks follow §4.13: a single magnitude series is blue (`--chart-line`), an emphasised mark is graphite, context is light grey.
@@ -50,7 +52,7 @@ Hard constraints (repeated so nobody has to look them up): German UI with „du"
 1. Attention rows (only when a connection needs a login or failed)
 2. Hero „Noch frei bis zum Gehalt"
 3. Prognose card
-4. „Diese Woche"
+4. „Nächste 7 Tage"
 5. „Hinweise"
 6. „Einrichten" (only while setup is incomplete)
 7. „Budgets" (only when budgets exist)
@@ -61,7 +63,7 @@ Hard constraints (repeated so nobody has to look them up): German UI with „du"
 
 | Block | Cap |
 |---|---|
-| „Diese Woche" | next 7 days, ≤ 5 rows; „Alle" opens the Prognose detail |
+| „Nächste 7 Tage" | next 7 days, ≤ 5 rows; „Alle" opens the Prognose detail |
 | „Hinweise" | ≤ 2 rows; „Alle N" opens `#/start/hinweise` |
 | „Budgets" | only budgets that are „wird knapp" or „überschritten", ≤ 2 rows; otherwise one summary row |
 | „Konten" | exactly 2 rows: Alltagskonten (expands inline) and the most relevant Sparziel (if any) |
@@ -71,9 +73,9 @@ Hard constraints (repeated so nobody has to look them up): German UI with „du"
 - the large title and subtitle,
 - the complete hero (label, number, status, explain line, „Wie rechnet Kassensturz das?"),
 - the whole Prognose card,
-- the „Diese Woche" header and at least 2 full rows.
+- the „Nächste 7 Tage" header and at least 2 full rows.
 
-With the demo pill shown, at least 1 full row of „Diese Woche" MUST be visible.
+With the demo pill shown, at least 1 full row of „Nächste 7 Tage" MUST be visible.
 
 **Length.** The whole page in demo state MUST be ≤ 1,950 px tall at 390 px. Today it is about 6,500 px.
 
@@ -94,13 +96,17 @@ These are stated once in Einstellungen › „So funktioniert Kassensturz" and a
 2. **„Ein Symbol mit einem Wort zeigt einen Zustand."** ✓ „Reicht bis zum Gehalt", ! „wird knapp", ! „Es fehlen 320 €". Never colour alone.
 3. **„Ein Pfeil › heißt: Dahinter gibt es mehr."** A chevron means the row opens a page. A row without a chevron opens a sheet on top.
 
-Also: a grey „−" amount is money out, a green „+" amount is money in. A red amount only appears when a balance is below zero.
+Also (as §1.1.3): an amount with „−" in normal ink is money out, a green amount with „+" is money in, a grey amount is
+not counted (for example money between your own accounts). Red text appears only for a balance below zero and an
+overspent budget; „mehr/weniger als üblich" is never red (warning or `--ink-2`, §5.6). The Hilfe footer says exactly this.
 
 ### 1.4 Vocabulary (one word per concept)
 
 | Concept | Say in the UI | Never say |
 |---|---|---|
 | Money free until salary | „Noch frei" (hero label „Noch frei bis zum Gehalt am 23. Dez.") | Frei verfügbar, freies Einkommen |
+| Income minus expenses of a period | „Bilanz" (tile, Verlauf column, Rückblick „Bilanz im November", explain „Rein minus raus.") (W04) | Übrig, Überschuss |
+| What is left of a budget | „übrig" – only here („noch 122 € übrig") | |
 | The period | „Gehaltsmonat" (salary mode), „Monat" (calendar mode); „Zeitraum" only on the settings page | Periode |
 | Everyday accounts (`include_liquid`) | „Alltagskonten" | liquide Konten |
 | Tagesgeld and other savings | „Rücklagen" | |
@@ -171,7 +177,7 @@ Also: a grey „−" amount is money out, a green „+" amount is money in. A re
 - **Plus** sits left of the gear, only where something can be added:
   - Buchungen: „Buchung hinzufügen" (sheet)
   - Verträge: „Vertrag hinzufügen" (sheet)
-  - Konten: „Konto verbinden" (→ `#/konten/verbinden`)
+  - (Konten has no plus: the page already shows the row „Konto verbinden", W19.)
 - At most two buttons per title row.
 - At ≥ 1000 px the gear is hidden (the sidebar has „Einstellungen"). The plus stays.
 
@@ -300,7 +306,7 @@ Unknown routes show the empty state „Seite nicht gefunden" with the button „
 
 | Page | Grid | Left column | Right column |
 |---|---|---|---|
-| Übersicht | `7fr 5fr`, gap 24 | hero, Prognose, Diese Woche | Hinweise, Einrichten, Budgets, Konten, trust line |
+| Übersicht | `7fr 5fr`, gap 24 | hero, Prognose, Nächste 7 Tage | Hinweise, Einrichten, Budgets, Konten, trust line |
 | Ausgaben (≥ 1200 px) | `1fr 380px` | hero, tiles, Nach Kategorien | Budgets, Verlauf (12 periods), Feste Kosten, Einnahmen, Händler |
 | Konten (≥ 1200 px) | `1fr 380px` | hero, chart, Wallet | Sparziele, Rücklagen, Verbindungen |
 
@@ -325,7 +331,7 @@ Nothing is dropped and nothing is maintained twice.
 |---|---|---|---|
 | Noch frei bis zum Gehalt | Übersicht hero | „Wie rechnet Kassensturz das?" sheet (table) | Berechnung: Zeitraum, Puffer, Rücklage |
 | Kontostand-Prognose | Übersicht › Prognose card (scrubbable) | `#/start/prognose`: full chart, events, „So rechne ich" | – |
-| Anstehende Buchungen | Übersicht › „Diese Woche" (≤ 5) | Prognose › „Bis zum Gehalt fällig" (all); Vertrag › „Demnächst" | – |
+| Anstehende Buchungen | Übersicht › „Nächste 7 Tage" (≤ 5) | Prognose › „Bis zum Gehalt fällig" (all); Vertrag › „Demnächst" | – |
 | Kontoübersicht / Gesamtsaldo | Übersicht › „Alltagskonten" row (expands inline) | Konten tab (Wallet strips, Vermögen hero) | Konten (what counts, hide, manual accounts) |
 | Multibanking (DKB, Trade Republic, PSD2, FinTS, CSV, E-Mail, Apple Pay) | Konten (+); attention rows when broken; Einrichten step 1; demo pill | `#/konten/verbinden` assistant; `#/konten/verbindungen` | „Bankverbindungen" row (→ Konten), Apple Pay, Import & Export |
 | Hinweise / Alarme | Übersicht › „Hinweise" (≤ 2) | `#/start/hinweise` (all, dismissable) | Mitteilungen (3 groups, per type) |
@@ -485,8 +491,8 @@ html { font-size: 106.25%; }
   --data-ink: #3a3a3c;         /* emphasised mark, ranked bars, neutral meter: 11.3 on #fff */
   --data-muted: #c7c7cc;       /* context marks: 1.7 – legal only with labels + tooltip + table */
   --data-track: #e5e5ea;       /* track of neutral meters */
-  --meter-fill: var(--series-1);  /* "im Plan" */
-  --meter-track: #d6e8fb;      /* lighter step of the same blue ramp; fill on it 3.3 */
+  --meter-fill: var(--data-ink);  /* "im Plan": graphite, not the tap colour (W07) */
+  --meter-track: var(--data-track);  /* fill on it ≥ 3:1 */
   --meter-warn-track: #fef1d5;
   --meter-over-track: #fbe8e8;
   --meter-tick: var(--ink);
@@ -845,7 +851,7 @@ At a 17 px base, iOS Dynamic Type „L". Every text node sets both `font: var(--
 | `--t-large` | 34 / 41 | 700 | large titles of root tabs and first-level lists |
 | `--t-title1` | 28 / 34 | 700 | inline titles of detail pages, onboarding title, amount fields |
 | `--t-title2` | 22 / 28 | 700 | stat-tile values, booking-sheet merchant name, Rückblick answer sentence |
-| `--t-title3` | 20 / 25 | 600 (700 for section titles) | section titles („Diese Woche"), empty-state titles |
+| `--t-title3` | 20 / 25 | 600 (700 for section titles) | section titles („Nächste 7 Tage"), empty-state titles |
 | `--t-headline` | 17 / 22 | 600 | row titles, sheet titles, buttons |
 | `--t-body` | 17 / 22 | 400 | body text, settings rows, inputs (≥ 16 px stops iOS zoom), amounts (weight 500) |
 | `--t-callout` | 16 / 21 | 400 | rare; long explanations in sheets |
@@ -1028,7 +1034,9 @@ Each component has a JS helper in a shared file (owner: foundation). Pages SHOUL
   - 44 px, `padding: 0 12px; border-radius: var(--r-sm); gap: 12px;` icon 20, `font: var(--t-body);` colour `--ink`.
   - Active: `background: var(--tint-soft); color: var(--tint);` with the filled icon.
   - Hover: `background: var(--fill)`.
-- `.side-foot` (`margin-top: auto`) holds the Darstellung segmented control (§4.12) and the trust line (§4.25).
+- `.side-foot` (`margin-top: auto`) holds the menu row „Darstellung  Automatisch ⌄" (value `--ink-2`, chevron-down; the
+  shared `menu()` offers Automatisch / Hell / Dunkel – no 3-segment control that shrinks to 11 px, W48) and the trust
+  line (§4.25). „Beispieldaten" stands only here on the desktop, not again at the end of the Übersicht.
 
 ### 4.4 Title bar, compact nav bar, back button, adaptive subtitle
 
@@ -1165,7 +1173,7 @@ All of this is produced by `pageHeader(opts)` (§4.29), which returns the follow
 
 ```html
 <section class="section">
-  <div class="section-head"><h2>Diese Woche</h2><a class="section-link" href="#/start/prognose">Alle</a></div>
+  <div class="section-head"><h2>Nächste 7 Tage</h2><a class="section-link" href="#/start/prognose">Alle</a></div>
   …one .group or .card…
   <p class="section-foot">Footer text explaining a term.</p>
 </section>
@@ -1266,7 +1274,7 @@ a.item:active, button.item:active { background: var(--fill-pressed); }
 - `.date-tile`: 40 × 44, `border-radius: var(--r-sm); background: var(--surface-2); display: grid; place-content: center; text-align: center; line-height: 1;`
 - `.wd`: `font: var(--t-caption2); font-weight: 600; text-transform: uppercase; color: var(--ink-2);`
 - `.d`: `font: 700 1rem/1.1 var(--font); font-variant-numeric: tabular-nums; margin-top: 2px;`
-- It replaces the avatar in „Diese Woche" and „Bis zum Gehalt fällig" rows. The row gets `.item.date-lead`.
+- It replaces the avatar in „Nächste 7 Tage" and „Bis zum Gehalt fällig" rows. The row gets `.item.date-lead`.
 
 ### 4.10 Tags, badges and status labels
 
@@ -1687,7 +1695,8 @@ The one signature „Apple moment". Use it **only** on the Konten tab and as the
   - An 18 px glyph in the status text colour (`--ink-2` for info).
 - Body:
   - Title in `--t-headline`, 1 line.
-  - Text in `--t-subhead` `--ink-2`, clamped to 2 lines.
+  - Text in `--t-subhead` `--ink-2`, clamped to 2 lines **on the Übersicht only**; the Hinweise page shows the whole
+    body (the answer comes first, so 2 lines suffice on the Übersicht; W05).
 - The trailing ✕ is a `.btn.icon`-sized plain button with a 16 px glyph in `--glyph`, a 44 px target and aria-label „Hinweis ausblenden".
 - The row itself is an `<a href="{insight.url}">` (§7.6). No chevron, because it opens the target page and the hint is not hierarchy.
 
@@ -1854,6 +1863,23 @@ Signatures are the contract between packages. Keep the old exports working (mark
 **`render(view, route, app)`**
 - `route` gains `tab` (`"start"|"buchungen"|"ausgaben"|"vertraege"|"konten"|"einstellungen"`), `params` (`{id, month}`) and `parent` (`{label, href}` or `null`).
 
+### 4.29a Mac command block (lead decision 6)
+
+Some steps exist only on the Mac (password, devices, bank access, backups, export, lifting the Notfall-Sperre); the
+app can never run them. Every place shows them the same way, from `lib/shared.js`:
+
+- `commandBlock(cmd, {lead, help, cls})`: one plain sentence above (default „Das machst du einmal am Mac. Aus
+  Sicherheitsgründen geht das nur dort."; `lead: ""` when the sentence stands right above), then one row with the
+  command in monospace on `--fill` and „Kopieren" (`.btn.small`, aria-label „Befehl {cmd} kopieren") in the same row,
+  then the plain button „So geht das am Mac". Only plain `kassensturz …` words (`macCommand()`); anything else renders
+  nothing. Words never break inside („--jahr").
+- „So geht das am Mac" (`macHelpSheet()`, `macHelpButton()`): one shared sheet with the three Terminal steps of
+  docs/mac-einrichtung.md: „⌘ + Leertaste drücken, „Terminal“ tippen, Enter.", „Den Befehl einfügen (⌘ + V), Enter.",
+  „Fertig, wenn Kassensturz es meldet."
+- A command never stands inside a sentence, a footer or a row meta. Used on: the shell's blocked screens, Sicherheit
+  (checks, Notfall-Sperre, „Am Mac einstellen"), Import & Export, Bankverbindungen (setup, E-Mail-Belege, the DKB
+  assistant) and the job error „Der Bankzugang muss am Mac neu eingerichtet werden.".
+
 ### 4.30 Legacy class mapping (foundation keeps these working)
 
 | Old class | Becomes |
@@ -1953,7 +1979,7 @@ y  59 ┌───────────────────────�
       ││     ●───┘  ╰──●───╯                ││ markers Gehalt, Tiefster Stand
       ││ Gehalt 24. Dez.  Tiefster Stand 4.820 € · 22. Dez.
       │└──────────────────────────────────────┘│
-  588 │ Diese Woche                     Alle │ Title3 + tint link
+  588 │ Nächste 7 Tage                  Alle │ Title3 + tint link
       │┌ [MI 2] congstar            −15,00 € ┐│ 60 px rows, date tile
       ││        morgen · Mobilfunk           ││
       ││ [FR 4] iShares MSCI World −250,00 € ││
@@ -2004,14 +2030,14 @@ y  59 ┌───────────────────────�
 - aria-label: „Prognose: tiefster Stand {…} am {…}, Gehalt am {…}."
 - The card is hidden when there is no liquid account balance.
 
-**5. „Diese Woche".**
+**5. „Nächste 7 Tage".** (Not „Nächste 7 Tage": `upcoming_week` lists the next 7 days from today, W47.)
 - Section with the link „Alle" → `#/start/prognose`.
 - One `.item.date-lead` row per `overview.upcoming_week` item (≤ 5):
   - title = name
   - meta = „{relDay} · {category}" (salary rows: „{relDay} · Gehalt")
   - amount signed; income uses `.pos`
   - chevron → `#/vertraege/{contract_id}`
-- With no items: one `.no-lead` row in `--ink-2`, „Diese Woche wird nichts Festes abgebucht."
+- With no items: one `.no-lead` row in `--ink-2`, „In den nächsten 7 Tagen wird nichts Festes abgebucht."
 
 **6. „Hinweise".**
 - Only if `overview.hints_count > 0`.
@@ -2347,7 +2373,8 @@ Foot: primary „{n} Buchungen anzeigen". `n` updates live from `GET /api/transa
 - Value: `expenses` (cents).
 - Delta, from `expenses` vs `typical_spent`:
   - < −5 %: `{dir: "down", good: true, text: "{pct} weniger als üblich"}`
-  - > +5 %: `{dir: "up", good: false, text: "{pct} mehr als üblich"}`
+  - > +5 %: `{dir: "up", good: false, text: "{pct} mehr als üblich"}` – rendered in `--warning-text` (amber, arrow and
+    words), never red: red is only for a balance below zero and an overspent budget (§1.1.3, W11)
   - otherwise: `{dir: "flat", good: null, text: "wie üblich"}`
   - Omitted when `history_periods < 2`.
 - Explain (permanent):
@@ -2357,7 +2384,7 @@ Foot: primary „{n} Buchungen anzeigen". `n` updates live from `GET /api/transa
   - In calendar mode, „Gehaltsmonate" reads „Monate".
 
 **Tiles** (`.tiles`, 2 tiles on the page):
-- „Eingenommen": `eurWhole(income)`; delta vs typical income („wie üblich" / „{pct} mehr als üblich" good / „{pct} weniger als üblich" bad).
+- „Eingenommen": `eurWhole(income)`; delta vs typical income („wie üblich" / „{pct} mehr als üblich" good / „{pct} weniger als üblich" in `--warning-text`, not red).
 - „Übrig": `eurWhole(income − expenses)`; delta „davon {eurWhole(saved)} gespart" (`--ink-2`) when `saved > 0`.
   - Negative: the value shows „−210 €" and the delta „mehr ausgegeben als eingenommen" (`--critical-text`, arrow up).
 
@@ -2436,7 +2463,7 @@ Foot: primary „{n} Buchungen anzeigen". `n` updates live from `GET /api/transa
    - value `income − expenses`
    - delta vs typical net:
      - „mehr als in {k} der letzten {n} Monate" (good, up), or
-     - „weniger als üblich" (bad, down), or
+     - „{Betrag} weniger als üblich" (down, `--warning-text`, never red), or
      - „wie üblich"
    - explain: „Rein minus raus. Davon hast du {eurWhole(saved)} auf Rücklagen gelegt." The second sentence appears only when `saved > 0`.
 3. **Tiles** (`.tiles.three`):
@@ -2518,7 +2545,7 @@ Foot: primary „{n} Buchungen anzeigen". `n` updates live from `GET /api/transa
       ││[↻] Abos              1.380 € im Jahr ›││
       │ Jetzt wichtig                         │ ≤ 3 rows, hidden if none
       │┌[⏱] O2: Kündigungsfrist läuft ab    ›┐│
-      ││    Spätestens kündigen am 12. Dez. · in 11 Tagen
+      ││    Spätestens kündigen bis 12. Dez. · in 11 Tagen
       │ [ Ausgaben 14 | Einnahmen 2 | Beendet 3 ]   (Kategorie ⌄)
       │ Wohnen                1.819 € pro Monat│ group head
       │┌[⌂] Hausverwaltung Schmid  1.650,00 €›┐│
@@ -2540,7 +2567,7 @@ Foot: primary „{n} Buchungen anzeigen". `n` updates live from `GET /api/transa
 
 | Case | Icon tile | Title | Meta |
 |---|---|---|---|
-| Deadline ≤ 30 days | `clock` on `--warning-soft` | „{name}: Kündigungsfrist läuft ab" | „Spätestens kündigen am {date} · {relDay}" |
+| Deadline ≤ 30 days | `clock` on `--warning-soft` | „{name}: Kündigungsfrist läuft ab" | „Spätestens kündigen bis {date} · {relDay}" |
 | Price increase ≤ 60 days | `arrow-up-right` warning | „{name} ist teurer geworden" | „+{eur} im Monat · Sonderkündigung meist möglich" |
 | Overdue | `pause`, neutral | „{name} wurde nicht abgebucht" | „Erwartet am {date} – gekündigt?" |
 
@@ -2582,26 +2609,32 @@ Every row → `#/vertraege/{id}` (price rows with `?focus=preis`).
      - for non-monthly contracts a second line: „≈ {eur(monthly)} im Monat"
    - meta (`--t-subhead` `--ink-2`): „Nächste Zahlung {date} · {account}"
    - tags: „gekündigt", „nicht abgebucht", „Gemeinsam"
-3. **Price card** (`id="preis"`), only when `price_increase` (≤ 365 days). A `.card` on `--warning-soft`:
-   - title (`--t-headline`): „{eur(diff)} teurer seit {Monat}"
-   - text (`--t-subhead`):
-     - „Vorher {old}: {eurWhole(per_year)} mehr im Jahr."
-     - „Nach einer Preiserhöhung darfst du meist sofort kündigen (Sonderkündigungsrecht)."
-   - `.btn.small` „Kündigungsschreiben" → Kündigen sheet with `reason=price`
-4. **Section „Kündigung":** a `.form-group`.
-   - Row 1: preset chips (wrap, radio): „Monatlich kündbar" | „1 Monat zum Laufzeitende" | „3 Monate zum Laufzeitende" | „Eigene …".
+3. **Price card** (`id="preis"`), when `price_increase` (≤ 365 days) or `price_notice` (announced by e-mail, ≤ 60 days,
+   W29). A `.card` on `--warning-soft`:
+   - the announcement first: „Preisänderung angekündigt am {date} · {sender_domain}", then the subject only under the
+     label „Betreff (Text des Absenders)" (third-party text, security-model §3.23)
+   - title (`--t-headline`): „{eur(diff)} teurer seit {Monat}"; text „Vorher {old}: {eurWhole(per_year)} mehr im Jahr."
+   - the Sonderkündigung sentence as the Hinweis words it: „Bis die neuen Preise gelten, darfst du meist kündigen
+     (Sonderkündigungsrecht)." (after an increase that already applies: „Nach einer Preiserhöhung darfst du meist
+     kündigen …"; older: „Ein Sonderkündigungsrecht gilt meist nur kurz nach einer Preiserhöhung …")
+   - plain text button „Wegen der Preiserhöhung kündigen" (recent increase or announcement only) → the same Kündigen
+     sheet with `reason=price`. The page has exactly one „Kündigungsschreiben" button (point 5, W14).
+   - „Jetzt wichtig" counts a contract with a `price_notice` of the last 60 days like a recent increase.
+4. **Section „Kündigung":** the group head „Was steht in deinem Vertrag?" above an iOS radio list (one row per preset,
+   check mark trailing; W14): „Monatlich kündbar" | „1 Monat zum Laufzeitende" | „3 Monate zum Laufzeitende" |
+   „Eigene …". Below it a `.form-group` with:
    - „Laufzeit bis": a date row, only for the two term presets and for „Eigene".
    - „Frist in Tagen": a number row, only for „Eigene".
    - Computed row (`--t-headline`):
      - monthly: „Kündigen: jederzeit, mit 1 Monat Frist"
-     - term presets: „Spätestens kündigen am {cancel_by}"
+     - term presets: „Spätestens kündigen bis {cancel_by}" (§1.4)
      - nothing set: hidden
    - Footers:
      - nothing set: „Wähle, wie der Vertrag gekündigt werden kann. Kassensturz erinnert dich 30 Tage vor der Frist."
      - term presets: „Läuft die Laufzeit ab, ohne dass du kündigst, verlängert sich der Vertrag meist um 12 Monate."
    - Mapping: §7.11.
 5. **Buttons.**
-   - `.btn.block` „Kündigungsschreiben" is **secondary** by default. It becomes `.btn.primary` only when `cancel_by` is ≤ 30 days away or a price increase happened ≤ 60 days ago.
+   - `.btn.block` „Kündigungsschreiben": always the tinted secondary style, one per page (W14).
    - `.btn.plain` „Als gekündigt markieren" (when cancelled: „Doch nicht gekündigt").
 6. **Section „Zahlungen":** the last 6 bookings as `.no-lead` rows (date in `--t-body`, amount right). The first booking with a new price gets the tag „teurer". Then the row „Alle in Buchungen" › → `#/buchungen?contract={id}`.
 7. **Section „Details":** a `.form-group`. Each field saves on blur via PATCH, with the toast „Gespeichert.".
@@ -2623,14 +2656,16 @@ Every row → `#/vertraege/{id}` (price rows with `?focus=preis`).
 **Body.**
 1. `.form-group`:
    - „An": email, `inputmode="email" autocomplete="email"`, prefilled from `provider_email`
-   - „Adresse": textarea, optional, prefilled from `provider_address`
-   - footer „Wird für diesen Vertrag gespeichert."
-2. When a recent price increase exists: `switchRow` „Wegen der Preiserhöhung kündigen" (default on). It reloads the letter with `?reason=price`.
+   - „Anschrift des Anbieters": textarea, optional, prefilled from `provider_address`
+   - footer „E-Mail und Anschrift des Anbieters merkt sich Kassensturz für diesen Vertrag."
+2. When a recent price increase or announcement exists, or the sheet was opened with „Wegen der Preiserhöhung
+   kündigen": `switchRow` „Wegen der Preiserhöhung kündigen" (default on). It reloads the letter with `?reason=price`.
 3. Letter preview: a `.card` in `--surface-sheet-row`, `font: var(--t-subhead); white-space: pre-wrap; max-height: 40dvh; overflow: auto;`
 4. Footnote: „Viele Anbieter haben auf ihrer Website einen Kündigungsbutton – oft der schnellste Weg."
 
 **Foot.**
-- primary „Per E-Mail senden": disabled until the address is valid; opens `letter.mailto`
+- primary „In Mail öffnen": disabled until the address is valid, with the line „Trag oben die E-Mail-Adresse des
+  Anbieters ein." under it while disabled (W14); opens `letter.mailto`
 - secondary „Teilen …": `navigator.share({title: subject, text})`; hidden when unsupported
 - plain „Text kopieren"
 
@@ -2694,7 +2729,13 @@ Every row → `#/vertraege/{id}` (price rows with `?focus=preis`).
 
 **3. Hero md.**
 - Label „Vermögen", value `total`.
-- Delta from `change_30`: up → `{dir: "up", good: true, text: "{eur} in 30 Tagen"}`; down → `{dir: "down", good: null, …}` (`--ink-2`).
+- Delta from the chart's last segment (W17, B14: the history is sampled on today's day of month): `history[-1] −
+  history[-2]`, „{eur} seit {dateShortDE(history[-2].date)}" (up → good; down → `--ink-2`; 0 → „Unverändert seit …"),
+  so the arrow always matches the line. Fewer than 2 points: `change_30` „… in 30 Tagen". When a counted depot's
+  `balance_date` is older than 7 days, the explain line adds „Depotwert vom {date}." (W30).
+- Sample accounts (`demo`) say „Beispiel" instead of a sync time: wallet strip meta „Girokonto · Beispiel", the Konto
+  card the same, the depot footer „Beispielkurse – sie ändern sich nicht." (W18). Long account names may take two
+  lines in a strip instead of „…" (W48).
 - Explain (permanent): „Alles, was du hast: Konten, Tagesgeld und Depot, minus offene Kreditkarte."
 
 **4. Chart card** (only when `history.length ≥ 2`).
@@ -2723,7 +2764,8 @@ Every row → `#/vertraege/{id}` (price rows with `?focus=preis`).
   - avatar with `--c: var(--cat-other)` and the goal's icon
   - title, end `--t-subhead` 600 „{progress} %"
   - body: meter (blue; tick at `expected_now/target` when there is a deadline; state ok; done = full)
-  - meta „{eurWhole(saved)} von {eurWhole(target)} € · noch {eurWhole(per_month_needed)} im Monat bis {Monat Jahr}"; without a deadline: „· noch {eur} bis zum Ziel"
+  - meta „{eurWhole(saved)} von {eurWhole(target)} € · {eurWhole(per_month_needed)} pro Monat bis {Monat Jahr}" (not „noch … im Monat", which reads as „still this month"; W21); without a deadline: „· noch {eur} bis zum Ziel"
+  - group footer „Der Strich zeigt, wo du heute stehen solltest." (when a goal has a deadline)
   - tag warning „hinkt hinterher" when `status === "behind"`; tag good „Erreicht" when done
 - Empty: a single row (no avatar) with text „Spar auf etwas hin – Urlaub, Umzug, neues Rad. Kassensturz zeigt dir, wie viel du pro Monat zurücklegen musst." and an end `.btn.small` „Sparziel anlegen".
 
@@ -2736,7 +2778,7 @@ Every row → `#/vertraege/{id}` (price rows with `?focus=preis`).
   - end „{eurWhole(capital_income_ytd)}"
   - body: neutral meter `ytd / allowance`
   - meta „{eurWhole(ytd)} von {eurWhole(allowance)} steuerfrei (Sparer-Pauschbetrag)"
-  - above the allowance: tag warning „über dem Freibetrag"
+  - above the allowance: tag warning „über dem Sparer-Pauschbetrag"
 - Footer: „Notgroschen = Alltagskonten und Rücklagen geteilt durch deine üblichen Ausgaben pro Monat."
 
 **Empty** (no accounts). Empty state `wallet`, „Noch keine Konten", text „Verbinde DKB, Trade Republic und Co. Kassensturz kann nur lesen, nie Geld bewegen.", button [Konto verbinden].
@@ -2772,9 +2814,14 @@ Every row → `#/vertraege/{id}` (price rows with `?focus=preis`).
    - Row „Ältere Umsätze importieren" › → `#/einstellungen/import?account={id}`.
 8. **Manual accounts:** row „Kontostand ändern" → sheet with `amountInput` (`PATCH {balance}`).
 9. **Depot accounts:** section „Positionen", rows (no avatar):
-   - title = name, meta „{ISIN in mono} · {qty} Stück × {price}"
-   - end = value, end meta = gain/loss with arrow, „+{eur} (+{pct} %)" in `--good-text` / „−…" in `--critical-text`
-   - footer „Kurse von Trade Republic, Stand {time}."
+   - title = name; meta „{qty} Stück × {price}"; a smaller third line with the ISIN in mono; then the gain line with
+     arrow „↑ +1.338,06 € seit Kauf · +15,6 %" (`--good-text` / `--critical-text` for a loss)
+   - end = value
+   - footer: a depot from a CSV export „Kurse aus deinem letzten {institution}-Export, Stand {date}. Neuer Stand mit
+     dem nächsten Export." (`updated_at` = the date of the price, B16); a connected depot „Kurse von {institution},
+     Stand {time}."; sample data „Beispielkurse – sie ändern sich nicht." (W30, W18)
+   - Accounts without a Kontowecker (credit card, Tagesgeld, depot) get the footer „Den Kontowecker gibt es für deine
+     Alltags-Girokonten." (W52)
 10. **Last group:**
     - row „Name" (inline text input, saves on blur)
     - switch „Ausblenden" (`hidden`), footer „Ausgeblendete Konten zählen nirgends mit."
@@ -2784,8 +2831,8 @@ Every row → `#/vertraege/{id}` (price rows with `?focus=preis`).
 
 **Detail page.**
 1. Back „‹ Konten". Centred avatar lg + name in `--t-title2`.
-2. **Hero md:**
-   - label „Gespart für {name}", value `saved`
+2. **Hero md**, centred like the header above it (W43):
+   - label „Gespart" (the name stands right above), value `saved`
    - status:
      - `on_track`: good „Im Plan"
      - `behind`: warning „Hinkt hinterher"
@@ -2867,6 +2914,15 @@ Every row → `#/vertraege/{id}` (price rows with `?focus=preis`).
 - `edit=ID` opens the manage sheet.
 
 #### 5.12.2 Connect assistant (phone-first, large sheet)
+
+> **Superseded by build-plan §1.7 (read-only bank access).** The phone-first DKB login below (Anmeldename/Passwort,
+> „Freigeben" in the DKB app from the sheet) is **not built**. As built: the assistant lists the banks; for the DKB it
+> shows „Einmal am Mac einrichten" – step 1 the command `kassensturz bank` in the Mac command block (§4.29a), step 2
+> „Kassensturz richtet dort einen Lesezugang bei der DKB ein (über den Dienst Enable Banking). Nach deinem
+> Bank-Passwort fragt es nie.", step 3 „Lesezugriff bei der Bank erlauben" in Bankverbindungen – and the CSV way for
+> the card and older bookings. „In der App lässt sich bewusst kein Bankzugang anlegen." E-Mail-Belege: outside the
+> Mac install one sentence where it is set up, one line on what it does, the command `kassensturz yahoo einrichten`
+> and „Fertig" (W24). The rest of this section is kept as the original design record.
 
 **Sheet behaviour.**
 - Not dismissable by the overlay while a job runs. ✕ then asks: „Verbinden abbrechen?" [Abbrechen (danger)] [Weiter verbinden].
@@ -2956,9 +3012,12 @@ Every row → `#/vertraege/{id}` (price rows with `?focus=preis`).
 Same functions as today, restyled with §4 components:
 - back „‹ Einstellungen", large title „Apple Pay"
 - subtitle (permanent): „Kartenzahlungen erscheinen sofort, noch bevor die Bank sie bucht."
-- numbered steps in a group
-- copy box for the hook URL (`.btn.small` „Kopieren")
-- card → account mapping rows
+- numbered steps in a group, introduced by „Die fett gedruckten Wörter findest du genau so in der App Kurzbefehle."
+  (the Shortcuts labels stay exact); step 4 „Lege drei Textfelder an – die Namen genau so abtippen: amount, merchant,
+  card." Footer: „Das klappt nur, wenn dein iPhone Kassensturz erreicht – so wie beim Öffnen dieser App. Nur
+  kontaktlose Apple-Pay-Zahlungen lösen den Kurzbefehl aus." (no „Tailscale" on the page; W23)
+- the link shown once after „Link erstellen"/„Link erneuern" (`.btn` „Link kopieren")
+- card → account mapping rows as menu rows: value in `--ink-2` with the chevron-down, like Einstellungen' menu rows
 - „Letzte Zahlungen" rows
 
 ### 5.13 Einstellungen `#/einstellungen` (owner: einstellungen)
@@ -2967,9 +3026,9 @@ Same functions as today, restyled with §4 components:
 
 | Group head | Row (icon) | Value | Target |
 |---|---|---|---|
-| „Konten & Daten" | Bankverbindungen (`link`, tint tile) | „{n} aktiv" or tag warning „{k} Anmeldung nötig" | `#/konten/verbindungen` (leaves the modal) |
+| „Konten & Daten" | Bankverbindungen (`link`) | „{n} aktiv" or tag warning „{k} Anmeldung nötig" | `#/konten/verbindungen` (leaves the modal) |
 | | Konten (`bank`) | „{n}" | `#/einstellungen/konten` |
-| | Apple Pay (`card`) | „An" / „Aus" | `#/einstellungen/applepay` |
+| | Apple Pay (`wallet`, the same glyph as on Bankverbindungen) | „An" / „Aus" | `#/einstellungen/applepay` |
 | | Import & Export (`upload`) | – | `#/einstellungen/import` |
 | „Auswertung" | Kategorien & Regeln (`tag`) | – | `#/einstellungen/kategorien` |
 | | Berechnung (`calendar`) | „Gehaltsmonat" / „Kalendermonat" / „Stichtag {d}." | `#/einstellungen/berechnung` |
@@ -2977,11 +3036,12 @@ Same functions as today, restyled with §4 components:
 | „Darstellung" | segmented [Automatisch \| Hell \| Dunkel] inside the group (padding 8 × 16) | – | sets or removes `data-theme`, saved in `localStorage["ks-theme"]`, updates the theme-color meta |
 | „Über dich" | Angaben (`shared`) | owner name | `#/einstellungen/angaben` |
 | „Hilfe" | So funktioniert Kassensturz (`info`) | – | `#/einstellungen/hilfe` |
-| „Sicherheit" | Passwort & Anmeldung (`lock`) | – | `#/einstellungen/sicherheit` |
+| (no head) | Sicherheit (`lock`) | „In Ordnung" or tag „{k} Probleme" / „{k} zum Ansehen"; footer „Selbstprüfung, angemeldete Geräte und die Notfall-Sperre." | `#/einstellungen/sicherheit` |
 | (demo only) | „Beispieldaten entfernen", centred, `--critical-text` | – | `actionSheet` → `POST /api/demo/remove` |
 | | „Abmelden", centred, `--critical-text` | – | `POST /api/auth/logout` |
 
-Footer: „Kassensturz {version} · Deine Daten liegen nur auf deinem Server. Die App lädt nichts von fremden Servern."
+Footer: „Kassensturz {version} · Deine Daten liegen nur auf deinem Mac. Die App lädt nichts von fremden Servern." On the
+test copy „… nur in dieser Testversion." (W45).
 
 **Sub-pages** (back „‹ Einstellungen"; large titles):
 
@@ -2990,19 +3050,25 @@ Footer: „Kassensturz {version} · Deine Daten liegen nur auf deinem Server. Di
   - `.btn` secondary „Konto von Hand anlegen" → sheet: Name, Art (menu over `ACCOUNT_TYPES`), Kontostand, switch Gemeinschaftskonto.
   - Footers:
     - „Alltagskonten sind die Konten, von denen du im Alltag bezahlst. Sie zählen für ‚Noch frei'."
-    - „Rücklagen und Depots zählen nur zum Vermögen."
+    - group head „Rücklagen & Depots" (one joiner „&" in group labels), footer „Rücklagen und Depots zählen nur zum Vermögen."
     - „Überweisungen zwischen deinen Konten zählen weder als Einnahme noch als Ausgabe."
 - **„Kategorien & Regeln"** (`/kategorien`):
   - Existing functions with the new components: segmented [Kategorien | Regeln], groups per main category with sub-categories, sheets for create, rename and delete, a rules list with delete.
+  - Group heads „Ausgaben" and „Einnahmen & Sparen" (never „Umbuchungen", §1.4).
   - Footer: „Eingebaute Kategorien sind fest. Eigene Unterkategorien kannst du umbenennen und löschen."
-- **„Import & Export"** (`/import`, query `account=ID` preselects the target account):
-  - Group „CSV importieren": row „Zielkonto" (picker; „Automatisch erkennen" default), `.btn` secondary „CSV-Datei wählen" (multiple), then result notices per file.
-  - Footer „Doppelte Buchungen erkennt Kassensturz und überspringt sie."
-  - Group „Exportieren":
-    - year chips (radio) [Alle Jahre | 2026 | 2025 | …] from the booking years
-    - `.btn` secondary „Buchungen als CSV" → `/api/export/transactions.csv?year=`
-    - `.btn` secondary „Sicherung herunterladen" → `/api/export/backup`
-  - Footer with the restore instruction (existing text).
+- **„Import & Export"** (`/import`, query `account=ID` preselects the target account). As built (build-plan §1.6, lead
+  decision 10):
+  - Group „CSV importieren": menu row „Zielkonto" („Automatisch erkennen" default; **sample accounts (`demo`) are never
+    offered**, a remembered or linked sample account falls back to „Automatisch erkennen"), row „CSV-Datei wählen"
+    (multiple), then result notices per file. A 400 from the import shows its own `detail`.
+  - Footer „Doppelte Buchungen erkennt Kassensturz und überspringt sie. Passt kein Konto, entsteht ein neues." While
+    sample accounts exist: „Echte Umsätze landen in einem eigenen Konto, nie in den Beispielkonten – „Beispieldaten
+    entfernen“ löscht sie nicht."
+  - Group „Sichern und Exportieren" (only on the Mac; no export or download in the app, security-model §3.13): the
+    backup row (`GET /api/backup/status` `text`; its `command` in the Mac command block of §4.29a), „Buchungen
+    exportieren" with `export_command` (and the same with `--jahr {year}`), „Sicherung zurückspielen" with
+    `kassensturz wiederherstellen` – each in the shared command block, never inside a sentence. Test copy: one plain
+    sentence each that this exists only in the Mac install.
 - **„Berechnung"** (`/berechnung`):
   - Group „Zeitraum": radio rows „Bis zum nächsten Gehalt" / „Kalendermonat" / „Fester Stichtag" (+ day row 1–28). Footer „Bestimmt, bis wann ‚Noch frei' rechnet und was ein Gehaltsmonat ist."
   - Group:
@@ -3011,17 +3077,36 @@ Footer: „Kassensturz {version} · Deine Daten liegen nur auf deinem Server. Di
     - „Notgroschen-Ziel" (menu 1–12 „Monate")
     - „Sparer-Pauschbetrag": segmented [1.000 € | 2.000 €], footer „2.000 € bei Zusammenveranlagung."
 - **„Angaben"** (`/angaben`):
-  - „Dein Name"
-  - „Deine Adresse" (textarea), footer „Für Kündigungsschreiben."
+  - „Dein Name", footer: it signs the Kündigungsschreiben; Kassensturz stores no address of yours (security-model §3.23)
   - „Partner/in", footer „Daran erkennt Kassensturz Überweisungen deiner Partnerin oder deines Partners aufs Gemeinschaftskonto."
-- **„Passwort & Anmeldung"** (`/sicherheit`):
-  - „Passwort ändern" → sheet (Altes Passwort, Neues Passwort, Wiederholen; trail „Sichern")
-  - switch „Nach Neustart automatisch entsperren": turning it on asks for the password in a sheet; footer explains the trade-off with the existing text
-  - danger „Auf allen Geräten abmelden"
-  - „Datenordner": value path in mono + `.btn.small` „Kopieren"; ≥ 1000 px only
+- **„Sicherheit"** (`/sicherheit`), lead decisions 3, 6 and 7 (W02). Calm, in this order:
+  1. **Self-check:** the summary card (state, one sentence; the „Entwicklungsversion/Testversion" line only when no
+     „Betriebsart" check says it already), then the groups „Muss behoben werden" and „Zum Ansehen", then the
+     disclosure „Alles andere ist in Ordnung" / „Alle Prüfungen". Each check row: `detail` (plain German), „Lösung:"
+     `fix` (one sentence, no commands or file names), the `command` in the Mac command block, and one line with
+     „So geht das am Mac" and „Details" (the technical `details`, hidden until tapped). Footer „Kassensturz prüft das
+     alle 10 Minuten." The Einstellungen badge counts every finding as before (contract `warnings`).
+  2. **„Notfall-Sperre"** directly after the self-check: danger row „Notfall-Sperre auslösen" (action sheet first),
+     the last Notfall-Sperre as a disclosure, footer „Handy verloren oder eine Anfrage in deiner Bank-App, die nicht von
+     dir kommt? … Aufheben kannst du sie nur am Mac." and below it the block `kassensturz entsperren`.
+  3. **„Angemeldete Geräte"**: one row per session („Abmelden"), then danger „Auf allen Geräten abmelden" in the same
+     group; footer „Nach 30 Tagen meldet sich jedes Gerät von selbst ab."
+  4. **„Automatisch sperren"** (menu row, a longer time needs the password) and
+  5. **„Am Mac einstellen"** (row without chevron, opens a sheet) in one group: the sheet holds „Passwort ändern",
+     „Nach einem Neustart" (Automatisch entsperren: value, the server's `auto_unlock_text`, the command), „Freigegebene
+     Geräte" (the read-only device list) and „Selbstprüfung" – each with one plain sentence („Aus Sicherheitsgründen
+     geht das nur am Mac.") and its command block.
+  6. **„Mitteilungen › Geräte"**, footer „Beträge in Mitteilungen siehst du nur auf Geräten, die du unter
+     Einstellungen › Mitteilungen bestätigt hast."
+  7. „Datenordner" (path + „Kopieren"), ≥ 1000 px only.
+  - **Test copy** (`mode` `test-instance`, lead decision 3): „Notfall-Sperre auslösen" and „Auf allen Geräten
+    abmelden" are shown as plain grey text (`aria-disabled`, `--ink-3`) with the footer „In der Testversion
+    ausgeschaltet. In deinem Kassensturz am Mac beendet sie sofort alle Anmeldungen." (resp. „… meldet das sofort alle
+    Geräte ab.") and never call the endpoints; the „Am Mac einstellen" sheet holds one sentence: „Das stellst du in
+    deinem Kassensturz am Mac ein – in der Testversion gibt es das nicht."
 - **„So funktioniert Kassensturz"** (`/hilfe`):
   - Group „Die drei Regeln": three rows, each with a live sample on the left (a `.btn.small` „Tippen", a `.tag.good` „im Plan", a row with a chevron) and the rule text from §1.3.
-  - Group „Begriffe": one multi-line row per term. Title = term; meta = definition, wrapping allowed. Terms: Noch frei, Gehaltsmonat, Alltagskonten, Rücklagen, Feste Kosten, Flexible Ausgaben, Puffer, Rücklage für Jahresverträge, Zwischen deinen Konten, Gemeinschaftskonto, üblich, vorgemerkt.
+  - Group „Begriffe": one multi-line row per term. Title = term; meta = definition, wrapping allowed. Terms: Noch frei, Bilanz, Gehaltsmonat, Alltagskonten, Rücklagen, Feste Kosten, Flexible Ausgaben, Puffer, Rücklage für Jahresverträge, Zwischen deinen Konten, Gemeinschaftskonto, üblich, vorgemerkt, nicht mitgezählt, Hinweise, Kontowecker, Stichwörter, Notgroschen, Sparer-Pauschbetrag, Kündigungsfrist, Sonderkündigungsrecht (W52).
   - `.btn.block` secondary „Einführung noch einmal ansehen" → `showWelcome({replay: true})`.
 
 **Mitteilungen** `/mitteilungen` (`mitteilungen.js`):
@@ -3030,7 +3115,7 @@ Footer: „Kassensturz {version} · Deine Daten liegen nur auf deinem Server. Di
    - footer = state text (`PUSH_HELP`)
    - when `needs-install`: row „So geht's" → `showHomeScreenHelp()`
    - when on: plain „Probe-Mitteilung senden" (`POST /api/push/test`)
-2. **Three groups of switches** (`PATCH settings {push_types: {kind: bool}}`). Each row has the title and a sample line as meta, in `--t-footnote`:
+2. **Three groups of switches** (`PATCH settings {push_types: {kind: bool}}`). Each row has the title and a sample line as meta, in `--t-footnote`. While this device gets no Mitteilungen, the groups are dimmed and disabled (`aria-disabled`, no tint) with the line „Gilt, sobald Mitteilungen auf diesem Gerät an sind." (as iOS does, W38):
 
    | Group head | Row (kind) | Sample line |
    |---|---|---|
@@ -3148,9 +3233,9 @@ The Übersicht shows the no-accounts state (§5.2), and every other root tab sho
 
 | Key / screen | `explain` (first 3 visits) | `context` (afterwards) |
 |---|---|---|
-| `start` Übersicht | „So viel Geld ist bis zum nächsten Gehalt noch frei." | „Gehaltsmonat 27. Nov. – 23. Dez. · Tag 5 von 27" |
+| `start` Übersicht | – (the hero label already says what the number is: the context line shows from the first visit, W47) | „Gehaltsmonat 27. Nov. – 23. Dez. · Tag 5 von 27" |
 | `buchungen` | „Alle Umsätze deiner Konten. Tippe eine Buchung an, um sie einzuordnen." | „734 Buchungen" |
-| `ausgaben` | „Wofür dein Geld in diesem Gehaltsmonat draufgeht." | „Stand heute, 9:12" |
+| `ausgaben` | „Wofür dein Geld in diesem Gehaltsmonat draufgeht."; a past period: „Wofür dein Geld im Oktober draufging." | „Stand heute, 9:12" |
 | `vertraege` | „Alles, was regelmäßig abgebucht wird – automatisch erkannt." | „14 Verträge und Abos" |
 | `konten` | „Alle Konten, Depot und Sparziele – und was du insgesamt besitzt." | „6 Konten · 2 Bankverbindungen" |
 | `budgets` | „Grenzen pro Kategorie für diesen Gehaltsmonat." | `periodLabel` |

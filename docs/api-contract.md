@@ -18,7 +18,16 @@ types), the error codes, and the push kinds.
   §2.9, §3.7, §3.8), `version` and the global `auto_sync` with `sync_hours` 6/12/24 (§3.16), masked rule patterns
   (§3.14), the pinned `devices` and the `neutral` flag (§3.19), `attention[].last_sync_at` (§3.2), `is_salary` in the
   forecast curve (§2.6) and `consent_max_days` (§2.13), and checked every route against the code. No entry is
-  „planned" any more.
+  „planned" any more. **F-backend (final review, round 1)** added: split bookings (`split`, `part_amount_cents`,
+  `splits`, `PUT`/`DELETE /api/transactions/{id}/split`, §2.4, §3.4), the merchant ranking (`GET
+  /api/analysis/merchants`, §3.5), `transfers_in` (§3.5), `price_notice` (§2.9), `from_transaction` for „Als Vertrag
+  markieren" (§3.7), the letter recipient for payment processors (§3.7), the Vermögen history on the same day of
+  month (§3.10), `updated_at` of depot positions = Stand des Kurses (§3.10), the Check shape with `command` and
+  `details` and the backup `command`/`export_command` (§3.15, §3.19), the test-copy refusals of the Notfall-Sperre,
+  „Überall abmelden" and other visitors' sessions (§3.1), the duplicate Hinweis link and the answer-first Hinweis
+  bodies (§2.10), demo-safe CSV import and demo removal (§3.13, §3.15), the verbatim merchant rename (§3.4), the
+  6-period budget suggestions (§3.6), the group name „Sparen & eigene Konten" (§2.3) and the masked `address` of the
+  mail status (§3.20).
 - Ground truth is `kassensturz/api/app.py`; the shapes here are covered by tests
   (`tests/test_redesign.py`, `tests/test_api.py`).
 - Precedence: `docs/build-plan.md` > `docs/security-model.md` > `docs/design-spec.md`. Every place where
@@ -96,7 +105,7 @@ Blocked mode is checked before the session, so the explanation also reaches a de
 | `remote_lock` | **423** | **Notfall-Sperre** (§3.1). Every session has ended. Fix only on the Mac: `kassensturz entsperren`. Show the per-step result of the lock if you still have it, and — when it said `bank_pending` — the password form for `POST /api/emergency/bank`. | `POST /api/emergency/bank` |
 | `password_change` | 503 | Mac mode: the stored password is weaker than the policy (e.g. from an old version). Fix on the Mac: `kassensturz passwort`. | `/api/auth/*`, `POST /api/emergency`, `POST /api/logout-everywhere` |
 | `serve_unverified` | 503 | Mac mode: the Tailscale serve check has not succeeded in the last 2 minutes (also right after a start). Usually clears itself within a minute. | — |
-| a self-check id: `mode`, `sandbox`, `filevault`, `bind`, `tailscale`, `devices`, `serve`, `tailnet_lock`, `connectors`, `vault`, `eb_app` | 503 | Mac mode: a blocking check of §3.19 failed (or, except `eb_app`, could not be verified). `detail` is „<Titel>: <was los ist> Lösung: <was zu tun ist>". Fix on the Mac; `kassensturz check` shows the same. | — |
+| a self-check id: `mode`, `sandbox`, `filevault`, `bind`, `tailscale`, `devices`, `serve`, `tailnet_lock`, `connectors`, `vault`, `eb_app` | 503 | Mac mode: a blocking check of §3.19 failed (or, except `eb_app`, could not be verified). `detail` is „<Titel>: <detail> Lösung: <fix> Am Mac im Terminal: <command>" (the last part only when the check has a command). Fix on the Mac; `kassensturz check` shows the same. | — |
 
 Order when several apply: `migration`, `remote_lock`, the self-check ids (in the table order of §3.19), `serve_unverified`,
 `password_change`. Outside mac mode (dev, test copy) the self-check never blocks.
@@ -219,7 +228,8 @@ Main categories (`group_key` → name, icon):
 `gesundheit` Gesundheit `heart` · `versicherungen` Versicherungen `shield` · `finanzen` Finanzen `landmark` ·
 `bildung` Bildung `graduation` · `familie` Familie & Haustier `users` · `geschenke` Geschenke & Spenden `gift` ·
 `bargeld` Bargeld `banknote` · `sonstiges` Sonstiges `dots` · `einnahmen` Einnahmen `income` (kind income) ·
-`umbuchungen` Sparen & Umbuchungen `repeat` (kind neutral).
+`umbuchungen` Sparen & eigene Konten `repeat` (kind neutral). (The key stays `umbuchungen`; a database with the old
+built-in name „Sparen & Umbuchungen" or „Umbuchungen" is renamed at start, a name the owner chose stays.)
 
 ### 2.4 Booking (list item)
 
@@ -247,9 +257,13 @@ Main categories (`group_key` → name, icon):
 | `account_name` | string | |
 | `account_shared` | 0\|1 | |
 | `emails` | int | Number of linked receipts |
+| `split` | bool | The owner split this booking across categories („aufgeteilt", §3.4). Show the split glyph and „aufgeteilt" in the meta line. The booking's own category info below is then only its former category; the parts count instead |
+| `part_amount_cents` | int\|null | Only where a list is about one category: in `GET /api/transactions?category=` and the category report's `bookings`. For a split booking the sum of its parts in that category (incl. sub-categories), signed like `amount_cents`; show it as the row amount („Teil von {amount_cents}"). `null` for a booking that is not split, and everywhere else |
 | + category info | | §2.3 |
 
-The raw purpose field `purpose`, `raw` and full IBANs are never part of a booking.
+The raw purpose field `purpose`, `raw` and full IBANs are never part of a booking. `counterparty`, `merchant`,
+`sender_text` and `note` have every IBAN inside the text masked (`"Miete DE…4931"`), in every response (lists,
+detail, contract bookings, category report, CSV import answer).
 
 ### 2.5 Event (expected contract booking)
 
@@ -370,6 +384,7 @@ The raw purpose field `purpose`, `raw` and full IBANs are never part of a bookin
 | `provider_address` | string\|null | Multi-line text |
 | `price_history` | `[{date, old, new}]` | Signed amounts per payment |
 | `price_increase` | `{old, new, date, diff, per_month, per_year}`\|null | Latest increase within 365 days (outgoing only; `old`/`new`/`diff` per payment, positive) |
+| `price_notice` | `{date, sender_domain, subject_text}`\|null | A price change **announced by e-mail** (a receipt mail of kind `price_change` from the last 60 days whose sender matches this contract, the same match as the Hinweis „Preisänderung angekündigt", §2.10; the latest one). `date` = the mail's date; `sender_domain` and `subject_text` exactly as for booking receipts (§3.4: only the domain, never the address; the subject as third-party text, ≤ 120 characters). Show it on the contract page under `?focus=preis` („Per E-Mail angekündigt am {date}", then `subject_text` under „Betreff (Text des Absenders)"). `null` when there is none |
 | `reserve` | bool | Counted in the Rücklage für Jahresverträge |
 | `note` | string | |
 | `manual` | 0\|1 | Added by hand (can be deleted) |
@@ -394,13 +409,24 @@ cancelled renews, so its dates go on past `effective_term_end`.
 | `severity` | `alert`\|`warn`\|`good`\|`info` | |
 | `title` | string | **Fixed wording** without third-party names („Teurer geworden", „Kontostand unter 3.500 €") |
 | `subject` | string | The counterparty, merchant, contract, account or goal it is about (≤ 40 characters, may be `""`). Render it as data („Betrifft: Netflix"), never inside the title sentence. |
-| `body` | string | One or two German sentences |
+| `body` | string | One or two German sentences, **the answer first** (the list clamps it to two lines). Dates in a body are written „13. Dez." (the year only when it is not the current year, „13. Dez. 2027"), never „13.12.2026" and never relative („morgen": bodies are stored). Whole-euro amounts where the body compares („sonst meist um 40 €") |
 | `date` | date | |
 | `dismissed` | bool | |
-| `data` | object | Ids and numbers only: `contract_id`, `transaction_ids`, `account_id`, `goal_id`, `connection_id`, `category_id`, `email_id`, `month`, `amount_cents`, `salary` (any subset). „Preisänderung angekündigt" (from a receipt mail) has `email_id`, plus `contract_id` when the mail's sender is one of the contracts (see below) |
-| `url` | string | The app route it opens (§2.3 of the design spec): `#/vertraege/{id}` (price: `?focus=preis`), `#/buchungen?tx={id}`, `#/ausgaben/budgets`, `#/ausgaben/rueckblick/{YYYY-MM}`, `#/konten/{id}`, `#/konten/ziel/{id}`, `#/konten/verbindungen?edit={id}`, `#/start/prognose`, or `#/start/hinweise` |
+| `data` | object | Ids and numbers only: `contract_id`, `transaction_ids`, `account_id`, `goal_id`, `connection_id`, `category_id`, `email_id`, `month`, `amount_cents`, `salary`, and for „Doppelt abgebucht?" `merchant_key` (`[a-z0-9]`, ≤ 40), `start`, `end` (dates) (any subset). „Preisänderung angekündigt" (from a receipt mail) has `email_id`, plus `contract_id` when the mail's sender is one of the contracts (see below) |
+| `url` | string | The app route it opens (§2.3 of the design spec): `#/vertraege/{id}` (price: `?focus=preis`), `#/buchungen?merchant={key}&start={d1}&end={d2}` („Doppelt abgebucht?": both bookings are listed; without a merchant key `#/buchungen?tx={first id}`), `#/buchungen?tx={id}`, `#/ausgaben/budgets`, `#/ausgaben/rueckblick/{YYYY-MM}`, `#/konten/{id}`, `#/konten/ziel/{id}`, `#/konten/verbindungen?edit={id}`, `#/start/prognose`, or `#/start/hinweise` |
 
 Order: newest first, then by severity (alert, warn, good, info).
+
+Body wording (titles stay fixed; a stored Hinweis gets the new body at the next re-evaluation):
+
+| Hinweis | Body |
+|---|---|
+| Kündigungsfrist läuft ab | „Bis {13. Dez.} kündigen, sonst verlängert sich der Vertrag." |
+| Budget wird knapp | „{over} über Plan, wenn du so weitermachst. Noch {left} übrig bis zum Gehalt." (calendar mode „… bis Monatsende.", Stichtag mode „… bis {day}.") |
+| Größere Ausgabe | „{amount} für {Kategorie} – sonst meist um {typical, whole euros}." |
+| Dein {Monat} im Rückblick | „Rein {income}, raus {expenses}, gespart {saved}." (whole euros; the words of the Rückblick tiles) plus „Am meisten ging für {Gruppe} drauf." |
+| Doppelt abgebucht? | „Zweimal {amount}, am {d1} und {d2}. Ist eine davon falsch, hol sie bei deiner Bank zurück – bei einer Lastschrift geht das 8 Wochen lang." |
+| Preisänderung angekündigt | „Für diesen Vertrag wurde per E-Mail eine Preisänderung angekündigt. Bis die neuen Preise gelten, darfst du meist kündigen." (no contract match: „Ein Anbieter hat per E-Mail eine Preisänderung angekündigt. Bis die neuen Preise gelten, darfst du meist kündigen.") |
 
 **„Preisänderung angekündigt"** (`type` `price`, `kind` `price`, from a stored receipt mail of kind `price_change`):
 when exactly one outgoing, not ended contract matches the mail's sender (its display name, merchant hint or the
@@ -538,6 +564,8 @@ devices stay as they are. Blocked mode answers 503/423 like any other path (§1.
 „Überall abmelden" (no step-up). Body `{rotate_wallet?: bool}` (default `true`: the Apple-Pay link stops working;
 the checkbox „Apple-Pay-Link erneuern", default on). → `{ok: true, wallet: "rotated"|"kept"}`. Ends **every** session
 and removes **every** push device; deletes the cookie; `Clear-Site-Data`. 400 for another key or a non-boolean.
+**Test instance:** always **403** `{detail: "In der Testversion ausgeschaltet. In deinem Kassensturz am Mac meldet das
+alle Geräte ab."}` (the public test copy is shared by many visitors; one must not log out the others). Nothing changes.
 
 #### `POST /api/password`
 Always **403** `{detail: "Am Mac ändern: Terminal → kassensturz passwort"}`. The page shows that text instead of a form.
@@ -548,11 +576,13 @@ The session list (Einstellungen › Sicherheit), most recently used first.
 - `label`: a coarse name from the browser („iPhone · Safari", „iPhone · Home-Bildschirm", „Mac · Safari", „Gerät").
 - `device`: the pinned Tailscale device name (mac mode), else `null`.
 - `current`: this browser's session. Show „Dieses Gerät".
+- **Test instance:** the list holds only this browser's own session (`current: true`), never another visitor's.
 
 #### `DELETE /api/sessions/{id}`
 „Abmelden" for one session (no step-up). → `{ok: true, current: bool}`; when `current` is true, it was this browser's
 session: the answer carries `Clear-Site-Data` and deletes the cookie; wipe and show the login form. 404
-`"Sitzung nicht gefunden."`. The session's push devices are removed with it.
+`"Sitzung nicht gefunden."`. The session's push devices are removed with it. **Test instance:** only the caller's own
+session id is accepted; any other id answers 404 `"Sitzung nicht gefunden."` and ends nothing.
 
 #### `POST /api/emergency`
 **Notfall-Sperre** from any signed-in device (no step-up; also from an idle-locked session). Body: none.
@@ -571,6 +601,10 @@ Every step reports its own result:
 
 `bank_pending` is true exactly when `bank` is `not_revoked`. Afterwards every request gets **423**
 `{blocked: "remote_lock"}` (§1.4). Keep the result in memory to show it; it cannot be fetched again over the network.
+**Test instance:** always **403** `{detail: "In der Testversion ausgeschaltet. In deinem Kassensturz am Mac beendet die
+Notfall-Sperre sofort alle Anmeldungen."}`; nothing is locked (a Render copy cannot run `kassensturz entsperren`, and
+one visitor must not lock out all the others). `GET /api/auth/state` stays unblocked. Show the explanation instead of
+the button.
 
 #### `POST /api/emergency/bank`
 Only while the Notfall-Sperre holds and its bank step failed. **No session needed** (they all ended); needs the CSRF
@@ -578,7 +612,7 @@ header. Body `{password}` (≤ 4 KB). Kassensturz unwraps the key, ends the cons
 again; it creates no session. → 200 `{bank: "revoked"|"no_session", detail}`; **502** `{bank: "not_revoked", detail}`
 (Enable Banking not reachable; `detail` names the Control Panel as the other way); 401 wrong password or throttled;
 **409** `{detail: "Es gibt keine Bankfreigabe, die noch beendet werden muss.", bank: null}` when there is nothing to
-finish (or no lock).
+finish (or no lock). **Test instance:** always **403** with the same `detail` as `POST /api/emergency` there.
 
 #### `GET /api/emergency`
 The last Notfall-Sperre, for the Sicherheit page once Kassensturz is unlocked again.
@@ -630,7 +664,7 @@ Everything the Übersicht needs in one call. **The caps of design-spec §1.2 are
 | `insights` | Insight[] | ≤ 8 (older pages) |
 | `budgets` | BudgetStatus[] | All budgets of the running period (older pages) |
 | `emergency` | object\|null | As in `GET /api/wealth` |
-| `security` | `{red: [{id, title, detail, fix}]}` | Red self-check results (§3.19): open migration to-dos (`migration`), a Notfall-Sperre whose bank step is unfinished (`emergency`). Show each as a banner on the Übersicht with `fix`; it cannot be dismissed in the app. Empty list = nothing to show. |
+| `security` | `{red: [{id, title, detail, fix, command}]}` | Red self-check results (§3.19): open migration to-dos (`migration`), a Notfall-Sperre whose bank step is unfinished (`emergency`). Show each as a banner on the Übersicht with `fix` (and `command` as copyable monospace text when not null); it cannot be dismissed in the app. Empty list = nothing to show. |
 
 `salary_candidate.day` is the day of month the salary usually arrives. The candidate is the effective salary
 contract with the highest amount.
@@ -678,12 +712,14 @@ Query (all optional):
 | `start`, `end` | Date range (booking date) |
 | `kind` | `income`, `expense`, `transfer`, `pending`, `excluded`, `uncategorized` |
 | `contract` | Contract id |
-| `merchant` | `merchant_key` |
+| `merchant` | `merchant_key` (with `start`/`end` this lists e.g. both bookings of „Doppelt abgebucht?") |
 | `tag` | **Stichwort**: exact, case-insensitive match against one comma-separated element, trimmed. `tag=hochzeit` finds „Urlaub Kreta, Hochzeit"; `tag=Urlaub` does not find „Urlaub Kreta". |
 | `limit` | 1–500, default 100 |
 | `offset` | Paging |
 
 → `{items: Booking[], total: int, sum: int}`. `sum` covers all matches, without excluded bookings and transfers.
+With `category`: a split booking is listed when one of its parts lies in that category (or a sub-category), not by
+its former category; its row carries `part_amount_cents`, and `sum` adds the part amounts, not the whole booking.
 
 #### `GET /api/transactions/{id}`
 → Booking (§2.4) plus:
@@ -702,6 +738,8 @@ Query (all optional):
 | `peer` | `{id, account_name}`\|null (other side of a transfer) |
 | `similar` | `[{id, booking_date, amount_cents}]` (≤ 8, same merchant) |
 | `similar_count` | int |
+| `splits` | `[{id, category_id, category, category_kind, group_key, group, icon, amount_cents}]` — the parts of a split booking in the owner's order, `amount_cents` signed like the booking; they sum exactly to `amount_cents`. `[]` when the booking is not split |
+| `can_split` | bool | The booking may be split (not a transfer, not vorgemerkt). Show „Aufteilen" only then |
 
 Linked receipts (security-model §3.23, data minimisation):
 
@@ -724,12 +762,38 @@ Body (any subset of these keys; any other key → 400 `"Dieses Feld lässt sich 
 | `note` | string | ≤ 500 (must be a string) |
 | `tags` | string (comma-separated) or string[] | Stichwörter: trimmed, each ≤ 40 characters, duplicates (any case) once, total ≤ 200 characters (else 400 `"Zu viele Stichwörter."`) |
 | `excluded` | bool | nicht mitgezählt (JSON boolean) |
-| `merchant` | string | Rename the merchant, ≤ 80 (`""` resets) |
-| `transfer` | bool | Mark as / unmark from „Zwischen deinen Konten" (JSON boolean) |
-| `category_id` | int | Set the category (must exist) |
+| `merchant` | string | Rename the merchant of **this booking**, ≤ 80 (`""` resets). The name is used **as typed** (spaces squeezed): „Rossmann Drogerie" stays „Rossmann Drogerie", it is never mapped back to a brand. Its `merchant_key` becomes the name's letters and digits. |
+| `transfer` | bool | Mark as / unmark from „Zwischen deinen Konten" (JSON boolean). Marking a split booking as transfer removes its split |
+| `category_id` | int | Set the category (must exist). **A split booking** answers 400 „Diese Buchung ist aufgeteilt. Ändere die Kategorien unter „Aufteilen" oder heb die Aufteilung auf." |
 | `learn` | bool | With `category_id`: also apply to similar bookings (creates a rule) (JSON boolean) |
 
 → `{ok: true, changed_others: int}`. Errors 400, 404.
+
+#### `PUT /api/transactions/{id}/split`
+„Aufteilen": split one booking across categories (Finanzguru „Buchung aufteilen"). It changes only Kassensturz's
+own evaluation, never anything at the bank. Body `{parts: [{category_id: int, amount_cents: int}]}`:
+
+- 2 to 10 parts, in the order shown; each `category_id` must exist (any category, also income or Sparen);
+- each `amount_cents` is a JSON integer ≠ 0 with **the booking's sign** (an expense of −50,00 € → parts like
+  `-3000` and `-2000`);
+- the parts sum **exactly** to the booking's `amount_cents` (cents, no rounding on the server: the page puts the rest
+  into the last part, e.g. 10,00 € in three → 3,33 + 3,33 + 3,34).
+
+Replaces an earlier split of the same booking. → `{ok: true, splits: [...]}` (as in the booking detail).
+Errors 400 (nothing is stored): „Bitte 2 bis 10 Teile angeben.", „Unbekannte Kategorie.", „Bitte für jeden Teil einen
+Betrag angeben." (missing, 0, not an integer), „Alle Teile brauchen dasselbe Vorzeichen wie die Buchung.", „Die Teile
+ergeben zusammen {x}, die Buchung hat {y}." , „Eine Buchung zwischen deinen Konten lässt sich nicht aufteilen.",
+„Vorgemerkte Buchungen lassen sich erst aufteilen, wenn sie gebucht sind."; 404 `"Buchung nicht gefunden."`.
+
+From then on **every evaluation counts the parts instead of the whole booking**: the period report and its groups,
+categories and merchants (§3.5), the category report (the booking appears once with `part_amount_cents`), budgets,
+the Rückblick, „üblich", the Hinweise that compare categories („Größere Ausgabe", budgets), the forecast's usual
+spending, the merchant ranking and the Terminal export (one line per part). The whole booking stays in the booking
+list (with `split: true`), its balance effect is unchanged, and contract detection still sees the whole payment.
+
+#### `DELETE /api/transactions/{id}/split`
+„Aufteilung aufheben": the booking counts whole again in its own category. → `{ok: true}` (also when it was not
+split). 404 `"Buchung nicht gefunden."`.
 
 #### `POST /api/transactions`
 Manual booking. Body `{account_id: int, amount: amount text, date?: date (default today), direction?: "out" (default)|"in", counterparty?: string, purpose?: string, category_id?: int (must exist), note?: string (≤ 500)|null}`.
@@ -772,8 +836,21 @@ group. For a past period `typical_spent` is simply the average of whole periods 
 | `merchants` | `[{name, key, total, count, group_key, icon}]` | Top 10 over all groups |
 | `previous` | `{income, expenses, saved}`\|null | The period before |
 | `month`, `history_months`, `avg_expenses`, `avg_income` | | Compatibility with `/api/analysis/month` |
+| `transfers_in` | int\|null | Only with `accounts` (a scope): money that came **into** the scoped accounts from the owner's other accounts — the sum (cents, ≥ 0) of incoming bookings marked „Zwischen deinen Konten" (`is_transfer`) whose other side is outside the scope or unknown, in the counted days. Not income (it is the owner's own money), so `income`/`left` do not contain it; show it as its own line („Von deinen Konten eingezahlt", e.g. the monthly 1.150 € into the joint account). `null` without `accounts` |
 
 Errors: 404 `"Kein Zeitraum mit Daten."` (offset > 0, before the first data, or an unknown month), 400 bad month.
+
+#### `GET /api/analysis/merchants`
+The **full merchant ranking** of one period („Alle Händler"). Query as `GET /api/analysis/period`: `offset`, `month`,
+`accounts`. Same period, same accounts and the same exclusions (no transfers, no excluded bookings, savings are not
+spending, split bookings count by their parts).
+→ `{period: Period, offset: int, total: int, items: [{name: string, key: string|null, total: int, count: int, group_key:
+string, icon: string}]}` — every merchant with spending in the period's counted days (`start` … `min(today, end)`),
+`total` positive cents (refunds lower it; merchants whose total is ≤ 0 are left out), `count` = number of bookings,
+sorted by `total` (highest first, then by name). `name` is the cleaned merchant name („Unbekannt" when there is none,
+then `key` is `null`); `key` is the `merchant_key` for `#/buchungen?merchant=`. `group_key`/`icon` = the main category of
+its largest spending. Top-level `total` = Σ `items[].total` (equals the period's `expenses` when no merchant nets to
+≤ 0). Errors as `GET /api/analysis/period`.
 
 #### `GET /api/analysis/trend?by=period`
 Query: `by=period`, `months` (1–36, default 12; the number of periods), `end_offset` (≤ 0, default 0), `accounts`.
@@ -800,7 +877,7 @@ Query: `by=period`, `months` (1–36, number of periods in `series`), `offset` (
 | `typical_fixed` | int\|null (the contract part of those periods, whole periods) |
 | `subcategories` | `[{id, name, total}]` (main categories only) |
 | `merchants` | `[{name, key, total, count}]` (≤ 5) |
-| `bookings` | Booking[] (≤ 5, newest first) |
+| `bookings` | Booking[] (≤ 5, newest first; a split booking once, with `part_amount_cents` = its part in this category) |
 | `budget` | BudgetStatus\|null (running period only) |
 
 Totals are positive for spending (and for income in income categories). Errors: 404 unknown category or no period.
@@ -837,7 +914,9 @@ suggestions: [{category_id, key, name, icon, group_key, average, suggested}]}`.
 category and one of its sub-categories both have a budget (Essen & Trinken 240 € and Lieferdienst 60 €), both items
 count the delivery booking in `spent`, but the total counts the main budget alone (its amount and spending contain the
 sub-category). `count` = how many budgets the total covers. `overview.budgets_left == total.left`.
-`suggestions` (main categories without a budget, from the last 3 complete periods; `suggested` rounded up to 10 €) are always for now.
+`suggestions` (main categories without a budget; `average` = the average spending of the **last 6 complete periods**
+inside the imported history — the same window as „üblich" everywhere else (Ausgaben, Hilfe, budget sheet); fewer when
+the history is shorter; `suggested` rounded up to 10 €) are always for now.
 404 when there is no such period.
 
 #### `PUT /api/budgets/{category_id}`
@@ -891,6 +970,20 @@ Body `{name: string (≤ 80), amount: amount text, interval: interval key, next_
 that has passed is moved to the next date of the rhythm that is not in the past (weekends shift as for bookings:
 20 Dec 2026, a Sunday, → 21 Dec). 400 `"Bitte Name, Betrag, Rhythmus und nächstes Datum angeben."` and other German texts.
 
+**„Als Vertrag markieren"** (from the booking sheet): body `{from_transaction: int, interval?: interval key (default
+"monthly"), name?: string, next_date?: date, direction?: "out"|"in"}`. Kassensturz copies from that booking the name
+(its merchant name, else the counterparty), the amount, the direction (from its sign), the account, the category and
+the `merchant_key`; `name` overrides the copied name; `next_date` defaults to the booking date plus one rhythm (moved
+forward like above). For **income** (a positive booking) the body must say `direction: "in"` (else 400 „Diese Buchung
+ist eine Einnahme. Bitte „Einnahme“ wählen."); a `direction` that contradicts the booking's sign → 400 „Die Richtung
+passt nicht zu dieser Buchung.".
+The booking gets this contract at once, and from then on later bookings **of the same account with the same
+`merchant_key`** whose amount lies within ±20 % of the contract amount are linked to it too (payments list, price
+history and „Teurer geworden" work as for a detected contract). The contract counts as added by hand (`manual: 1`,
+can be deleted). → `{id}`. Errors: 404 `"Buchung nicht gefunden."`; 400 „Eine Buchung zwischen deinen Konten ist kein
+Vertrag." (transfer), „Diese Buchung ist nicht mitgezählt. Zähl sie erst wieder mit." (excluded), „Diese Buchung hat
+keinen Betrag." (0 cents).
+
 #### `DELETE /api/contracts/{id}`
 Only manual contracts (others: nothing happens). → `{ok: true}`.
 
@@ -904,7 +997,12 @@ Kündigungsschreiben. `reason`: empty or `price` (else 400).
 - `reason=price` adds: „Wegen der Preiserhöhung mache ich von meinem Sonderkündigungsrecht Gebrauch und kündige
   zum frühestmöglichen Zeitpunkt, spätestens zum Inkrafttreten der neuen Preise."
 - The recipient block is the company line (the counterparty of the latest booking, else the contract's name), then the
-  lines of `provider_address`, which replace „[Anschrift des Anbieters]". When the first `provider_address` line equals
+  lines of `provider_address`, which replace „[Anschrift des Anbieters]". **When the latest booking came through a
+  payment service** (PayPal, Klarna, … — the merchant cleaner reports a `via`), the company line is the contract's own
+  name (the owner's name for it, else the detected one, e.g. „Spotify"), never the payment service, and the sentence
+  revoking the SEPA mandate is left out (that mandate belongs to the payment service and pays other things too).
+  Otherwise the letter adds „Das SEPA-Lastschriftmandat (Mandatsreferenz …) widerrufe ich zum Vertragsende." when the
+  booking has a mandate reference. `mailto` always carries the same text. When the first `provider_address` line equals
   the company line (ignoring letter case and runs of spaces), the company line is left out, so the name never appears
   twice. The owner's own address is **never stored** (security-model §3.21): the letter keeps „[Straße Hausnummer]" and
   „[PLZ Ort]" for the owner to fill in. The owner's name comes from the setting `owner_name` („[Dein Name]" when empty).
@@ -948,10 +1046,10 @@ changes immediately (next `GET /api/overview`).
 |---|---|---|
 | `total` | int | Vermögen (visible accounts with `include_networth`) |
 | `groups` | `[{type, label, total, accounts: Account[]}]` | By account type (Girokonten, Kreditkarten, Bargeld, Sparkonten, Depots, Sonstiges) |
-| `history` | `[{date, value}]` | Month ends of the last 12 months |
-| `change_30` | int\|null | Change in 30 days |
-| `change_since_start` | int\|null | |
-| `positions` | `[{id, account_id, account_name, isin, name, quantity, price, value_cents, cost_cents, currency, updated_at}]` | Depot positions. For Trade Republic they come from the imported CSV trade history (§3.15): `quantity` = buys − sells, `price` = the last price in the export, `cost_cents` = average cost. |
+| `history` | `[{date, value}]` | 12 points, oldest first, on **the same day of month as today**: `history[k].date` = today minus (11 − k) months, clamped to that month's length (31 Mar → 28/29 Feb); `history[-1]` is today, `history[-2]` the same day one month earlier. Months before any data are left out (then fewer points). The hero change is `history[-1].value − history[-2].value` „seit {history[-2].date}", so the arrow always matches the chart |
+| `change_30` | int\|null | Change in 30 days (kept for older pages) |
+| `change_since_start` | int\|null | Change since `history[0].date` (kept for older pages) |
+| `positions` | `[{id, account_id, account_name, isin, name, quantity, price, value_cents, cost_cents, currency, updated_at}]` | Depot positions. For Trade Republic they come from the imported CSV trade history (§3.15): `quantity` = buys − sells, `price` = the last price in the export, `cost_cents` = average cost. `updated_at` = **Stand des Kurses**: for positions from a CSV export the time of the trade whose price is used (ISO timestamp, or a date `YYYY-MM-DD` when the export has no time), never the import time; show „Kurs vom {date}". Live sources (none today) would use the time of their price. |
 | `emergency` | `{reserves, monthly_expenses, months: number\|null, target_months, basis_months?}` | Notgroschen |
 | `capital_income_ytd` | int | Kapitalerträge this calendar year: sum of „Zinsen & Dividenden" bookings (not excluded, not transfers; tax corrections lower it) |
 | `capital_income_year` | int | The year |
@@ -1090,7 +1188,11 @@ the Sparziel „Urlaub Kreta", a Kontowecker on the joint account, the Stichwort
 Hinweis in the first days of the period.
 
 #### `POST /api/demo/remove`
-→ `{ok: true}`. Removes the sample data, its budgets, goal and Kontowecker state.
+→ `{ok: true}`. Removes the sample data, its budgets, goal and Kontowecker state. **It never deletes a real booking:**
+a sample account that holds anything that is not sample data (a booking typed by hand, an Apple-Pay payment, a CSV
+booking — any `source` other than `demo` —, or an Apple-Pay event or depot position that is not from the sample
+household) becomes a normal account (`demo` 0, no connection) and keeps those; only its sample bookings are deleted
+there. Every other sample account is deleted with its bookings.
 
 #### `POST /api/refresh`
 Re-evaluates everything (categories, transfers, contracts, Hinweise). → counts object. Slow; show a spinner.
@@ -1128,6 +1230,11 @@ Trade Republic Transaktionsexport and generic CSVs; duplicates are skipped.
 → `{format: string, account_id: int, inserted: int, skipped: int, warnings: string[], contracts: int,
 depot_account_id: int|null}`. 400 with a German reason when nothing could be read; **403** on the test instance
 („In der Testversion lassen sich keine Kontoauszüge einlesen …").
+**Never into sample data:** the automatic recognition (no `account_id`: by IBAN, card number, or the Trade Republic
+account) only ever picks a real account (`demo` 0); with the sample household loaded a real export gets its own new
+account, even when its IBAN equals a sample IBAN. An `account_id` of a sample account answers **400** „Beispielkonten
+nehmen keine echten Umsätze auf. Wähl „Automatisch erkennen“ oder ein eigenes Konto." and stores nothing. So removing
+the sample data (§3.13) never touches imported bookings. In the Zielkonto picker offer only accounts with `demo: 0`.
 **Trade Republic** (Transaktionsexport): the cash bookings go to the TR account; buys, sells and savings plans also
 update the depot account „Trade Republic Depot" (type `depot`, `depot_account_id`) and its positions from the whole
 imported history. Importing the same file again adds nothing. Shares without money (gifts, transfers in) are not
@@ -1140,11 +1247,16 @@ build-plan §1.6). The web app must not link to `/api/export/` (a guard test for
 
 #### `GET /api/backup/status`
 For the row „Sicherungen" on the Import-&-Export page. No file names, no paths.
-→ `{set_up: bool, last_at: timestamp|null, count: int, old_password_count: int, text: string, export_text: string}`.
-Show `text` as is („Sicherungen legt der Mac jeden Tag verschlüsselt an. Letzte: 01.12.2026, 03:02 Uhr." or, before
-setup, „… noch nicht eingerichtet. Am Mac im Terminal: kassensturz sicherung") and `export_text` („Export am Mac:
-Terminal → kassensturz export"). `old_password_count` > 0: backups that only the previous password opens (after
-`kassensturz reset-password`). There is no download, upload or restore in the app.
+→ `{set_up: bool, last_at: timestamp|null, count: int, old_password_count: int, text: string, command: string|null,
+export_text: string, export_command: string}`.
+Show `text` as is: plain German without any command („Sicherungen legt der Mac jeden Tag verschlüsselt an. Letzte:
+1. Dez., 3:02 Uhr." — the year only when it is not the current one —, before setup „Die verschlüsselten Sicherungen
+sind noch nicht eingerichtet. Richte sie einmal am Mac ein.", on the test instance „Sicherungen gibt es nur in deiner
+Mac-Installation."). `command`: the Terminal command to show as copyable monospace text below it (`"kassensturz
+sicherung"` when not set up, else `null`; always `null` on the test instance). `export_text` („Eine Tabelle aller
+Umsätze erstellst du am Mac.") with `export_command` `"kassensturz export"` (copyable, never a button that runs
+anything). `old_password_count` > 0: backups that only the previous password opens (after `kassensturz
+reset-password`). There is no download, upload or restore in the app.
 
 ### 3.16 Settings
 
@@ -1169,7 +1281,8 @@ Terminal → kassensturz export"). `old_password_count` > 0: backups that only t
 | `push_details` | bool | false | „Beträge in Mitteilungen zeigen". Switching **on** needs step-up; off does not. Only confirmed devices get amounts (§3.17). |
 | `idle_lock_minutes` | int 1–15 | 5 | „Automatisch sperren nach". A **longer** value needs step-up; a shorter one does not. |
 | `auto_unlock` | bool | false | **Read-only.** Automatic unlocking after a restart (vault key in the login keychain). Only `kassensturz auto-entsperren an\|aus` changes it; always `false` outside mac mode. |
-| `auto_unlock_text` | string | | **Read-only.** The German status line for it („An: …", „Aus: …", or that this computer has no macOS keychain). Show it as is. |
+| `auto_unlock_text` | string | | **Read-only.** The German status line for it („An: …", „Aus: …", or that this computer has no keychain), plain German without a command. Show it as is. |
+| `auto_unlock_command` | string\|null | | **Read-only.** The Terminal command that switches it (`"kassensturz auto-entsperren an"` / `"… aus"`), shown as copyable monospace text under `auto_unlock_text`; `null` when there is nothing to switch (no keychain). |
 | `data_dir` | string | | **Read-only.** The data folder as the owner reads it, without the macOS user name (`~/Kassensturz-Daten`; shown ≥ 1000 px) |
 | `version` | string | | **Read-only.** The program version (`"0.1.0"`), for the footer „Kassensturz {version} · …" |
 
@@ -1178,8 +1291,8 @@ There is no `wallet_file` any more: the Apple-Pay text file in iCloud Drive is g
 There is **no `owner_address`** (security-model §3.21, §3.23).
 
 #### `PATCH /api/settings`
-Body: any subset of the keys above except `data_dir`, `version`, `auto_unlock` and `auto_unlock_text` (`data_dir` and
-`version` count as unknown keys).
+Body: any subset of the keys above except `data_dir`, `version`, `auto_unlock`, `auto_unlock_text` and
+`auto_unlock_command` (`data_dir`, `version`, `auto_unlock_text` and `auto_unlock_command` count as unknown keys).
 **Unknown keys (including `owner_address`, `password` and `wallet_file`) → 400 `"Unbekannte Einstellung."`; nothing is stored then.**
 `auto_unlock` → 400 („„Automatisch entsperren“ stellst du am Mac um: Terminal → kassensturz auto-entsperren an oder aus").
 Step-up (403 `{step_up: true}`, nothing stored): `push_details: true` while it is off; `idle_lock_minutes` above the current value.
@@ -1265,10 +1378,20 @@ Called by the iPhone Shortcut through Tailscale, not by the web app. No session,
 #### `GET /api/security/status`
 Einstellungen › Sicherheit (security-model §4.7). Login required. No state change.
 → `{mode: "mac"|"dev"|"test-instance", checks: Check[], red: int, warnings: int, devices: Device[], devices_note: string|null}`
-where Check is `{id, status: "ok"|"warn"|"fail"|"unknown", title, detail, fix, effect: "block"|"red"|"warn", neutral: bool}`
-(all German; `fix` may be empty). `neutral: true` only with `status` `ok`: a note with nothing to do, e.g. the Yahoo
+where Check is `{id, status: "ok"|"warn"|"fail"|"unknown", title, detail, fix, command, details, effect:
+"block"|"red"|"warn", neutral: bool}`. Every text is written for the owner, who is not technical:
+
+| Field | Content |
+|---|---|
+| `detail` | What the result means for the owner, plain German, one or two sentences. No command, file, package or version names, no „Terminal:", no jargon without a short explanation (Schlüsselbund, Tresor-Schlüssel, Tailnet …). |
+| `fix` | One plain action sentence („Aktualisiere Kassensturz einmal am Mac.") **without** commands, file or package names; `""` when there is nothing to do. |
+| `command` | Exactly one Terminal command (`^kassensturz [a-z0-9 -]+$`, e.g. `"kassensturz update"`) to show as copyable monospace text under `fix` („Am Mac im Terminal eingeben"), or `null`. Never a button that runs it. |
+| `details` | Optional technical detail (may name packages, files, versions: „Abweichend: pytest 9.2.0 statt 9.1.1 (festgelegt in uv.lock)."); `""` when there is none. The page shows it only behind a „Details" disclosure. |
+
+`neutral: true` only with `status` `ok`: a note with nothing to do, e.g. the Yahoo
 receipts that are not set up („Nicht eingerichtet (freiwillig) …") or do not exist outside the Mac — show a neutral
 symbol (–) instead of ✓. `red` counts `fail` results with effect `red`; `warnings` counts `warn` and `unknown`.
+`kassensturz check` in the Terminal prints the same `detail`, `fix`, `command` and `details`, each on its own line.
 
 `devices` are the devices that may open Kassensturz (security-model §3.5), **read-only**: they change only in the Mac's
 Terminal (`kassensturz geraete hinzufuegen | entfernen <name>`); there is no endpoint and no button for them.
@@ -1283,7 +1406,11 @@ Hinzufügen am Mac im Terminal: kassensturz geraete hinzufuegen".
 
 On the Mac the check list holds every check below in this order, as of the last run (every 10 minutes; `tailscale`,
 `devices` and `serve` every minute); a check that has not run yet is `unknown` („Noch nicht geprüft."). In dev mode and
-on the test instance only the checks without a Mac tool appear, and `mode` is `warn`.
+on the test instance only the checks without a Mac tool appear, and `mode` is `warn` (dev: „Das ist eine
+Entwicklungsversion. Verbinde hier nie echte Konten – deine echte Installation läuft auf deinem Mac."; test instance:
+„Das ist die öffentliche Testversion mit Beispieldaten. Gib hier nie echte Daten ein – deine echte Installation läuft
+auf deinem Mac."; no `command`). **On the test instance** the `backup` row is `ok` with `neutral: true`, `detail`
+„Sicherungen gibt es nur in deiner Mac-Installation.", `fix` `""`, `command` `null`.
 
 | id | Title | effect |
 |---|---|---|
@@ -1308,11 +1435,12 @@ on the test instance only the checks without a Mac tool appear, and `mode` is `w
 | `macos` | Mac-Einstellungen | warn |
 | `packages` | Programmversionen | warn |
 | `push` | Mitteilungen | warn |
-| `mail` | Belege aus dem Yahoo-Postfach | warn: an error of the fetcher, no run for 2 hours, or running without its sandbox. Not set up: `ok` with `neutral: true` and the detail „Nicht eingerichtet (freiwillig). Einrichten am Mac: kassensturz yahoo einrichten" (nothing to do); outside the Mac installation `ok`, `neutral: true`, „Gibt es nur in der Installation auf deinem Mac." |
+| `mail` | Belege aus dem Yahoo-Postfach | warn: an error of the fetcher, no run for 2 hours, the receipts stuck on one mail (`stuck`), or running without its sandbox — in the Terminal run the installed `de.kassensturz.mail` agent must start the fetcher through `/usr/bin/sandbox-exec -f <program>/macos/kassensturz-mail.sb` unless the owner declined the sandbox. Not set up: `ok` with `neutral: true`, the detail „Nicht eingerichtet (freiwillig)." and `command` `"kassensturz yahoo einrichten"` (nothing to do); outside the Mac installation `ok`, `neutral: true`, „Gibt es nur in der Installation auf deinem Mac." |
 | `emergency` | Notfall-Sperre | red |
 | `migration` | Umstiegs-Liste | red |
 
-Show a symbol per status (ok ✓, warn !, fail ✗, unknown ?; `neutral` –), `title`, `detail` and, unless `ok`, `fix`.
+Show a symbol per status (ok ✓, warn !, fail ✗, unknown ?; `neutral` –), `title`, `detail` and, unless `ok`, `fix`
+and `command`; `details` only behind „Details".
 There is no button to dismiss or change anything here; every fix happens on the Mac. A blocking failure never reaches
 this page (the server is in blocked mode, §1.4).
 
@@ -1332,14 +1460,14 @@ count: int|null, imported: int, error: string|null, stale: bool, text: string, c
 |---|---|
 | `available` | `false` outside the Mac installation (dev, test copy): then `configured` is `false`, `command` is `null` and `text` is „Belege aus deinem Yahoo-Postfach gibt es nur in der Installation auf deinem Mac." |
 | `configured` | The owner ran `kassensturz yahoo einrichten` (and not `… entfernen`). |
-| `address` | Masked, e.g. `"m…@yahoo.de"` (first character and domain only); `null` when not configured. Never the full address. |
+| `address` | Masked, e.g. `"m…@yahoo.de"` (first character and domain only); `null` when not configured, and `null` when the stored value does not come out masked (no „…"). Never the full address. |
 | `state` | `off` not set up · `waiting` set up, first run still pending (less than 2 hours) · `ok` last run fine · `warn` an error, or no run for more than 2 hours. |
 | `last_run` | ISO time (UTC) of the fetcher's last run, or `null`. |
 | `count` | Receipts the last run found, or `null` before the first run. |
 | `imported` | Receipts from the mailbox stored in Kassensturz so far. |
-| `error` | A fixed German sentence when the last run failed (e.g. „Yahoo hat die Anmeldung abgelehnt. Wurde das App-Passwort widerrufen? Richte den Abholer mit einem neuen App-Passwort neu ein."), else `null`. Never text from Yahoo or a mail. |
+| `error` | A fixed German sentence when the last run failed (e.g. „Yahoo hat die Anmeldung abgelehnt. Wurde das App-Passwort widerrufen? Richte den Abholer mit einem neuen App-Passwort neu ein."), or when the fetcher got stuck on one mail twice in a row and skipped it (`stuck`), else `null`. Never text from Yahoo or a mail. |
 | `stale` | `true` when the fetcher has not run for more than 2 hours (Mac asleep, logged out, agent gone). |
-| `text` | One German line to show as it is, e.g. „Letzter Abruf: 01.12.2026, 10:30 Uhr · 3 neue Belege." or „Nicht eingerichtet. Am Mac im Terminal: kassensturz yahoo einrichten". |
+| `text` | One German line to show as it is, without a command, e.g. „Letzter Abruf: 1. Dez., 10:30 Uhr · 3 neue Belege." or „Nicht eingerichtet (freiwillig)." (the command is `command`). |
 | `command` | The Terminal command to show (copyable, never a button that runs anything): `"kassensturz yahoo einrichten"` when not set up or when the app password was refused, else `"kassensturz yahoo status"`; `null` outside the Mac. |
 
 Page (Konten › Bankverbindungen › „E-Mail-Belege", and the connect assistant's „E-Mail-Belege" row): a status sheet with
@@ -1472,6 +1600,8 @@ disappear on their own when the condition no longer holds.
 | §7.1 `saver_allowance_cents` int ≥ 0 | Only `100000` or `200000` | the two legal values (design-spec Einstellungen: segmented [1.000 € \| 2.000 €]) |
 | §5.12.1 „Automatisch abrufen" menu [Aus, 3, 6, 12, 24] | `auto_sync: false` is „Aus"; `sync_hours` only 6, 12 or 24 (no 3) | PSD2 RTS Art. 36(5): at most four unattended fetches a day (security-model §3.4) |
 | §7.2 „üblich" of the running period cut to the same day | Only the flexible part is cut; contract payments count by whole-period averages (`typical_fixed`) | a payment a day earlier must not read as „11-mal so viel wie üblich" |
+| §2.8 dropped „Buchung aufteilen" | Split bookings exist (`PUT`/`DELETE /api/transactions/{id}/split`, `split`, `splits`, `part_amount_cents`); every evaluation counts the parts | Lead decision (final review): every Finanzguru function; it changes only Kassensturz's evaluation, never anything at the bank |
+| §5 Konten › Vermögen chart on month ends | `history` on the same day of month as today; the hero change is `history[-1] − history[-2]` | the arrow must match the chart (lead decision, final review) |
 
 ---
 
@@ -1483,6 +1613,12 @@ Migration 5 (`kassensturz/db.py`): `contracts.notice_kind`, `contracts.provider_
 without data loss (test `test_a_version_3_database_migrates_without_data_loss`).
 Migration 6: `contracts.cancelled_at` (the day a contract was marked as cancelled, §3.8) and accounts made by hand
 (`external_id` `manual:…`, no connection) with the old placeholder institution „Manuell" get `institution = ''`.
+Migration 7 (final review): table `splits(id, tx_id → transactions ON DELETE CASCADE, category_id → categories ON DELETE
+SET NULL, amount_cents, sort, created_at)` for „Buchung aufteilen" (§3.4). A contract made from a booking (§3.7) is a
+manual contract with `merchant_key` set; the contract refresh links later bookings of that merchant and account within
+±20 % and fills its dates, payments and `price_history`; detection then makes no second contract for that merchant.
+The Yahoo app password lives in `~/Library/Application Support/Kassensturz-Abholer/app-passwort` (0600, folder 0700),
+read only by the fetcher (security-model §3.24); `state.json` of the fetcher may carry `stuck_uid`.
 Settings added by I2: `auto_sync` (global „Automatisch abrufen"); `sync_hours` now only 6, 12 or 24. A session record
 may carry `locked: 1` (locked by `POST /api/auth/lock` until the password); a connection's plain `config` may carry
 `consent_max_days`.

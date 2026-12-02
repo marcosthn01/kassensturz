@@ -124,6 +124,10 @@
 .kt-detail .kt-gain svg { width: 13px; height: 13px; margin: 0; }
 .kt-detail .kt-gain.up { color: var(--good-text); }
 .kt-detail .kt-gain.down { color: var(--critical-text); }
+/* W30: ISIN as a small third line, the gain („seit Kauf") as its own line under it */
+.kt-detail .kt-position .meta.kt-isin { font: var(--t-caption); font-family: var(--font-mono); letter-spacing: 0; color: var(--ink-3); }
+.kt-detail .kt-position .body > .kt-gain { display: flex; margin-top: 2px; white-space: normal; }
+.kt-detail .kt-no-alarm { margin-top: 8px; }
 .kt-detail .kt-quiet .meta { color: var(--ink-2); }
 .kt-detail .kt-last .form-row input { text-align: right; }
 
@@ -132,6 +136,10 @@
 .kt-detail .kt-goal-name { margin: 0; max-width: 100%; font: var(--t-title2); letter-spacing: var(--ls-title2); overflow-wrap: anywhere; hyphens: auto; -webkit-hyphens: auto; }
 .kt-detail .hero { margin-top: 24px; }
 .kt-detail .kt-hero-meter { margin: 14px 0 10px; }
+/* W43: the hero follows the centred avatar + name above it, as on a Vertrag */
+.kt-detail .kt-goal-hero .hero { text-align: center; }
+.kt-detail .kt-goal-hero .hero-status, .kt-detail .kt-goal-hero .hero-delta { justify-content: center; }
+.kt-detail .kt-goal-hero .hero { margin-top: 12px; }
 .kt-detail .kt-meter-foot { margin: 6px 0 0; font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--ink-2); }
 .kt-detail .kt-facts { margin-top: 24px; }
 .kt-detail .kt-facts .item > .value { max-width: 60%; }

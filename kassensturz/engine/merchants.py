@@ -347,6 +347,13 @@ def _inner_merchant(name: str, purpose: str, processor: str) -> Optional[str]:
     return None
 
 
+def payment_processor(counterparty: str) -> Optional[str]:
+    """The payment service a counterparty is (PayPal, Klarna, …), else None. A booking paid through one is not a
+    debit of the merchant itself: its mandate belongs to the payment service (api-contract §3.7, the letter)."""
+    folded = fold(squash(counterparty))
+    return next((label for pattern, label in _PROCESSORS if pattern.search(folded)), None)
+
+
 @lru_cache(maxsize=20000)
 def normalize_merchant(counterparty: str, purpose: str = "") -> Merchant:
     """Resolve a counterparty (and, for processors, the purpose) to a merchant."""

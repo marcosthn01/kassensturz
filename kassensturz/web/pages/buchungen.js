@@ -117,6 +117,20 @@ const shiftDays = (days) => {
   return isoDate(d);
 };
 
+/** Fetch `count` bookings from offset 0 in chunks the API accepts. */
+async function fetchRows(state, count) {
+  let out = null;
+  for (;;) {
+    const have = out ? out.items.length : 0;
+    const limit = Math.min(MAX_LIMIT, count - have);
+    const data = await api.get(listPath(state, have, limit));
+    if (!data || !Array.isArray(data.items)) throw new Error("Ungültige Antwort.");
+    if (!out) out = { items: data.items.slice(), total: data.total, sum: data.sum };
+    else out.items.push(...data.items);
+    if (data.items.length < limit || out.items.length >= count) return out;
+  }
+}
+
 function calendarMonth(offset) {
   const now = new Date();
   return { start: isoDate(new Date(now.getFullYear(), now.getMonth() + offset, 1)), end: isoDate(new Date(now.getFullYear(), now.getMonth() + offset + 1, 0)) };
@@ -131,11 +145,21 @@ export async function render(view, route, app) {
   const state = readState(route.query);
   const deepTx = ID.test(String(route.query.tx ?? "")) ? Number(route.query.tx) : null;
   const filtered = isFiltered(state);
+  // Back to this page (tab tap, ‹ back): load as many rows as were loaded before, so the shell can put
+  // the same row back on top (W36). The count lives in the shell's memory only, never in storage.
+  const restore = route.restore && typeof route.restore === "object" ? route.restore : null;
+  const restoreRows = restore && Number(restore.rows) > PAGE ? Math.min(Number(restore.rows), 2000) : 0;
+  const firstLoad = restoreRows
+    ? fetchRows(state, restoreRows).catch(() => {
+      restore.skip = true; // the same rows cannot come back: start at the top instead
+      return api.get(listPath(state, 0, PAGE));
+    })
+    : api.get(listPath(state, 0, PAGE));
 
   const [accountList, groups, first, everything, contractInfo, merchantInfo] = await Promise.all([
     loadAccounts(),
     loadCategories(),
-    api.get(listPath(state, 0, PAGE)).catch((error) => ({ error })),
+    firstLoad.catch((error) => ({ error })),
     filtered ? api.get("/api/transactions?limit=1").catch(() => null) : null,
     state.contract ? api.get(`/api/contracts/${state.contract}`).catch(() => null) : null,
     state.merchant ? api.get(`/api/transactions${qs({ merchant: state.merchant, limit: 1 })}`).catch(() => null) : null,
@@ -203,12 +227,12 @@ export async function render(view, route, app) {
   if (listOk && total === 0 && (!filtered || allTotal === 0)) {
     const noAccounts = visibleAccounts.length === 0;
     mount(view, html`
-      ${pageHeader({ title: "Buchungen", subtitle: SUBTITLE_EXPLAIN, actions: noAccounts ? [] : [{ icon: "plus", label: "Buchung hinzufügen", action: "bk-add" }] })}
+      ${pageHeader({ title: "Buchungen", subtitle: SUBTITLE_EXPLAIN, actions: noAccounts ? [] : [{ icon: "plus", label: "Buchung von Hand eintragen", action: "bk-add" }] })}
       <div class="bk-empty-page">
         ${noAccounts
-          ? html`${emptyState({ icon: "list", title: "Noch keine Buchungen", text: "Verbinde ein Konto, dann erscheinen deine Umsätze hier von selbst.", action: { label: "Konto verbinden", href: "#/konten/verbinden", primary: true } })}
+          ? html`${emptyState({ icon: "list", title: "Noch keine Buchungen", text: "Einmal am Mac einrichten – Kassensturz kann nur lesen. Danach erscheinen deine Umsätze hier von selbst.", action: { label: "Konto verbinden", href: "#/konten/verbinden", primary: true } })}
             <p class="bk-empty-foot"><a href="#/einstellungen/import">Oder eine CSV-Datei importieren</a></p>`
-          : emptyState({ icon: "list", title: "Noch keine Buchungen", text: "Sobald deine Bank Umsätze meldet, erscheinen sie hier von selbst. Bargeld trägst du mit dem Plus oben ein.", action: { label: "Buchung hinzufügen", action: "bk-add", primary: true } })}
+          : emptyState({ icon: "list", title: "Noch keine Buchungen", text: "Sobald deine Bank Umsätze meldet, erscheinen sie hier von selbst. Bargeld trägst du mit dem Plus oben ein.", action: { label: "Buchung von Hand eintragen", action: "bk-add", primary: true } })}
       </div>`);
     const offAdd = on(view, "click", "[data-action=bk-add]", () => addBooking({ accountList, findCategory, preset: "", kind: "", onSaved: () => app.refresh() }));
     return () => {
@@ -224,9 +248,9 @@ export async function render(view, route, app) {
     ${pageHeader({
       title: "Buchungen",
       subtitle: { key: "buchungen", explain: SUBTITLE_EXPLAIN, context },
-      actions: [{ icon: "plus", label: "Buchung hinzufügen", action: "bk-add" }],
+      actions: [{ icon: "plus", label: "Buchung von Hand eintragen", action: "bk-add" }],
     })}
-    <div class="bk-search" role="search">${searchField({ name: "q", placeholder: "Händler, Zweck, Notiz oder Betrag", value: state.q })}</div>
+    <div class="bk-search" role="search">${searchField({ name: "q", placeholder: "Suchen", value: state.q })}</div>
     <div class="bk-controls" data-bk-controls></div>
     <div class="bk-status" data-bk-status aria-live="polite"></div>
     <div class="bk-results" data-bk-results></div>
@@ -403,19 +427,9 @@ export async function render(view, route, app) {
 
   // ------------------------------------------------------------------ data
 
-  /** Fetch `count` bookings from offset 0 in chunks the API accepts. */
-  async function fetchFirst(count) {
-    let out = null;
-    for (;;) {
-      const have = out ? out.items.length : 0;
-      const limit = Math.min(MAX_LIMIT, count - have);
-      const data = await api.get(listPath(state, have, limit));
-      if (!data || !Array.isArray(data.items)) throw new Error("Ungültige Antwort.");
-      if (!out) out = { items: data.items.slice(), total: data.total, sum: data.sum };
-      else out.items.push(...data.items);
-      if (data.items.length < limit || out.items.length >= count) return out;
-    }
-  }
+  const fetchFirst = (count) => fetchRows(state, count);
+  /** Tell the shell how many rows are loaded (for the next visit, W36). */
+  const keepCount = () => app.remember?.(route.path, { rows: items.length });
 
   /** (Re)load the list. keep: as many rows as are shown now (after an edit), so the place stays. */
   async function load({ keep = false } = {}) {
@@ -434,6 +448,7 @@ export async function render(view, route, app) {
       renderControls();
       renderResults();
       renderStatus();
+      keepCount();
       return true;
     } catch (error) {
       if (mine !== token || disposed) return false;
@@ -464,6 +479,7 @@ export async function render(view, route, app) {
         if (!added.length) total = items.length; // the list shrank meanwhile: stop asking
         appendResults(added);
         renderStatus();
+        keepCount();
       } catch (error) {
         if (!error?.cancelled) showError(error);
       }
@@ -854,7 +870,9 @@ export async function render(view, route, app) {
   if (listOk) {
     renderResults();
     renderStatus();
+    keepCount();
   } else {
+    if (restore) restore.skip = true;
     renderError(first?.error);
   }
   app.setQuery(urlQuery(state));
@@ -939,7 +957,8 @@ function addBooking({ accountList, findCategory, preset, kind, onSaved }) {
     return html`<span>${account ? account.name : "Bitte wählen"}</span>${CHEVRON}`;
   };
 
-  const s = sheet("Buchung hinzufügen", html`<form class="bk-add" data-bk-add novalidate>
+  const s = sheet("Buchung von Hand eintragen", html`<form class="bk-add" data-bk-add novalidate>
+      <p class="sheet-sub bk-add-lead">Für Bargeld und Ausgaben, die keine Bank meldet. Kassensturz überweist nichts.</p>
       ${segmented({ name: `bk-direction-${id}`, label: "Art der Buchung", value: form.direction, options: [{ value: "out", label: "Ausgabe" }, { value: "in", label: "Einnahme" }] })}
       <div class="bk-amount">${amountInput("amount", null, { label: "Betrag" })}</div>
       <p class="field-error bk-amount-error" id="bk-amount-error-${id}" data-bk-amount-error hidden>${icon("exclamation-circle", { size: 13 })}<span>Bitte einen Betrag eingeben, z. B. 12,50.</span></p>
@@ -950,7 +969,6 @@ function addBooking({ accountList, findCategory, preset, kind, onSaved }) {
         <div class="form-row"><label for="bk-date-${id}">Datum</label><input type="date" id="bk-date-${id}" name="date" value="${todayISO()}" required></div>
         <div class="form-row"><label for="bk-note-${id}">Notiz</label><input id="bk-note-${id}" name="note" maxlength="500" placeholder="Optional" autocomplete="off" enterkeyhint="done"></div>
       </div>
-      <p class="section-foot">Für Bargeld oder Zahlungen, die keine Bank meldet.</p>
     </form>`, {
     detent: "large",
     className: "bk-sheet",

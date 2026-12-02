@@ -16,10 +16,10 @@ import {
   avatar, busy, CHEVRON, dateTile, disclosure, emptyState, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section,
   setHeroExplain, sheet, showError, skeleton, tag, toast,
 } from "../lib/dom.js";
-import { ACCOUNT_TYPES, agoShort, dateShortDE, eur, eurWhole, isoDate, relDay, timeHM, todayISO, weekdayShort } from "../lib/format.js";
+import { ACCOUNT_TYPES, agoShort, dateShortDE, eur, eurWhole, isoDate, monthLabel, relDay, timeHM, todayISO, weekdayShort } from "../lib/format.js";
 import { showHomeScreenHelp } from "../lib/onboarding.js";
 import { enablePush, pushStatus } from "../lib/push.js";
-import { attentionRows, needsAttention } from "../lib/shared.js";
+import { attentionRows, budgetWords, needsAttention } from "../lib/shared.js";
 import { collapse, hintRow, validHint, wireHints } from "./hinweise.js";
 import { dayWord, errorNotice, heroStatus, openCalcSheet, periodText, salaryIndexOf } from "./prognose.js";
 
@@ -86,10 +86,16 @@ function drawForecast(view, f, words, app) {
   // The salary marker sits on the curve's salary event (is_salary), not on a date guessed here.
   const salaryIndex = salaryIndexOf(points);
   const salaryDate = salaryIndex >= 0 ? points[salaryIndex].x : words.salaryDate;
-  if (salaryIndex >= 0) markers.push({ index: salaryIndex, label: `Gehalt ${dayWord(salaryDate)}` });
+  // Captions without amounts, one line in time order („Tiefster Stand am 23. Dez. · Gehalt am 24. Dez."):
+  // the hero above is the only big number, and nothing reads like an axis end.
+  const onDay = (iso) => {
+    const word = dayWord(iso);
+    return /^\d/.test(word) ? `am ${word}` : word;
+  };
+  if (salaryIndex >= 0) markers.push({ index: salaryIndex, label: `Gehalt ${onDay(salaryDate)}` });
   const low = f.period_lowest;
   const lowIndex = low && ISO.test(low.date || "") ? points.findIndex((p) => p.x === low.date) : -1;
-  if (lowIndex >= 0) markers.push({ index: lowIndex, label: `Tiefster Stand ${eurWhole(low.balance)} · ${dayWord(low.date)}` });
+  if (lowIndex >= 0 && lowIndex !== salaryIndex) markers.push({ index: lowIndex, label: `Tiefster Stand ${onDay(low.date)}` });
   const parts = [];
   if (lowIndex >= 0) parts.push(`tiefster Stand ${eurWhole(low.balance)} am ${dateShortDE(low.date)}`);
   if (salaryDate) parts.push(`Gehalt am ${dateShortDE(salaryDate)}`);
@@ -117,10 +123,11 @@ function weekSection(data) {
     amount: e.amount,
     href: idOk(e.contract_id) ? `#/vertraege/${Number(e.contract_id)}` : undefined,
   }));
+  // `upcoming_week` holds the next 7 days (today included), not the calendar week (W47).
   return section({
-    title: "Diese Woche",
+    title: "Nächste 7 Tage",
     link: { label: "Alle", href: "#/start/prognose" },
-    body: group(rows.length ? rows : [row({ title: "Diese Woche wird nichts Festes abgebucht.", kind: "plain", cls: "st-quiet" })]),
+    body: group(rows.length ? rows : [row({ title: "In den nächsten 7 Tagen wird nichts Festes abgebucht.", kind: "plain", cls: "st-quiet" })]),
   });
 }
 
@@ -141,9 +148,11 @@ function hintsSection(data) {
 function pushStep(status) {
   const base = { key: "push", title: "Mitteilungen einschalten" };
   if (status === "on") return { ...base, done: true, meta: "Erledigt" };
-  if (status === "unsupported" || status === "denied") return { ...base, done: true, meta: "Auf diesem Gerät nicht möglich" };
-  if (status === "needs-install") return { ...base, done: false, meta: "Erst Kassensturz zum Home-Bildschirm hinzufügen.", button: "So geht’s", action: "homescreen" };
-  return { ...base, done: false, meta: "Gehalt da, Preiserhöhung, Fristen – direkt aufs Handy.", button: "Einschalten", action: "push" };
+  // Not possible here: counted as done (nothing left to do on this device), but drawn with a grey dash, not a check.
+  if (status === "unsupported" || status === "denied") return { ...base, done: true, na: true, meta: "Auf diesem Gerät nicht möglich" };
+  // One line each next to the step's button (design-spec §1.2: the Übersicht stays short).
+  if (status === "needs-install") return { ...base, done: false, meta: "Erst auf den Home-Bildschirm", button: "So geht’s", action: "homescreen" };
+  return { ...base, done: false, meta: "Direkt aufs Handy", button: "Einschalten", action: "push" };
 }
 
 async function setupSteps(data) {
@@ -160,12 +169,13 @@ async function setupSteps(data) {
   const steps = [
     {
       key: "connect", title: "Konto verbinden", done: Boolean(s.has_real_account),
-      meta: "DKB, Trade Republic & Co. – Kassensturz kann nur lesen.", button: "Verbinden", href: "#/konten/verbinden",
+      meta: "Einmal am Mac einrichten", button: "Verbinden", href: "#/konten/verbinden",
     },
     {
       key: "salary", title: "Gehalt bestätigen", done: Boolean(s.salary_confirmed),
       // The payer's name is third-party text: it is shown in the sheet as a row, not in this sentence.
-      meta: candidate ? `Erkannt: ${eurWhole(candidate.amount)}${day ? ` jeden Monat am ${day}.` : " jeden Monat"}` : "Noch kein Gehalt erkannt.",
+      // A question, not a fact: „um den 27." leaves room for a weekend or holiday shift (design-spec §4.24).
+      meta: candidate ? `Ist das dein Gehalt? ${eurWhole(candidate.amount)}${day ? ` um den ${day}.` : ""}` : "Noch kein Gehalt erkannt.",
       button: candidate ? "Ansehen" : "Festlegen", action: "salary",
     },
     pushStep(status),
@@ -175,7 +185,8 @@ async function setupSteps(data) {
 }
 
 function stepRow(step, current) {
-  const lead = html`<span class="check-circle ${step.done ? "done" : ""}" aria-hidden="true">${icon("check", { stroke: 3 })}</span>`;
+  const state = step.na ? "na" : step.done ? "done" : "";
+  const lead = html`<span class="check-circle ${state}" aria-hidden="true">${icon("check", { stroke: 3 })}</span>`;
   const body = html`<span class="body"><span class="title">${step.title}</span><span class="meta wrap">${step.meta}</span></span>`;
   if (step.done) return html`<div class="item done">${lead}${body}</div>`;
   if (current) {
@@ -184,8 +195,9 @@ function stepRow(step, current) {
       : html`<button type="button" class="btn small" data-step="${step.action}">${step.button}</button>`;
     return html`<div class="item is-next">${lead}${body}${button}</div>`;
   }
+  // Every other open step gets a chevron, whether it opens a page or a sheet (design-spec §4.24).
   if (step.href) return html`<a class="item" href="${step.href}">${lead}${body}${CHEVRON}</a>`;
-  return html`<button type="button" class="item" data-step="${step.action}">${lead}${body}</button>`;
+  return html`<button type="button" class="item" data-step="${step.action}">${lead}${body}${CHEVRON}</button>`;
 }
 
 function setupSection(steps) {
@@ -291,36 +303,31 @@ function budgetsSection(data, f) {
   const tick = period.days_total > 0 ? Math.min(1, Math.max(0, (Number(period.days_elapsed) || 0) / period.days_total)) : null;
   const risk = list(data.budgets_at_risk).filter((b) => b && (b.state === "over" || b.state === "warn") && isCents(b.available)).slice(0, 2);
   const rows = risk.map((b) => {
-    const left = Number(b.left) || 0;
     const spent = Number(b.spent) || 0;
     const ratio = b.available > 0 ? spent / b.available : 1;
-    const leftText = left >= 0 ? `noch ${eur(left)} übrig` : `${eur(-left)} drüber`;
+    // Whole euros in sentences (§1.5), the same words as Ausgaben and Budgets.
+    const { leftText, meta } = budgetWords(b);
     const over = b.state === "over";
     // The state tag sits on the title line, so the meter and its text get the full width.
     return html`<a class="item st-budget" href="#/ausgaben/budgets">
       ${avatar(b.group_key, b.icon)}
       <span class="body"><span class="st-budget-head"><span class="title">${b.name || "Budget"}</span>${over ? tag("critical", "überschritten") : tag("warning", "wird knapp")}</span>
         ${meter(ratio, over ? "over" : "warn", tick, { dense: true, valuetext: `${wholeNumber(spent)} von ${eurWhole(b.available)}, ${leftText}` })}
-        <span class="meta">${leftText} · ${wholeNumber(spent)} von ${eurWhole(b.available)}</span></span>
+        <span class="meta">${meta}</span></span>
       ${CHEVRON}</a>`;
   });
   const rest = count - risk.length;
-  const okCount = Number(data.budgets_ok_count) || 0;
   if (!risk.length) {
     rows.push(html`<a class="item no-lead st-budget-sum" href="#/ausgaben/budgets">
       <span class="body"><span class="title">${count === 1 ? "Dein Budget" : `Alle ${count} Budgets`}</span>
         ${isCents(data.budgets_left) ? html`<span class="meta">${count === 1 ? "noch" : "zusammen noch"} ${eurWhole(data.budgets_left)} übrig</span>` : ""}</span>
       <span class="end">${tag("good", "im Plan")}</span>${CHEVRON}</a>`);
-  } else if (rest > 0) {
-    const allOk = okCount >= rest;
-    const text = allOk
-      ? `${rest} ${rest === 1 ? "weiteres Budget" : "weitere Budgets"} im Plan`
-      : `${rest} ${rest === 1 ? "weiteres Budget" : "weitere Budgets"}`;
-    rows.push(row({ title: text, href: "#/ausgaben/budgets" }));
   }
+  // The other budgets are reached through „Alle 4" in the head, not an extra row: the Übersicht stays
+  // within 1,950 px (design-spec §1.2) and shows only the budgets that need a look.
   return section({
     title: "Budgets",
-    link: { label: "Alle", href: "#/ausgaben/budgets" },
+    link: { label: rest > 0 && risk.length ? `Alle ${count}` : "Alle", href: "#/ausgaben/budgets" },
     body: group(rows),
     foot: risk.length && tick !== null ? "Der Strich zeigt, wo du heute stehen dürftest." : "",
   });
@@ -347,7 +354,9 @@ function goalRow(goal) {
     const progress = Math.max(0, Math.min(1, saved / goal.target));
     const tick = goal.deadline && isCents(goal.expected_now) ? Math.max(0, Math.min(1, goal.expected_now / goal.target)) : null;
     const meta = [`${wholeNumber(saved)} von ${eurWhole(goal.target)}`];
-    if (isCents(goal.per_month_needed) && goal.per_month_needed > 0) meta.push(`noch ${eurWhole(goal.per_month_needed)} im Monat`);
+    // „109 € pro Monat bis Juni 2027" – not „noch 109 € im Monat", which reads as „still this month" (W21).
+    const until = /^\d{4}-\d{2}/.test(String(goal.deadline_month || goal.deadline || "")) ? monthLabel(String(goal.deadline_month || goal.deadline).slice(0, 7)) : "";
+    if (isCents(goal.per_month_needed) && goal.per_month_needed > 0) meta.push(`${eurWhole(goal.per_month_needed)} pro Monat${until ? ` bis ${until}` : ""}`);
     return html`<a class="item st-goal" href="#/konten/ziel/${Number(goal.id)}">
       ${avatar("", goal.icon || "target")}
       <span class="body"><span class="title">${goal.name || "Sparziel"}</span>
@@ -393,7 +402,7 @@ function localDay(isoUtc) {
 
 function trustLine(data) {
   if (list(data.attention).length) return "";
-  if (data.demo) return html`<p class="trust-line">Beispieldaten</p>`;
+  if (data.demo) return html`<p class="trust-line st-demo-trust">Beispieldaten</p>`;
   if (list(data.jobs).length) return html`<p class="trust-line" role="status"><span class="spinner" aria-hidden="true"></span><span>Wird aktualisiert …</span></p>`;
   if (!(Number(data.connections_count) > 0)) return "";
   const button = html`<button type="button" class="btn plain" data-sync>Aktualisieren</button>`;
@@ -419,7 +428,7 @@ function noData(data) {
     title: "Noch keine Konten",
     text: data.test_instance
       ? "In der Testversion probierst du Kassensturz mit Beispieldaten aus. Bankverbindungen sind hier aus."
-      : "Verbinde dein erstes Konto. Dann zeigt dir Kassensturz hier, wie viel bis zum Gehalt noch frei ist.",
+      : "Einmal am Mac einrichten – Kassensturz kann nur lesen. Danach siehst du hier, wie viel bis zum Gehalt noch frei ist.",
     action: html`<div class="st-empty-actions">${actions}</div>`,
   })}</div>`;
 }
@@ -445,7 +454,8 @@ export async function render(view, _route, app) {
   const words = periodText(f?.period);
   const header = pageHeader({
     title: "Übersicht",
-    subtitle: f ? { key: "start", explain: words.explain, context: words.context } : { key: "start", explain: "So viel Geld ist bis zum nächsten Gehalt noch frei." },
+    // The hero label already says what the number is; the subtitle gives the period from the first visit (W47).
+    subtitle: f ? (words.context || words.explain) : "So viel Geld ist bis zum nächsten Gehalt noch frei.",
     // The gear dot: a connection needs the owner (auth_needed, error or setup), the same connections the
     // attention rows and the Einstellungen row „Bankverbindungen" show; gearLabel() words it for all three.
     attention: attention.length,

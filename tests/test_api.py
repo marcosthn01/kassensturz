@@ -434,3 +434,95 @@ def test_the_server_never_reads_a_key_file(tmp_path):
     app = create_app(Config(data_dir=tmp_path), db=db, scheduler=False)
     assert app.state.ks.security.unlocked is False and not hasattr(app.state.ks.security, "keyfile")
     db.close()
+
+
+# -- the public test copy: no visitor can affect another (lead decision 3, api-contract §3.1) ----------------------
+
+
+@pytest.fixture
+def test_copy(tmp_path, monkeypatch):
+    from .auth_helpers import fast_scrypt
+
+    fast_scrypt(monkeypatch)
+    monkeypatch.delenv("KASSENSTURZ_INITIAL_PASSWORD", raising=False)
+    db = Database(":memory:")
+    app = create_app(Config(data_dir=tmp_path, test_instance=True), db=db, scheduler=False)
+    with TestClient(app) as first, TestClient(app) as second:
+        for visitor in (first, second):
+            assert visitor.post("/api/auth/login", json={"password": "kassensturz-demo"}, headers=H).status_code == 200
+        yield first, second
+    db.close()
+
+
+def test_the_test_copy_refuses_the_notfall_sperre_and_logout_everywhere(test_copy):
+    first, second = test_copy
+    answer = first.post("/api/emergency", headers=H)
+    assert answer.status_code == 403
+    assert answer.json()["detail"] == ("In der Testversion ausgeschaltet. In deinem Kassensturz am Mac beendet die "
+                                       "Notfall-Sperre sofort alle Anmeldungen.")
+    assert first.post("/api/emergency/bank", json={"password": "kassensturz-demo"}, headers=H).status_code == 403
+    answer = first.post("/api/logout-everywhere", json={"rotate_wallet": True}, headers=H)
+    assert answer.status_code == 403
+    assert answer.json()["detail"] == ("In der Testversion ausgeschaltet. In deinem Kassensturz am Mac meldet das alle "
+                                       "Geräte ab.")
+    for visitor in (first, second):
+        state = visitor.get("/api/auth/state").json()
+        assert state["blocked"] is None and state["logged_in"] is True
+        assert visitor.get("/api/overview").status_code == 200  # nobody was locked or logged out
+
+
+def test_on_the_test_copy_each_visitor_sees_and_ends_only_his_own_session(test_copy):
+    first, second = test_copy
+    mine = first.get("/api/sessions").json()
+    theirs = second.get("/api/sessions").json()
+    assert len(mine) == 1 and mine[0]["current"] is True
+    assert len(theirs) == 1 and theirs[0]["current"] is True and theirs[0]["id"] != mine[0]["id"]
+    assert first.delete(f"/api/sessions/{theirs[0]['id']}", headers=H).status_code == 404
+    assert second.get("/api/overview").status_code == 200  # still logged in
+    assert first.delete(f"/api/sessions/{mine[0]['id']}", headers=H).json() == {"ok": True, "current": True}
+    assert first.get("/api/overview").status_code == 401
+    assert second.get("/api/overview").status_code == 200
+
+
+def test_on_the_mac_the_session_list_still_shows_every_session(tmp_path, monkeypatch):
+    from .auth_helpers import fast_scrypt
+
+    fast_scrypt(monkeypatch)
+    db = Database(":memory:")
+    app = create_app(Config(data_dir=tmp_path), db=db, scheduler=False)
+    with TestClient(app) as first, TestClient(app) as second:
+        first.post("/api/auth/setup", json={"password": "lang-genug-1"}, headers=H)
+        second.post("/api/auth/login", json={"password": "lang-genug-1"}, headers=H)
+        listed = first.get("/api/sessions").json()
+        assert len(listed) == 2
+        other = next(s for s in listed if not s["current"])
+        assert first.delete(f"/api/sessions/{other['id']}", headers=H).json() == {"ok": True, "current": False}
+        assert second.get("/api/overview").status_code == 401
+    db.close()
+
+
+def test_a_letter_for_a_contract_paid_through_paypal_goes_to_the_provider(client):
+    """B05: the demo Spotify subscription is paid through PayPal; the letter must neither go to PayPal nor revoke
+    PayPal's mandate (which would stop every other PayPal debit). Netflix (a direct debit) keeps both."""
+    from urllib.parse import unquote
+
+    client.post("/api/auth/setup", json={"password": "lang-genug-1"}, headers=H)
+    client.post("/api/demo/load", headers=H)
+    items = client.get("/api/contracts").json()["items"]
+    spotify = next(c for c in items if c["name"] == "Spotify")
+    netflix = next(c for c in items if c["name"] == "Netflix")
+    client.patch(f"/api/contracts/{spotify['id']}", json={"provider_email": "kuendigung@spotify.example"}, headers=H)
+    letter = client.get(f"/api/contracts/{spotify['id']}/letter").json()
+    lines = letter["text"].splitlines()
+    recipient = lines[lines.index("[PLZ Ort]") + 2]
+    assert recipient == "Spotify"
+    assert "PayPal" not in letter["text"] and "Mandatsreferenz" not in letter["text"]
+    assert letter["mailto"] and "PayPal" not in unquote(letter["mailto"]) and "Mandatsreferenz" not in unquote(letter["mailto"])
+    assert unquote(letter["mailto"]).replace("\r\n", "\n").endswith(letter["text"])
+    client.patch(f"/api/contracts/{spotify['id']}", json={"user_name": "Spotify Premium"}, headers=H)
+    lines = client.get(f"/api/contracts/{spotify['id']}/letter").json()["text"].splitlines()
+    assert lines[lines.index("[PLZ Ort]") + 2] == "Spotify Premium"  # the owner's own name for it
+    letter = client.get(f"/api/contracts/{netflix['id']}/letter").json()
+    lines = letter["text"].splitlines()
+    assert lines[lines.index("[PLZ Ort]") + 2] == "Netflix International B.V."
+    assert "Das SEPA-Lastschriftmandat (Mandatsreferenz NFLX-332211) widerrufe ich zum Vertragsende." in letter["text"]

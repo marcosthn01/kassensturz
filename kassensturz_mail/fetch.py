@@ -1,6 +1,6 @@
 """One run of the Yahoo receipts fetcher (build-plan §4), and the read-only login test of the setup.
 
-A run: open the spool folder, read the app password from the keychain, log in, open INBOX read-only,
+A run: open the spool folder, read the app password from its own file (``secret``), log in, open INBOX read-only,
 search each allowlisted sender since the last run, read at most ``MAX_MAILS`` new mails of at most 2 MB
 each (``BODY.PEEK[]``), turn receipts into spool files, write ``status.json`` and ``state.json``, log out.
 The whole run stops after ``MAX_SECONDS``; what is left continues next time.
@@ -24,8 +24,9 @@ from .imap import MAX_MAIL_BYTES, MailError, ReadOnlyMailbox
 CODES = (
     "ok",              # run complete
     "partial",         # stopped at a limit (200 mails, 60 s, full spool); the next run continues
-    "not_configured",  # no address or no app password in the keychain
-    "keychain",        # the keychain did not answer as expected
+    "not_configured",  # no address or no app password file
+    "keychain",        # (older versions) the keychain did not answer as expected
+    "secret",          # the app password file or its folder is not private (a link, another owner, open rights)
     "login_failed",    # Yahoo refused the address or the app password
     "tls",             # certificate or host name check failed
     "network",         # Yahoo not reachable
@@ -36,8 +37,10 @@ CODES = (
     "spool_full",      # 500 receipts wait for Kassensturz (blocked mode?)
     "spool_unsafe",    # the spool folder is a link or not ours
     "internal",        # an unexpected error in the fetcher
+    "stuck",           # the time limit hit on the same mail as in the run before: that mail is skipped now
 )
 MAX_MAILS = 200
+
 MAX_SECONDS = 60
 FIRST_RUN_DAYS = 60
 OVERLAP_DAYS = 1
@@ -91,6 +94,7 @@ def run_once(folder: Path, address: str, *, password_reader: Callable[[str], str
     new_state: Optional[dict] = None
     box: Optional[ReadOnlyMailbox] = None
     result, more = "ok", False
+    current_uid: Optional[int] = None  # the mail being read right now (for the time limit)
     try:
         allowed = senders if senders is not None else sender_list.load()
         room = spool.MAX_PENDING - spool.pending(folder)
@@ -127,13 +131,15 @@ def run_once(folder: Path, address: str, *, password_reader: Callable[[str], str
                 status["too_large"] += 1
                 new_state["last_uid"] = uid
                 continue
+            current_uid = uid
             raw = box.body(uid)
             status["read"] += 1
             if raw is None or len(raw) >= MAX_MAIL_BYTES:
                 status["too_large" if raw else "skipped"] += 1
                 new_state["last_uid"] = uid
+                current_uid = None
                 continue
-            parsed = parse.parse_message(raw, allowed, today=today, fallback_id=f"{box.uidvalidity}:{uid}")
+            parsed = contained_parse(raw, allowed, today=today, fallback_id=f"{box.uidvalidity}:{uid}")
             del raw
             if isinstance(parsed, parse.Skipped):
                 status["unverified" if parsed.reason == "unverified" else "skipped"] += 1
@@ -141,10 +147,20 @@ def run_once(folder: Path, address: str, *, password_reader: Callable[[str], str
                 status["found"] += 1
                 room -= 1
             new_state["last_uid"] = uid
+            current_uid = None
         if not more:
             new_state["since"] = today.isoformat()
     except TimeLimit:
         more = True
+        if new_state is not None and current_uid is not None:
+            # Stopped by the hard time limit inside one mail. The second time on the same mail it is skipped,
+            # so one mail can never stall the receipts for good, and the self-check hears of it (`stuck`).
+            if _int(state.get("stuck_uid")) == current_uid:
+                new_state["last_uid"] = current_uid
+                status["skipped"] += 1
+                result = "stuck"
+            else:
+                new_state["stuck_uid"] = current_uid
     except MailError as exc:
         result = exc.code if exc.code in CODES else "internal"
     except sender_list.SendersError:
@@ -168,6 +184,18 @@ def run_once(folder: Path, address: str, *, password_reader: Callable[[str], str
     except (OSError, spool.SpoolError):
         status["result"] = "spool_unsafe"
     return status
+
+
+def contained_parse(raw: bytes, allowed: tuple, *, today: date, fallback_id: str):
+    """parse.parse_message for one mail, contained: a mail that is nested too deeply, or that makes the parser fail
+    in any way (RecursionError, UnicodeError, ValueError …), is skipped like any other unusable mail, so it can
+    never end the run before `last_uid` passes it. Only the kind of failure is counted, never the mail's text."""
+    try:
+        return parse.parse_message(raw, allowed, today=today, fallback_id=fallback_id)
+    except TimeLimit:
+        raise
+    except Exception:  # noqa: BLE001 - RecursionError, UnicodeError, ValueError, …: this mail only
+        return parse.Skipped("not_receipt")
 
 
 def check_login(address: str, password: str, *, factory: Callable = imaplib.IMAP4_SSL, context=None) -> str:

@@ -27,7 +27,8 @@ from .budgets import budget_status
 from .forecast import build_forecast, current_period, periods_before
 from .goals import list_goals
 from .taxonomy import HABIT_CATEGORIES
-from .text import add_months, alnum_key, format_date_de, format_eur, format_eur_whole, month_name_de, subject_text, to_date
+from .text import (add_months, alnum_key, format_day_de, format_eur, format_eur_whole, mask_ibans_in_text, month_name_de,
+                   subject_text, to_date)
 
 MONTHS_DE = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"]
 # Conditions that disappear as soon as they no longer hold.
@@ -44,6 +45,8 @@ NEW_CREDITOR_DAYS = 14
 NEW_CREDITOR_HISTORY_DAYS = 45
 MINI_TRANSFER_CENTS = 100
 MONTH = re.compile(r"\d{4}-\d{2}")
+DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+MERCHANT_KEY = re.compile(r"[a-z0-9]{1,40}")
 DOMAIN = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+", re.ASCII)
 # Words in a sender's display name that say nothing about who it is.
 SENDER_NOISE = re.compile(r"(?i)\b(kundenservice|kundenbetreuung|kundendienst|service|team|support|no-?reply|info|"
@@ -115,6 +118,11 @@ def mail_contract(email: dict, contracts: list) -> Optional[dict]:
     return next(iter(found.values())) if len(found) == 1 else None
 
 
+def _dot(text: str) -> str:
+    """End a sentence after a date: „2. Dez.“ already ends with its dot, „3. Jan. 2027“ gets one."""
+    return text if text.endswith(".") else text + "."
+
+
 def _pct(new: int, old: int) -> str:
     if not old:
         return ""
@@ -168,7 +176,7 @@ def _consents(db: Database, today: date, add) -> None:
                 today, subject=row["name"], connection_id=row["id"])
         else:
             add(f"consent:{row['id']}:{day}", "consent_expiry", "warn", "Bankfreigabe bald erneuern",
-                f"Die Lese-Freigabe endet am {format_date_de(day)}. Erneuern kannst du sie unter Konten › Bankverbindungen. "
+                f"Die Lese-Freigabe endet am {_dot(format_day_de(day, today))} Erneuern kannst du sie unter Konten › Bankverbindungen. "
                 "Die DKB-App zeigt dabei nur einen Zugriff auf Kontoinformationen, nie einen Betrag.",
                 today, subject=row["name"], connection_id=row["id"])
 
@@ -259,27 +267,29 @@ def generate(db: Database, today: Optional[date] = None) -> list[dict]:
                 to_date(c["last_date"]), subject=c["name"], contract_id=c["id"], amount_cents=c["amount_cents"])
         if c["status"] == "overdue" and c["direction"] == "out" and c["user_state"] != "cancelled":
             add(f"overdue:{c['id']}:{c['next_date']}", "overdue", "info", "Nicht abgebucht",
-                f"Erwartet war {format_eur(abs(c['amount_cents']))} um den {format_date_de(c['next_date'])}. Gekündigt oder nur verspätet?",
+                f"Erwartet war {format_eur(abs(c['amount_cents']))} um den {_dot(format_day_de(c['next_date'], today))} "
+                "Gekündigt oder nur verspätet?",
                 to_date(c["next_date"]), subject=c["name"], contract_id=c["id"], amount_cents=c["amount_cents"])
         if c["status"] == "overdue" and c["is_salary"] and c["direction"] == "in":
             add(f"overdue:{c['id']}:{c['next_date']}", "overdue", "warn", "Gehalt noch nicht da",
-                f"Erwartet war es um den {format_date_de(c['next_date'])}.", to_date(c["next_date"]), subject=c["name"],
+                f"Erwartet war es um den {_dot(format_day_de(c['next_date'], today))}", to_date(c["next_date"]), subject=c["name"],
                 contract_id=c["id"], salary=True)
         elif c["status"] == "overdue" and c["direction"] == "in":
             add(f"overdue:{c['id']}:{c['next_date']}", "overdue", "info", "Noch nicht eingegangen",
-                f"Erwartet waren {format_eur(c['amount_cents'])} um den {format_date_de(c['next_date'])}.",
+                f"Erwartet waren {format_eur(c['amount_cents'])} um den {_dot(format_day_de(c['next_date'], today))}",
                 to_date(c["next_date"]), subject=c["name"], contract_id=c["id"], amount_cents=c["amount_cents"])
         notice = recurring.notice(c, today)
         if notice["cancel_by"] and c["user_state"] != "cancelled" and c["status"] != "ended":
             deadline = to_date(notice["cancel_by"])
             if 0 <= (deadline - today).days <= 30:
                 add(f"notice:{c['id']}:{deadline.isoformat()}", "notice", "warn", "Kündigungsfrist läuft ab",
-                    f"Wer kündigen will, muss das bis {format_date_de(deadline.isoformat())} tun. Sonst verlängert sich der Vertrag.",
+                    f"Bis {format_day_de(deadline, today)} kündigen, sonst verlängert sich der Vertrag.",
                     today, subject=c["name"], contract_id=c["id"])
 
     recent = load_transactions(db, today - timedelta(days=35), today)
-    # Doubled debits: same merchant, same amount, within three days.
-    outgoing = [t for t in recent if t["amount_cents"] < 0 and not t["is_transfer"] and t["status"] == "booked"]
+    # Doubled debits: same merchant, same amount, within three days (whole bookings, never the parts of a split).
+    outgoing = [t for t in load_transactions(db, today - timedelta(days=35), today, parts=False)
+                if t["amount_cents"] < 0 and not t["is_transfer"] and t["status"] == "booked"]
     for i, a in enumerate(outgoing):
         for b in outgoing[i + 1:]:
             if b["merchant_key"] != a["merchant_key"] or b["amount_cents"] != a["amount_cents"]:
@@ -290,10 +300,15 @@ def generate(db: Database, today: Optional[date] = None) -> list[dict]:
             if key in HABIT_CATEGORIES and not a["contract_id"]:
                 continue
             if a["contract_id"] or abs(a["amount_cents"]) >= 2000:
+                # Both bookings in one list: the merchant between the two days (api-contract §2.10).
+                link = {"merchant_key": a["merchant_key"], "start": a["booking_date"], "end": b["booking_date"]} \
+                    if MERCHANT_KEY.fullmatch(a["merchant_key"] or "") else {}
                 add(f"dup:{a['id']}:{b['id']}", "duplicate", "warn", "Doppelt abgebucht?",
-                    f"Zweimal {format_eur(abs(a['amount_cents']))} am {format_date_de(a['booking_date'])} und {format_date_de(b['booking_date'])}.",
+                    f"Zweimal {format_eur(abs(a['amount_cents']))}, am {format_day_de(a['booking_date'], today)} und "
+                    f"{_dot(format_day_de(b['booking_date'], today))} Ist eine davon falsch, hol sie bei deiner Bank zurück – "
+                    "bei einer Lastschrift geht das 8 Wochen lang.",
                     to_date(b["booking_date"]), subject=a["merchant"], transaction_ids=[a["id"], b["id"]],
-                    amount_cents=a["amount_cents"])
+                    amount_cents=a["amount_cents"], **link)
 
     # Unusually large spending: far above what this category usually costs.
     history = load_transactions(db, today - timedelta(days=365), today - timedelta(days=15))
@@ -316,7 +331,8 @@ def generate(db: Database, today: Optional[date] = None) -> list[dict]:
             unusual.append((t, statistics.median(everything)))
     for t, typical in sorted(unusual, key=lambda x: x[0]["amount_cents"])[:3]:
         add(f"unusual:{t['id']}", "unusual", "info", "Größere Ausgabe",
-            f"{format_eur(-t['amount_cents'])} für {classifier.categories.name(t['category_id'])}. Eine Ausgabe ist sonst meist um {format_eur(int(typical))}.",
+            f"{format_eur(-t['amount_cents'])} für {classifier.categories.name(t['category_id'])} – sonst meist um "
+            f"{format_eur_whole(int(typical))}.",
             to_date(t["booking_date"]), subject=t["merchant"], transaction_ids=[t["id"]], amount_cents=t["amount_cents"])
 
     # Refunds.
@@ -325,8 +341,11 @@ def generate(db: Database, today: Optional[date] = None) -> list[dict]:
             add(f"refund:{t['id']}", "refund", "good", "Geld zurück", f"{format_eur(t['amount_cents'])} wurden erstattet.",
                 to_date(t["booking_date"]), subject=t["merchant"], transaction_ids=[t["id"]], amount_cents=t["amount_cents"])
 
-    # Budgets.
-    for b in budget_status(db, today):
+    # Budgets. „Bis wann“ in the words of the period mode (design-spec §1.4: never „Zeitraum“ outside the settings).
+    period = current_period(db, today)
+    until = {"salary": "bis zum Gehalt", "calendar": "bis Monatsende"}.get(period.mode,
+                                                                          f"bis {format_day_de(period.end, today)}")
+    for b in budget_status(db, today, period):
         if b["state"] == "over":
             body = (f"{format_eur(b['spent'])} von {format_eur(b['available'])} ausgegeben." if b["available"] > 0 else
                     f"Durch Überziehungen der Vormonate liegt das Budget schon {format_eur(-b['available'])} im Minus.")
@@ -335,8 +354,8 @@ def generate(db: Database, today: Optional[date] = None) -> list[dict]:
         elif b["state"] == "warn":
             if b["projected"] > b["available"] and b["ratio"] < 0.8:
                 title = "Budget wird knapp"
-                body = (f"Bei deinem Tempo gibst du bis zum Ende des Zeitraums {format_eur(b['projected'])} aus, "
-                        f"{format_eur(b['projected'] - b['available'])} mehr als geplant. Noch {format_eur(b['left'])} übrig.")
+                body = (f"{format_eur(b['projected'] - b['available'])} über Plan, wenn du so weitermachst. "
+                        f"Noch {format_eur(b['left'])} übrig {_dot(until)}")
             else:
                 title = "Budget fast aufgebraucht"
                 body = f"{format_eur(b['spent'])} von {format_eur(b['available'])} ausgegeben, noch {format_eur(b['left'])} übrig."
@@ -345,7 +364,7 @@ def generate(db: Database, today: Optional[date] = None) -> list[dict]:
     # Forecast.
     if db.scalar("SELECT 1 FROM accounts WHERE include_liquid=1 AND hidden=0 AND balance_cents IS NOT NULL"):
         forecast = build_forecast(db, today, horizon_days=120)
-        end = format_date_de(forecast["period"]["end"])
+        end = format_day_de(forecast["period"]["end"], today)
         if forecast["status"] == "short":
             add(f"forecast:{forecast['period']['start']}:short", "forecast", "alert", "Es wird knapp",
                 f"Wenn du so weitermachst, fehlen bis {end} etwa {format_eur(forecast['shortfall'])}.", today,
@@ -363,7 +382,6 @@ def generate(db: Database, today: Optional[date] = None) -> list[dict]:
     _low_balance(db, today, add)
 
     # Rückblick: in the first 7 days of a period, for the period before (design-spec §7.5).
-    period = current_period(db, today)
     begin = first_booking(db)
     if period.days_elapsed(today) <= 7 and begin is not None:
         before = periods_before(db, period, 1, today)
@@ -372,7 +390,9 @@ def generate(db: Database, today: Optional[date] = None) -> list[dict]:
             s = summarize(db, previous.start, previous.end, classifier)
             if s["income"] or s["expenses"]:
                 top = s["groups"][0]["name"] if s["groups"] else None
-                body = f"{format_eur(s['income'])} rein, {format_eur(s['expenses'])} ausgegeben, {format_eur(s['saved'])} gespart."
+                # The order and words of the Rückblick tiles, in whole euros.
+                body = (f"Rein {format_eur_whole(s['income'])}, raus {format_eur_whole(s['expenses'])}, "
+                        f"gespart {format_eur_whole(s['saved'])}.")
                 if top:
                     body += f" Am meisten ging für {top} drauf."
                 add(f"review:{previous.label_month}", "review", "info", f"Dein {month_name_de(previous.label_month)} im Rückblick",
@@ -384,11 +404,13 @@ def generate(db: Database, today: Optional[date] = None) -> list[dict]:
         contract = mail_contract(email, contracts)
         if contract is not None:
             add(f"mailprice:{email['id']}", "price", "warn", "Preisänderung angekündigt",
-                "Für diesen Vertrag wurde per E-Mail eine Preisänderung angekündigt. Danach darfst du meist sofort kündigen.",
+                "Für diesen Vertrag wurde per E-Mail eine Preisänderung angekündigt. Bis die neuen Preise gelten, darfst "
+                "du meist kündigen.",
                 to_date(email["date"]), subject=contract["name"], contract_id=contract["id"], email_id=email["id"])
         else:
             add(f"mailprice:{email['id']}", "price", "warn", "Preisänderung angekündigt",
-                "Ein Anbieter hat per E-Mail eine Preisänderung angekündigt. Danach darfst du meist sofort kündigen.",
+                "Ein Anbieter hat per E-Mail eine Preisänderung angekündigt. Bis die neuen Preise gelten, darfst du meist "
+                "kündigen.",
                 to_date(email["date"]), subject=sender_label(email), email_id=email["id"])
 
     # Sparziele reached.
@@ -423,6 +445,10 @@ def insight_url(row: dict) -> str:
     type_ = row.get("type")
     if _int(data.get("contract_id")):
         return f"#/vertraege/{data['contract_id']}" + ("?focus=preis" if type_ == "price" else "")
+    if type_ == "duplicate" and MERCHANT_KEY.fullmatch(str(data.get("merchant_key") or "")) \
+            and all(isinstance(data.get(k), str) and DAY.fullmatch(data[k]) for k in ("start", "end")):
+        # „Doppelt abgebucht?“: both bookings in one list (design-spec §2.3 route parameters).
+        return f"#/buchungen?merchant={data['merchant_key']}&start={data['start']}&end={data['end']}"
     ids = data.get("transaction_ids")
     if isinstance(ids, list) and ids and _int(ids[0]):
         return f"#/buchungen?tx={ids[0]}"
@@ -480,6 +506,7 @@ def public_insight(row: dict) -> dict:
     data = _data(row)
     out = {key: row[key] for key in INSIGHT_FIELDS}
     out["dismissed"] = bool(out["dismissed"])
+    out["subject"] = mask_ibans_in_text(out["subject"])  # a counterparty can hold an IBAN (security-model §3.23)
     out["data"] = data
     out["kind"] = insight_kind({**row, "data": data})
     out["url"] = insight_url({**row, "data": data})

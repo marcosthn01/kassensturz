@@ -40,7 +40,7 @@ Notfall-Sperre).
   Depot), Bargeld und andere Banken per CSV-Datei.
 - **Verträge und Abos** erkennt Kassensturz selbst: Miete, Strom, Handy, Streaming, Versicherungen, Sparpläne, auch
   Gehalt und andere regelmäßige Einnahmen. Mit Rhythmus, nächstem Termin, Jahreskosten und Preisverlauf, Warnung bei
-  Preiserhöhungen und ausgebliebenen Zahlungen. Kündigungsfrist eintragen, „Spätestens kündigen am …“ sehen und ein
+  Preiserhöhungen und ausgebliebenen Zahlungen. Kündigungsfrist eintragen, „Spätestens kündigen bis …“ sehen und ein
   Kündigungsschreiben als E-Mail-Entwurf erzeugen.
 - **Kategorien:** über 50 Kategorien und ein Händler-Wörterbuch für deutsche Läden und Dienste. Korrigierst du eine
   Buchung, lernt Kassensturz das für alle Buchungen dieses Händlers. Dazu Stichwörter für eigene Sammlungen.
@@ -135,7 +135,7 @@ und lässt sich nur mit deiner Bestätigung in der DKB-App erneuern. Kassensturz
    hochladen, die Redirect-URL genau übernehmen, nur Kontoinformationen. Dann „Activate by linking accounts“ und dein
    DKB-Girokonto verknüpfen.
 3. Die Application-ID im Terminal eingeben. Kassensturz macht einen Test-Abruf.
-4. Auf dem iPhone in Kassensturz: Konten → Bankverbindungen → DKB → „Bei der Bank freigeben“ und in der DKB-App
+4. Auf dem iPhone in Kassensturz: Konten → Bankverbindungen → DKB → „Lesezugriff bei der Bank erlauben“ und in der DKB-App
    bestätigen. Dort steht nur ein Zugriff auf Kontoinformationen. **Steht dort ein Betrag: ablehnen.**
 
 Weitere Fälle:

@@ -6,7 +6,7 @@ import re
 import unicodedata
 from functools import lru_cache
 from datetime import date, datetime, timedelta
-from typing import Optional
+from typing import Any, Optional
 
 _UMLAUTS = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss", "Ä": "ae", "Ö": "oe", "Ü": "ue"})
 _WS = re.compile(r"\s+")
@@ -156,6 +156,21 @@ MONTHS_DE = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "Augu
              "November", "Dezember"]
 # The short month names of Intl.DateTimeFormat("de-DE", {month: "short"}).
 MONTHS_SHORT_DE = ["Jan.", "Feb.", "März", "Apr.", "Mai", "Juni", "Juli", "Aug.", "Sept.", "Okt.", "Nov.", "Dez."]
+
+
+def format_day_de(value: Any, today: Optional[date] = None) -> str:
+    """A day as the app writes it in sentences: '2026-12-13' -> '13. Dez.' (the year only when it is not
+    today's year: '13. Dez. 2027'). Never relative ('morgen'): texts with it are stored and would go stale.
+    The cancellation letter keeps format_date_de ('13.12.2026')."""
+    d = value if isinstance(value, date) and not isinstance(value, datetime) else to_date(str(value))
+    text = f"{d.day}. {MONTHS_SHORT_DE[d.month - 1]}"
+    return text if d.year == (today or date.today()).year else f"{text} {d.year}"
+
+
+def format_moment_de(moment: datetime, today: Optional[date] = None) -> str:
+    """A local time as the app writes it: '1. Dez., 9:12 Uhr' (the year only when it is not today's year)."""
+    local = moment.astimezone() if moment.tzinfo else moment
+    return f"{format_day_de(local.date(), today)}, {local.hour}:{local.minute:02d} Uhr"
 
 
 def month_name_de(month: str) -> str:

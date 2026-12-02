@@ -245,6 +245,22 @@ def test_tr_holdings_from_the_import_and_a_second_import_adds_nothing(owner):
     assert {p["isin"] for p in wealth["positions"]} == {"IE00B4L5Y983", "US0378331005"}
 
 
+def test_the_depot_price_date_is_the_time_of_the_price_not_of_the_import(owner):
+    """B16: the prices of a TR export are its last trade prices; `updated_at` says when that price was paid."""
+    db = owner.app.state.ks.db
+    first = owner.post("/api/import/csv", files={"file": ("tr.csv", TR_FILE.encode(), "text/csv")}, headers=H).json()
+    stamps = {p["isin"]: p["updated_at"] for p in owner.get("/api/wealth").json()["positions"]}
+    assert stamps == {"IE00B4L5Y983": "2026-05-01T10:00:00Z", "US0378331005": "2026-04-01T10:00:00Z"}
+    owner.post("/api/import/csv", files={"file": ("tr.csv", TR_FILE.encode(), "text/csv")}, headers=H)
+    assert {p["isin"]: p["updated_at"] for p in db.all("SELECT isin, updated_at FROM positions WHERE account_id=?",
+                                                      (first["depot_account_id"],))} == stamps
+    from kassensturz.engine.wealth import price_time
+
+    assert price_time("2026-05-01", None) == "2026-05-01"  # an export without a time: the date
+    assert price_time("2026-05-01 12:30:00", None) == "2026-05-01T12:30:00Z"
+    assert price_time("kaputt", "2026-03-02") == "2026-03-02"
+
+
 def test_a_later_export_adds_to_the_history_and_a_full_sale_removes_the_position(owner):
     db = owner.app.state.ks.db
     owner.post("/api/import/csv", files={"file": ("tr.csv", TR_FILE.encode(), "text/csv")}, headers=H)
@@ -253,6 +269,73 @@ def test_a_later_export_adds_to_the_history_and_a_full_sale_removes_the_position
     assert result["inserted"] == 1
     assert {p["isin"] for p in db.all("SELECT isin FROM positions WHERE account_id=?", (result["depot_account_id"],))} == \
         {"IE00B4L5Y983"}
+
+
+# -- a CSV import never lands in the sample household (lead decision 10, api-contract §3.13, §3.15) ------------
+
+
+def _import(client, name: str, text: str, **form):
+    return client.post("/api/import/csv", files={"file": (name, text.encode(), "text/csv")}, data=form, headers=H)
+
+
+def test_with_the_demo_loaded_a_trade_republic_export_gets_its_own_real_account(owner):
+    db = owner.app.state.ks.db
+    assert owner.post("/api/demo/load", headers=H).status_code == 200
+    demo_tr = db.scalar("SELECT id FROM accounts WHERE demo=1 AND institution='Trade Republic' AND type='giro'")
+    result = _import(owner, "tr.csv", TR_FILE).json()
+    assert result["inserted"] == 7 and result["account_id"] != demo_tr
+    assert db.scalar("SELECT demo FROM accounts WHERE id=?", (result["account_id"],)) == 0
+    assert db.scalar("SELECT demo FROM accounts WHERE id=?", (result["depot_account_id"],)) == 0
+    assert db.scalar("SELECT COUNT(*) FROM transactions t JOIN accounts a ON a.id=t.account_id "
+                     "WHERE a.demo=1 AND t.source='csv'") == 0
+    assert owner.post("/api/demo/remove", headers=H).status_code == 200
+    assert db.scalar("SELECT COUNT(*) FROM transactions WHERE source='csv'") == 7  # nothing real was deleted
+    assert db.scalar("SELECT COUNT(*) FROM positions WHERE account_id=?", (result["depot_account_id"],)) == 2
+
+
+def test_with_the_demo_loaded_a_dkb_export_with_a_sample_iban_is_not_put_into_the_sample_account(owner):
+    from .test_connectors import DKB_GIRO
+
+    db = owner.app.state.ks.db
+    owner.post("/api/demo/load", headers=H)
+    demo_giro = db.one("SELECT id, iban FROM accounts WHERE demo=1 AND name='DKB Girokonto'")
+    assert demo_giro["iban"] == "DE02120300000012345678"  # the same IBAN as in the export
+    result = _import(owner, "dkb.csv", DKB_GIRO).json()
+    assert result["account_id"] != demo_giro["id"] and result["inserted"] == 3
+    assert db.scalar("SELECT demo FROM accounts WHERE id=?", (result["account_id"],)) == 0
+    owner.post("/api/demo/remove", headers=H)
+    assert db.scalar("SELECT COUNT(*) FROM transactions WHERE account_id=?", (result["account_id"],)) == 3
+
+
+def test_an_import_into_a_sample_account_is_refused(owner):
+    db = owner.app.state.ks.db
+    owner.post("/api/demo/load", headers=H)
+    demo_tr = db.scalar("SELECT id FROM accounts WHERE demo=1 AND institution='Trade Republic' AND type='giro'")
+    before = db.scalar("SELECT COUNT(*) FROM transactions")
+    answer = _import(owner, "tr.csv", TR_FILE, account_id=str(demo_tr))
+    assert answer.status_code == 400
+    assert answer.json()["detail"] == ("Beispielkonten nehmen keine echten Umsätze auf. Wähl „Automatisch erkennen“ "
+                                       "oder ein eigenes Konto.")
+    assert db.scalar("SELECT COUNT(*) FROM transactions") == before
+
+
+def test_a_booking_typed_into_a_sample_account_survives_the_demo_removal(owner):
+    db = owner.app.state.ks.db
+    owner.post("/api/demo/load", headers=H)
+    demo_giro = db.scalar("SELECT id FROM accounts WHERE demo=1 AND name='DKB Girokonto'")
+    demo_visa = db.scalar("SELECT id FROM accounts WHERE demo=1 AND name='DKB Visa Kreditkarte'")
+    typed = owner.post("/api/transactions", json={"account_id": demo_giro, "amount": "12,34", "counterparty": "Bäcker"},
+                       headers=H).json()["id"]
+    assert db.scalar("SELECT COUNT(*) FROM transactions WHERE account_id=? AND source='demo'", (demo_giro,)) > 50
+    assert owner.post("/api/demo/remove", headers=H).status_code == 200
+    kept = db.one("SELECT * FROM accounts WHERE id=?", (demo_giro,))
+    assert kept is not None and kept["demo"] == 0 and kept["connection_id"] is None
+    assert db.one("SELECT amount_cents FROM transactions WHERE id=?", (typed,))["amount_cents"] == -1234
+    assert db.scalar("SELECT COUNT(*) FROM transactions WHERE source='demo'") == 0
+    assert kept["balance_cents"] == -1234  # the sum of what stays
+    assert db.one("SELECT 1 FROM accounts WHERE id=?", (demo_visa,)) is None  # untouched sample accounts are gone
+    assert db.scalar("SELECT COUNT(*) FROM accounts WHERE demo=1") == 0
+    assert owner.get("/api/onboarding").json()["demo"] is False
 
 
 def test_a_sale_without_its_purchase_is_reported_not_stored(db):

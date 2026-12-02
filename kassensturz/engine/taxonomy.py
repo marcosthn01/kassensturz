@@ -93,7 +93,7 @@ TAXONOMY: list[tuple[str, str, str, str, list[tuple[str, str]]]] = [
         ("kapitalertrag", "Zinsen & Dividenden"),
         ("sonstige_einnahmen", "Sonstige Einnahmen"),
     ]),
-    ("umbuchungen", "Sparen & Umbuchungen", "neutral", "repeat", [
+    ("umbuchungen", "Sparen & eigene Konten", "neutral", "repeat", [
         ("umbuchung", "Eigene Konten"),
         ("kreditkartenabrechnung", "Kreditkartenabrechnung"),
         ("sparen", "Sparen & Investieren"),
@@ -114,7 +114,10 @@ HABIT_CATEGORIES = {
 
 def seed_categories(db: Database) -> None:
     """Insert built-in categories that are missing. Safe to call on every start."""
-    db.execute("UPDATE categories SET name='Sparen & Umbuchungen' WHERE key='umbuchungen' AND name='Umbuchungen'")
+    # Design-spec §1.4 never says „Umbuchung“: the built-in names of older versions are renamed; a name the owner
+    # chose himself stays.
+    db.execute("UPDATE categories SET name='Sparen & eigene Konten' WHERE key='umbuchungen' "
+               "AND name IN ('Umbuchungen', 'Sparen & Umbuchungen')")
     existing = {row["key"]: row["id"] for row in db.all("SELECT id, key FROM categories")}
     with db.transaction():
         for group_index, (group_key, group_name, kind, icon, children) in enumerate(TAXONOMY):

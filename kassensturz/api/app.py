@@ -44,11 +44,13 @@ from ..engine import analysis, budgets, categorize, goals, recurring, reports, w
 from ..engine.forecast import (build_forecast, current_period, emergency_fund, first_offset, period_at, period_for_month,
                                period_list)
 from ..engine.importer import ensure_account, set_balance, upsert_transactions
-from ..engine.insights import SECURITY_KINDS, count_insights, list_insights, public_insight, refresh_insights, sender_domain
+from ..engine.merchants import normalize_merchant, payment_processor
+from ..engine.insights import (SECURITY_KINDS, count_insights, list_insights, mail_contract, public_insight,
+                               refresh_insights, sender_domain)
 from ..engine.pipeline import refresh
 from ..engine.taxonomy import Categories, seed_categories
-from ..engine.text import (format_date_de, mask_iban, mask_ibans_in_text, normalize_iban, parse_amount, parse_date,
-                           subject_text)
+from ..engine.text import (format_date_de, format_eur, format_moment_de, mask_iban, mask_ibans_in_text, normalize_iban,
+                           parse_amount, parse_date, subject_text)
 from ..jobs import Job, JobManager, NeedsUser
 from ..net import NetError
 from ..security import (DEMO_PASSWORD, SESSION_MAX, STEP_UP_SECONDS, AuthError, PasswordPolicyError, Security,
@@ -122,7 +124,14 @@ REVOKE_FAILED = " Du kannst die Freigabe auch beenden, indem du die Application 
 ONLY_NAME_AND_AUTO_SYNC = ("Hier lassen sich nur der Name und „Automatisch abrufen“ ändern. Den Bankzugang richtest du "
                            "am Mac ein: kassensturz bank")
 NO_PERIOD = "Kein Zeitraum mit Daten."
-MONTH = re.compile(r"\d{4}-(0[1-9]|1[0-2])")
+# POST /api/import/csv with an `account_id` of the sample household (api-contract §3.15).
+DEMO_ACCOUNT_REFUSED = ("Beispielkonten nehmen keine echten Umsätze auf. Wähl „Automatisch erkennen“ oder ein "
+                        "eigenes Konto.")
+# The public test copy is shared by many visitors (security-model §3.20, api-contract §3.1).
+TEST_EMERGENCY_OFF = ("In der Testversion ausgeschaltet. In deinem Kassensturz am Mac beendet die Notfall-Sperre sofort "
+                      "alle Anmeldungen.")
+TEST_LOGOUT_EVERYWHERE_OFF = "In der Testversion ausgeschaltet. In deinem Kassensturz am Mac meldet das alle Geräte ab."
+MONTH =re.compile(r"\d{4}-(0[1-9]|1[0-2])")
 EMAIL = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63})*\.[A-Za-z]{2,24}")
 ACCOUNT_TYPES = ("giro", "credit", "cash", "savings", "depot", "other")
 ACCOUNT_PATCH_KEYS = {"name", "type", "include_liquid", "include_networth", "hidden", "shared", "holders", "sort",
@@ -139,6 +148,12 @@ DEVICES_ONLY_ON_MAC = "Freigegebene Geräte gibt es nur in der Installation auf 
 DEVICES_NOT_SET_UP = "Noch keine Geräte freigegeben. Am Mac im Terminal: kassensturz setup"
 DEVICES_NONE = "Kein Gerät freigegeben. Hinzufügen am Mac im Terminal: kassensturz geraete hinzufuegen"
 MAILTO_MAX_BODY = 1800
+# „Buchung aufteilen“ (api-contract §3.4).
+SPLIT_MIN, SPLIT_MAX = 2, 10
+SPLIT_HAS_CATEGORIES = ("Diese Buchung ist aufgeteilt. Ändere die Kategorien unter „Aufteilen“ oder heb die Aufteilung "
+                        "auf.")
+# Free-text fields of a booking: every IBAN inside is masked before it leaves the server (security-model §3.23).
+TEXT_FIELDS = ("counterparty", "merchant", "note")
 PRICE_SENTENCE = ("Wegen der Preiserhöhung mache ich von meinem Sonderkündigungsrecht Gebrauch und kündige zum "
                   "frühestmöglichen Zeitpunkt, spätestens zum Inkrafttreten der neuen Preise.")
 
@@ -766,6 +781,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.post("/api/logout-everywhere")
     async def logout_everywhere(request: Request):
+        if state.config.test_instance:
+            # The public test copy is shared by many visitors: one must never log out all the others.
+            raise HTTPException(403, TEST_LOGOUT_EVERYWHERE_OFF)
         data = await json_object(request)
         rotate = data.get("rotate_wallet", True)
         if not isinstance(rotate, bool) or set(data) - {"rotate_wallet"}:
@@ -782,7 +800,12 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.get("/api/sessions")
     def list_sessions(request: Request):
-        return state.security.list_sessions(session_of(request))
+        current = session_of(request)
+        items = state.security.list_sessions(current)
+        if state.config.test_instance:
+            # The test copy: a visitor sees only his own session, never another visitor's (api-contract §3.1).
+            return [item for item in items if item.get("current")]
+        return items
 
     @app.delete("/api/sessions/{session_id}")
     def end_session(session_id: str, request: Request):
@@ -790,6 +813,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         if not SESSION_ID.fullmatch(session_id):
             raise HTTPException(404, "Sitzung nicht gefunden.")
         current = session_of(request)
+        if state.config.test_instance and (current is None or current.id != session_id):
+            raise HTTPException(404, "Sitzung nicht gefunden.")  # never another visitor's session
         if not state.security.end_session_id(session_id):
             raise HTTPException(404, "Sitzung nicht gefunden.")
         if current is not None and current.id == session_id:
@@ -810,7 +835,10 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.post("/api/emergency")
     def emergency_lock():
-        """Notfall-Sperre (no step-up). Every step reports its own result."""
+        """Notfall-Sperre (no step-up). Every step reports its own result. Not on the public test copy: one visitor
+        would lock out every other, and a Render copy cannot run `kassensturz entsperren`."""
+        if state.config.test_instance:
+            raise HTTPException(403, TEST_EMERGENCY_OFF)
         record = emergency.lock_everything(db, state.security, state.sync, by="app")
         return wiped({"steps": record["steps"], "bank_pending": bool(record["bank_pending"]), "since": record["since"],
                       "detail": BLOCKED_TEXTS["remote_lock"]})
@@ -819,6 +847,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     async def emergency_bank(request: Request):
         """While the Notfall-Sperre holds and step 1 failed: the password ends the bank consent.
         The only data endpoint answered during the lock; it creates no session."""
+        if state.config.test_instance:
+            raise HTTPException(403, TEST_EMERGENCY_OFF)
         if not emergency.bank_pending(db):
             return JSONResponse({"detail": "Es gibt keine Bankfreigabe, die noch beendet werden muss.", "bank": None},
                                 status_code=409)
@@ -877,10 +907,18 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         return [account_payload(row, pending.get(row["id"], 0) or 0, default) for row in rows]
 
     def tx_payload(row: dict, cats: Categories, accounts: Optional[dict] = None) -> dict:
-        """A booking in a list. The purpose text is third-party text: it is `sender_text` ("Text des Absenders")."""
+        """A booking in a list. The purpose text is third-party text: it is `sender_text` ("Text des Absenders").
+        Every IBAN inside a free text is masked (security-model §3.23): an IBAN never leaves the server in full."""
         out = {key: row.get(key) for key in TX_LIST_FIELDS}
-        out["sender_text"] = row.get("purpose") or ""
+        for key in TEXT_FIELDS:
+            if isinstance(out.get(key), str):
+                out[key] = mask_ibans_in_text(out[key])
+        out["sender_text"] = mask_ibans_in_text(row.get("purpose") or "")
         out["tag_list"] = split_tags(row.get("tags"))
+        # „Aufgeteilt“ (api-contract §2.4): the booking counts by its parts; `part_amount_cents` only in a list about
+        # one category (its part there).
+        out["split"] = bool(row.get("is_split", row.get("split")))
+        out["part_amount_cents"] = row.get("part_amount_cents")
         if "account_name" in row:
             out["account_name"] = row["account_name"]
             out["account_shared"] = int(bool(row.get("account_shared")))
@@ -1028,7 +1066,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             "last_sync_at": max((c["last_sync_at"] for c in connections if c["last_sync_at"]), default=None),
             "connections_count": len(connections),
             # Red self-check results (security-model §4.7): open migration to-dos, an unfinished Notfall-Sperre.
-            "security": {"red": [{key: c[key] for key in ("id", "title", "detail", "fix")} for c in state.checks.red()]},
+            "security": {"red": [{key: c.get(key) for key in ("id", "title", "detail", "fix", "command")}
+                                 for c in state.checks.red()]},
         }
 
     # -- accounts ----------------------------------------------------------------------------
@@ -1141,10 +1180,16 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         if ids:
             where.append(f"t.account_id IN ({','.join('?' * len(ids))})")
             params.extend(ids)
+        part_select, part_params = "NULL", []
         if category:
             subtree = [category] + [r["id"] for r in cats.rows if r["parent_id"] == category]
-            where.append(f"t.category_id IN ({','.join('?' * len(subtree))})")
-            params.extend(subtree)
+            marks = ",".join("?" * len(subtree))
+            # A split booking belongs to the categories of its parts, not to its former one (api-contract §3.4).
+            where.append(f"((NOT EXISTS (SELECT 1 FROM splits s WHERE s.tx_id=t.id) AND t.category_id IN ({marks})) "
+                         f"OR EXISTS (SELECT 1 FROM splits s WHERE s.tx_id=t.id AND s.category_id IN ({marks})))")
+            params.extend(subtree + subtree)
+            part_select = f"(SELECT SUM(s.amount_cents) FROM splits s WHERE s.tx_id=t.id AND s.category_id IN ({marks}))"
+            part_params = list(subtree)
         if start:
             where.append("t.booking_date>=?")
             params.append(start)
@@ -1186,15 +1231,19 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
                 where.append("(t.merchant LIKE ? OR t.counterparty LIKE ? OR t.purpose LIKE ? OR t.note LIKE ? OR t.tags LIKE ?)")
                 params.extend([like] * 5)
         sql_where = " AND ".join(where)
-        total = db.one(f"SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN t.excluded=0 AND t.is_transfer=0 THEN t.amount_cents END), 0) AS s FROM transactions t WHERE {sql_where}", params)
+        total = db.one(f"SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN t.excluded=0 AND t.is_transfer=0 "
+                       f"THEN COALESCE({part_select}, t.amount_cents) END), 0) AS s FROM transactions t WHERE {sql_where}",
+                       (*part_params, *params))
         rows = db.all(
             f"""SELECT t.id, t.account_id, t.booking_date, t.amount_cents, t.currency, t.counterparty, t.purpose, t.merchant,
                        t.merchant_key, t.category_id, t.category_src, t.is_transfer, t.excluded, t.status, t.note, t.tags,
                        t.contract_id, t.source, a.name AS account_name, a.shared AS account_shared,
-                       (SELECT COUNT(*) FROM emails e WHERE e.tx_id=t.id) AS emails
+                       (SELECT COUNT(*) FROM emails e WHERE e.tx_id=t.id) AS emails,
+                       EXISTS(SELECT 1 FROM splits s WHERE s.tx_id=t.id) AS is_split,
+                       {part_select} AS part_amount_cents
                 FROM transactions t JOIN accounts a ON a.id=t.account_id
                 WHERE {sql_where} ORDER BY t.booking_date DESC, t.id DESC LIMIT ? OFFSET ?""",
-            (*params, max(1, min(limit, 500)), max(0, offset)),
+            (*part_params, *params, max(1, min(limit, 500)), max(0, offset)),
         )
         return {"items": [tx_payload(row, cats) for row in rows], "total": total["n"], "sum": total["s"]}
 
@@ -1211,10 +1260,14 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             "booking_text": row["booking_text"],
             "creditor_id": row["creditor_id"],
             "mandate_ref": row["mandate_ref"],
-            "merchant_override": row["merchant_override"],
+            "merchant_override": mask_ibans_in_text(row["merchant_override"]) if row["merchant_override"] else None,
             "transfer_peer_id": row["transfer_peer_id"],
             "transfer_account_id": row["transfer_account_id"],
         })
+        tx["splits"] = split_payload(tx_id, cats)
+        tx["split"] = bool(tx["splits"])
+        tx["part_amount_cents"] = None
+        tx["can_split"] = can_split(row)
         tx["emails"] = []
         # Linked receipts (security-model §3.23, data minimisation): only the sender's domain (never the address,
         # whose local part can hold a customer number or a name, and not the free display name), and the subject
@@ -1230,11 +1283,13 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
                 "id": email["id"],
                 "date": email["date"],
                 "sender_domain": sender_domain(email["sender_addr"]),
-                "subject_text": subject_text(email["subject"], RECEIPT_SUBJECT_LIMIT),
+                "subject_text": subject_text(mask_ibans_in_text(email["subject"]), RECEIPT_SUBJECT_LIMIT),
                 "amounts": [a for a in amounts if isinstance(a, int) and not isinstance(a, bool)][:6] if isinstance(amounts, list) else [],
                 "kind": email["kind"],
             })
         tx["wallet"] = db.one("SELECT ts, merchant, card FROM wallet_events WHERE tx_id=? OR pending_tx_id=?", (tx_id, tx_id))
+        if tx["wallet"]:
+            tx["wallet"]["merchant"] = mask_ibans_in_text(tx["wallet"]["merchant"])
         tx["contract"] = db.one("SELECT id, name, user_name, interval FROM contracts WHERE id=?", (tx["contract_id"],)) if tx["contract_id"] else None
         tx["peer"] = db.one("SELECT t.id, a.name AS account_name FROM transactions t JOIN accounts a ON a.id=t.account_id WHERE t.id=?", (tx["transfer_peer_id"],)) if tx["transfer_peer_id"] else None
         tx["similar"] = db.all(
@@ -1261,6 +1316,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         if "tags" in data and not isinstance(data["tags"], (str, list)):
             raise ValueError("Bitte die Stichwörter als Text angeben.")
         category_id = _optional_id(data.get("category_id"), "Unbekannte Kategorie.")
+        if category_id and db.scalar("SELECT 1 FROM splits WHERE tx_id=? LIMIT 1", (tx_id,)):
+            raise ValueError(SPLIT_HAS_CATEGORIES)
         changed_others = 0
         now = utcnow()
         if "note" in data or "tags" in data or "excluded" in data:
@@ -1288,6 +1345,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             if data["transfer"]:
                 db.execute("UPDATE transactions SET is_transfer=1, category_id=?, category_src='user', updated_at=? WHERE id=?",
                            (cats.id("umbuchung"), now, tx_id))
+                db.execute("DELETE FROM splits WHERE tx_id=?", (tx_id,))  # money between own accounts is never split
             else:
                 db.execute("UPDATE transactions SET is_transfer=0, transfer_peer_id=NULL, transfer_account_id=NULL, category_src=NULL, merchant_key=NULL, updated_at=? WHERE id=?",
                            (now, tx_id))
@@ -1352,6 +1410,68 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         refresh(db)
         return {"ok": True}
 
+    # -- „Buchung aufteilen“ (api-contract §3.4) ------------------------------------------------
+    # Only Kassensturz's own evaluation changes; nothing ever goes to the bank.
+
+    def split_payload(tx_id: int, cats: Categories) -> list[dict]:
+        rows = db.all("SELECT id, category_id, amount_cents FROM splits WHERE tx_id=? ORDER BY sort, id", (tx_id,))
+        return [{"id": r["id"], **category_info(cats, r["category_id"]), "amount_cents": r["amount_cents"]} for r in rows]
+
+    def can_split(tx: dict) -> bool:
+        return not tx["is_transfer"] and tx["status"] == "booked" and tx["amount_cents"] != 0
+
+    @app.put("/api/transactions/{tx_id}/split")
+    async def split_transaction(tx_id: int, request: Request):
+        data = await json_object(request)
+        tx = db.one("SELECT id, amount_cents, is_transfer, status FROM transactions WHERE id=?", (tx_id,))
+        if tx is None:
+            raise HTTPException(404, "Buchung nicht gefunden.")
+        if set(data) - {"parts"}:
+            raise ValueError("Dieses Feld lässt sich hier nicht ändern.")
+        if tx["is_transfer"]:
+            raise ValueError("Eine Buchung zwischen deinen Konten lässt sich nicht aufteilen.")
+        if tx["status"] != "booked":
+            raise ValueError("Vorgemerkte Buchungen lassen sich erst aufteilen, wenn sie gebucht sind.")
+        if tx["amount_cents"] == 0:
+            raise ValueError("Diese Buchung hat keinen Betrag.")
+        parts = data.get("parts")
+        if not isinstance(parts, list) or not SPLIT_MIN <= len(parts) <= SPLIT_MAX:
+            raise ValueError(f"Bitte {SPLIT_MIN} bis {SPLIT_MAX} Teile angeben.")
+        cats = Categories.load(db)
+        clean: list[tuple[int, int]] = []
+        for part in parts:
+            if not isinstance(part, dict) or set(part) - {"category_id", "amount_cents"}:
+                raise ValueError("Ungültige Daten.")
+            category_id, amount = part.get("category_id"), part.get("amount_cents")
+            if isinstance(category_id, bool) or not isinstance(category_id, int) or category_id not in cats.by_id:
+                raise ValueError("Unbekannte Kategorie.")
+            if isinstance(amount, bool) or not isinstance(amount, int) or amount == 0 or abs(amount) > MAX_CENTS:
+                raise ValueError("Bitte für jeden Teil einen Betrag angeben.")
+            if (amount > 0) != (tx["amount_cents"] > 0):
+                raise ValueError("Alle Teile brauchen dasselbe Vorzeichen wie die Buchung.")
+            clean.append((category_id, amount))
+        total = sum(amount for _c, amount in clean)
+        if total != tx["amount_cents"]:
+            raise ValueError(f"Die Teile ergeben zusammen {format_eur(total)}, die Buchung hat "
+                             f"{format_eur(tx['amount_cents'])}.")
+        now = utcnow()
+        with db.transaction():
+            db.execute("DELETE FROM splits WHERE tx_id=?", (tx_id,))
+            for index, (category_id, amount) in enumerate(clean):
+                db.execute("INSERT INTO splits(tx_id, category_id, amount_cents, sort, created_at) VALUES(?, ?, ?, ?, ?)",
+                           (tx_id, category_id, amount, index, now))
+            db.execute("UPDATE transactions SET updated_at=? WHERE id=?", (now, tx_id))
+        refresh_insights(db)
+        return {"ok": True, "splits": split_payload(tx_id, cats)}
+
+    @app.delete("/api/transactions/{tx_id}/split")
+    def unsplit_transaction(tx_id: int):
+        if not db.scalar("SELECT 1 FROM transactions WHERE id=?", (tx_id,)):
+            raise HTTPException(404, "Buchung nicht gefunden.")
+        if db.execute("DELETE FROM splits WHERE tx_id=?", (tx_id,)).rowcount:
+            refresh_insights(db)
+        return {"ok": True}
+
     # -- analysis ----------------------------------------------------------------------------
 
     @app.get("/api/analysis/month")
@@ -1383,6 +1503,13 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         today = date.today()
         _offset, period, periods = selected_period(offset, month, today)
         return reports.period_report(db, period, account_ids(accounts), today, periods)
+
+    @app.get("/api/analysis/merchants")
+    def analysis_merchants(offset: int = 0, month: str = "", accounts: str = ""):
+        """„Alle Händler“: the full merchant ranking of one period (api-contract §3.5)."""
+        today = date.today()
+        resolved, period, _periods = selected_period(offset, month, today)
+        return {"offset": resolved, **reports.merchant_ranking(db, period, account_ids(accounts), today)}
 
     @app.get("/api/analysis/trend")
     def analysis_trend(months: int = 12, accounts: str = "", end: str = "", by: str = "", end_offset: int = 0):
@@ -1432,7 +1559,29 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     # -- contracts ---------------------------------------------------------------------------
 
-    def contract_payload(row: dict, cats: Categories, accounts: dict, today: Optional[date] = None) -> dict:
+    PRICE_NOTICE_DAYS = 60
+
+    def price_notices(today: date) -> dict[int, dict]:
+        """contract id → the latest price change announced by e-mail in the last 60 days (api-contract §2.9): the
+        same sender match as the Hinweis „Preisänderung angekündigt“. Only the sender's domain and the subject as
+        third-party text, never the address."""
+        mails = db.all("SELECT id, date, sender_name, sender_addr, subject, merchant_hint FROM emails "
+                       "WHERE kind='price_change' AND date>=? ORDER BY date DESC, id DESC",
+                       ((today - timedelta(days=PRICE_NOTICE_DAYS)).isoformat(),))
+        if not mails:
+            return {}
+        contracts = [recurring.effective(c) for c in db.all("SELECT * FROM contracts WHERE user_state<>'ignored'")]
+        found: dict[int, dict] = {}
+        for mail in mails:
+            contract = mail_contract(mail, contracts)
+            if contract is not None and contract["id"] not in found:
+                found[contract["id"]] = {"date": mail["date"], "sender_domain": sender_domain(mail["sender_addr"]),
+                                         "subject_text": subject_text(mask_ibans_in_text(mail["subject"]),
+                                                                      RECEIPT_SUBJECT_LIMIT)}
+        return found
+
+    def contract_payload(row: dict, cats: Categories, accounts: dict, today: Optional[date] = None,
+                         notices: Optional[dict] = None) -> dict:
         today = today or date.today()
         effective = recurring.effective(row)
         c = {key: effective.get(key) for key in CONTRACT_FIELDS}
@@ -1454,13 +1603,16 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         account = accounts.get(c["account_id"])
         c["account_name"] = account["name"] if account else None
         c["account_shared"] = bool(account and account["shared"])
+        c["price_notice"] = (notices if notices is not None else price_notices(today)).get(c["id"])
         return c
 
     @app.get("/api/contracts")
     def list_contracts():
         cats = Categories.load(db)
         accounts = {a["id"]: a for a in db.all("SELECT id, name, shared FROM accounts")}
-        items = [contract_payload(r, cats, accounts) for r in db.all("SELECT * FROM contracts ORDER BY direction, ABS(amount_cents) DESC")]
+        notices = price_notices(date.today())
+        items = [contract_payload(r, cats, accounts, notices=notices)
+                 for r in db.all("SELECT * FROM contracts ORDER BY direction, ABS(amount_cents) DESC")]
         active = [c for c in items if c["user_state"] not in ("ignored", "cancelled") and c["status"] != "ended"]
         return {
             "items": items,
@@ -1482,7 +1634,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         accounts = {a["id"]: a for a in db.all("SELECT id, name, shared FROM accounts")}
         c = contract_payload(row, cats, accounts)
         c["bookings"] = [{"id": b["id"], "booking_date": b["booking_date"], "amount_cents": b["amount_cents"],
-                          "sender_text": b["purpose"] or ""}
+                          "sender_text": mask_ibans_in_text(b["purpose"] or "")}
                          for b in db.all("SELECT id, booking_date, amount_cents, purpose FROM transactions WHERE contract_id=? "
                                          "ORDER BY booking_date DESC", (contract_id,))]
         c["upcoming"] = [d.isoformat() for d in recurring.occurrences(row, date.today(), date.today() + timedelta(days=370), date.today())][:6]
@@ -1598,9 +1750,68 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         refresh_insights(db)
         return {"ok": True}
 
+    def contract_from_booking(data: dict) -> dict:
+        """„Als Vertrag markieren“ (api-contract §3.7): a contract made from one booking. Copies name, amount, direction,
+        account, category and merchant key; the booking (and, from the next refresh on, the later ones of the same
+        merchant and account within ±20 %) belongs to it."""
+        if set(data) - {"from_transaction", "interval", "name", "next_date", "direction"}:
+            raise ValueError("Dieses Feld lässt sich hier nicht ändern.")
+        tx_id = data.get("from_transaction")
+        if isinstance(tx_id, bool) or not isinstance(tx_id, int):
+            raise HTTPException(404, "Buchung nicht gefunden.")
+        tx = db.one("SELECT * FROM transactions WHERE id=?", (tx_id,))
+        if tx is None:
+            raise HTTPException(404, "Buchung nicht gefunden.")
+        if tx["is_transfer"]:
+            raise ValueError("Eine Buchung zwischen deinen Konten ist kein Vertrag.")
+        if tx["excluded"]:
+            raise ValueError("Diese Buchung ist nicht mitgezählt. Zähl sie erst wieder mit.")
+        if not tx["amount_cents"]:
+            raise ValueError("Diese Buchung hat keinen Betrag.")
+        interval = data.get("interval") or "monthly"
+        if interval not in recurring.BY_KEY:
+            raise ValueError("Unbekannter Rhythmus.")
+        name = " ".join(data["name"].split()) if isinstance(data.get("name"), str) else ""
+        name = name or mask_ibans_in_text(tx["merchant"] or "") or mask_ibans_in_text(tx["counterparty"] or "")[:80] \
+            or "Vertrag"
+        if len(name) > 80:
+            raise ValueError("Der Name darf höchstens 80 Zeichen lang sein.")
+        direction = "in" if tx["amount_cents"] > 0 else "out"
+        wanted = data.get("direction")
+        if wanted not in (None, "in", "out") or (wanted is not None and wanted != direction):
+            raise ValueError("Die Richtung passt nicht zu dieser Buchung.")
+        if direction == "in" and wanted != "in":
+            # An income becomes a contract only when the page says so (salary and other regular income).
+            raise ValueError("Diese Buchung ist eine Einnahme. Bitte „Einnahme“ wählen.")
+        booked = date.fromisoformat(tx["booking_date"])
+        due_day = booked.day if recurring.BY_KEY[interval].months else None
+        if data.get("next_date") not in (None, ""):
+            next_date = parse_date(str(data["next_date"]))
+            if not next_date:
+                raise ValueError("Bitte ein gültiges nächstes Datum angeben.")
+        else:
+            next_date = recurring.next_due(booked, recurring.BY_KEY[interval], due_day, direction).isoformat()
+        next_date = recurring.next_on_or_after({"interval": interval, "next_date": next_date, "direction": direction,
+                                                "due_day": due_day}, date.today()) or next_date
+        now = utcnow()
+        with db.transaction():
+            new_id = db.execute(
+                """INSERT INTO contracts(key, name, merchant_key, direction, interval, amount_cents, next_date, first_date,
+                                         last_date, status, category_id, account_id, manual, occurrences, due_day,
+                                         created_at, updated_at)
+                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, 1, 1, ?, ?, ?)""",
+                (f"manual:{secrets.token_hex(6)}", name, tx["merchant_key"], direction, interval, tx["amount_cents"],
+                 next_date, tx["booking_date"], tx["booking_date"], tx["category_id"], tx["account_id"], due_day, now, now),
+            ).lastrowid
+            db.execute("UPDATE transactions SET contract_id=?, updated_at=? WHERE id=?", (new_id, now, tx_id))
+        refresh(db)  # links the later bookings of this merchant and fills dates and price history
+        return {"id": new_id}
+
     @app.post("/api/contracts")
     async def create_contract(request: Request):
         data = await json_object(request)
+        if "from_transaction" in data:
+            return contract_from_booking(data)
         cents = parse_amount(str(data.get("amount") or ""))
         interval = str(data.get("interval") or "monthly")
         next_date = parse_date(str(data.get("next_date") or ""))
@@ -1638,7 +1849,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.delete("/api/contracts/{contract_id}")
     def delete_contract(contract_id: int):
-        db.execute("DELETE FROM contracts WHERE id=? AND manual=1", (contract_id,))
+        with db.transaction():
+            if db.execute("DELETE FROM contracts WHERE id=? AND manual=1", (contract_id,)).rowcount:
+                db.execute("UPDATE transactions SET contract_id=NULL WHERE contract_id=?", (contract_id,))
         return {"ok": True}
 
     @app.get("/api/contracts/{contract_id}/letter")
@@ -1660,7 +1873,11 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         until = f" zum {format_date_de(term_end)}" if term_end else " zum nächstmöglichen Zeitpunkt"
         # No owner address is stored (security-model §3.21): the owner fills in his own lines.
         provider_lines = (c.get("provider_address") or "").splitlines() or ["[Anschrift des Anbieters]"]
-        recipient = last.get("counterparty") or c["name"]
+        # Paid through PayPal, Klarna & Co.: the letter goes to the provider itself, never to the payment service, and
+        # it does not revoke the payment service's mandate (that would stop every other payment through it).
+        merchant = normalize_merchant(last.get("counterparty") or "", last.get("purpose") or "")
+        via = merchant.via or payment_processor(last.get("counterparty") or "")
+        recipient = (c.get("user_name") or c["name"]) if via else (last.get("counterparty") or c["name"])
         # The owner often starts the address with the company's name: then that name is not written twice.
         recipient_lines = [] if _same_line(provider_lines[0], recipient) else [recipient]
         if reason == "price":
@@ -1675,7 +1892,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             *body,
             "Bitte bestätigen Sie mir die Kündigung und das Vertragsende schriftlich.",
         ]
-        if last.get("mandate_ref"):
+        if last.get("mandate_ref") and not via:
             lines.append(f"Das SEPA-Lastschriftmandat (Mandatsreferenz {last['mandate_ref']}) widerrufe ich zum Vertragsende.")
         lines += ["Einer Nutzung meiner Daten für Werbung oder Rückgewinnung widerspreche ich.", "", "Mit freundlichen Grüßen", "", owner]
         subject = f"Kündigung {c['name']}" + (f" ({number})" if number else "")
@@ -2052,16 +2269,22 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         if not parsed.transactions:
             raise ValueError(" ".join(parsed.warnings) or "Keine Buchungen gefunden.")
         if account_id:
-            if not db.scalar("SELECT 1 FROM accounts WHERE id=?", (account_id,)):
+            target = db.one("SELECT demo FROM accounts WHERE id=?", (account_id,))
+            if target is None:
                 raise ValueError("Konto nicht gefunden.")
+            if target["demo"]:
+                # Removing the sample data deletes its accounts: real bookings never go there (api-contract §3.15).
+                raise ValueError(DEMO_ACCOUNT_REFUSED)
         else:
+            # The automatic recognition only ever picks a real account, never one of the sample household.
             row = None
             if parsed.iban:
-                row = db.one("SELECT id FROM accounts WHERE iban=?", (normalize_iban(parsed.iban),))
+                row = db.one("SELECT id FROM accounts WHERE iban=? AND demo=0", (normalize_iban(parsed.iban),))
             if row is None and parsed.card:
-                row = db.one("SELECT id FROM accounts WHERE external_id=? OR name LIKE ?", (f"csv:{parsed.card}", f"%{parsed.card[-4:]}%"))
+                row = db.one("SELECT id FROM accounts WHERE (external_id=? OR name LIKE ?) AND demo=0",
+                             (f"csv:{parsed.card}", f"%{parsed.card[-4:]}%"))
             if row is None and parsed.format == "traderepublic":
-                row = db.one("SELECT id FROM accounts WHERE institution='Trade Republic' AND type='giro' LIMIT 1")
+                row = db.one("SELECT id FROM accounts WHERE institution='Trade Republic' AND type='giro' AND demo=0 LIMIT 1")
             if row is None:
                 name = parsed.name or parsed.label
                 if parsed.iban and parsed.iban[-4:] not in name:
@@ -2089,7 +2312,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             depot = holdings["account_id"]
             warnings += holdings["warnings"]
         stats = refresh(db)
-        return {"format": parsed.label, "account_id": account_id, **result, "warnings": warnings,
+        return {"format": parsed.label, "account_id": account_id, **result,
+                "warnings": [mask_ibans_in_text(w) for w in warnings],
                 "contracts": stats["contracts"]["contracts"], "depot_account_id": depot}
 
     # No export over the network (security-model §3.13): the CSV export is `kassensturz export` in the
@@ -2097,19 +2321,24 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.get("/api/backup/status")
     def backup_status():
-        """„Sicherungen legt der Mac jeden Tag verschlüsselt an. Letzte: <Datum>.“ No file names, no paths."""
+        """„Sicherungen legt der Mac jeden Tag verschlüsselt an. Letzte: 1. Dez., 3:02 Uhr.“ No file names, no paths,
+        no command inside a text: the command to copy is `command` / `export_command` (api-contract §3.15)."""
         info = backup_module.status(db, state.config.backups)
         last = info["last_at"]
-        if not info["set_up"]:
-            text = "Die verschlüsselten Sicherungen sind noch nicht eingerichtet. Am Mac im Terminal: kassensturz sicherung"
+        command = None
+        if state.config.test_instance:
+            text = selfcheck.BACKUPS_ONLY_ON_MAC
+        elif not info["set_up"]:
+            text = "Die verschlüsselten Sicherungen sind noch nicht eingerichtet. Richte sie einmal am Mac ein."
+            command = selfcheck.BACKUP_COMMAND
         elif last:
-            moment = datetime.fromisoformat(last.replace("Z", "+00:00")).astimezone()
-            text = f"Sicherungen legt der Mac jeden Tag verschlüsselt an. Letzte: {moment.strftime('%d.%m.%Y, %H:%M')} Uhr."
+            moment = datetime.fromisoformat(last.replace("Z", "+00:00"))
+            text = f"Sicherungen legt der Mac jeden Tag verschlüsselt an. Letzte: {format_moment_de(moment)}."
         else:
             text = "Sicherungen legt der Mac jeden Tag verschlüsselt an. Es gibt noch keine."
         return {"set_up": info["set_up"], "last_at": last, "count": info["count"],
-                "old_password_count": len(info["old_key_files"]), "text": text,
-                "export_text": "Export am Mac: Terminal → kassensturz export"}
+                "old_password_count": len(info["old_key_files"]), "text": text, "command": command,
+                "export_text": "Eine Tabelle aller Umsätze erstellst du am Mac.", "export_command": "kassensturz export"}
 
     @app.get("/api/mail/status")
     def mail_status():
@@ -2234,6 +2463,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         auto = keychain_module.status(db, state.keychain)
         values["auto_unlock"] = auto["on"]
         values["auto_unlock_text"] = auto["text"]
+        values["auto_unlock_command"] = auto["command"]  # the Terminal command to switch it, or null
         # Without the macOS user name (security-model §3.23); there is no Apple Pay file setting any more (§3.15).
         values["data_dir"] = home_relative(state.config.data_dir)
         values["version"] = PROGRAM_VERSION  # read-only: the program version, for the Einstellungen footer

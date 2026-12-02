@@ -198,7 +198,7 @@ def test_tailnet_lock_off_blocks_until_the_owner_decides_in_setup(mac):
     service.run_full()
     result = service.results["tailnet_lock"]
     assert result.status == "fail" and service.blocked() == "tailnet_lock"
-    assert "kassensturz setup" in result.fix  # the way out is named
+    assert result.command == "kassensturz setup" and result.fix  # the way out is named (plain fix + command)
     _accept_without_tailnet_lock(mac.home)
     service.run_full()
     result = service.results["tailnet_lock"]
@@ -398,11 +398,13 @@ def test_red_results_show_and_push_weekly_but_never_block(mac):
     with gate_client(app) as c:
         c.post("/api/auth/login", json={"password": "ein-ganz-neues-passwort"}, headers=H)
         red = c.get("/api/overview").json()["security"]["red"]
-        assert [r["id"] for r in red] == ["migration"] and "umstieg erledigt" in red[0]["fix"]
+        assert [r["id"] for r in red] == ["migration"] and red[0]["command"] == "kassensturz umstieg erledigt"
+        assert red[0]["fix"] and "kassensturz" not in red[0]["fix"]
         status = c.get("/api/security/status").json()
         assert status["red"] == 1 and status["mode"] == "mac"
         assert set(status) == {"mode", "checks", "red", "warnings", "devices", "devices_note"}
-        assert all(set(item) == {"id", "status", "title", "detail", "fix", "effect", "neutral"} for item in status["checks"])
+        assert all(set(item) == {"id", "status", "title", "detail", "fix", "command", "details", "effect", "neutral"}
+                   for item in status["checks"])
         assert [item["id"] for item in status["checks"]] == [s.id for s in selfcheck.SPECS if not s.terminal_only]
 
 
@@ -514,7 +516,7 @@ def test_the_backup_check(mac):
     old = backup.new_key_pair("altes-passwort-123")
     (mac.config.backups / "kassensturz-2026-01-01.kbak").write_bytes(backup.encrypt(b"alt", old))
     result = selfcheck.check_backup(env)
-    assert result.status == "warn" and "altem Passwort" in result.detail
+    assert result.status == "warn" and "früheren Passwort" in result.detail and result.command == "kassensturz sicherung"
 
 
 def test_outside_mac_mode_nothing_blocks_and_only_database_checks_run(tmp_path):
@@ -627,7 +629,8 @@ def test_old_copies_are_found_in_the_terminal(mac):
     (old / "pyproject.toml").write_text('[project]\nname = "kassensturz"\n')
     env = selfcheck.Env(config=mac.config, db=mac.db, tools=tools(mac.responses), home=mac.home, terminal=True)
     result = selfcheck.check_old_copies(env)
-    assert result.status == "warn" and "~/Downloads/kassensturz-main" in result.detail
+    assert result.status == "warn" and "~/Downloads/kassensturz-main" in result.details
+    assert result.command == "kassensturz alte-kopien" and "Downloads" not in result.detail
 
 
 def test_every_check_has_a_german_title_and_a_function():
@@ -646,7 +649,9 @@ def test_the_packages_check_compares_with_the_lockfile(tmp_path):
     assert selfcheck.check_packages(env, lock).status == "ok"
     lock.write_text(f'version = 1\n[[package]]\nname = "{name}"\nversion = "0.0.1"\n')
     result = selfcheck.check_packages(env, lock)
-    assert result.status == "warn" and "fastapi" in result.detail
+    assert result.status == "warn" and result.detail == "Ein Programmteil hat nicht die geprüfte Version."
+    assert result.fix == "Aktualisiere Kassensturz einmal am Mac." and result.command == "kassensturz update"
+    assert result.details == f"Abweichend: fastapi {version} statt 0.0.1 (festgelegt in uv.lock)."
     assert selfcheck.check_packages(env, tmp_path / "fehlt.lock").status == "unknown"
 
 
@@ -672,3 +677,179 @@ def test_the_report_file_never_follows_a_link(mac, tmp_path):
 def test_paths_are_absolute_tools():
     for name in ("FDESETUP", "LSOF", "TMUTIL", "DSCL", "PS", "LAUNCHCTL"):
         assert Path(getattr(macos, name)).is_absolute()
+
+
+# -- B06: every self-check, keychain and backup text is plain German (build-plan §1.2, api-contract §3.19) ----------
+
+PLAIN_FORBIDDEN = ('.lock', '.command', '.json', '.plist', '.sb', 'pytest', 'uv.', 'Arbeitsspeicher', 'POST', 'JSON',
+                   'Terminal:', 'kassensturz ')
+
+
+def _assert_plain(result_or_dict, where=""):
+    item = result_or_dict.as_dict() if hasattr(result_or_dict, "as_dict") else result_or_dict
+    for key in ("detail", "fix"):
+        for token in PLAIN_FORBIDDEN:
+            assert token not in (item.get(key) or ""), (where, item["id"], key, token, item.get(key))
+    command = item.get("command")
+    assert command is None or selfcheck.COMMAND.fullmatch(command), (where, item["id"], command)
+    assert isinstance(item.get("details"), str)
+    if item["status"] in ("fail", "unknown") and SPEC_ORDER(item["id"]) >= 0 and selfcheck.SPEC[item["id"]].effect == "block":
+        assert item["fix"], (where, item["id"])  # a block always names the way out
+
+
+def _all_results(mac) -> list:
+    """Every check in every state the recorded tool outputs produce."""
+    from kassensturz import backup
+    from kassensturz.security import Security
+
+    out = []
+
+    def collect(where, responses=None, **service_args):
+        if responses is not None:
+            mac.responses.clear()
+            mac.responses.update(responses)
+        service = mac.service(**service_args)
+        out.extend((where, r) for r in service.run_full())
+        out.extend((where, r) for r in selfcheck.run(service.env(), ["old_copies"]))
+
+    base = perfect_mac()
+    collect("perfect", dict(base))
+    for case, (_check_id, changes) in BLOCK_CASES.items():
+        collect(case, {**base, **changes})
+    collect("garbled", {prefix: reply("§§§ unerwartete Ausgabe §§§\n") for prefix in base})
+    collect("missing", {})
+    peers = {"a": node(IPHONE, "iphone-von-max"), "b": node(IPAD, "ipad"),
+             "c": node({"stable_id": "nFREMD", "ips": ["100.101.102.170"]}, "nachbar", UserID=2),
+             "d": node({"stable_id": "nNEWMAC", "ips": ["100.101.102.150"]}, "work-laptop", OS="macOS")}
+    soon = {**json.loads(status_json())["Self"],
+            "KeyExpiry": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3 * 86400))}
+    collect("peers_and_key", {**base, (TS, "status", "--json"): status_json(peers=peers, self_node=soon)})
+    collect("lock_locked_out", {**base, (TS, "lock", "status", "--json"): json.dumps({"Enabled": True,
+                                                                                    "NodeKeySigned": False})})
+    _accept_without_tailnet_lock(mac.home)
+    collect("lock_waived", {**base, (TS, "lock", "status", "--json"): json.dumps({"Enabled": False})})
+    mac.canary = "readable"
+    collect("canary_readable", dict(base))
+    mac.canary = "missing"
+    collect("canary_missing", dict(base))
+    mac.canary = "denied"
+    # Database states: open migration to-dos, an unfinished Notfall-Sperre, a removed connector, a key file,
+    # an expiring consent, backups with an old password and a failed run.
+    mac.db.set_setting("security_migration", {"completed": True, "todos": [
+        {"id": "tr", "text": "Trade Republic abmelden", "urgent": True, "done": False}]})
+    mac.db.execute("INSERT INTO connections(id, type, name, config, status, created_at, consent_until) "
+                   "VALUES(1, 'enablebanking', 'DKB', '{}', 'ok', '2026-01-01', ?)",
+                   (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3 * 86400)),))
+    mac.db.set_setting("emergency", {"since": "2026-12-01T10:00:00Z", "by": "app", "steps": {"bank": "not_revoked"},
+                                     "bank_pending": [1]})
+    (mac.config.data_dir / ".vaultkey").write_text("alt")
+    old = mac.home / "Downloads" / "kassensturz-main"
+    old.mkdir(parents=True)
+    (old / "pyproject.toml").write_text('[project]\nname = "kassensturz"\n')
+    db_file = mac.config.data_dir / "kassensturz.sqlite"
+    db_file.write_bytes(b"x")
+    os.chmod(db_file, 0o644)
+    Security(mac.db).set_password("ein-ganz-neues-passwort")
+    assert backup.setup_interactive(mac.db, mac.config.data_dir, password="ein-ganz-neues-passwort",
+                                    say=lambda _t: None) == 0
+    (mac.config.backups / "kassensturz-2026-01-01.kbak").write_bytes(
+        backup.encrypt(b"alt", backup.new_key_pair("altes-passwort-123")))
+    state = mac.db.get_setting(backup.STATE) or {}
+    mac.db.set_setting(backup.STATE, {**state, "last_error": backup.NOT_SET_UP})
+    collect("database_states", dict(base))
+    # The Terminal run: no LaunchAgent, then one without sandbox; the packages and mail rows.
+    env = selfcheck.Env(config=mac.config, db=mac.db, tools=tools(mac.responses), home=mac.home, terminal=True)
+    out.extend(("terminal", r) for r in selfcheck.run(env, selfcheck.ids_for("mac", terminal=True)))
+    agents = mac.home / "Library" / "LaunchAgents"
+    agents.mkdir(parents=True, exist_ok=True)
+    (agents / "de.kassensturz.server.plist").write_bytes(plistlib.dumps({"ProgramArguments": ["/x/python"]}))
+    (agents / "de.kassensturz.mail.plist").write_bytes(plistlib.dumps({"ProgramArguments": ["/x/python", "abholen"]}))
+    config_dir = mac.home / ".config" / "kassensturz"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    (config_dir / "yahoo.json").write_text(json.dumps({"format": "kassensturz-yahoo", "version": 1,
+                                                       "address_masked": "m…@yahoo.de",
+                                                       "configured_at": "2026-11-01T10:00:00+00:00"}))
+    out.extend(("terminal_unsandboxed", r) for r in selfcheck.run(env, selfcheck.ids_for("mac", terminal=True)))
+    for result in (selfcheck.check_packages(env, mac.home / "fehlt.lock"),):
+        out.append(("packages_missing", result))
+    return out
+
+
+def test_every_self_check_text_is_plain_german(mac, tmp_path):
+    results = _all_results(mac)
+    seen = {(r.id, r.status) for _where, r in results}
+    assert len(seen) >= 45, sorted(seen)  # many states really ran
+    for where, result in results:
+        _assert_plain(result, where)
+    # The service's own fallbacks: not yet checked, a crashed check, blocked-mode explanation.
+    service = mac.service()
+    for item in service.snapshot():
+        _assert_plain(item, "snapshot")
+    _assert_plain(selfcheck.run(service.env(), ["mode"])[0], "run")
+    # Outside the Mac: dev mode and the test copy.
+    for mode in ("dev", "test-instance"):
+        config = Config(data_dir=tmp_path / mode, mode=mode)
+        config.data_dir.mkdir()
+        db = Database(":memory:")
+        other = selfcheck.SelfCheckService(config, db, tools=tools({}), home=tmp_path, me="max")
+        for item in other.snapshot():
+            _assert_plain(item, mode)
+        db.close()
+
+
+def test_the_test_copy_backup_row_is_a_neutral_note(tmp_path):
+    db = Database(":memory:")
+    config = Config(data_dir=tmp_path, mode="test-instance")
+    rows = {r["id"]: r for r in selfcheck.SelfCheckService(config, db, tools=tools({}), home=tmp_path, me="x").snapshot()}
+    assert rows["backup"] == {**rows["backup"], "status": "ok", "neutral": True,
+                              "detail": "Sicherungen gibt es nur in deiner Mac-Installation.", "fix": "", "command": None}
+    assert rows["mode"]["status"] == "warn" and rows["mode"]["command"] is None  # outside mac mode `mode` stays warn
+    db.close()
+
+
+def test_the_dev_mode_row_names_the_installer_only_in_the_details(tmp_path):
+    db = Database(":memory:")
+    row = next(r for r in selfcheck.SelfCheckService(Config(data_dir=tmp_path), db, tools=tools({}), home=tmp_path,
+                                                     me="x").snapshot() if r["id"] == "mode")
+    assert row["detail"] == ("Das ist eine Entwicklungsversion. Verbinde hier nie echte Konten – deine echte Installation "
+                             "läuft auf deinem Mac.")
+    assert "install-mac.command" in row["details"] and row["status"] == "warn"
+    db.close()
+
+
+def test_keychain_and_backup_texts_are_plain_german(tmp_path, monkeypatch):
+    from kassensturz import keychain
+
+    fast_scrypt(monkeypatch)
+    monkeypatch.delenv("KASSENSTURZ_INITIAL_PASSWORD", raising=False)
+    for text in (keychain.UNAVAILABLE, keychain.TEXT_ON, keychain.TEXT_OFF, keychain.TEXT_BROKEN):
+        for token in PLAIN_FORBIDDEN:
+            assert token not in text, (token, text)
+    assert keychain.UNAVAILABLE == ("Auf diesem Computer gibt es keinen Schlüsselbund. Nach jedem Neustart musst du dich "
+                                    "einmal anmelden, bevor Kassensturz wieder abruft oder Mitteilungen schickt.")
+    for command in (keychain.COMMAND_ON, keychain.COMMAND_OFF):
+        assert selfcheck.COMMAND.fullmatch(command)
+    for test_instance in (False, True):
+        data = tmp_path / str(test_instance)
+        data.mkdir()
+        db = Database(":memory:")
+        app = create_app(Config(data_dir=data, test_instance=test_instance, backup_dir=tmp_path / f"b{test_instance}"),
+                         db=db, scheduler=False)
+        with TestClient(app) as c:
+            if test_instance:
+                assert c.post("/api/auth/login", json={"password": "kassensturz-demo"}, headers=H).status_code == 200
+            else:
+                assert c.post("/api/auth/setup", json={"password": "lang-genug-1"}, headers=H).status_code == 200
+            body = c.get("/api/backup/status").json()
+            for key in ("text", "export_text"):
+                for token in PLAIN_FORBIDDEN:
+                    assert token not in body[key], (test_instance, key, token)
+            assert body["export_command"] == "kassensturz export"
+            if test_instance:
+                assert body["text"] == "Sicherungen gibt es nur in deiner Mac-Installation." and body["command"] is None
+            else:
+                assert body["command"] == "kassensturz sicherung" and "noch nicht eingerichtet" in body["text"]
+            settings = c.get("/api/settings").json()
+            assert settings["auto_unlock_text"] == keychain.UNAVAILABLE and settings["auto_unlock_command"] is None
+            assert c.patch("/api/settings", json={"auto_unlock_command": "x"}, headers=H).status_code == 400  # read-only
+        db.close()
