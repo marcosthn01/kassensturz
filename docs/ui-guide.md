@@ -138,6 +138,9 @@ Unchanged: `html`, `raw`, `esc`, `mount`, `on(root, type, selector, fn)`, `$`, `
 | `setHeroExplain(root, text \| null)` | temporary explain text while scrubbing; `null` restores the original nodes (a second line stays) |
 | `section({title, link: {label, href, aria}, count, body, foot, id, cls})` | `.section` with head and footer. `link.aria`: a longer name that **starts with the visible words** („Alle" → „Alle Zahlungen der nächsten 7 Tage", WCAG 2.5.3) |
 | `group(rows, {footer, tag, cls})` | inset grouped list |
+| `fitAmounts(root)` | QA-05: a `.hero-value`, `.tile .value` or `.sheet-amount` wider than its box gets a smaller font until it fits (≥ 12 px); never „…" on an amount. The shell runs it after every render and on resize; call it yourself after redrawing content in place |
+| `demoAllowed(state)` | OWN-01: may this installation offer sample data? `shellState.demo_allowed` (GET /api/onboarding; false on the owner's Mac); without the field only a test copy. Never show „Beispieldaten laden/ansehen" when false |
+| `dateField({id, name, label, value, required, min, max})` | the German date row; `min`/`max` ("YYYY-MM-DD") are the range the server accepts (QA-14) |
 | `groupHead(title, {end, cls, id})` | the head above a group (day heads, categories, buckets) with `end` text at the right; looks like `.group-head` and is a level-3 heading (`role="heading" aria-level="3"`). Every group head is one |
 | `dateField({id, name, label, value, required})` | a date row: the value as German text („2. Dez.") with the native date input laid over it, transparent, so an iPhone in English never shows „12/02/2026"; a tap opens the picker. Use it instead of a bare `<input type="date">` in sheets |
 | `fitMetas(root)` | drops the last „ · " segment of a one-line row meta when less than about three letters of it would show (never a meta that ends in a lone „…"). The shell runs it after every render; call it after you add rows yourself |
@@ -239,7 +242,18 @@ What happens by itself (do not build it again in a page):
 - A real navigation sets `document.title` to „{h1} – Kassensturz" and moves the focus to the new page's
   title (or ‹ back on a detail page), unless the tab bar or sidebar keeps it. `app.refresh()` puts the focus
   back on the control that had it.
-- After 300 ms without content the new view shows a centred spinner (never an empty page). Requests time
+- After 300 ms without content the new view shows a centred spinner (never an empty page). It sits exactly where the
+  boot spinner of `index.html` sits (fixed, centred, 28 px), and the first view after login starts with it, so there is
+  one spinner from start to the first page (QA-18).
+- An in-page notice that says „Keine Verbindung …" (and the shell's own offline notice) tries again by itself: on
+  `online`, when the app comes back to the front and every 30 s while it shows. The shell taps the page's own retry
+  button (`[data-retry]`, `[data-shell-retry]`, `[data-bk-retry]`, `[data-action=bu-retry]`, `[data-action=vt-retry]`);
+  a script click is no activity of the owner. Use one of these for a new page's retry.
+- A page whose render throws keeps a way out (QA-03): the shell draws the route's title with ‹ back (or „Fertig")
+  and „Erneut versuchen". Pages catch their own load errors and show their header and an error card.
+- `document.title` is „Kassensturz" on the lock, login and blocked screens and after every wipe (RT3-03).
+- Face ID / password autofill (SW-08): a password that arrives in one piece (≥ 12 characters, not typed) sends the
+  login or unlock form once by itself; after a failure only again once the field was emptied. Requests time
   out (8 s passive, 20 s normal, 120 s uploads and syncs) into the usual offline error, so „Mac nicht
   erreichbar" shows within about ten seconds. A page module that cannot be loaded shows the offline notice
   (Mac unreachable), reloads (a new version is on the Mac) or „Diese Seite ließ sich nicht laden." – never
@@ -362,11 +376,13 @@ New: `eurWhole(cents, {sign})` „1.991 €" · `eurAxis(cents)` „28 Tsd. €"
 `dateShortDE(iso)` „23. Dez." (year only if not this year) · `relDay(iso)` „heute … in 3 Tagen", else the date ·
 `weekdayShort(iso)` „Mi." · `dayHead(iso)` „Heute, Di. 1. Dez." · `periodLabel(start, end)` „27. Nov. – 23. Dez." ·
 `pctWords(ratio, {more, less})` „12 % weniger" („genauso viel" at 0) · `timeHM(isoUtc)` „9:12" ·
-`agoShort(isoUtc)` „vor 2 Std." · `maskIban(iban)` „DE…1234" · `todayISO()` · `monthShortDE("2026-09")` „Sept."
+`agoShort(isoUtc)` „vor 2 Std." · `maskIban(iban)` „DE…1234" · `todayISO()` (the Mac's day once the shell ran
+`setToday(onboarding.today)`, QA-19; relDay, dayHead and the year in dateShortDE follow it) · `monthShortDE("2026-09")` „Sept."
 („Jan.", „März", „Juli": the server's `label_short`, for month axes; Intl's stand-alone form drops the dot).
 Unchanged: `eur(cents, {sign, round})`, `eurParts`, `dateDE`, `dateShort`, `dayLabel`, `relativeDays`,
 `monthLabel`, `shiftMonth`, `currentMonth`, `pct` (now with a no-break space), `timeAgo`, `parseEuro`,
-`centsToInput`, `INTERVALS`, `ACCOUNT_TYPES`, `MONTHS`, `WEEKDAYS`. Minus is always U+2212.
+`centsToInput`, `INTERVALS`, `ACCOUNT_TYPES`, `MONTHS`, `WEEKDAYS`. Minus is always U+2212, and there is never a
+„−0,00 €" (QA-09). `eurAxis` and the chart axes: „0 €" for zero, then „Tsd. €", from 1 Mio. „Mio. €", from 1 Mrd. „Mrd. €".
 
 ## 7. Shared pieces (`lib/shared.js`, `lib/onboarding.js`)
 
@@ -387,10 +403,19 @@ Unchanged: `eur(cents, {sign, round})`, `eurParts`, `dateDE`, `dateShort`, `dayL
   Buchung heißt dann so." –, all bookings of the merchant, delete). Receipts (`tx.emails[]`): receipt glyph, the
   `subject_text` under the label „Betreff (Text des Absenders)" (third-party text, as text only), meta „E-Mail
   von {sender_domain} · {date}". Resolves on close.
-- `budgetTotal(data)` → `{available, spent, left, count}`: the budget sum exactly as `GET /api/budgets` `total`
-  gives it (nested budgets once); counts only the budgets that stand on their own when `total` is missing.
-  `budgetWords(b)` → `{left, leftText: „noch 122 € übrig" | „33 € drüber", ofText: „487 von 650 €", meta}`:
-  the words of one budget, the same on every page (whole euros).
+- `budgetTotal(data)` → `{available, spent, left, count}`: equal to the rows (D01) – the server's `total` when its
+  items carry `refunded` (spending clamped at 0), else the budgets that stand on their own added up here with the same
+  clamped numbers their rows show. `budgetWords(b)` → `{left, leftText: „noch 122 € übrig" | „33 € drüber", ofText:
+  „487 von 650 €", meta}`: the words of one budget, the same on every page (whole euros); „60 € erstattet" from
+  `refunded`. `budgetSummaryRow({count, left, over, warn, cls})`: the one summary row of the Übersicht and Ausgaben
+  („Alle 4 Budgets · zusammen noch 1.317 € übrig · im Plan", D08).
+- `txTitle(tx)`: the row and sheet title – merchant, counterparty or „Unbekannt"; a transfer with
+  `transfer_account_name` reads „Auf DKB Tagesgeld" / „Von DKB Girokonto" (SW-12). Rows dated after the Mac's today
+  read „geplant · …" (QA-14).
+- Booking sheet (round 3): a switch is held while it saves and shows the stored position again when the save failed
+  (QA-01); „Fertig" closes only when the note is saved (or unchanged) – else the text stays with an inline error, and a
+  save already on its way is reused (QA-02); „Für alle N" ends in one toast with „Rückgängig" (`undo_id`,
+  POST /api/transactions/learn-undo, SW-09); „Aufteilen" and „Als Vertrag merken" are their own group (D19).
 - `staleText(lastSyncAt)` → „Umsätze seit 3 Tagen nicht aktualisiert." / „… seit gestern …" / „Zuletzt
   aktualisiert: heute, 9:12." (calendar days, local time; "" for a missing or future time) ·
   `attentionMeta(connection)` → `staleText(last_sync_at)`, else the server's `error` / `error_text`.
@@ -414,7 +439,8 @@ Unchanged: `eur(cents, {sign, round})`, `eurParts`, `dateDE`, `dateShort`, `dayL
   `macHelpButton(cmd)` is that button alone (pass the command of the block beside it), `macCommand(value)` → the command or `null` (only
   `kassensturz …` words). One delegated listener copies and opens the sheet, also on the shell's blocked screens.
   Never write a command into a sentence, a footer or a row meta.
-- `showWelcome({replay})` → `"connect"`\|`"demo"`\|`"later"` · `showHomeScreenHelp()` → `"now"`\|`"later"` ·
+- `showWelcome({replay})` → `"connect"`\|`"demo"`\|`"later"` (without `demoAllowed()` the second button is „Später")
+  · `showHomeScreenHelp()` → `"now"`\|`"later"` ·
   `isIOSSafariNotInstalled()`. The shell shows the welcome once after login (server flag `intro_seen`).
 
 ## 8. Class catalogue (markup without a helper)

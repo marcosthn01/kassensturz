@@ -1388,9 +1388,9 @@ nicht gelesen werden.").
 → `{format: string, account_id: int, created: bool, inserted: int, skipped: int, warnings: string[], contracts: int,
 depot_account_id: int|null, accounts: [{id: int, name: string, created: bool, inserted: int, skipped: int}]}`
 (`created`: a new account was made for the file). `accounts` lists every account the file went into, for **every**
-format (one entry for a single-account file; `name` masked like every account name, §2.2); `account_id`, `created`,
-`inserted` and `skipped` at the top are the first account's and the sums over all (`inserted`/`skipped`), so a page
-that shows only the top fields stays right. Show „{inserted} neue Buchungen in {n} Konten“ when `accounts` has more
+format (one entry for a single-account file; `name` masked like every account name, §2.2); `account_id` and `created`
+at the top are the first account's, `inserted` and `skipped` the sums over all accounts, so a page that shows only the
+top fields stays right. Show „{inserted} neue Buchungen in {n} Konten“ when `accounts` has more
 than one entry. 400 with a German reason when nothing
 could be read („Die Datei ist keine lesbare CSV-Datei. Bitte die Originaldatei aus dem Online-Banking wählen, nicht
 eine in Excel oder Numbers gespeicherte.", „Die Datei hat mehr als 50.000 Buchungen. Exportiere einen kürzeren
