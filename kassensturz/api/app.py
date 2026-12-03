@@ -1688,8 +1688,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         created = str(book["created_at"] or "")[:10] if book else ""
         if created and day < created:
             # Before its first day a withdrawal is still a Bargeld expense: the purchase would count twice (RN4-03).
-            raise ValueError(f"Dein Bargeld-Konto gibt es erst seit dem {german_day(date.fromisoformat(created))}. "
-                             "Was du davor bar bezahlt hast, zählt schon über die Abhebung.")
+            raise ValueError(cash_before_first_day(created))
         note = data.get("note")
         if note is None:
             note = ""
@@ -1719,6 +1718,12 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     def german_day(day: date) -> str:
         return f"{day.day}. {MONTHS_SHORT_DE[day.month - 1]} {day.year}"
+
+    def cash_before_first_day(created: str) -> str:
+        """RN4-03: why a cash purchase dated before the cash account's first day (`created`, YYYY-MM-DD) is refused —
+        by `POST /api/transactions` and by the CSV import into the cash account."""
+        return (f"Dein Bargeld-Konto gibt es erst seit dem {german_day(date.fromisoformat(created))}. "
+                "Was du davor bar bezahlt hast, zählt schon über die Abhebung.")
 
     @app.delete("/api/transactions/{tx_id}")
     def delete_transaction(tx_id: int):
@@ -2705,11 +2710,15 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
                 # Its balance is the sum of the whole export: it would overwrite another account's balance (RT3-02).
                 raise ValueError(TR_TARGET_REFUSED)
             check_own_iban(parts, account_id, target["iban"])
+            check_own_card(parts, target)
+            check_cash_book(parts, account_id)
+            destinations = [(part, account_id, None) for part in parts if part.transactions]
         else:
-            check_distinct_targets(parts)
+            destinations = check_distinct_targets(parts)
         with db.transaction():
-            # All or nothing (SEC4-03): a failing part takes back every account and booking of the file.
-            results = [import_part(part, account_id) for part in parts if part.transactions]
+            # All or nothing (SEC4-03): a failing part takes back every account and booking of the file. Each part goes
+            # exactly where the check above resolved it: the import never resolves again (SEC4-01).
+            results = [import_part(part, known, external) for part, known, external in destinations]
         stats = refresh(db)
         warnings: list[str] = []
         for part in parts:
@@ -2750,38 +2759,73 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             if refused:
                 raise ValueError(OTHER_ACCOUNT_REFUSED.format(masked=mask_iban(own)))
 
-    def check_distinct_targets(parts: list) -> None:
+    def check_own_card(parts: list, target: dict) -> None:
+        """SEC4-02: a credit-card file goes only into a credit account, and never into the card account an import made
+        for another card (csv:card:NNNN / csv:kreditkarte:NNNN). Raises before anything is stored."""
+        match = re.fullmatch(r"csv:(?:card|kreditkarte):(\d{4})", str(target["external_id"] or ""))
+        for part in parts:
+            if not part.transactions or part.account_type != "credit":
+                continue
+            if target["type"] != "credit" or (match and part.card_last4 and match.group(1) != part.card_last4):
+                masked = f"··{part.card_last4}" if part.card_last4 else "Kreditkarte"
+                raise ValueError(OTHER_ACCOUNT_REFUSED.format(masked=masked))
+
+    def check_cash_book(parts: list, account_id: int) -> None:
+        """RN4-03 for the import: the owner's cash book takes no bank export (a file naming an IBAN or a card number)
+        and no booking from before its first day. Raises before anything is stored."""
+        book = analysis.cash_accounts({a["id"]: a for a in db.all("SELECT * FROM accounts")}).get(0)
+        if book is None or book["id"] != account_id:
+            return
+        for part in parts:
+            if part.iban:
+                raise ValueError(OTHER_ACCOUNT_REFUSED.format(masked=mask_iban(part.iban)))
+            if part.card_last4:
+                raise ValueError(OTHER_ACCOUNT_REFUSED.format(masked=f"··{part.card_last4}"))
+        created = str(book["created_at"] or "")[:10]
+        if created and any(str(t["booking_date"]) < created for part in parts for t in part.transactions):
+            raise ValueError(cash_before_first_day(created))
+
+    def check_distinct_targets(parts: list) -> list:
         """SEC4-01: every part of a file lands in its own account; two parts that would share one (the same existing
-        account or the same new key) refuse the file before anything is stored."""
+        account or the same new key) refuse the file before anything is stored. Returns each part's destination as
+        (part, existing account id or None, external_id of the account to find or make or None): the import uses
+        exactly these, so an account an earlier part creates can never take a later part."""
         seen: set[tuple[str, object]] = set()
+        out: list = []
         for part in parts:
             if not part.transactions:
                 continue
             existing = csv_target_account(part)
             key: tuple[str, object] = ("id", existing)
+            external = None
             if existing is None:
                 external = csv_new_external(part)
                 # ensure_account would find an earlier import's account by that key.
-                found = db.scalar("SELECT id FROM accounts WHERE connection_id IS NULL AND external_id=? AND demo=0",
-                                  (external,))
-                key = ("id", found) if found is not None else ("new", external)
+                existing = db.scalar("SELECT id FROM accounts WHERE connection_id IS NULL AND external_id=? AND demo=0",
+                                     (external,))
+                key = ("id", existing) if existing is not None else ("new", external)
             if key in seen:
                 raise ValueError(FINANZGURU_SAME_ACCOUNT)
             seen.add(key)
+            out.append((part, existing, external))
+        return out
 
     def tr_cash_account(account: dict) -> bool:
         """The Trade Republic cash account a TR export may go into: made by an import, institution Trade Republic."""
         return (account["institution"] == "Trade Republic" and account["type"] == "giro"
                 and account["connection_id"] is None and str(account["external_id"] or "").startswith("csv:"))
 
-    def import_part(parsed, account_id: Optional[int]) -> dict:
-        """The bookings of one account of an export. Returns {id, created, inserted, skipped, warnings, depot}."""
+    def import_part(parsed, account_id: Optional[int], external: Optional[str] = None) -> dict:
+        """The bookings of one account of an export, into the destination resolved before the import: `account_id`,
+        or with `external` the account with that key (made now when `account_id` is None). Returns {id, created,
+        inserted, skipped, warnings, depot}."""
         created = False
-        if not account_id:
+        if external is not None:
             # The automatic recognition only ever picks a real account, never one of the sample household.
-            account_id = csv_target_account(parsed)
-            if account_id is None:
-                account_id, created = csv_new_account(parsed), True
+            created = account_id is None
+            account_id = csv_new_account(parsed, external)
+        if account_id is None:
+            raise ValueError("Konto nicht gefunden.")
         source = "finanzguru" if parsed.format == "finanzguru" else "csv"
         before_oldest = db.scalar("SELECT MIN(booking_date) FROM transactions WHERE account_id=? AND status='booked'",
                                   (account_id,))
@@ -2823,13 +2867,23 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         if parsed.iban:
             row = db.one("SELECT id FROM accounts WHERE iban=? AND demo=0 ORDER BY id LIMIT 1", (normalize_iban(parsed.iban),))
         if row is None and parsed.account_type == "credit" and parsed.card_last4:
+            # The card's own key first; another import key with the same last four digits only of a card account
+            # without IBAN (a card with an IBAN is found by its IBAN, never by its digits: SEC4-01).
+            key = f"csv:card:{parsed.card_last4}"
             row = db.one("""SELECT id FROM accounts WHERE type='credit' AND demo=0 AND connection_id IS NULL
-                            AND (external_id=? OR (external_id LIKE 'csv:%' AND substr(external_id, -4)=?)) ORDER BY id LIMIT 1""",
-                         (f"csv:card:{parsed.card_last4}", parsed.card_last4))
+                            AND (external_id=? OR (external_id LIKE 'csv:%' AND substr(external_id, -4)=?
+                                                   AND (iban IS NULL OR iban='')))
+                            ORDER BY external_id=? DESC, id LIMIT 1""",
+                         (key, parsed.card_last4, key))
         if row is None and parsed.format == "finanzguru" and not parsed.iban and parsed.account_type != "credit":
-            # A Finanzguru account without IBAN: the account an earlier Finanzguru import made for that name.
+            # A Finanzguru account without IBAN: the account an earlier Finanzguru import made for that name …
             row = db.one("SELECT id FROM accounts WHERE connection_id IS NULL AND external_id=? AND demo=0",
                          (f"csv:finanzguru:{alnum_key(parsed.name or '')[:40]}",))
+            if row is None and parsed.ref_last4:
+                # … or a Girokonto/Tagesgeld an import before round 4 keyed by the reference's last four digits
+                # (V4-back-01): found again, never a second account. A card under that key is never taken.
+                row = db.one("""SELECT id FROM accounts WHERE connection_id IS NULL AND demo=0 AND type<>'credit'
+                                AND external_id=?""", (f"csv:card:{parsed.ref_last4}",))
             return row["id"] if row else None
         if row is None and parsed.format == "traderepublic":
             row = db.one("SELECT id FROM accounts WHERE institution='Trade Republic' AND type='giro' AND demo=0 ORDER BY id LIMIT 1")
@@ -2838,24 +2892,33 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
                          (f"csv:bank:{parsed.bank or 'unbekannt'}",))
         return row["id"] if row else None
 
+    def card_external(last4: str) -> str:
+        """The key of a new card account: csv:card:{last4}, or csv:kreditkarte:{last4} when an import before round 4
+        gave that key to a Girokonto/Tagesgeld without IBAN (V4-back-01) — the card's bookings never go there.
+        csv_target_account finds csv:kreditkarte:{last4} again by its last four digits."""
+        key = f"csv:card:{last4}"
+        kind = db.scalar("SELECT type FROM accounts WHERE connection_id IS NULL AND external_id=? AND demo=0", (key,))
+        return f"csv:kreditkarte:{last4}" if kind is not None and kind != "credit" else key
+
     def csv_new_external(parsed) -> str:
         """The `external_id` of the account `csv_new_account` makes for an export."""
         if parsed.format == "finanzguru" and parsed.name:
             if parsed.iban:
                 return f"csv:{normalize_iban(parsed.iban)}"
             if parsed.card_last4:  # only a credit card (SEC4-01)
-                return f"csv:card:{parsed.card_last4}"
+                return card_external(parsed.card_last4)
             return f"csv:finanzguru:{alnum_key(parsed.name)[:40]}"
         if parsed.format == "traderepublic":
             return "csv:Trade Republic Konto"
         if parsed.account_type == "credit":
-            return f"csv:card:{parsed.card_last4}" if parsed.card_last4 else "csv:card"
+            return card_external(parsed.card_last4) if parsed.card_last4 else "csv:card"
         if parsed.iban:
             return f"csv:{normalize_iban(parsed.iban)}"
         return f"csv:bank:{parsed.bank or 'unbekannt'}"
 
-    def csv_new_account(parsed) -> int:
-        """A new account for an export. Its name never comes from the file name and never holds an IBAN."""
+    def csv_new_account(parsed, external: Optional[str] = None) -> int:
+        """A new account for an export (or the one with the key `external` resolved before the import). Its name never
+        comes from the file name and never holds an IBAN."""
         bank = parsed.bank or ""
         if parsed.format == "finanzguru" and parsed.name:
             # Finanzguru names each account („ING Extra-Konto“); an IBAN in that name is masked (account_label).
@@ -2872,7 +2935,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         else:
             name = f"{bank} Konto" if bank else "Importiertes Konto"
         name = account_label(name)
-        return ensure_account(db, connection_id=None, external_id=csv_new_external(parsed), name=name,
+        return ensure_account(db, connection_id=None, external_id=external or csv_new_external(parsed), name=name,
                               institution=bank or "Import", type=parsed.account_type, iban=parsed.iban,
                               shared=parsed.shared)
 

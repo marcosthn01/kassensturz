@@ -33,6 +33,7 @@ import tarfile
 import tempfile
 import time
 import tomllib
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -92,6 +93,9 @@ CHANGES_LEAD = "Text des Update-Autors zu {target} (nicht geprüft):"
 CHANGES_FRAME = "  │"
 CHANGES_LINES = 15
 CHANGES_WIDTH = 120
+# A framed piece is at most 76 display columns: „  │ “ + 76 = 80, the default Terminal width, so the Terminal never
+# wraps a note line and shows its rest unframed at the start of a row (SEC4-05).
+CHANGES_COLUMNS = 76
 CHANGES_MAX_BYTES = 16 * 1024
 LAST_UPDATE_CHECK = "last_update_check"
 MAC_WARNING = (
@@ -349,6 +353,28 @@ def changes_preview(root: Path) -> list:
     while lines and not lines[-1]:
         lines.pop()
     return lines
+
+
+def _columns(ch: str) -> int:
+    """The Terminal columns of one character: 2 for fullwidth/wide, 0 for a combining mark, else 1."""
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def wrap_columns(line: str, width: int = CHANGES_COLUMNS) -> list:
+    """A line in pieces of at most `width` display columns (a combining mark stays with its letter). Never empty."""
+    pieces: list = []
+    piece, used = "", 0
+    for ch in line:
+        cols = _columns(ch)
+        if piece and used + cols > width:
+            pieces.append(piece)
+            piece, used = "", 0
+        piece += ch
+        used += cols
+    pieces.append(piece)
+    return pieces
 
 
 def end_tailnet_lock_waiver(home: Optional[Path] = None) -> bool:
@@ -2558,7 +2584,12 @@ def run_update(ctx: Context, *, version: Optional[str] = None) -> int:
         if notes:
             ui.say(CHANGES_LEAD.format(target=target))
             for line in notes:
-                ui.say(f"{CHANGES_FRAME} {line}" if line else CHANGES_FRAME)
+                if not line:
+                    ui.say(CHANGES_FRAME)
+                    continue
+                # Every piece framed and at most 80 columns wide: the Terminal's wrapping never shows text unframed.
+                for piece in wrap_columns(line):
+                    ui.say(f"{CHANGES_FRAME} {piece}")
             ui.say("")
         ui.say(report.summary(verdict=False))
         if report.refused:

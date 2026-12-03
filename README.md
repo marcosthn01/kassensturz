@@ -261,8 +261,9 @@ Dazu die Dateien zum Doppelklicken: `install-mac.command` (einrichten), `update-
 ## Updates
 
 Einmal im Monat `update-mac.command` öffnen (oder `kassensturz update`). Es holt die neueste Version über HTTPS von
-GitHub. Deine **installierte** Version prüft die neue, bevor irgendetwas davon läuft, und zeigt dir, was neu ist (aus
-der Datei `CHANGES.txt` der neuen Version) und was die Prüfung gefunden hat. Hast du das Update erwartet, tippst du
+GitHub. Deine **installierte** Version prüft die neue, bevor irgendetwas davon läuft, und zeigt dir zuerst den Text
+des Update-Autors aus `CHANGES.txt` – eingerahmt und nicht geprüft –, danach was die Prüfung gefunden hat. Hast du das
+Update erwartet, tippst du
 genau `ja`: Dann wird es installiert, Kassensturz neu gestartet und die Selbstprüfung gemacht. Die bisherige Version
 bleibt aufbewahrt; zurück geht es mit `kassensturz update --zurueck`. Ältere Versionen installiert es nie. Hast du
 60 Tage nicht nachgeschaut, erinnert dich `kassensturz check` mit einem Tipp.

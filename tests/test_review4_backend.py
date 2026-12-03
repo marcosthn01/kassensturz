@@ -13,10 +13,10 @@ from kassensturz.api.app import (FINANZGURU_SAME_ACCOUNT, FINANZGURU_TOO_MANY, O
 from kassensturz.connectors.csv_import import IMPLAUSIBLE_BALANCE, parse_csv, parse_csv_parts
 from kassensturz.engine import budgets
 from kassensturz.engine.analysis import Classifier, load_transactions
-from kassensturz.engine.importer import ensure_account, set_balance
+from kassensturz.engine.importer import ensure_account, set_balance, upsert_transactions
 from kassensturz.engine.pipeline import refresh
 from kassensturz.engine.reports import _top_merchants
-from kassensturz.engine.text import _IBAN_IN_TEXT, account_label
+from kassensturz.engine.text import _IBAN_IN_TEXT, account_label, normalize_iban
 
 from .test_review3_backend import (DKB_FILE, FG_HEADER, FULL_IBAN, ING_GIRO, book, category_id, fg_row,
                                    finanzguru_file, freeze, giro, plain, upload)  # noqa: F401 - fixtures
@@ -24,6 +24,20 @@ from .test_redesign import H, fast_hashing, ks_db  # noqa: F401 - fixtures
 
 DKB_IBAN = "DE02120300000012345678"
 TAGESGELD_IBAN = "DE12500105170648489890"
+ZW = chr(0x200B)  # built from code points: no invisible character in this file
+WJ = chr(0x2060)
+# A DKB Visa export of the card ··1234 (preamble „Karte“, no IBAN).
+DKB_VISA = ('"Karte";"Visa Kreditkarte";"4930 •••• •••• 1234"\n""\n"Saldo vom 07.12.2024:";"-1407,28 EUR"\n""\n'
+            '"Belegdatum";"Wertstellung";"Status";"Beschreibung";"Umsatztyp";"Betrag (€)";"Fremdwährungsbetrag"\n'
+            '"05.12.24";"06.12.24";"Gebucht";"AMAZON.DE";"Im Geschäft";"-37,8 EUR";""\n').encode("utf-8")
+AMAZON_VISA = fg_row("20.11.2026", "4930 XXXX XXXX 7311", "Amazon Visa", "-49,90", "-312,40", "Amazon", "", "Bestellung 1",
+                     "Shopping", "Online")
+SCALABLE_ROWS = (
+    fg_row("21.11.2026", "Depot 123-457311", "Scalable Capital Tagesgeld", "250,00", "8400,00", "Zinsen", "",
+           "Zinsgutschrift", "Einnahmen", "Zinsen"),
+    fg_row("15.11.2026", "Depot 123-457311", "Scalable Capital Tagesgeld", "-1000,00", "", "Max Muster", "",
+           "Umbuchung", "Sonstiges", "Sonstiges"),
+)
 
 
 def fg_file(*rows: str) -> bytes:
@@ -110,7 +124,144 @@ def test_two_parts_that_would_land_in_one_existing_account_are_refused(plain, mo
     assert counts(db) == before
 
 
+def legacy_account(db, name="Scalable Capital Tagesgeld", kind="savings", last4="7311") -> int:
+    """A Girokonto/Tagesgeld without IBAN as a Finanzguru import before round 4 (b13f2c9) made it: keyed by the last
+    four digits of its reference, csv:card:{last4}, with the 15.11. booking and the 21.11. balance."""
+    account = ensure_account(db, connection_id=None, external_id=f"csv:card:{last4}", name=name, institution="Import",
+                             type=kind)
+    upsert_transactions(db, account, [{"booking_date": "2026-11-15", "value_date": "2026-11-15", "amount_cents": -100000,
+                                       "counterparty": "Max Muster", "purpose": "Umbuchung"}], "finanzguru",
+                        replace_pending=False)
+    set_balance(db, account, 840000, "2026-11-21")
+    return account
+
+
+@pytest.mark.parametrize("name, kind", [("Scalable Capital Tagesgeld", "savings"), ("Bunq Girokonto", "giro")])
+def test_a_giro_or_tagesgeld_an_older_import_keyed_by_its_digits_is_found_again(plain, monkeypatch, name, kind):
+    """V4-back-01: re-importing the same Finanzguru export after round 4 finds the account the b13f2c9 key scheme made
+    (csv:card:{last4}): no second account, the known booking skipped, net worth counts it once."""
+    freeze(monkeypatch, date(2026, 11, 30))
+    db = ks_db(plain)
+    legacy = legacy_account(db, name, kind)
+    rows = [row.replace("Scalable Capital Tagesgeld", name) for row in SCALABLE_ROWS]
+    part, = parse_csv_parts(fg_file(*rows))
+    assert (part.account_type, part.card_last4, part.ref_last4) == (kind, None, "7311")
+    answer = upload(plain, fg_file(*rows))
+    assert answer.status_code == 200, answer.text
+    body = answer.json()
+    assert [a["id"] for a in body["accounts"]] == [legacy] and body["created"] is False
+    assert (body["inserted"], body["skipped"]) == (1, 1)
+    assert db.scalar("SELECT COUNT(*) FROM accounts") == 1
+    row = db.one("SELECT external_id, balance_cents, type FROM accounts WHERE id=?", (legacy,))
+    assert (row["external_id"], row["balance_cents"], row["type"]) == ("csv:card:7311", 840000, kind)  # keeps its key
+    again = upload(plain, fg_file(*rows)).json()
+    assert [a["id"] for a in again["accounts"]] == [legacy] and (again["inserted"], again["skipped"]) == (0, 2)
+    assert db.scalar("SELECT COUNT(*) FROM accounts") == 1
+
+
+def test_the_name_key_is_preferred_over_an_older_digits_key(plain, monkeypatch):
+    freeze(monkeypatch, date(2026, 11, 30))
+    db = ks_db(plain)
+    legacy = legacy_account(db)
+    named = ensure_account(db, connection_id=None, external_id="csv:finanzguru:scalablecapitaltagesgeld",
+                           name="Scalable Capital Tagesgeld", institution="Import", type="savings")
+    answer = upload(plain, fg_file(*SCALABLE_ROWS))
+    assert answer.status_code == 200, answer.text
+    assert [a["id"] for a in answer.json()["accounts"]] == [named]
+    assert db.scalar("SELECT COUNT(*) FROM transactions WHERE account_id=?", (legacy,)) == 1  # untouched
+
+
+def test_a_card_never_lands_in_an_older_tagesgeld_with_the_same_digits(plain, monkeypatch):
+    """V4-back-01: the old Tagesgeld under csv:card:7311 and a file with that Tagesgeld and a card ending in 7311: the
+    Tagesgeld rows go into the old account, the card gets its own account (csv:kreditkarte:7311), found again later."""
+    freeze(monkeypatch, date(2026, 11, 30))
+    db = ks_db(plain)
+    legacy = legacy_account(db)
+    data = fg_file(AMAZON_VISA, *SCALABLE_ROWS)
+    answer = upload(plain, data)
+    assert answer.status_code == 200, answer.text
+    body = answer.json()
+    ids = [a["id"] for a in body["accounts"]]
+    assert len(ids) == 2 and ids[1] == legacy and ids[0] != legacy
+    assert db.scalar("SELECT COUNT(*) FROM accounts") == 2
+    card = db.one("SELECT external_id, type, balance_cents FROM accounts WHERE id=?", (ids[0],))
+    assert (card["external_id"], card["type"], card["balance_cents"]) == ("csv:kreditkarte:7311", "credit", -31240)
+    assert db.scalar("SELECT balance_cents FROM accounts WHERE id=?", (legacy,)) == 840000
+    booked = {row["account_id"]: sorted(row["amounts"].split(",")) for row in db.all(
+        "SELECT account_id, GROUP_CONCAT(amount_cents) AS amounts FROM transactions GROUP BY account_id")}
+    assert booked == {ids[0]: ["-4990"], legacy: sorted(["25000", "-100000"])}
+    again = upload(plain, data).json()
+    assert [a["id"] for a in again["accounts"]] == ids and again["inserted"] == 0
+    assert db.scalar("SELECT COUNT(*) FROM accounts") == 2
+
+
+def test_a_card_with_an_iban_and_a_card_with_the_same_last_digits_stay_two_accounts(plain, monkeypatch):
+    """SEC4-01: the destinations are resolved once, before the import; the card made first (with an IBAN ending in
+    7311) is never found by the second card's last four digits."""
+    freeze(monkeypatch, date(2026, 11, 30))
+    db = ks_db(plain)
+    data = fg_file(
+        fg_row("20.11.2026", "DE02120300000012347311", "DKB Visa Kreditkarte", "-10,00", "-100,00", "A", "", "x",
+               "Shopping", "Online"),
+        AMAZON_VISA,
+    )
+    answer = upload(plain, data)
+    assert answer.status_code == 200, answer.text
+    ids = [a["id"] for a in answer.json()["accounts"]]
+    assert len(ids) == 2 and len(set(ids)) == 2
+    balances = {row["id"]: row["balance_cents"] for row in db.all("SELECT id, balance_cents FROM accounts")}
+    assert balances == {ids[0]: -10000, ids[1]: -31240}
+    booked = {row["account_id"]: row["amounts"] for row in db.all(
+        "SELECT account_id, GROUP_CONCAT(amount_cents) AS amounts FROM transactions GROUP BY account_id")}
+    assert booked == {ids[0]: "-1000", ids[1]: "-4990"}
+    again = upload(plain, data)
+    assert again.status_code == 200, again.text
+    assert [a["id"] for a in again.json()["accounts"]] == ids and again.json()["inserted"] == 0
+    assert db.scalar("SELECT COUNT(*) FROM accounts") == 2
+
+
 # -- SEC4-02 a file of another account --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reference", [f"DE89{ZW}370400440532013000", f"DE89370400440532013000{ZW}",
+                                       f"DE89{WJ}3704{WJ}00440532013000", chr(0xFEFF) + ING_GIRO,
+                                       f"DE89{chr(0xAD)}370400440532013000"])
+def test_an_iban_with_invisible_characters_is_still_the_files_iban(plain, monkeypatch, reference):
+    freeze(monkeypatch, date(2026, 11, 30))
+    assert normalize_iban(reference) == ING_GIRO
+    db = ks_db(plain)
+    target = tagesgeld(db)
+    data = fg_file(fg_row("26.11.2026", reference, "ING Girokonto", "-37,70", "381,31", "REWE", "", "x", "Lebensmittel",
+                          "Supermarkt"))
+    answer = upload(plain, data, account_id=target)
+    assert answer.status_code == 400
+    assert answer.json()["detail"] == OTHER_ACCOUNT_REFUSED.format(masked="DE…3000")
+    assert db.scalar("SELECT balance_cents FROM accounts WHERE id=?", (target,)) == 1200000
+    assert db.scalar("SELECT COUNT(*) FROM transactions") == 0
+
+
+def test_a_card_file_never_goes_into_a_tagesgeld_or_another_cards_account(plain, monkeypatch):
+    freeze(monkeypatch, date(2026, 11, 30))
+    db = ks_db(plain)
+    target = tagesgeld(db)
+    card = ensure_account(db, connection_id=None, external_id="csv:card:1234", name="DKB Kreditkarte ··1234",
+                          institution="DKB", type="credit")
+    other_card = ensure_account(db, connection_id=None, external_id="csv:card:9999", name="DKB Kreditkarte ··9999",
+                                institution="DKB", type="credit")
+    before = counts(db)
+    answer = upload(plain, fg_file(AMAZON_VISA), account_id=target)
+    assert answer.status_code == 400
+    assert answer.json()["detail"] == OTHER_ACCOUNT_REFUSED.format(masked="··7311") == (
+        "Diese Datei gehört zu einem anderen Konto (··7311). Wähl „Automatisch erkennen“ oder das passende Konto.")
+    for account in (target, other_card):
+        answer = upload(plain, DKB_VISA, account_id=account)
+        assert answer.status_code == 400 and answer.json()["detail"] == OTHER_ACCOUNT_REFUSED.format(masked="··1234")
+    assert counts(db) == before
+    assert db.scalar("SELECT balance_cents FROM accounts WHERE id=?", (target,)) == 1200000
+    # Its own card account takes it.
+    answer = upload(plain, DKB_VISA, account_id=card)
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["accounts"][0]["id"] == card and answer.json()["inserted"] == 1
 
 
 def test_a_finanzguru_file_of_another_iban_never_goes_into_the_chosen_account(plain, monkeypatch):
@@ -246,18 +397,26 @@ def test_a_finanzguru_file_creates_at_most_20_accounts(plain, monkeypatch, many,
 def test_an_iban_split_by_invisible_characters_is_masked_in_one_pass(plain):
     zw = chr(0x200B)
     name = f"Giro DE89{zw} 3704{zw} 0044{zw} 0532{zw} 0130{zw} 00"
-    label = account_label(name)
-    assert label == "Giro DE…3000"
-    assert _IBAN_IN_TEXT.search(label) is None  # the module's own full-IBAN pattern finds nothing
-    assert not FULL_IBAN.search(label.replace(" ", ""))
-    for text in (name, "Mein Girokonto"):
+    # An invisible character inside a 4-digit group or the country code is dropped, never turned into a space that
+    # would split the group (SEC4-06).
+    inside = [f"Giro DE8937{zw}0400440532013000", f"Giro DE89 37{zw}04 0044 0532 0130 00",
+              f"Giro D{zw}E89370400440532013000", f"Giro DE89{chr(0x2060)}3704{chr(0xFEFF)}0044{chr(0xAD)}0532 0130 00",
+              f"Giro DE89{chr(0x202E)}370400440532013000"]
+    for text in [name, *inside]:
+        label = account_label(text)
+        assert label == "Giro DE…3000", (text, label)
+        assert _IBAN_IN_TEXT.search(label) is None  # the module's own full-IBAN pattern finds nothing
+        assert not FULL_IBAN.search(label.replace(" ", ""))
+    for text in (name, *inside, "Mein Girokonto", "Konto zwei"):
         assert account_label(account_label(text)) == account_label(text)
+    assert account_label("Konto zwei\x07drei") == "Konto zwei drei"  # other non-printables still become a space
     db = ks_db(plain)
     account = giro(db)
-    assert plain.patch(f"/api/accounts/{account}", json={"name": name}, headers=H).status_code == 200
-    stored = db.scalar("SELECT name FROM accounts WHERE id=?", (account,))
-    assert stored == "Giro DE…3000"
-    assert not FULL_IBAN.search(json.dumps(plain.get("/api/accounts").json()).replace(" ", ""))
+    for text in (name, inside[0]):
+        assert plain.patch(f"/api/accounts/{account}", json={"name": text}, headers=H).status_code == 200
+        stored = db.scalar("SELECT name FROM accounts WHERE id=?", (account,))
+        assert stored == "Giro DE…3000"
+        assert not FULL_IBAN.search(json.dumps(plain.get("/api/accounts").json()).replace(" ", ""))
 
 
 # -- RN4-01 budget projection without one-off big purchases -----------------------------------------------------
@@ -310,6 +469,32 @@ def test_a_cash_purchase_before_the_cash_account_existed_is_refused(plain, monke
     db.execute("UPDATE accounts SET created_at='2026-11-30T09:00:00Z' WHERE id=?", (other,))
     answer = plain.post("/api/transactions", json={"account_id": other, "amount": "5,00", "date": "2026-11-01"}, headers=H)
     assert answer.status_code == 200, answer.text
+
+
+def test_the_csv_import_into_the_cash_book_keeps_the_same_rule(plain, monkeypatch):
+    """RN4-03 for the other write path: a bank export never goes into the Bargeld-Konto, and no imported booking is
+    dated before its first day; nothing is stored then."""
+    freeze(monkeypatch, date(2026, 11, 30))
+    db = ks_db(plain)
+    cash = plain.post("/api/accounts", json={"name": "Bargeld", "type": "cash", "balance": "60,00"}, headers=H).json()["id"]
+    db.execute("UPDATE accounts SET created_at='2026-11-30T09:00:00Z' WHERE id=?", (cash,))
+    balance = lambda: db.scalar("SELECT balance_cents FROM accounts WHERE id=?", (cash,))  # noqa: E731
+    answer = upload(plain, DKB_FILE, account_id=cash)
+    assert answer.status_code == 400
+    assert answer.json()["detail"] == OTHER_ACCOUNT_REFUSED.format(masked="DE…5678")
+    answer = upload(plain, DKB_VISA, account_id=cash)
+    assert answer.status_code == 400 and "(··1234)" in answer.json()["detail"]
+    earlier = "Datum;Betrag;Empfänger;Verwendungszweck\n30.11.2026;-9,99;Kiosk;Zeitung\n29.11.2026;-5,00;Bäcker;Brötchen\n"
+    answer = upload(plain, earlier.encode("utf-8"), account_id=cash)
+    assert answer.status_code == 400
+    assert answer.json()["detail"] == ("Dein Bargeld-Konto gibt es erst seit dem 30. Nov. 2026. Was du davor bar "
+                                       "bezahlt hast, zählt schon über die Abhebung.")
+    assert balance() == 6000 and db.scalar("SELECT COUNT(*) FROM transactions") == 0
+    # A file without IBAN or card number, only from the first day on: taken.
+    answer = upload(plain, "Datum;Betrag;Empfänger;Verwendungszweck\n30.11.2026;-9,99;Kiosk;Zeitung\n".encode("utf-8"),
+                    account_id=cash)
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["accounts"][0]["id"] == cash and answer.json()["inserted"] == 1
 
 
 # -- FR4-08 a cash withdrawal is no merchant --------------------------------------------------------------------

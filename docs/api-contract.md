@@ -368,7 +368,10 @@ it, `kind=expense` does not, and it is not in the list's `sum` (§3.4). A withdr
 first day has `cash_book: false` and stays under `kind=expense`. So a cash purchase **on the cash account dated before
 its first day** is refused (it would count twice: the withdrawal that paid it is still a Bargeld expense):
 `POST /api/transactions` answers 400 „Dein Bargeld-Konto gibt es erst seit dem {1. Dez. 2026}. Was du davor bar bezahlt
-hast, zählt schon über die Abhebung.“ (RN4-03). Bookings on other manual accounts are not affected.
+hast, zählt schon über die Abhebung.“ (RN4-03). The CSV import is held to the same rule: a file imported into the
+cash account (`account_id`) with a booking before its first day answers the same 400, and a file that names an IBAN or
+a card number never goes into the cash account (§3.15); nothing is stored then. Bookings on other manual accounts are
+not affected.
 
 ### 2.8 Budget status
 
@@ -1410,8 +1413,9 @@ before the file is read). A malformed form (not `multipart/form-data`, no `file`
 worker thread together with the import, never on the event loop, so other requests keep answering (< 50 ms) while a
 big file is imported.
 **Target account** without `account_id`: the account with the file's own IBAN (preamble or own-account column, never
-a counterparty's); a credit card by type `credit` and the card's last four digits (`external_id` `csv:card:{last4}`);
-Trade Republic its one account; a file without IBAN the one account remembered for its bank (`csv:bank:{bank}`), never
+a counterparty's); a credit card by type `credit` and the card's last four digits (`external_id` `csv:card:{last4}`
+first, else another import key ending in those digits of a card account **without** IBAN — a card with an IBAN is
+found only by its IBAN); Trade Republic its one account; a file without IBAN the one account remembered for its bank (`csv:bank:{bank}`), never
 one per file name. **A new account's name** never comes from the file name and never holds an IBAN: „{Bank} Konto ··1234"
 (last four digits of the IBAN), „DKB Kreditkarte ··1234", „Importiertes Konto" without a known bank; at most 60
 characters. A „Gemeinschaftskonto" (or an export with two holders) is created with `shared` 1. **Balance**: only a
@@ -1455,11 +1459,17 @@ Konten. Wähl „Automatisch erkennen“, dann landet jede Buchung in ihrem Kont
 (`external_id` `csv:{IBAN}`). Without an IBAN only a **credit card** (type `credit`) is keyed by the last four digits of
 its reference (`csv:card:{last4}`); a Girokonto/Tagesgeld without IBAN (e.g. „Depot 123-457311“) is keyed by its name
 (`csv:finanzguru:{letters and digits of „Name Referenzkonto“, ≤ 40}`), so a card and a Tagesgeld whose references end in
-the same four digits become two accounts. Accounts made by earlier imports keep their keys. Before anything is stored
-every part's destination is resolved; when two parts of one file would land in the same account (the same existing
-account or the same new key), the file is refused with **400** „Zwei Konten in dieser Datei lassen sich nicht
-auseinanderhalten. Exportiere sie in Finanzguru einzeln und importiere sie nacheinander.“ So `accounts` never lists an
-id twice. **At most 20 accounts per file (SEC4-04):** a Finanzguru file with more than 20 Referenzkonten that have
+the same four digits become two accounts. Accounts made by earlier imports keep their keys: a Girokonto/Tagesgeld
+without IBAN that an import before this rule made under `csv:card:{last4}` (type not `credit`) is still found by the
+last four digits of its reference when no account has its name key — the name key is preferred, and no second account
+is made. A credit card whose `csv:card:{last4}` already belongs to such a Girokonto/Tagesgeld is created as
+`csv:kreditkarte:{last4}` (found again by its last four digits), so a card's bookings never land in the Tagesgeld.
+Before anything is stored every part's destination is resolved (an existing account or the key of a new one), and the
+import stores each part in exactly that destination — it never resolves again while storing, so an account an earlier
+part of the same file creates cannot take a later part. When two parts of one file would land in the same account (the
+same existing account or the same new key), the file is refused with **400** „Zwei Konten in dieser Datei lassen sich
+nicht auseinanderhalten. Exportiere sie in Finanzguru einzeln und importiere sie nacheinander.“ So `accounts` never
+lists an id twice. **At most 20 accounts per file (SEC4-04):** a Finanzguru file with more than 20 Referenzkonten that have
 bookings answers **400** „Diese Datei enthält mehr als 20 Konten. Exportiere in Finanzguru nur deine eigenen Konten.“
 and creates nothing.
 **A file of another account is refused (SEC4-02).** With an `account_id`: when the file names its own IBAN (any
@@ -1467,7 +1477,16 @@ format: the DKB preamble, Finanzguru's Referenzkonto, …) and the chosen accoun
 account has none but another real account (`demo` 0) has exactly the file's IBAN — the answer is **400** „Diese Datei
 gehört zu einem anderen Konto ({IBAN masked, e.g. DE…3000}). Wähl „Automatisch erkennen“ oder das passende Konto.“
 (never the full IBAN); nothing is stored. A chosen account without IBAN whose IBAN no other account has takes the file
-as before (bookings and the dated balance).
+as before (bookings and the dated balance). IBANs are compared without spaces and without invisible format characters
+(zero-width space U+200B, word joiner U+2060, BOM U+FEFF, soft hyphen U+00AD, direction marks — every Unicode `Cf`
+character), so an IBAN with a zero-width space between its digits is the same IBAN. **Card files:** a credit-card file (a Finanzguru
+card, a DKB Visa CSV, any file read as type `credit`) goes only into an account of type `credit`, and never into a
+card account made by an import for another card (`external_id` `csv:card:{NNNN}` / `csv:kreditkarte:{NNNN}` with other
+digits): **400** with the same sentence and the card's last four digits, „… ({··7311}) …“ („(Kreditkarte)“ when the
+file shows no card number); nothing is stored. **The cash account** (§2.7) as `account_id`: a file that names an IBAN
+or a card number never belongs there (a bank export) — **400** with the same sentence („(DE…5678)“, „(··1234)“) — and a
+file with a booking before the cash account's first day answers **400** „Dein Bargeld-Konto gibt es erst seit dem
+{30. Nov. 2026}. Was du davor bar bezahlt hast, zählt schon über die Abhebung.“ (RN4-03); nothing is stored.
 **Implausible balance (SEC4-03).** A balance in a file (any format, also Finanzguru's „Kontostand“) above 10 Mio €
 (either sign) is ignored like an empty cell — the account then takes no balance from the file — and `warnings` says
 once „Ein Kontostand in der Datei ist unplausibel und wurde nicht übernommen.“ **All or nothing:** the parts of one

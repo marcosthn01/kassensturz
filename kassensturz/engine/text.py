@@ -52,8 +52,17 @@ def alnum_key(text: Optional[str]) -> str:
     return _NON_ALNUM.sub("", fold(text))
 
 
+def drop_invisible(text: str) -> str:
+    """The text without invisible format characters (Unicode category Cf: U+200B, U+2060, U+FEFF, U+00AD, direction
+    marks …), which would otherwise split an IBAN or a number without being seen (SEC4-02, SEC4-06)."""
+    if text.isascii():
+        return text
+    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+
+
 def normalize_iban(iban: Optional[str]) -> str:
-    return re.sub(r"\s+", "", iban or "").upper()
+    """An IBAN without spaces and invisible format characters, upper case."""
+    return re.sub(r"\s+", "", drop_invisible(iban or "")).upper()
 
 
 _AMOUNT = re.compile(r"[-+]?\(?\s*\d[\d.,'\s  ]*\)?\s*-?")
@@ -249,7 +258,9 @@ def account_label(name: Optional[str], limit: int = ACCOUNT_NAME_MAX) -> str:
     """An account name as it may be stored and shown (security-model §3.23): every IBAN masked, no direction
     marks, one line, at most `limit` characters, a longer name cut at a word boundary with „…“."""
     # Squash first, then mask: an IBAN split by invisible characters is whole again before it is masked (SEC4-06).
-    text = squash(strip_bidi("".join(ch if ch.isprintable() else " " for ch in str(name or ""))))
+    # Invisible format characters (Cf) are dropped, not turned into a space: a space would split a 4-digit group or
+    # the country code so that the mask no longer finds the IBAN. Other non-printables (controls, U+2028) become a space.
+    text = squash(strip_bidi("".join(ch if ch.isprintable() else " " for ch in drop_invisible(str(name or "")))))
     text = squash(mask_ibans_in_text(text))
     if len(text) <= limit:
         return text

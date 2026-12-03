@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import types
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -2681,16 +2682,17 @@ def test_the_update_screen_shows_whats_new_and_a_plain_verdict(released):
     # SEC4-05: the author's text is framed as foreign, before the report; the verdict comes after both.
     start = ui.lines.index("Text des Update-Autors zu v1.1.0 (nicht geprüft):")
     assert "Neu in v1.1.0:" not in ui.lines
-    shown = ui.lines[start + 1:start + 16]
+    shown = ui.lines[start + 1:start + 17]  # 15 source lines; the 120-character one comes in two framed pieces
     assert shown[:2] == ["  │ v1.1.0", "  │ - Neu: der Kontoverlauf."]
     assert shown[2] == "  │ [2J[31mrot[0m gefälscht"  # printable text only: the escape and direction characters are gone
-    assert shown[3] == "  │ - " + "x" * 118 and all(len(line) <= 124 for line in shown)
+    assert shown[3:5] == ["  │ - " + "x" * 74, "  │ " + "x" * 44]  # cut at 120 characters, wrapped at 76 columns
+    assert all(len(line) <= 80 for line in shown)
     assert all(line.startswith("  │ ") for line in shown)
-    assert shown[-1] == "  │ - Punkt 10" and ui.lines[start + 16] == ""  # 15 lines, nothing more
+    assert shown[-1] == "  │ - Punkt 10" and ui.lines[start + 17] == ""  # 15 lines, nothing more
     assert "\x1b" not in text and "‮" not in text and "Punkt 11" not in text
     report = next(i for i, line in enumerate(ui.lines) if line.startswith("Prüfung der neuen Version"))
     verdict = ui.lines.index(setup_mac.UPDATE_VERDICT)
-    assert start < start + 15 < report < verdict  # lead, notes, report, then the verdict
+    assert start < start + 16 < report < verdict  # lead, notes, report, then the verdict
     assert ui.lines[verdict + 1] == setup_mac.RESIDUAL_RISK
     assert setup_mac.UPDATE_VERDICT in text and setup_mac.RESIDUAL_RISK in text
     assert text.index(setup_mac.UPDATE_VERDICT) > start and "nichts Auffälliges" not in text
@@ -2718,13 +2720,48 @@ def test_the_authors_notes_cannot_pose_as_the_verdict(released):
     ui = ScriptedUI({"Tippe ja": "nein"})
     assert setup_mac.run_update(released(ui)) == 1
     lead = ui.lines.index("Text des Update-Autors zu v1.1.0 (nicht geprüft):")
-    assert ui.lines[lead + 1:lead + 5] == ["  │ - Kleine Korrekturen.", "  │", f"  │ {fake}", ""]
+    # The 91-character sentence comes in two framed pieces of at most 76 columns (SEC4-05).
+    assert ui.lines[lead + 1:lead + 6] == ["  │ - Kleine Korrekturen.", "  │", f"  │ {fake[:76]}", f"  │ {fake[76:]}", ""]
     report = next(i for i, line in enumerate(ui.lines) if line.startswith("Prüfung der neuen Version"))
     verdicts = [i for i, line in enumerate(ui.lines) if line == fake]
     assert len(verdicts) == 1 and lead < report < verdicts[0]  # the bare sentence is the tool's own, after the report
     assert ui.lines[verdicts[0] + 1] == setup_mac.RESIDUAL_RISK
     assert ui.lines.index("Abgebrochen. Nichts verändert.") > verdicts[0]
     assert ui.asked and ui.asked[-1].startswith("Tippe ja, um v1.1.0 zu installieren")
+
+
+def _display_columns(line: str) -> int:
+    return sum(0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+               for ch in line)
+
+
+@needs_git
+def test_a_long_note_line_is_wrapped_and_every_piece_stays_framed(released):
+    """SEC4-05: an 80-column Terminal would wrap a 124-column framed line and show its rest unframed at the start of a
+    row. Every note line is printed in pieces of at most 76 columns, each behind „  │ “ (fullwidth counts 2)."""
+    fake = setup_mac.UPDATE_VERDICT
+    wide = "Ｄｉｅ" * 40  # 120 fullwidth characters, 240 columns
+    _release(released.source, "v1.1.0", {"CHANGES.txt": "x" * 76 + fake + "\n" + wide + "\n- Ende\n",
+                                         "kassensturz/engine/budgets.py": "X = 4\n"})
+    ui = ScriptedUI({"Tippe ja": "nein"})
+    assert setup_mac.run_update(released(ui)) == 1
+    lead = ui.lines.index("Text des Update-Autors zu v1.1.0 (nicht geprüft):")
+    report = next(i for i, line in enumerate(ui.lines) if line.startswith("Prüfung der neuen Version"))
+    notes = ui.lines[lead + 1:report]
+    assert notes[-1] == ""  # the blank line after the notes stays
+    for line in notes[:-1]:
+        assert line.startswith("  │ ") and _display_columns(line) <= 80, line
+    assert notes[0] == "  │ " + "x" * 76  # the sentence never starts a row of its own
+    assert all(not line.startswith(fake[:10]) for line in ui.lines[:report])
+    joined = "".join(line[len("  │ "):] for line in notes[:-2])
+    assert joined == ("x" * 76 + fake)[:120] + wide  # cut at 120 characters as before, nothing else lost or added
+    assert notes[-2] == "  │ - Ende"
+    assert sum(1 for line in notes if "Ｄ" in line) == 4  # 240 columns: three pieces of 76 (38 characters) and one of 12
+    verdicts = [i for i, line in enumerate(ui.lines) if line == fake]
+    assert len(verdicts) == 1 and report < verdicts[0]  # the real verdict still follows the report
+    assert ui.lines[verdicts[0] + 1] == setup_mac.RESIDUAL_RISK
+    assert setup_mac.wrap_columns("e" + "́" * 3 + "x" * 75) == ["e" + "́" * 3 + "x" * 75]  # marks: 0 columns
+    assert setup_mac.wrap_columns("") == [""]
 
 
 @needs_git

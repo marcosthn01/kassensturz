@@ -50,6 +50,9 @@ class ParsedFile:
     trades: int = 0  # Trade Republic: bookings that bought or sold a security (holdings, engine.wealth)
     bank: Optional[str] = None  # "DKB", "ING", "Sparkasse", "comdirect", "Volksbank", "Commerzbank", "Postbank", …
     card_last4: Optional[str] = None
+    # Finanzguru, a Referenzkonto without IBAN: the last four digits of its reference. Only to find a Girokonto/Tagesgeld
+    # an import before round 4 keyed as csv:card:{last4} (V4-back-01); card_last4 stays credit-only.
+    ref_last4: Optional[str] = None
     shared: bool = False  # a Gemeinschaftskonto (preamble) or two holders
     unread: int = 0  # rows after the header with content that could not be read as a booking
 
@@ -799,9 +802,12 @@ def _finanzguru(rows: list[list[str]], start: int) -> list[ParsedFile]:
             iban = reference if re.fullmatch(r"[A-Z]{2}\d{2}[A-Z0-9]{10,30}", reference) else None
             part = parts[reference] = ParsedFile("finanzguru", FINANZGURU_LABEL, account_type=kind, iban=iban,
                                                  name=name or None, bank=_finanzguru_bank(name))
-            if iban is None and kind == "credit":
-                # Only a card is keyed by its last four digits; a Girokonto/Tagesgeld without IBAN by its name (SEC4-01).
-                part.card_last4 = _last4(reference)
+            if iban is None:
+                part.ref_last4 = _last4(reference)
+                if kind == "credit":
+                    # Only a card is keyed by its last four digits; a Girokonto/Tagesgeld without IBAN by its name
+                    # (SEC4-01), found under an older import's csv:card:{last4} too (V4-back-01).
+                    part.card_last4 = part.ref_last4
         transfer = fold(_cell(row, col["analyse-umbuchung"])) == "ja"
         counter_iban = normalize_iban(_cell(row, col["iban beguenstigter/auftraggeber"]))
         part.transactions.append({
