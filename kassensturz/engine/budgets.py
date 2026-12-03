@@ -9,7 +9,7 @@ from typing import Optional
 from ..db import Database
 from . import recurring
 from .analysis import Classifier, first_booking, load_transactions, summarize
-from .forecast import Period, current_period, period_list, periods_before
+from .forecast import Period, comparable_periods, current_period, period_list, periods_before
 from .text import to_date
 
 
@@ -77,8 +77,8 @@ def _in(txs: list[dict], start: date, end: date) -> list[dict]:
     return [tx for tx in txs if first <= tx["booking_date"] <= last]
 
 
-def _contracts_left(db: Database, period: Period, today: date) -> list[tuple[Optional[int], int]]:
-    """(category, amount) of every contract payment still expected in the running period."""
+def _contracts_left(db: Database, period: Period, today: date) -> list[tuple[Optional[int], int, Optional[str]]]:
+    """(category, amount, merchant key) of every contract payment still expected in the running period."""
     if today > period.end:
         return []
     out = []
@@ -86,38 +86,62 @@ def _contracts_left(db: Database, period: Period, today: date) -> list[tuple[Opt
                       f"AND {recurring.SHOWN_CONTRACT_SQL}"):
         contract = recurring.effective(row)
         for _ in recurring.occurrences(contract, max(today, period.start), period.end, today):
-            out.append((contract["category_id"], abs(int(contract["amount_cents"]))))
+            out.append((contract["category_id"], abs(int(contract["amount_cents"])), contract.get("merchant_key")))
     return out
 
 
+def _created(budget: dict) -> date:
+    return to_date(str(budget["created_at"])[:10])
+
+
+def _future_left(classifier: Classifier, future: list[dict], contracts_left: list[tuple]) -> tuple[list[dict], list[tuple]]:
+    """Future-dated bookings of the period (vorgemerkte direct debits with a later date) and the expected contract
+    payments, each payment once: a future booking of the contract's merchant within ±20 % stands for it (QA-04)."""
+    left = list(contracts_left)
+    for tx in future:
+        if classifier.kind(tx) != "expense" or tx["amount_cents"] >= 0:
+            continue
+        for index, (category_id, amount, merchant_key) in enumerate(left):
+            if merchant_key and tx["merchant_key"] == merchant_key and abs(-tx["amount_cents"] - amount) <= amount * 0.2:
+                del left[index]
+                break
+    return future, left
+
+
 def budget_status(db: Database, today: Optional[date] = None, period: Optional[Period] = None) -> list[dict]:
-    """Every budget for one period. `today` is the real date: for a past period the days left are
+    """Every budget for one period (api-contract §2.8). `today` is the real date: for a past period the days left are
     clamped to 0 here (so `projected == spent` and `per_day == 0`).
 
-    Each period uses the amount valid at its start. The carry of a rollover budget runs over every period since the
-    budget began and never goes below minus one period's amount, so `available` is never negative. All bookings are
-    loaded once and split into periods here."""
+    A budget exists from the period that contains its `created_at` on: a period that ends before that day leaves it
+    out, and the carry starts with that period (ST-02). Only money that has gone counts (`spent`: bookings up to
+    min(today, period end), QA-04); future-dated bookings of the period go into `projected`. One rule for refunds
+    (D01): `spent` is clamped at 0 (`refunded` holds the rest), also for each earlier period of the carry. Each period
+    uses the amount valid at its start. The carry of a rollover budget never goes below minus one period's amount, so
+    `available` is never negative. All bookings are loaded once and split into periods here."""
     today = today or date.today()
     period = period or current_period(db, today)
     classifier = Classifier(db)
-    budgets = db.all("SELECT * FROM budgets")
+    budgets = [b for b in db.all("SELECT * FROM budgets") if _created(b) <= period.end]
     if not budgets:
         return []
     amounts = _amount_history(db)
     previous: list[Period] = []
     rolling = [b for b in budgets if b["rollover"]]
     if rolling:
-        oldest = min(to_date(str(b["created_at"])[:10]) for b in rolling)
+        oldest = min(_created(b) for b in rolling)
         previous = [p for p in periods_before(db, period, 100000, today) if p.end >= oldest]
     history_start = period.start - timedelta(days=90)
     load_from = min([history_start] + [p.start for p in previous])
     everything = load_transactions(db, load_from, period.end)
-    txs = _in(everything, period.start, period.end)
+    cut = min(today, period.end)
+    txs = _in(everything, period.start, cut)
+    future = _in(everything, cut + timedelta(days=1), period.end) if cut < period.end else []
     # The usual spending outside contracts (a contract's payments are counted by their dates instead).
     history = [tx for tx in _in(everything, history_start, period.start - timedelta(days=1)) if not tx["contract_id"]]
     by_period = {p.start: _in(everything, p.start, p.end) for p in previous}
     days_left = max(0, (period.end - min(today, period.end)).days)
     contracts_left = _contracts_left(db, period, today) if days_left else []
+    future, contracts_left = _future_left(classifier, future, contracts_left)
     elapsed = period.days_elapsed(today)
     with_budget = {b["category_id"] for b in budgets if b["category_id"] in classifier.categories.by_id}
     out = []
@@ -131,21 +155,23 @@ def budget_status(db: Database, today: Optional[date] = None, period: Optional[P
         ids = _subtree(classifier, budget["category_id"])
         own = amounts.get(budget["category_id"], [])
         amount = amount_at(budget, own, period.start)
-        spent = _spent(classifier, txs, ids)
+        raw = _spent(classifier, txs, ids)
+        spent, refunded = max(0, raw), max(0, -raw)
         carry = 0
         if budget["rollover"]:
-            created = to_date(str(budget["created_at"])[:10])
-            for before in reversed(previous):  # oldest first
-                if before.start < created:
+            created = _created(budget)
+            for before in reversed(previous):  # oldest first, from the period that contains created_at
+                if before.end < created:
                     continue
-                carry += amount_at(budget, own, before.start) - _spent(classifier, by_period[before.start], ids)
+                carry += amount_at(budget, own, before.start) - max(0, _spent(classifier, by_period[before.start], ids))
                 carry = max(carry, -amount)  # never more than one period's amount in debt
         available = amount + carry
         # Spent so far, plus the usual daily spending outside contracts of the last three months for the days left,
-        # plus the contract payments of this category still expected in the period.
+        # plus the contract payments of this category still expected in the period and its future-dated bookings.
         usual_per_day = _spent(classifier, history, ids) / 90
-        expected = sum(value for category_id, value in contracts_left if category_id in ids)
-        projected = int(spent + usual_per_day * days_left + expected)
+        expected = sum(value for category_id, value, _key in contracts_left if category_id in ids)
+        coming = max(0, _spent(classifier, future, ids))
+        projected = int(spent + max(0.0, usual_per_day) * days_left + expected + coming)
         ratio = spent / available if available > 0 else (1.0 if spent > 0 else 0.0)
         group = classifier.categories.group(budget["category_id"])
         remaining_days = days_left + 1 if today <= period.end else 0
@@ -157,6 +183,7 @@ def budget_status(db: Database, today: Optional[date] = None, period: Optional[P
             state = "warn"
         else:
             state = "ok"
+        room = available - spent - expected - coming
         out.append(
             {
                 "category_id": budget["category_id"],
@@ -169,10 +196,12 @@ def budget_status(db: Database, today: Optional[date] = None, period: Optional[P
                 "carry": carry,
                 "available": available,
                 "spent": spent,
+                "refunded": refunded,
                 "left": available - spent,
                 "projected": projected,
-                # What may still be spent per remaining day of the period (0 when nothing is left).
-                "per_day": int((available - spent) / remaining_days) if remaining_days and available > spent else 0,
+                # What may still be spent per remaining day, leaving room for the contract payments (and the
+                # future-dated bookings) of the category still to come in the period (ST-16).
+                "per_day": int(room / remaining_days) if remaining_days and room > 0 else 0,
                 "ratio": round(ratio, 3),
                 "state": state,
                 "nested_in": nested_in,
@@ -204,9 +233,7 @@ def suggestions(db: Database, today: Optional[date] = None) -> list[dict]:
         return []
     classifier = Classifier(db)
     months = []
-    for period in period_list(db, today, SUGGESTION_PERIODS)[1:SUGGESTION_PERIODS + 1]:
-        if period.start < first:
-            break
+    for period in comparable_periods(db, period_list(db, today, SUGGESTION_PERIODS), 0, SUGGESTION_PERIODS):
         summary = summarize(db, period.start, period.end, classifier)
         if summary["expenses"] > 0:
             months.append({g["key"]: g["total"] for g in summary["groups"]})

@@ -3,10 +3,10 @@
 
 import { api } from "./api.js";
 import {
-  $, actionSheet, avatar, busy, CHEVRON, copyText, disclosure, esc, focusKey, html, icon, iconTile, menu, mount, on, raw, refocus, searchField, sheet, showError,
-  switchRow, tag, toast,
+  $, actionSheet, avatar, busy, CHEVRON, copyText, disclosure, esc, focusKey, GLYPH, hold, html, icon, iconTile, menu, mount, on, raw, refocus, searchField, sheet,
+  showError, switchRow, tag, toast,
 } from "./dom.js";
-import { ACCOUNT_TYPES, agoShort, dateShortDE, dayHead, eur, eurParts, eurShort, eurWhole, maskIban, MONTHS, parseEuro, timeHM } from "./format.js";
+import { ACCOUNT_TYPES, agoShort, dateShortDE, dayHead, eur, eurParts, eurShort, eurWhole, maskIban, MONTHS, parseEuro, timeHM, todayISO } from "./format.js";
 
 let categoryCache = null;
 let accountCache = null;
@@ -29,21 +29,23 @@ export function invalidateCaches() {
 const isInt = (value) => typeof value === "number" && Number.isSafeInteger(value);
 
 /**
- * The sum over all budgets (api-contract §3.6): GET /api/budgets → `total` exactly as the server gives
- * it – every booking once, because a sub-category budget inside a main-category budget (`nested_in`)
- * is not added again. Only when `total` is missing or malformed are the budgets that stand on their
- * own added up here, by the same rule. → {available, spent, left, count}
+ * The sum over all budgets (api-contract §3.6), equal to the rows (D01): a server that sends `refunded` per
+ * budget clamps every budget's spending at 0 itself, so its `total` is taken exactly as given – every booking
+ * once, a sub-category budget inside a main-category budget (`nested_in`) is not added again. An older server
+ * (no `refunded`), or a missing or malformed `total`: the budgets that stand on their own are added up here
+ * with the same clamped numbers their rows show (budgetWords). → {available, spent, left, count}
  */
 export function budgetTotal(data) {
+  const items = (Array.isArray(data?.items) ? data.items : []).filter((b) => b && typeof b === "object");
   const t = data && typeof data === "object" ? data.total : null;
-  if (t && typeof t === "object" && isInt(t.available) && isInt(t.spent) && isInt(t.left) && isInt(t.count) && t.count >= 0) {
+  const clamped = items.length > 0 && items.every((b) => isInt(b.refunded));
+  if ((clamped || !items.length) && t && typeof t === "object" && isInt(t.available) && isInt(t.spent) && isInt(t.left) && isInt(t.count) && t.count >= 0) {
     return { available: t.available, spent: t.spent, left: t.left, count: t.count };
   }
-  const own = (Array.isArray(data?.items) ? data.items : [])
-    .filter((b) => b && isInt(b.available) && isInt(b.spent) && (b.nested_in === null || b.nested_in === undefined));
+  const own = items.filter((b) => isInt(b.available) && isInt(b.spent) && (b.nested_in === null || b.nested_in === undefined));
   const available = own.reduce((sum, b) => sum + b.available, 0);
-  const spent = own.reduce((sum, b) => sum + b.spent, 0);
-  const left = own.reduce((sum, b) => sum + (isInt(b.left) ? b.left : b.available - b.spent), 0);
+  const spent = own.reduce((sum, b) => sum + Math.max(0, b.spent), 0);
+  const left = own.reduce((sum, b) => sum + budgetWords(b).left, 0);
   return { available, spent, left, count: own.length };
 }
 
@@ -59,7 +61,8 @@ export function budgetWords(b) {
   const available = isInt(b?.available) ? b.available : 0;
   const spent = isInt(b?.spent) ? b.spent : 0;
   const raw = isInt(b?.left) ? b.left : available - spent;
-  const refund = spent < 0 ? -spent : 0;
+  // D01: the server's `refunded` (cents ≥ 0); an older server only had a negative `spent`.
+  const refund = isInt(b?.refunded) && b.refunded > 0 ? b.refunded : spent < 0 ? -spent : 0;
   const left = available >= 0 ? Math.min(raw, available) : raw;
   const usedUp = available === 0 && isInt(b?.carry) && b.carry < 0;
   if (usedUp) {
@@ -71,6 +74,25 @@ export function budgetWords(b) {
   const ofText = `${eurWhole(Math.max(0, spent)).replace(/\s?€$/, "")} von ${eurWhole(available)}`;
   const meta = `${leftText} · ${ofText}${refund ? ` · ${eurWhole(refund)} erstattet` : ""}`;
   return { left, leftText, ofText, meta, refund, usedUp };
+}
+
+/**
+ * The one summary row of all budgets (D08), the same on the Übersicht and on Ausgaben: title „Alle 4 Budgets"
+ * („Dein Budget" for one), meta „zusammen noch 1.317 € übrig" (or „zusammen 59 € drüber"), and the state tag
+ * („im Plan", „1 überschritten", „2 werden knapp"). → a row link to #/ausgaben/budgets
+ */
+export function budgetSummaryRow({ count = 0, left = null, over = 0, warn = 0, href = "#/ausgaben/budgets", cls = "" } = {}) {
+  const n = Math.max(0, Number(count) || 0);
+  const one = n === 1;
+  const title = one ? "Dein Budget" : `Alle ${n.toLocaleString("de-DE")} Budgets`;
+  let meta = "";
+  if (isInt(left)) meta = left >= 0 ? `${one ? "noch" : "zusammen noch"} ${eurWhole(left)} übrig` : `${one ? "" : "zusammen "}${eurWhole(-left)} drüber`;
+  let state = tag("good", "im Plan");
+  if (over > 0) state = tag("critical", `${Number(over).toLocaleString("de-DE")} überschritten`);
+  else if (warn > 0) state = tag("warning", `${Number(warn).toLocaleString("de-DE")} ${warn === 1 ? "wird" : "werden"} knapp`);
+  return html`<a class="item no-lead budget-sum ${cls}" href="${href}">
+    <span class="body"><span class="title">${title}</span>${meta ? html`<span class="meta">${meta}</span>` : ""}</span>
+    <span class="end">${state}</span>${CHEVRON}</a>`;
 }
 
 // The short word of a bank for a row meta („DKB", „TR"); a name that does not shorten is left out rather
@@ -105,7 +127,9 @@ const validId = (id) => (typeof id === "number" && Number.isSafeInteger(id) && i
  */
 export function txRow(tx, { showDate = false, showAccount = false } = {}) {
   const pending = Boolean(tx.status && tx.status !== "booked");
-  const name = tx.merchant || tx.counterparty || "Unbekannt";
+  // QA-14: a booking dated after the Mac's today (a manual entry, a standing order) says „geplant".
+  const planned = !pending && ISO_DATE.test(tx.booking_date || "") && tx.booking_date > todayISO();
+  const name = txTitle(tx);
   const split = tx.split === true || tx.split === 1;
   const part = Number.isSafeInteger(tx.part_amount_cents) ? tx.part_amount_cents : null;
   const rest = [];
@@ -118,12 +142,12 @@ export function txRow(tx, { showDate = false, showAccount = false } = {}) {
     lead = icon("split", { size: 13 });
     rest.push("aufgeteilt");
   } else {
-    if (pending) lead = icon("clock", { size: 13 });
+    if (pending || planned) lead = icon("clock", { size: 13 });
     if (tx.category) rest.push(tx.category);
   }
   if (tx.account_shared) rest.push("Gemeinsam");
   else if (showAccount && bankWord(tx.account_name)) rest.push(bankWord(tx.account_name));
-  const prefix = tx.is_transfer ? "" : pending ? "vorgemerkt · " : tx.excluded ? "nicht mitgezählt · " : "";
+  const prefix = tx.is_transfer ? "" : pending ? "vorgemerkt · " : planned ? "geplant · " : tx.excluded ? "nicht mitgezählt · " : "";
   const muted = Boolean(tx.is_transfer || tx.excluded);
   const shown = part !== null ? part : tx.amount_cents;
   const tone = muted ? "muted" : shown > 0 ? "pos" : "";
@@ -136,6 +160,17 @@ export function txRow(tx, { showDate = false, showAccount = false } = {}) {
     </span>
     <span class="end"><span class="amount ${tone}">${eur(shown, { sign: !muted })}</span>${part !== null ? html`<span class="meta">Teil von ${eur(Math.abs(tx.amount_cents))}</span>` : ""}${receipts > 0 ? RECEIPT_GLYPH() : ""}</span>
   </button>`;
+}
+
+/**
+ * The title of a booking: the merchant, else the counterparty, else „Unbekannt". A transfer between the
+ * owner's accounts whose other account is known (api-contract §3.4 `transfer_account_name`, SW-12) names it
+ * with the direction: „Auf DKB Tagesgeld" (money out) / „Von DKB Girokonto" (money in).
+ */
+export function txTitle(tx) {
+  const peer = tx?.is_transfer && typeof tx.transfer_account_name === "string" ? tx.transfer_account_name.trim() : "";
+  if (peer) return `${Number(tx.amount_cents) < 0 ? "Auf" : "Von"} ${peer}`;
+  return tx?.merchant || tx?.counterparty || "Unbekannt";
 }
 
 /**
@@ -379,7 +414,7 @@ export async function openTransaction(id, { onChange } = {}) {
   } catch (error) {
     return showError(error);
   }
-  const ui = { learn: null, purposeOpen: false, addingTag: false };
+  const ui = { learn: null, purposeOpen: false, addingTag: false, noteError: "" };
   let savedNote = tx.note || "";
   const changed = () => {
     invalidateCaches();
@@ -392,9 +427,10 @@ export async function openTransaction(id, { onChange } = {}) {
     trail: {
       label: "Fertig",
       strong: true,
+      // QA-02: a typed note is never lost – the sheet closes only when it is saved (or nothing changed).
       action: async (sheetApi) => {
-        await saveNote();
-        sheetApi.close();
+        if (await saveNote()) sheetApi.close();
+        else root.querySelector('input[name="note"]')?.focus({ preventScroll: true });
       },
     },
   });
@@ -410,7 +446,7 @@ export async function openTransaction(id, { onChange } = {}) {
     const states = [
       pending ? tag("neutral", "vorgemerkt", "clock") : "",
       tx.account_shared ? tag("shared", "Gemeinsam") : "",
-      tx.wallet ? tag("neutral", `Apple Pay${tx.wallet.card ? ` ${tx.wallet.card}` : ""}`, "wallet") : "",
+      tx.wallet ? tag("neutral", `Apple Pay${tx.wallet.card ? ` ${tx.wallet.card}` : ""}`, GLYPH.applePay) : "",
       tx.is_transfer ? tag("neutral", "Zwischen deinen Konten", "arrows-left-right") : "",
       tx.excluded ? tag("neutral", "nicht mitgezählt", "eye-off") : "",
     ].filter(Boolean);
@@ -438,12 +474,15 @@ export async function openTransaction(id, { onChange } = {}) {
           <span class="form-value">${avatar("", "split", { size: 29 })}<span>Aufgeteilt auf ${splits.length}</span>${CHEVRON}</span></button>
         ${splits.map((p) => html`<div class="form-row tx-part-row"><span class="label">${avatar(p.group_key, p.icon, { size: 29 })}<span>${p.category || "Ohne Kategorie"}</span></span><span class="amount">${eur(p.amount_cents, { sign: p.amount_cents > 0 })}</span></div>`)}`
       : html`<button type="button" class="form-row as-button" data-tx-action="category"><span class="label">Kategorie</span>
-          <span class="form-value">${avatar(tx.group_key, tx.icon, { size: 29 })}<span>${tx.category || "Ohne Kategorie"}</span>${CHEVRON}</span></button>
-        ${canSplit ? html`<button type="button" class="form-row as-button" data-tx-action="split"><span class="label tint">Aufteilen</span></button>` : ""}`;
-    let contractRow;
+          <span class="form-value">${avatar(tx.group_key, tx.icon, { size: 29 })}<span><span>${tx.category || "Ohne Kategorie"}</span></span>${CHEVRON}</span></button>`;
+    let contractRow = "";
     if (tx.contract) contractRow = html`<a class="form-row as-button" href="#/vertraege/${tx.contract.id}" data-tx-close><span class="label">Vertrag</span><span class="form-value"><span>${tx.contract.user_name || tx.contract.name}</span>${CHEVRON}</span></a>`;
-    else if (canContract) contractRow = html`<button type="button" class="form-row as-button" data-tx-action="contract"><span class="label tint">Als Vertrag merken</span></button>`;
-    else contractRow = html`<div class="form-row"><span class="label">Vertrag</span><span class="form-value"><span>–</span></span></div>`;
+    else if (!canContract) contractRow = html`<div class="form-row"><span class="label">Vertrag</span><span class="form-value"><span>–</span></span></div>`;
+    // D19: „Aufteilen" and „Als Vertrag merken" are actions, not fields: their own inset group under the fields.
+    const actions = [
+      canSplit && !splits.length ? html`<button type="button" class="item no-lead setting" data-tx-action="split"><span class="body"><span class="title tint">Aufteilen</span></span></button>` : "",
+      canContract ? html`<button type="button" class="item no-lead setting" data-tx-action="contract"><span class="body"><span class="title tint">Als Vertrag merken</span></span></button>` : "",
+    ].filter(Boolean);
     const options = html`
       <button type="button" class="item no-lead setting" data-tx-action="rename"><span class="body"><span class="title tint">Händler umbenennen</span></span></button>
       ${tx.merchant_key ? html`<a class="item no-lead setting" href="#/buchungen?merchant=${encodeURIComponent(tx.merchant_key)}" data-tx-close><span class="body"><span class="title">Alle Buchungen bei ${name()}</span></span>${CHEVRON}</a>` : ""}
@@ -451,7 +490,7 @@ export async function openTransaction(id, { onChange } = {}) {
     return html`
       <div class="sheet-hero">
         ${avatar(tx.group_key, tx.icon, { size: 56 })}
-        <p class="merchant">${name()}</p>
+        <p class="merchant">${txTitle(tx)}</p>
         ${amountHero(tx.amount_cents, income)}
         <p class="meta">${dayHead(tx.booking_date)}${tx.account_name ? ` · ${tx.account_name}` : ""}</p>
         ${states.length ? html`<div class="tag-row">${states}</div>` : ""}
@@ -459,7 +498,7 @@ export async function openTransaction(id, { onChange } = {}) {
       <div class="form-group tx-form">
         ${categoryRow}
         ${contractRow}
-        <div class="form-row"><label for="tx-note-${tx.id}">Notiz</label><input id="tx-note-${tx.id}" name="note" value="${savedNote}" placeholder="Hinzufügen …" maxlength="500" autocomplete="off" enterkeyhint="done"></div>
+        <div class="form-row"><label for="tx-note-${tx.id}">Notiz</label><input id="tx-note-${tx.id}" name="note" value="${savedNote}" placeholder="Hinzufügen …" maxlength="500" autocomplete="off" enterkeyhint="done" ${ui.noteError ? html`aria-invalid="true" aria-describedby="tx-note-error-${tx.id}"` : ""}></div>
         <div class="form-row tags-row"><span class="label">Stichwörter</span>
           <div class="tx-tags">
             ${tags.map((t) => html`<span class="chip tagchip removable"><a class="chip-main" href="#/buchungen?tag=${encodeURIComponent(t)}" data-tx-close>${icon("tag", { size: 14 })}<span>${t}</span></a><button type="button" class="chip-x" data-tag-remove="${t}" aria-label="Stichwort entfernen: ${t}">${icon("close", { size: 12, stroke: 2.4 })}</button></span>`)}
@@ -469,10 +508,12 @@ export async function openTransaction(id, { onChange } = {}) {
           </div>
         </div>
       </div>
+      ${ui.noteError ? html`<p class="field-error tx-note-error" id="tx-note-error-${tx.id}" role="alert">${icon("exclamation-circle", { size: 13 })}<span>${ui.noteError}</span></p>` : ""}
       ${ui.learn ? html`<div class="card learn-card" role="group" aria-label="Für alle übernehmen?">
-        <p>Auch die anderen ${ui.learn.n} Buchungen von ${name()} auf ‚${ui.learn.category}‘ setzen – und alle künftigen?</p>
+        <p>Auch die anderen ${ui.learn.n} Buchungen von ${name()} auf „${ui.learn.category}“ setzen – und alle künftigen?</p>
         <div class="actions"><button type="button" class="btn small" data-tx-action="learn-all">Für alle ${ui.learn.n}</button><button type="button" class="btn plain" data-tx-action="learn-one">Nur diese</button></div>
       </div>` : ""}
+      ${actions.length ? html`<div class="group tx-actions">${actions}</div>` : ""}
       ${switches}
       ${receiptGroup(tx.emails)}
       ${purpose ? html`<div class="sender-text"><p class="label">Verwendungszweck (Text des Absenders)</p><p class="text ${ui.purposeOpen ? "" : "clamp"}">${purpose}</p>${!ui.purposeOpen && purpose.length > 80 ? html`<button type="button" class="btn plain" data-tx-action="purpose">Mehr</button>` : ""}</div>` : ""}
@@ -499,29 +540,61 @@ export async function openTransaction(id, { onChange } = {}) {
   });
   paint();
 
+  /** The note's inline error under the field (QA-02); "" removes it. */
+  function setNoteError(text) {
+    if (ui.noteError === text) return;
+    ui.noteError = text;
+    if (root.isConnected) paint();
+  }
+
+  /**
+   * Save the note (QA-02) → true when it is stored (or nothing changed), false when it failed: then the text
+   * stays in the field with an inline error. A save already on its way is reused (the field's change event and
+   * „Fertig" never send it twice, never two messages).
+   */
+  let noteSave = null;
   async function saveNote() {
     const input = root.querySelector('input[name="note"]');
-    if (!input) return;
+    if (!input) return true;
     const value = input.value.trim();
-    if (value === (tx.note || "")) return;
-    try {
-      await api.patch(`/api/transactions/${id}`, { note: value });
+    if (value === (tx.note || "")) {
+      setNoteError("");
+      return true;
+    }
+    if (noteSave && noteSave.value === value) return noteSave.promise;
+    const promise = (async () => {
+      try {
+        await api.patch(`/api/transactions/${id}`, { note: value });
+      } catch (error) {
+        if (!error?.cancelled) setNoteError(error?.message || "Die Notiz ließ sich nicht sichern. Versuch es noch einmal.");
+        return false;
+      }
       tx.note = value;
       savedNote = value;
+      setNoteError("");
       toast("Gespeichert.");
       changed();
-    } catch (error) {
-      showError(error);
+      return true;
+    })();
+    noteSave = { value, promise };
+    try {
+      return await promise;
+    } finally {
+      if (noteSave?.promise === promise) noteSave = null;
     }
   }
 
+  /** Save the Stichwörter → true/false; on failure the sheet shows the stored ones again. */
   async function saveTags(list) {
     try {
       await api.patch(`/api/transactions/${id}`, { tags: list.join(", ") });
       tx.tags = list.join(", ");
       changed();
+      return true;
     } catch (error) {
-      showError(error);
+      if (!error?.cancelled) showError(error);
+      if (root.isConnected) paint(); // the tags as stored, never the ones that failed
+      return false;
     }
   }
 
@@ -533,26 +606,41 @@ export async function openTransaction(id, { onChange } = {}) {
     if (next.length !== current.length) await saveTags(next);
   }
 
-  async function patch(body, message = "Gespeichert.") {
+  /**
+   * PATCH the booking, then show what the server stored. A switch (`control`) is held while its request runs
+   * (it keeps the focus, taps are ignored); on failure the sheet is drawn again from the unchanged booking, so
+   * a switch never shows what the server did not save (QA-01, lead decision 5).
+   */
+  async function patch(body, message = "Gespeichert.", { control = null } = {}) {
+    const release = control ? hold(control) : () => {};
     try {
       await api.patch(`/api/transactions/${id}`, body);
-      await reload();
-      paint();
-      if (message) toast(message);
-      changed();
-      return true;
     } catch (error) {
-      showError(error);
+      release();
+      if (!error?.cancelled) showError(error);
+      if (root.isConnected) paint();
       return false;
     }
+    try {
+      await reload();
+    } catch {
+      // Saved, but the new state could not be read: show the switch as saved.
+      if ("transfer" in body) tx.is_transfer = Boolean(body.transfer);
+      if ("excluded" in body) tx.excluded = Boolean(body.excluded);
+    }
+    release();
+    if (root.isConnected) paint();
+    if (message) toast(message);
+    changed();
+    return true;
   }
 
   root.addEventListener("change", async (event) => {
     const input = event.target;
     if (!(input instanceof HTMLInputElement)) return;
     if (input.name === "note") return saveNote();
-    if (input.name === "transfer") return patch({ transfer: input.checked });
-    if (input.name === "excluded") return patch({ excluded: input.checked });
+    if (input.name === "transfer") return patch({ transfer: input.checked }, "Gespeichert.", { control: input });
+    if (input.name === "excluded") return patch({ excluded: input.checked }, "Gespeichert.", { control: input });
   });
 
   root.addEventListener("keydown", async (event) => {
@@ -596,8 +684,7 @@ export async function openTransaction(id, { onChange } = {}) {
 
   on(root, "click", "[data-tag-remove]", async (_e, target) => {
     const next = splitTags(tx.tags).filter((t) => t !== target.dataset.tagRemove);
-    await saveTags(next);
-    paint();
+    if (await saveTags(next)) paint();
   });
 
   on(root, "click", "[data-tx-action]", async (_e, target) => {
@@ -614,8 +701,10 @@ export async function openTransaction(id, { onChange } = {}) {
       const category = await pickCategory({ current: tx.category_id, kind: tx.amount_cents > 0 ? "income" : "expense" });
       if (!category || category === tx.category_id) return;
       const similar = Number(tx.similar_count) || 0;
-      const ok = await patch({ category_id: category, learn: false });
-      if (ok && tx.merchant_key && similar > 0) {
+      const learnNext = Boolean(tx.merchant_key) && similar > 0;
+      // SW-09: when the question „Für alle?" follows, it is the answer to this change – no „Gespeichert." first.
+      const ok = await patch({ category_id: category, learn: false }, learnNext ? null : "Gespeichert.");
+      if (ok && learnNext) {
         ui.learn = { n: similar, category: tx.category, categoryId: category };
         paint();
         const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
@@ -624,17 +713,26 @@ export async function openTransaction(id, { onChange } = {}) {
     } else if (action === "learn-all") {
       const learn = ui.learn;
       if (!learn) return;
+      let result;
       try {
-        const result = await api.patch(`/api/transactions/${id}`, { category_id: learn.categoryId, learn: true });
-        ui.learn = null;
-        await reload();
-        paint();
-        const n = Number(result?.changed_others) || 0;
-        toast(n ? `Gespeichert, ${n} weitere angepasst.` : "Gespeichert.");
-        changed();
+        result = await busy(target, () => api.patch(`/api/transactions/${id}`, { category_id: learn.categoryId, learn: true }));
       } catch (error) {
-        showError(error);
+        if (!error?.cancelled) showError(error);
+        return;
       }
+      ui.learn = null;
+      try {
+        await reload();
+      } catch {
+        /* the toast still says what happened */
+      }
+      if (root.isConnected) paint();
+      // SW-09: one message with „Rückgängig" (api-contract §3.4 `undo_id`, POST /api/transactions/learn-undo).
+      const n = Number(result?.changed_others) || 0;
+      const undoId = typeof result?.undo_id === "string" && result.undo_id ? result.undo_id : "";
+      const text = n ? `${n === 1 ? "1 weitere Buchung" : `${n.toLocaleString("de-DE")} weitere Buchungen`} von ${name()} auf ${learn.category || "die Kategorie"} gesetzt` : "Gespeichert.";
+      toast(text, n && undoId ? { action: { label: "Rückgängig", onClick: () => undoLearn(undoId) } } : {});
+      changed();
     } else if (action === "learn-one") {
       ui.learn = null;
       paint();
@@ -657,6 +755,26 @@ export async function openTransaction(id, { onChange } = {}) {
       }
     }
   });
+
+  /** „Rückgängig" after „Für alle N": the other bookings get their old category back, the rule goes (SW-09). */
+  async function undoLearn(undoId) {
+    try {
+      await api.post("/api/transactions/learn-undo", { undo_id: undoId });
+    } catch (error) {
+      if (!error?.cancelled) showError(error);
+      return;
+    }
+    if (root.isConnected) {
+      try {
+        await reload();
+        paint();
+      } catch {
+        /* the list below reloads all the same */
+      }
+    }
+    toast("Rückgängig gemacht.");
+    changed();
+  }
 
   function renameMerchant() {
     const current = name();
@@ -908,7 +1026,8 @@ function listenForCommands() {
       if (cmd) copyText(cmd, { message: "Befehl kopiert." });
       return;
     }
-    if (target?.closest("[data-cmd-help]")) macHelpSheet();
+    const help = target?.closest("[data-cmd-help]");
+    if (help) macHelpSheet(help.getAttribute("data-cmd-help"));
   });
 }
 
@@ -924,20 +1043,36 @@ export function commandBlock(value, { lead = MAC_LEAD, help = true, cls = "" } =
   return html`<div class="cmd-block ${cls}">
     ${lead ? html`<p class="cmd-lead">${lead}</p>` : ""}
     <div class="cmd-row"><code class="cmd-text">${cmd.split(" ").map((word, i) => html`${i ? " " : ""}<span class="cmd-word">${word}</span>`)}</code><button type="button" class="btn small cmd-copy" data-cmd-copy="${cmd}" aria-label="Befehl ${cmd} kopieren">Kopieren</button></div>
-    ${help ? macHelpButton() : ""}
+    ${help ? macHelpButton(cmd) : ""}
   </div>`;
 }
 
-/** The plain „So geht das am Mac" button on its own (for a row that already shows the command block). */
-export function macHelpButton() {
+/**
+ * The plain „So geht das am Mac" button on its own (for a row that already shows the command block). With the
+ * command, the sheet shows that command (OWN-11).
+ */
+export function macHelpButton(command = "") {
   listenForCommands();
-  return html`<button type="button" class="btn plain cmd-help" data-cmd-help>So geht das am Mac</button>`;
+  return html`<button type="button" class="btn plain cmd-help" data-cmd-help="${macCommand(command) || ""}">So geht das am Mac</button>`;
 }
 
-/** „So geht das am Mac": the three Terminal steps of docs/mac-einrichtung.md (line „Terminal:"). */
-export function macHelpSheet() {
-  const steps = ["⌘ + Leertaste drücken, „Terminal“ tippen, Enter.", "Den Befehl einfügen (⌘ + V), Enter.", "Fertig, wenn Kassensturz es meldet."];
+/**
+ * „So geht das am Mac": the Terminal steps of docs/mac-einrichtung.md (line „Terminal:"). Opened for a command
+ * (OWN-11), the sheet shows it large – monospace, selectable, with „Kopieren" – and step 2 says to type it or
+ * paste it after copying it on the iPhone (Handoff's universal clipboard).
+ */
+export function macHelpSheet(command = "") {
+  const cmd = macCommand(command);
+  const steps = [
+    html`⌘ + Leertaste drücken, „Terminal“ tippen, Enter.`,
+    cmd
+      ? html`Tippe ein: <code class="cmd-inline">${cmd}</code> – oder füge ihn mit ⌘ + V ein, wenn du ihn am iPhone kopiert hast (klappt mit Handoff). Dann Enter.`
+      : html`Den Befehl einfügen (⌘ + V), Enter.`,
+    html`Fertig, wenn Kassensturz es meldet.`,
+  ];
   return sheet("So geht das am Mac", html`<p class="cmd-sheet-lead">Am Mac, auf dem Kassensturz läuft:</p>
+    ${cmd ? html`<div class="cmd-big"><code class="cmd-big-text">${cmd.split(" ").map((word, i) => html`${i ? " " : ""}<span class="cmd-word">${word}</span>`)}</code>
+      <button type="button" class="btn small cmd-copy" data-cmd-copy="${cmd}" aria-label="Befehl ${cmd} kopieren">Kopieren</button></div>` : ""}
     <ol class="group cmd-steps">${steps.map((step, i) => html`<li class="item cmd-step"><span class="cmd-step-n" aria-hidden="true">${i + 1}</span><span class="body"><span class="title">${step}</span></span></li>`)}</ol>
     <p class="section-foot">Fragt das Terminal nach deinem Kassensturz-Passwort: eintippen, Enter. Es erscheint beim Tippen nicht; das ist richtig so.</p>`, { detent: "auto", className: "cmd-sheet" });
 }

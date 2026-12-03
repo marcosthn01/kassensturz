@@ -43,7 +43,7 @@ from ..netgate import NetGate
 from ..connectors import enablebanking as eb
 from ..connectors import wallet
 from ..connectors.banks import bank_list
-from ..connectors.csv_import import parse_csv
+from ..connectors.csv_import import parse_csv_parts
 from ..connectors.enablebanking import EBError
 from ..db import Database, split_tags, utcnow
 from ..demo import load_demo, remove_demo
@@ -56,10 +56,11 @@ from ..engine.insights import (SECURITY_KINDS, count_insights, list_insights, ma
                                refresh_insights, sender_domain)
 from ..engine.pipeline import refresh
 from ..engine.taxonomy import Categories, seed_categories
-from ..engine.text import (format_date_de, format_eur, format_moment_de, mask_iban, mask_ibans_in_text, normalize_iban,
-                           parse_amount, parse_date, subject_text)
+from ..engine.text import (MONTHS_SHORT_DE, account_label, add_months, alnum_key, fold, format_date_de, format_eur,
+                           format_moment_de, mask_iban, mask_ibans_in_text, normalize_iban, parse_amount, parse_date,
+                           search_amount, search_fold, subject_text)
 from ..jobs import Job, JobManager, NeedsUser
-from ..net import NetError
+from ..net import EB_UNREACHABLE, NetError
 from ..security import (DEMO_PASSWORD, SESSION_MAX, STEP_UP_SECONDS, AuthError, PasswordPolicyError, Security,
                         SessionInfo, VaultLocked, device_label, idle_seconds, test_instance_password)
 from ..sync import (CONNECTORS, LOCKED, SYNC_HOURS_TEXT, CallbackError, RenewalNotAllowed, SyncService, eb_redirect_url,
@@ -114,6 +115,10 @@ CSV_TOO_MANY_ROWS = "Die Datei hat mehr als 50.000 Buchungen. Exportiere einen k
 # The import form has `file` and `account_id`; a few more parts are ignored, many are refused.
 MAX_IMPORT_PARTS = 8
 MAX_IMPORT_FIELD = 64
+TR_TARGET_REFUSED = ("Diese Datei ist ein Trade-Republic-Export. Wähl „Automatisch erkennen“ oder dein "
+                     "Trade-Republic-Konto.")
+FINANZGURU_MANY_ACCOUNTS = ("Diese Finanzguru-Datei enthält mehrere Konten. Wähl „Automatisch erkennen“, dann landet jede "
+                            "Buchung in ihrem Konto.")
 TR_WHOLE_PERIOD = ("Exportiere den ganzen Zeitraum: Diese Datei reicht nicht bis zur ältesten Buchung zurück, der Kontostand "
                    "wird aus allen Buchungen berechnet.")
 # Answered even in blocked mode: the CLI's liveness check and the reason for the phone's screen.
@@ -133,6 +138,7 @@ CALLBACK_REFUSED = {
     "access_denied": "Du hast die Freigabe bei der Bank abgelehnt oder abgebrochen. Es wurde nichts verändert.",
 }
 CALLBACK_REFUSED_DEFAULT = "Die Bank hat die Freigabe nicht erteilt. Es wurde nichts verändert."
+CALLBACK_BACK_TO_APP = "Wechsle zurück zur Kassensturz-App auf deinem Home-Bildschirm – dort geht es von selbst weiter."
 REVOKE_LOCKED = ("Zum Beenden der Freigabe braucht Kassensturz dein Passwort. Melde dich an, oder lösch die Application "
                  "im Enable-Banking-Kontrollzentrum.")
 REVOKE_FAILED = " Du kannst die Freigabe auch beenden, indem du die Application im Enable-Banking-Kontrollzentrum löschst."
@@ -142,6 +148,36 @@ NO_PERIOD = "Kein Zeitraum mit Daten."
 # POST /api/import/csv with an `account_id` of the sample household (api-contract §3.15).
 DEMO_ACCOUNT_REFUSED = ("Beispielkonten nehmen keine echten Umsätze auf. Wähl „Automatisch erkennen“ oder ein "
                         "eigenes Konto.")
+DEMO_NOT_ON_MAC = "Auf deinem Mac gibt es keine Beispieldaten. Sie zeigt dir die Testversion."
+LEARN_UNDO_GONE = "Rückgängig geht nicht mehr."
+LEARN_UNDO_KEEP = 20  # „Für alle N“ can be taken back: the last 20 learnings …
+LEARN_UNDO_SECONDS = 15 * 60  # … for 15 minutes (in memory only; a restart forgets them)
+
+
+class LearnUndo:
+    """The undo records of „Für alle N“ (SW-09, api-contract §3.4): opaque random ids, the last 20, 15 minutes."""
+
+    def __init__(self, keep: int = LEARN_UNDO_KEEP, seconds: float = LEARN_UNDO_SECONDS,
+                 clock: Callable[[], float] = time.monotonic):
+        self.keep, self.seconds, self.clock = keep, seconds, clock
+        self.items: dict[str, tuple[float, dict]] = {}
+        self.lock = threading.Lock()
+
+    def remember(self, record: dict) -> str:
+        undo_id = secrets.token_urlsafe(16)
+        with self.lock:
+            self.items[undo_id] = (self.clock(), record)
+            while len(self.items) > self.keep:
+                self.items.pop(next(iter(self.items)))
+        return undo_id
+
+    def take(self, undo_id: str) -> Optional[dict]:
+        """The record, once; None when unknown, used or older than 15 minutes."""
+        with self.lock:
+            found = self.items.pop(undo_id, None)
+        if found is None or self.clock() - found[0] > self.seconds:
+            return None
+        return found[1]
 # The public test copy is shared by many visitors (security-model §3.20, api-contract §3.1).
 TEST_EMERGENCY_OFF = ("In der Testversion ausgeschaltet. In deinem Kassensturz am Mac beendet die Notfall-Sperre sofort "
                       "alle Anmeldungen.")
@@ -153,7 +189,8 @@ ACCOUNT_PATCH_KEYS = {"name", "type", "include_liquid", "include_networth", "hid
                       "low_balance_cents", "balance"}
 TX_PATCH_KEYS = {"note", "tags", "excluded", "merchant", "transfer", "category_id", "learn"}
 CONTRACT_PATCH_KEYS = {"user_state", "user_name", "user_category_id", "note", "notice_kind", "cancel_notice_days", "term_end",
-                       "provider_email", "provider_address", "is_salary"}
+                       "provider_email", "provider_address", "is_salary", "user_interval", "user_amount_cents"}
+CONTRACT_AMOUNT_MAX = 1_000_000 * 100  # „Betrag korrigieren“: up to 1 Mio € per payment (SW-04)
 MAX_CENTS = 100_000_000_00
 SAVER_ALLOWANCES = (100000, 200000)  # Sparer-Pauschbetrag in cents: single, joint assessment
 RECEIPT_SUBJECT_LIMIT = 120  # a linked receipt's subject: one labelled line of third-party text
@@ -186,6 +223,7 @@ for _text in (eb.SESSION_GONE, eb.NO_CONSENT, eb.CONSENT_EXPIRED):
     ERROR_KINDS[_text] = "consent"
 for _net_kind in ("network", "timeout", "tls"):
     ERROR_KINDS[NetError.MESSAGES[_net_kind]] = "network"
+ERROR_KINDS[EB_UNREACHABLE] = "network"
 ERROR_KINDS[LOCKED] = "locked"
 
 # Explicit fields of every serializer (security-model §3.23): nothing goes out by `SELECT *`.
@@ -198,7 +236,7 @@ CONTRACT_FIELDS = ("id", "name", "merchant_key", "category_id", "account_id", "d
                    "variable", "first_date", "last_date", "next_date", "due_day", "occurrences", "status", "is_salary",
                    "user_salary", "user_state", "user_name", "user_category_id", "cancel_notice_days", "term_end",
                    "notice_kind", "provider_email", "provider_address", "note", "manual", "cancelled_at", "created_at",
-                   "updated_at")
+                   "updated_at", "user_interval", "user_amount_cents", "interval_auto", "amount_auto")
 
 
 def error_kind(job: Job) -> Optional[str]:
@@ -509,6 +547,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     database = db or Database(config.db_path)
     seed_categories(database)
     state = AppState(config, database, checks)
+    # On the Mac sample data never sits next to real accounts (api-contract §3.13): the first real account removes it.
+    database.no_sample_data = state.mac_mode
+    learn_undo = LearnUndo()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -523,6 +564,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     app = FastAPI(title="Kassensturz", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.ks = state
+    app.state.learn_undo = learn_undo
     # The security headers wrap the whole stack, so even a 500 from Starlette's error layer carries them.
     # In mac mode the network gate sits right inside them, before anything else reads the request.
     build_stack = app.build_middleware_stack
@@ -991,8 +1033,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         out = {key: row.get(key) for key in ACCOUNT_FIELDS}
         for key in ("include_liquid", "include_networth", "hidden", "shared", "demo"):
             out[key] = int(bool(out[key]))
-        # A name never carries a full IBAN (older imports named accounts after their file), at most 60 characters.
-        out["name"] = mask_ibans_in_text(out.get("name") or "")[:60]
+        # A name never carries a full IBAN (older imports named accounts after their file), at most 60 characters,
+        # cut at a word boundary (RT3-01: one helper for every reader, a second line of defence after the writers).
+        out["name"] = account_label(out.get("name"))
         # Kontowecker in effect: the account's own threshold, else the global one; None = off.
         own = out["low_balance_cents"]
         effective = own if own is not None else low_balance_default
@@ -1032,12 +1075,21 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         out["split"] = bool(row.get("is_split", row.get("split")))
         out["part_amount_cents"] = row.get("part_amount_cents")
         if "account_name" in row:
-            out["account_name"] = row["account_name"]
+            out["account_name"] = account_label(row["account_name"]) if row["account_name"] is not None else None
             out["account_shared"] = int(bool(row.get("account_shared")))
         elif accounts is not None:
             account = accounts.get(row.get("account_id")) or {}
-            out["account_name"] = account.get("name")
+            out["account_name"] = account_label(account["name"]) if account.get("name") is not None else None
             out["account_shared"] = int(bool(account.get("shared")))
+        # „Zwischen deinen Konten“: the other account (SW-12), its name masked like every account name; null when the
+        # booking is no transfer or the other side is unknown.
+        peer_id = row.get("transfer_account_id") if row.get("is_transfer") else None
+        if "transfer_account_name" in row:
+            peer_name = row["transfer_account_name"]
+        else:
+            peer_name = ((accounts or {}).get(peer_id) or {}).get("name") if peer_id else None
+        out["transfer_account_id"] = peer_id if peer_id and peer_name is not None else None
+        out["transfer_account_name"] = account_label(peer_name) if out["transfer_account_id"] else None
         out["emails"] = int(row.get("emails") or 0)
         out.update(category_info(cats, row.get("category_id")))
         return out
@@ -1238,7 +1290,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             name = " ".join(data["name"].split()) if isinstance(data["name"], str) else ""
             if not 0 < len(name) <= 60:
                 raise ValueError("Bitte einen Namen mit höchstens 60 Zeichen angeben.")
-            sets["name"] = name
+            sets["name"] = account_label(name)  # never a full IBAN, no direction marks (RT3-01)
         if "type" in data:
             if data["type"] not in ACCOUNT_TYPES:
                 raise ValueError("Unbekannte Kontoart.")
@@ -1278,6 +1330,14 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         else:
             refresh(db, full=True)
         return {"ok": True}
+
+    @app.get("/api/accounts/{account_id}/history")
+    def account_history(account_id: int, days: int = 90):
+        """The balance line of one account (SW-06, api-contract §3.3): one point per day, the last one today."""
+        account = db.one("SELECT * FROM accounts WHERE id=? AND hidden=0", (account_id,))
+        if account is None:
+            raise HTTPException(404, "Konto nicht gefunden.")
+        return {"points": wealth.balance_history(db, account, date.today(), max(30, min(days, 365)))}
 
     @app.delete("/api/accounts/{account_id}")
     def delete_account(account_id: int, request: Request):
@@ -1325,12 +1385,11 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             # Stichwort: exact, case-insensitive match against one comma-separated element.
             where.append("ks_has_tag(t.tags, ?)=1")
             params.append(tag.strip()[:100])
-        if kind == "income":
-            where.append("t.amount_cents>0 AND t.is_transfer=0")
-        elif kind == "expense":
-            where.append("t.amount_cents<0 AND t.is_transfer=0")
-        elif kind == "transfer":
-            where.append("t.is_transfer=1")
+        if kind in ("income", "expense", "transfer"):
+            # The rule of the reports (ST-15, engine.analysis.Classifier): by category kind, not by sign.
+            clause, extra = kind_filter(kind, cats)
+            where.append(clause)
+            params.extend(extra)
         elif kind == "pending":
             where.append("t.status<>'booked'")
         elif kind == "excluded":
@@ -1340,26 +1399,20 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             where.append("(t.category_id IS NULL OR t.category_id IN (?, ?))")
             params.extend(fallback)
         if q.strip():
-            term = q.strip()
-            amount = parse_amount(term) if re.fullmatch(r"[-+]?\d+([.,]\d{1,2})?\s*€?", term) else None
-            # Only the texts as every answer shows them: IBANs masked (security-model §3.23), so the search can never
-            # reveal a digit the app hides. % and _ are searched literally.
-            like = "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-            # (An IBAN has two digits after its country code: texts without two digits in a row need no masking.)
-            text = " OR ".join(f"(CASE WHEN t.{column} GLOB '*[0-9][0-9]*' THEN ks_mask_ibans(t.{column}) "
-                               f"ELSE t.{column} END) LIKE ? ESCAPE '\\'"
-                               for column in ("merchant", "counterparty", "purpose", "note", "tags"))
-            if amount is not None and not term.isdigit():
+            term = q.strip()[:100]
+            found = search_amount(term)
+            text, text_params = search_text(term, cats)
+            if found is not None and not found[1]:
                 where.append("ABS(t.amount_cents)=?")
-                params.append(abs(amount))
-            elif amount is not None:
+                params.append(abs(found[0]))
+            elif found is not None:
                 # A whole number: the amount, or the text (the last four digits of an IBAN: „2051“ finds „DE…2051“).
                 where.append(f"(ABS(t.amount_cents)=? OR {text})")
-                params.append(abs(amount))
-                params.extend([like] * 5)
+                params.append(abs(found[0]))
+                params.extend(text_params)
             else:
                 where.append(f"({text})")
-                params.extend([like] * 5)
+                params.extend(text_params)
         sql_where = " AND ".join(where)
         total = db.one(f"SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN t.excluded=0 AND t.is_transfer=0 "
                        f"THEN COALESCE({part_select}, t.amount_cents) END), 0) AS s FROM transactions t WHERE {sql_where}",
@@ -1368,19 +1421,73 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             f"""SELECT t.id, t.account_id, t.booking_date, t.amount_cents, t.currency, t.counterparty, t.purpose, t.merchant,
                        t.merchant_key, t.category_id, t.category_src, t.is_transfer, t.excluded, t.status, t.note, t.tags,
                        t.contract_id, t.source, a.name AS account_name, a.shared AS account_shared,
+                       t.transfer_account_id, p.name AS transfer_account_name,
                        (SELECT COUNT(*) FROM emails e WHERE e.tx_id=t.id) AS emails,
                        EXISTS(SELECT 1 FROM splits s WHERE s.tx_id=t.id) AS is_split,
                        {part_select} AS part_amount_cents
-                FROM transactions t JOIN accounts a ON a.id=t.account_id
+                FROM transactions t JOIN accounts a ON a.id=t.account_id LEFT JOIN accounts p ON p.id=t.transfer_account_id
                 WHERE {sql_where} ORDER BY t.booking_date DESC, t.id DESC LIMIT ? OFFSET ?""",
             (*part_params, *params, max(1, min(limit, 500)), max(0, offset)),
         )
         return {"items": [tx_payload(row, cats) for row in rows], "total": total["n"], "sum": total["s"]}
 
+    def kind_filter(kind: str, cats: Categories) -> tuple[str, list]:
+        """GET /api/transactions?kind= by the reports' rule (ST-15): expense = not a transfer and a category of kind
+        expense (refunds there included, a Kreditkartenabrechnung too, a withdrawal into the cash book not, SW-02);
+        income = not a transfer and kind income; transfer = a transfer or kind neutral. Hidden accounts count nowhere."""
+        card = cats.by_key.get("kreditkartenabrechnung")
+        card_id = card["id"] if card else -1
+        ids = {k: [r["id"] for r in cats.rows if r["kind"] == k] for k in ("expense", "income", "neutral")}
+        if kind == "transfer":
+            neutral = [i for i in ids["neutral"] if i != card_id] or [-1]
+            return f"(t.is_transfer=1 OR t.category_id IN ({','.join('?' * len(neutral))}))", neutral
+        visible = "t.account_id IN (SELECT id FROM accounts WHERE hidden=0)"
+        if kind == "income":
+            income = ids["income"] or [-1]
+            return f"(t.is_transfer=0 AND {visible} AND t.category_id IN ({','.join('?' * len(income))}))", income
+        expense = ids["expense"] + [card_id]
+        clause = (f"(t.is_transfer=0 AND {visible} AND (t.category_id IS NULL OR t.category_id NOT IN "
+                  f"(SELECT id FROM categories) OR t.category_id IN ({','.join('?' * len(expense))})))")
+        extra: list = list(expense)
+        accounts = {a["id"]: a for a in db.all("SELECT * FROM accounts")}
+        withdrawal = cats.by_key.get("abhebung")
+        for flag, book in analysis.cash_accounts(accounts).items():
+            if withdrawal is None:
+                break
+            # Withdrawals the cash book took over are no spending (SW-02).
+            clause += (" AND NOT (t.category_id=? AND t.amount_cents<0 AND t.account_id<>? AND t.booking_date>=? "
+                       "AND t.account_id IN (SELECT id FROM accounts WHERE demo=?))")
+            extra += [withdrawal["id"], book["id"], str(book["created_at"] or "")[:10], flag]
+        return clause, extra
+
+    def search_text(term: str, cats: Categories) -> tuple[str, list]:
+        """The text part of the search (SW-07): merchant, counterparty, purpose, note and Stichwörter, and the booking's
+        category or main category by name. Case, umlauts and accents do not count („MÜNCHEN“ = „muenchen“). Only the
+        texts as every answer shows them: IBANs masked (security-model §3.23), so the search can never reveal a digit
+        the app hides. % and _ are searched literally."""
+        folded = search_fold(term)
+        like = "%" + folded.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        parts = []
+        for column in ("merchant", "counterparty", "purpose", "note", "tags"):
+            # (An IBAN has two digits after its country code: texts without two digits in a row need no masking; an
+            # ASCII text needs no folding, LIKE ignores its letter case.)
+            masked = f"(CASE WHEN t.{column} GLOB '*[0-9][0-9]*' THEN ks_mask_ibans(t.{column}) ELSE t.{column} END)"
+            parts.append(f"(CASE WHEN t.{column} GLOB '*[^ -~]*' THEN ks_fold({masked}) ELSE {masked} END) "
+                         "LIKE ? ESCAPE '\\'")
+        params: list = [like] * len(parts)
+        matched = [row["id"] for row in cats.rows if folded and (
+            folded in fold(row["name"]) or (row["parent_id"] and folded in fold(cats.name(row["parent_id"]))))]
+        if matched:
+            parts.append(f"t.category_id IN ({','.join('?' * len(matched))})")
+            params.extend(matched)
+        return " OR ".join(parts), params
+
     @app.get("/api/transactions/{tx_id}")
     def get_transaction(tx_id: int):
         cats = Categories.load(db)
-        row = db.one("SELECT t.*, a.name AS account_name, a.shared AS account_shared FROM transactions t JOIN accounts a ON a.id=t.account_id WHERE t.id=?", (tx_id,))
+        row = db.one("SELECT t.*, a.name AS account_name, a.shared AS account_shared, p.name AS transfer_account_name "
+                     "FROM transactions t JOIN accounts a ON a.id=t.account_id LEFT JOIN accounts p ON p.id=t.transfer_account_id "
+                     "WHERE t.id=?", (tx_id,))
         if row is None:
             raise HTTPException(404, "Buchung nicht gefunden.")
         tx = tx_payload(row, cats)
@@ -1394,6 +1501,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             "transfer_peer_id": row["transfer_peer_id"],
             "transfer_account_id": row["transfer_account_id"],
         })
+        if not row["is_transfer"] or row["transfer_account_name"] is None:
+            tx["transfer_account_name"] = None
         tx["splits"] = split_payload(tx_id, cats)
         tx["split"] = bool(tx["splits"])
         tx["part_amount_cents"] = None
@@ -1422,6 +1531,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             tx["wallet"]["merchant"] = mask_ibans_in_text(tx["wallet"]["merchant"])
         tx["contract"] = db.one("SELECT id, name, user_name, interval FROM contracts WHERE id=?", (tx["contract_id"],)) if tx["contract_id"] else None
         tx["peer"] = db.one("SELECT t.id, a.name AS account_name FROM transactions t JOIN accounts a ON a.id=t.account_id WHERE t.id=?", (tx["transfer_peer_id"],)) if tx["transfer_peer_id"] else None
+        if tx["peer"]:
+            tx["peer"]["account_name"] = account_label(tx["peer"]["account_name"])
         tx["similar"] = db.all(
             "SELECT id, booking_date, amount_cents FROM transactions WHERE merchant_key=? AND id<>? ORDER BY booking_date DESC LIMIT 8",
             (tx["merchant_key"], tx_id),
@@ -1452,6 +1563,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         if category_id and db.scalar("SELECT 1 FROM splits WHERE tx_id=? LIMIT 1", (tx_id,)):
             raise ValueError(SPLIT_HAS_CATEGORIES)
         changed_others = 0
+        undo_id: Optional[str] = None
         now = utcnow()
         if "note" in data or "tags" in data or "excluded" in data:
             tags = tx["tags"]
@@ -1488,10 +1600,28 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             db.execute("UPDATE transactions SET category_id=?, category_src='user', updated_at=? WHERE id=?", (category_id, now, tx_id))
             if data.get("learn"):
                 tx = db.one("SELECT * FROM transactions WHERE id=?", (tx_id,))
-                changed_others = categorize.learn_from_correction(db, tx, category_id)
+                learned = categorize.learn_with_undo(db, tx, category_id)
+                changed_others = learned["changed"]
+                if learned["rule_id"] is not None:
+                    undo_id = learn_undo.remember(learned)
         if set(data) - {"note", "tags"}:
             refresh(db)  # a note or Stichwörter change no evaluation: nothing downstream reads them
-        return {"ok": True, "changed_others": changed_others}
+        return {"ok": True, "changed_others": changed_others, "undo_id": undo_id}
+
+    @app.post("/api/transactions/learn-undo")
+    async def undo_learning(request: Request):
+        data = await json_object(request)
+        return await run_blocking(undo_learning_work, data)
+
+    def undo_learning_work(data: dict):
+        """„Rückgängig“ after „Für alle N“ (SW-09, api-contract §3.4)."""
+        undo_id = data.get("undo_id")
+        record = learn_undo.take(undo_id) if isinstance(undo_id, str) and len(undo_id) <= 64 else None
+        if record is None:
+            raise HTTPException(404, LEARN_UNDO_GONE)
+        restored = categorize.undo_learning(db, record)
+        refresh(db)
+        return {"restored": restored}
 
     @app.post("/api/transactions")
     async def create_transaction(request: Request):
@@ -1509,6 +1639,10 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         day = parse_date(str(data.get("date") or date.today().isoformat()))
         if not cents or not day or abs(cents) > MAX_CENTS:
             raise ValueError("Bitte Betrag und Datum angeben.")
+        first, last = manual_date_range(date.today())
+        if not first.isoformat() <= day <= last.isoformat():
+            # Only a sensible date (QA-14): the same range as the date input's min/max (api-contract §3.4).
+            raise ValueError(f"Bitte ein Datum zwischen {german_day(first)} und {german_day(last)} wählen.")
         note = data.get("note")
         if note is None:
             note = ""
@@ -1532,12 +1666,19 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         refresh(db)
         return {"id": new_id}
 
+    def manual_date_range(today: date) -> tuple[date, date]:
+        """QA-14: 1 Jan ten years back up to today + 1 year (29 Feb → 28 Feb)."""
+        return date(today.year - 10, 1, 1), add_months(today, 12)
+
+    def german_day(day: date) -> str:
+        return f"{day.day}. {MONTHS_SHORT_DE[day.month - 1]} {day.year}"
+
     @app.delete("/api/transactions/{tx_id}")
     def delete_transaction(tx_id: int):
         tx = db.one("SELECT t.*, a.connection_id FROM transactions t JOIN accounts a ON a.id=t.account_id WHERE t.id=?", (tx_id,))
         if tx is None:
             raise HTTPException(404, "Buchung nicht gefunden.")
-        if tx["source"] not in ("manual", "wallet", "csv"):
+        if tx["source"] not in ("manual", "wallet", "csv", "finanzguru"):
             raise ValueError("Bankbuchungen lassen sich nicht löschen, nur aus der Auswertung ausschließen.")
         db.execute("DELETE FROM transactions WHERE id=?", (tx_id,))
         db.execute("UPDATE wallet_events SET pending_tx_id=NULL WHERE pending_tx_id=?", (tx_id,))
@@ -1755,7 +1896,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         c["is_salary"] = bool(c["is_salary"])
         c["reserve"] = c["interval"] in recurring.RESERVE_INTERVALS and recurring.is_active(c) and c["direction"] == "out"
         account = accounts.get(c["account_id"])
-        c["account_name"] = account["name"] if account else None
+        c["account_name"] = account_label(account["name"]) if account else None
         c["account_shared"] = bool(account and account["shared"])
         c["price_notice"] = (notices if notices is not None else price_notices(today)).get(c["id"])
         return c
@@ -1768,16 +1909,12 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         # The detected contracts of a hidden account are kept, but listed again only once it is shown (§2.9).
         items = [contract_payload(r, cats, accounts, notices=notices) for r in db.all(
             f"SELECT * FROM contracts WHERE {recurring.SHOWN_CONTRACT_SQL} ORDER BY direction, ABS(amount_cents) DESC")]
-        active = [c for c in items if c["user_state"] not in ("ignored", "cancelled") and c["status"] != "ended"]
         return {
             "items": items,
             "reserve": recurring.reserve(db, cats),
-            # Savings plans and standing transfers to savings are not costs: they are listed separately.
-            "monthly_out": sum(c["monthly"] for c in active if c["direction"] == "out" and c["category_kind"] != "neutral"),
-            "yearly_out": sum(c["yearly"] for c in active if c["direction"] == "out" and c["category_kind"] != "neutral"),
-            "monthly_savings": sum(c["monthly"] for c in active if c["direction"] == "out" and c["category_kind"] == "neutral"),
-            "monthly_in": sum(c["monthly"] for c in active if c["direction"] == "in"),
-            "subscriptions_yearly": sum(c["yearly"] for c in active if c["direction"] == "out" and c["group_key"] == "freizeit"),
+            # One engine helper for these sums and „Auf Dauer“ (ST-01). Savings plans and standing transfers to savings
+            # are not costs: they are listed separately.
+            **recurring.monthly_totals(db, cats),
         }
 
     @app.get("/api/contracts/{contract_id}")
@@ -1792,7 +1929,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
                           "sender_text": mask_ibans_in_text(b["purpose"] or "")}
                          for b in db.all("SELECT id, booking_date, amount_cents, purpose FROM transactions WHERE contract_id=? "
                                          "ORDER BY booking_date DESC", (contract_id,))]
-        c["upcoming"] = [d.isoformat() for d in recurring.occurrences(row, date.today(), date.today() + timedelta(days=370), date.today())][:6]
+        c["upcoming"] = [d.isoformat() for d in recurring.occurrences(recurring.effective(row), date.today(),
+                                                                       date.today() + timedelta(days=370), date.today())][:6]
         return c
 
     def notice_days(value: Any) -> int:
@@ -1887,6 +2025,23 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             if len(address) > 300:
                 raise ValueError("Die Adresse darf höchstens 300 Zeichen lang sein.")
             sets["provider_address"] = address.strip() or None
+        # „Rhythmus/Betrag korrigieren“ (SW-04): the owner's values win over the detected ones; null resets.
+        if "user_interval" in data:
+            value = data["user_interval"]
+            if value in (None, ""):
+                sets["user_interval"] = None
+            elif not isinstance(value, str) or value not in recurring.BY_KEY:
+                raise ValueError("Unbekannter Rhythmus.")
+            else:
+                sets["user_interval"] = value
+        if "user_amount_cents" in data:
+            value = data["user_amount_cents"]
+            if value is None:
+                sets["user_amount_cents"] = None
+            elif isinstance(value, bool) or not isinstance(value, int) or not 0 < abs(value) <= CONTRACT_AMOUNT_MAX:
+                raise ValueError("Bitte einen Betrag zwischen 0,01 € und 1.000.000 € angeben.")
+            else:
+                sets["user_amount_cents"] = abs(value) if row["direction"] == "in" else -abs(value)
         salary = None
         if "is_salary" in data:
             salary = _bool(data["is_salary"], "Gehalt")
@@ -1909,7 +2064,10 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
                 if db.get_setting("salary_contract_id") == contract_id:
                     db.set_setting("salary_confirmed", False)
                     db.execute("DELETE FROM settings WHERE key='salary_contract_id'")
-        refresh_insights(db)
+        if {"user_interval", "user_amount_cents"} & set(data):
+            refresh(db)  # the status of a corrected rhythm, the forecast and the Hinweise follow at once
+        else:
+            refresh_insights(db)
         return {"ok": True}
 
     def contract_from_booking(data: dict) -> dict:
@@ -2043,8 +2201,11 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         merchant = normalize_merchant(last.get("counterparty") or "", last.get("purpose") or "")
         via = merchant.via or payment_processor(last.get("counterparty") or "")
         recipient = (c.get("user_name") or c["name"]) if via else (last.get("counterparty") or c["name"])
-        # The owner often starts the address with the company's name: then that name is not written twice.
-        recipient_lines = [] if _same_line(provider_lines[0], recipient) else [recipient]
+        # The owner often starts the address with the company's name: then that name is not written twice (SW-03), and
+        # an address whose first line names a company (a legal form) never gets the bank's creditor name on top.
+        saved = bool(c.get("provider_address"))
+        recipient_lines = [] if _same_line(provider_lines[0], recipient) or (saved and _legal_form(provider_lines[0])) \
+            else [recipient]
         if reason == "price":
             body = ["hiermit kündige ich meinen Vertrag.", PRICE_SENTENCE]
         else:
@@ -2232,6 +2393,10 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             "demo": bool(db.scalar("SELECT 1 FROM accounts WHERE demo=1 LIMIT 1")),
             "has_data": bool(db.scalar("SELECT 1 FROM accounts LIMIT 1")),
             "test_instance": state.config.test_instance,
+            # „Beispieldaten ansehen“ only outside the Mac installation (api-contract §3.13).
+            "demo_allowed": not state.mac_mode,
+            # The Mac's date: the phone's own clock may differ (date inputs, „heute“).
+            "today": date.today().isoformat(),
         }
 
     CATEGORY_FIELDS = ("id", "key", "parent_id", "name", "kind", "icon", "color", "sort", "builtin")
@@ -2424,9 +2589,10 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             state.sync.start_sync(result["connection_id"], interactive=False)
         except Exception:
             log.exception("Abruf nach der Freigabe nicht gestartet")
-        return HTMLResponse(_page("Freigabe erteilt", f"{int(result['accounts'])} Konto/Konten verbunden. Die Umsätze werden "
-                                  "jetzt geladen. Du kannst dieses Fenster schließen.<br><br>"
-                                  "<a href='/#/konten/verbindungen'>Zurück zu Kassensturz</a>"))
+        # No link back (OWN-10): it would open Safari, not the Home-Screen app, which carries on by itself.
+        count = int(result["accounts"])
+        return HTMLResponse(_page(f"Fertig: {count} {'Konto' if count == 1 else 'Konten'} verbunden.",
+                                  _esc(CALLBACK_BACK_TO_APP), success=True))
 
     @app.get("/api/jobs")
     def list_jobs():
@@ -2466,31 +2632,71 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         return import_csv_file(data, account_id)
 
     def import_csv_file(data: bytes, account_id: Optional[int]) -> dict:
-        parsed = parse_csv(data)
-        if len(parsed.transactions) > MAX_CSV_ROWS:
+        """One export into its account(s) (api-contract §3.15). A Finanzguru export holds several accounts: each part
+        goes into its own one. Everything that would refuse the file is checked before anything is stored."""
+        parts = parse_csv_parts(data)
+        rows = sum(len(part.transactions) for part in parts)
+        if rows > MAX_CSV_ROWS:
             raise ValueError(CSV_TOO_MANY_ROWS)
-        if not parsed.transactions:
-            raise ValueError(" ".join(parsed.warnings) or "Keine Buchungen gefunden.")
-        created = False
+        if not rows:
+            raise ValueError(" ".join(w for part in parts for w in part.warnings) or "Keine Buchungen gefunden.")
+        first = parts[0]
         if account_id:
-            target = db.one("SELECT demo FROM accounts WHERE id=?", (account_id,))
+            target = db.one("SELECT demo, institution, type, connection_id, external_id FROM accounts WHERE id=?",
+                            (account_id,))
             if target is None:
                 raise ValueError("Konto nicht gefunden.")
             if target["demo"]:
                 # Removing the sample data deletes its accounts: real bookings never go there (api-contract §3.15).
                 raise ValueError(DEMO_ACCOUNT_REFUSED)
-        else:
+            if first.format == "finanzguru" and len(parts) > 1:
+                raise ValueError(FINANZGURU_MANY_ACCOUNTS)
+            if first.format == "traderepublic" and not tr_cash_account(target):
+                # Its balance is the sum of the whole export: it would overwrite another account's balance (RT3-02).
+                raise ValueError(TR_TARGET_REFUSED)
+        results = [import_part(part, account_id) for part in parts if part.transactions]
+        stats = refresh(db)
+        warnings: list[str] = []
+        for part in parts:
+            for warning in part.warnings:
+                if warning not in warnings:
+                    warnings.append(warning)
+        for result in results:
+            for warning in result["warnings"]:
+                if warning not in warnings:
+                    warnings.append(warning)
+        names = {row["id"]: row["name"] for row in db.all(
+            f"SELECT id, name FROM accounts WHERE id IN ({','.join('?' * len(results))})", [r["id"] for r in results])}
+        main = results[0]
+        return {"format": first.label, "account_id": main["id"], "created": main["created"],
+                "inserted": sum(r["inserted"] for r in results), "skipped": sum(r["skipped"] for r in results),
+                "warnings": [mask_ibans_in_text(w) for w in warnings],
+                "contracts": stats["contracts"]["contracts"],
+                "depot_account_id": next((r["depot"] for r in results if r["depot"]), None),
+                "accounts": [{"id": r["id"], "name": account_label(names.get(r["id"])), "created": r["created"],
+                              "inserted": r["inserted"], "skipped": r["skipped"]} for r in results]}
+
+    def tr_cash_account(account: dict) -> bool:
+        """The Trade Republic cash account a TR export may go into: made by an import, institution Trade Republic."""
+        return (account["institution"] == "Trade Republic" and account["type"] == "giro"
+                and account["connection_id"] is None and str(account["external_id"] or "").startswith("csv:"))
+
+    def import_part(parsed, account_id: Optional[int]) -> dict:
+        """The bookings of one account of an export. Returns {id, created, inserted, skipped, warnings, depot}."""
+        created = False
+        if not account_id:
             # The automatic recognition only ever picks a real account, never one of the sample household.
             account_id = csv_target_account(parsed)
             if account_id is None:
                 account_id, created = csv_new_account(parsed), True
+        source = "finanzguru" if parsed.format == "finanzguru" else "csv"
         before_oldest = db.scalar("SELECT MIN(booking_date) FROM transactions WHERE account_id=? AND status='booked'",
                                   (account_id,))
-        result = upsert_transactions(db, account_id, parsed.transactions, "csv")
+        result = upsert_transactions(db, account_id, parsed.transactions, source)
         if parsed.shared:
             db.execute("UPDATE accounts SET shared=1 WHERE id=?", (account_id,))
         account = db.one("SELECT balance_date, connection_id FROM accounts WHERE id=?", (account_id,))
-        warnings = list(parsed.warnings)
+        warnings: list[str] = []
         depot = None
         if parsed.format == "traderepublic":
             # The export is the whole history: the cash balance is the sum of every booked cash booking, dated by the
@@ -2498,10 +2704,14 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             total, newest, oldest = db.one(
                 "SELECT COALESCE(SUM(amount_cents), 0) AS total, MAX(booking_date) AS newest, MIN(booking_date) AS oldest "
                 "FROM transactions WHERE account_id=? AND status='booked'", (account_id,)).values()
-            if newest and account["connection_id"] is None:
-                set_balance(db, account_id, int(total), newest)
             file_oldest = min((t["booking_date"] for t in parsed.transactions), default=None)
-            if before_oldest and file_oldest and file_oldest > before_oldest:
+            if newest and account["connection_id"] is None:
+                if int(total) >= 0:
+                    set_balance(db, account_id, int(total), newest)
+                else:
+                    # Trade Republic cash is never negative: the export is incomplete. The old balance stays (RT3-02).
+                    warnings.append(TR_WHOLE_PERIOD)
+            if before_oldest and file_oldest and file_oldest > before_oldest and TR_WHOLE_PERIOD not in warnings:
                 warnings.append(TR_WHOLE_PERIOD)
             # Depot holdings from the whole imported trade history of this account (security-model §3.1).
             holdings = tr_holdings(db, account_id)
@@ -2511,10 +2721,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
                 and (not account["balance_date"] or parsed.balance_date >= account["balance_date"]):
             # Only a balance the file really holds, dated by the file (never today); a newer stored one stays.
             set_balance(db, account_id, parsed.balance_cents, parsed.balance_date)
-        stats = refresh(db)
-        return {"format": parsed.label, "account_id": account_id, "created": created, **result,
-                "warnings": [mask_ibans_in_text(w) for w in warnings],
-                "contracts": stats["contracts"]["contracts"], "depot_account_id": depot}
+        return {"id": account_id, "created": created, **result, "warnings": warnings, "depot": depot}
 
     def csv_target_account(parsed) -> Optional[int]:
         """The real account an export belongs to: by its own IBAN; a credit card by type and the card's last four
@@ -2526,6 +2733,11 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             row = db.one("""SELECT id FROM accounts WHERE type='credit' AND demo=0 AND connection_id IS NULL
                             AND (external_id=? OR (external_id LIKE 'csv:%' AND substr(external_id, -4)=?)) ORDER BY id LIMIT 1""",
                          (f"csv:card:{parsed.card_last4}", parsed.card_last4))
+        if row is None and parsed.format == "finanzguru" and not parsed.iban and parsed.account_type != "credit":
+            # A Finanzguru account without IBAN: the account an earlier Finanzguru import made for that name.
+            row = db.one("SELECT id FROM accounts WHERE connection_id IS NULL AND external_id=? AND demo=0",
+                         (f"csv:finanzguru:{alnum_key(parsed.name or '')[:40]}",))
+            return row["id"] if row else None
         if row is None and parsed.format == "traderepublic":
             row = db.one("SELECT id FROM accounts WHERE institution='Trade Republic' AND type='giro' AND demo=0 ORDER BY id LIMIT 1")
         if row is None and not parsed.iban and parsed.account_type != "credit" and parsed.format != "traderepublic":
@@ -2536,7 +2748,16 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
     def csv_new_account(parsed) -> int:
         """A new account for an export. Its name never comes from the file name and never holds an IBAN."""
         bank = parsed.bank or ""
-        if parsed.format == "traderepublic":
+        if parsed.format == "finanzguru" and parsed.name:
+            # Finanzguru names each account („ING Extra-Konto“); an IBAN in that name is masked (account_label).
+            name = parsed.name
+            if parsed.iban:
+                external = f"csv:{normalize_iban(parsed.iban)}"
+            elif parsed.card_last4:
+                external = f"csv:card:{parsed.card_last4}"
+            else:
+                external = f"csv:finanzguru:{alnum_key(parsed.name)[:40]}"
+        elif parsed.format == "traderepublic":
             name, external = "Trade Republic Konto", "csv:Trade Republic Konto"
         elif parsed.account_type == "credit":
             last4 = parsed.card_last4 or ""
@@ -2550,7 +2771,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         else:
             name = f"{bank} Konto" if bank else "Importiertes Konto"
             external = f"csv:bank:{bank or 'unbekannt'}"
-        name = mask_ibans_in_text(" ".join(name.split()))[:60]
+        name = account_label(name)
         return ensure_account(db, connection_id=None, external_id=external, name=name, institution=bank or "Import",
                               type=parsed.account_type, iban=parsed.iban, shared=parsed.shared)
 
@@ -2823,6 +3044,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         cards = sorted({e["card"] for e in db.all("SELECT DISTINCT card FROM wallet_events WHERE card<>''")})
         return {
             "has_link": isinstance(db.get_setting("wallet_token_hash"), str),
+            # The link was ended by the Notfall-Sperre or „Überall abmelden“ (OWN-02); null after a new one.
+            "revoked_at": revoked if isinstance(revoked := db.get_setting(emergency.WALLET_REVOKED), str) else None,
             "available": not state.config.test_instance,
             "cards": cards,
             "mapping": db.get_setting("wallet_cards", {}) or {},
@@ -2832,13 +3055,13 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.post("/api/wallet/token")
     def new_wallet_token(request: Request):
-        """„Link erneuern“ (step-up): a new link, shown this once; the old one stops working."""
+        """„Link erstellen“ / „Link erneuern“ (step-up): a new link, shown this once; the old one stops working."""
         if state.config.test_instance:
             raise HTTPException(403, "In der Testversion gibt es keinen Apple-Pay-Link.")
         require_step_up(request)  # security-model §3.7
         token = secrets.token_urlsafe(24)
         with db.transaction():
-            db.execute("DELETE FROM settings WHERE key='wallet_token'")
+            db.execute("DELETE FROM settings WHERE key IN ('wallet_token', ?)", (emergency.WALLET_REVOKED,))
             db.set_setting("wallet_token_hash", wallet_token_hash(token))
         return {"path": f"/api/hooks/wallet/{token}", "detail": WALLET_LINK_ONCE}
 
@@ -2882,6 +3105,9 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
 
     @app.post("/api/demo/load")
     def demo_load():
+        if state.mac_mode:
+            # Sample data never enters a real installation (api-contract §3.13): the test copy shows it.
+            raise HTTPException(403, DEMO_NOT_ON_MAC)
         if db.scalar("SELECT 1 FROM accounts WHERE demo=0 LIMIT 1"):
             raise ValueError("Beispieldaten gibt es nur, solange keine echten Konten verbunden sind.")
         return load_demo(db)
@@ -2911,18 +3137,53 @@ def to_day(value: str) -> int:
     return int(str(value)[8:10])
 
 
+_LEGAL_FORM = re.compile(r"(?i)(?<![\w.])(gmbh|mbh|ag|ohg|kg|se|ug|ltd|inc|e\.\s?v)(?![\w])\.?")
+SAME_COMPANY = 0.8  # Jaccard similarity of two company lines' words from which they name the same company
+
+
+def _company_words(text: Any) -> set[str]:
+    """The words of a company line: folded (case, umlauts, accents), „+“, „&“ and „und“ the same word, no punctuation."""
+    folded = fold(str(text or "")).replace("+", " und ").replace("&", " und ")
+    return set(re.findall(r"[a-z0-9]+", folded))
+
+
 def _same_line(a: Any, b: Any) -> bool:
-    """Two address lines that read the same: case and runs of spaces do not count."""
-    return " ".join(str(a or "").split()).casefold() == " ".join(str(b or "").split()).casefold() != ""
+    """Two address lines that name the same company (SW-03): equal word sets, or a Jaccard similarity ≥ 0.8.
+    „Telefonica Germany GmbH + Co. OHG“ = „Telefónica Germany GmbH & Co. OHG“."""
+    first, second = _company_words(a), _company_words(b)
+    if not first or not second:
+        return False
+    return first == second or len(first & second) / len(first | second) >= SAME_COMPANY
+
+
+def _legal_form(line: Any) -> bool:
+    """The line names a company: it holds a legal form (GmbH, mbH, AG, OHG, KG, SE, UG, e.V., Ltd, Inc)."""
+    return bool(_LEGAL_FORM.search(str(line or "")))
 
 
 def _esc(text: str) -> str:
     return (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def _page(title: str, body: str) -> str:
-    return f"""<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{_esc(title)} · Kassensturz</title><style>body{{font-family:system-ui,sans-serif;max-width:32rem;margin:15vh auto;padding:0 1.25rem;
-line-height:1.5;color:#1d2522;background:#f6f4ef}}h1{{font-size:1.4rem}}a{{color:#0d6b57}}@media(prefers-color-scheme:dark){{body{{background:#121614;color:#e8ece9}}a{{color:#5fd3b5}}}}</style>
-</head><body><h1>{_esc(title)}</h1><p>{body}</p></body></html>"""
+# The page after the bank in the app's own look (OWN-10): the system font, the colours of web/styles.css (--bg, --ink,
+# --tint, light and dark), an inline check mark, no external resource (CSP: style-src 'unsafe-inline', img data: only).
+CHECK_MARK = ('<svg class="mark" viewBox="0 0 64 64" width="64" height="64" aria-hidden="true">'
+              '<circle cx="32" cy="32" r="30" fill="currentColor"/>'
+              '<path d="M19 33.5 28 42 45 23" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" '
+              'stroke-linejoin="round"/></svg>')
+PAGE_STYLE = (":root{--bg:#f2f2f7;--ink:#1d1d1f;--ink-2:#6e6e73;--tint:#0066cc;--ok:#248a3d;color-scheme:light dark}"
+              "@media(prefers-color-scheme:dark){:root{--bg:#000000;--ink:#f5f5f7;--ink-2:#a1a1a6;--tint:#2997ff;--ok:#30d158}}"
+              "body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:var(--bg);"
+              "color:var(--ink);font:17px/1.47 -apple-system,BlinkMacSystemFont,system-ui,'Helvetica Neue',sans-serif;"
+              "-webkit-text-size-adjust:100%}main{max-width:26rem;padding:2rem 1.5rem;text-align:center}"
+              ".mark{color:var(--ok);display:block;margin:0 auto 1.25rem}"
+              "h1{font-size:1.65rem;line-height:1.2;font-weight:700;letter-spacing:-.01em;margin:0 0 .6rem}"
+              "p{margin:0;color:var(--ink-2)}a{color:var(--tint)}")
 
+
+def _page(title: str, body: str, *, success: bool = False) -> str:
+    """A short page in the app's look; `body` is already escaped. No link and no script."""
+    mark = CHECK_MARK if success else ""
+    return f"""<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark"><title>{_esc(title)} · Kassensturz</title><style>{PAGE_STYLE}</style>
+</head><body><main>{mark}<h1>{_esc(title)}</h1><p>{body}</p></main></body></html>"""

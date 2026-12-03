@@ -26,10 +26,10 @@ import {
   api, ApiError, endEpoch, idleSince, lastContact, latestBuild, lockSession, logout, onApi, OFFLINE_TEXT, setPasswordPrompt, setSessionActive,
 } from "./lib/api.js";
 import {
-  $, busy, closeAllSheets, closeMenus, emptyState, ensureToastHost, fitMetas, focusKey, html, icon, LOGO, menu, mount, normalizeHeadings, noteNavigation,
+  $, busy, closeAllSheets, closeMenus, emptyState, ensureToastHost, fitAmounts, fitMetas, focusKey, html, icon, LOGO, mount, normalizeHeadings, noteNavigation,
   pageHeader, refocus, sheet, shellState, showError, toast,
 } from "./lib/dom.js";
-import { timeHM } from "./lib/format.js";
+import { setToday, timeHM } from "./lib/format.js";
 import { followJob } from "./lib/jobs.js";
 import { showWelcome, welcomeDue } from "./lib/onboarding.js";
 import { checkPushSubscription, markPushRemoved } from "./lib/push.js";
@@ -62,6 +62,7 @@ const ROUTES = [
   { re: /^start\/hinweise$/, module: "hinweise", tab: "start", parent: UEBERSICHT },
   { re: /^buchungen$/, module: "buchungen", tab: "buchungen" },
   { re: /^ausgaben$/, module: "analyse", tab: "ausgaben" },
+  { re: /^ausgaben\/jahr$/, module: "jahr", tab: "ausgaben", parent: AUSGABEN },
   { re: /^ausgaben\/kategorie\/(\d+)$/, module: "analyse", tab: "ausgaben", params: ["id"], parent: AUSGABEN },
   { re: /^ausgaben\/budgets$/, module: "budgets", tab: "ausgaben", parent: AUSGABEN },
   { re: /^ausgaben\/rueckblick\/(\d{4}-\d{2})$/, module: "rueckblick", tab: "ausgaben", params: ["month"], parent: AUSGABEN },
@@ -254,30 +255,27 @@ function shell() {
         <div class="side-spacer"></div>
         <a class="side-link" href="#/einstellungen" data-nav="einstellungen">${icon("gear", { cls: "ti-line" })}${icon("gear", { cls: "ti-fill" })}<span>Einstellungen</span></a>
         <div class="side-foot">
-          <button type="button" class="side-theme" data-side-theme aria-haspopup="menu" aria-expanded="false">
-            <span class="side-theme-label">Darstellung</span><span class="side-theme-value" data-side-theme-value>${THEME_LABELS[themeValue()]}</span>${icon("chevron-down", { size: 13, stroke: 2.4 })}</button>
           <div class="trust-line side-trust" data-trust></div>
         </div>
       </nav>
-      <main class="main" id="main"><div class="page" id="view"></div></main>
+      <main class="main" id="main"><div class="page" id="view">${viewSpinner()}</div></main>
       <nav class="tabbar" aria-label="Bereiche"><span class="tab-lens" aria-hidden="true"></span>${tabs}</nav>
     </div>`);
-  // „Darstellung: Automatisch ⌄" – one menu row instead of three tiny segments (W48).
-  $("[data-side-theme]").addEventListener("click", async (event) => {
-    const button = event.currentTarget;
-    const now = themeValue();
-    const picked = await menu(button, Object.entries(THEME_LABELS).map(([value, label]) => ({ value, label, checked: value === now })), { label: "Darstellung" });
-    if (picked !== undefined) setTheme(picked);
-  });
+  // The sidebar foot holds only the trust line (D21); „Darstellung" lives in Einstellungen.
   syncThemeColor();
   renderTrust();
   ensureToastHost(); // the live region exists before the first message (W11)
 }
 
+/** The one spinner from the start until the first page has drawn (QA-18): the same place as the boot spinner. */
+function viewSpinner() {
+  return html`<div class="view-loading" data-view-loading><span class="spinner" role="img" aria-label="Wird geladen"></span></div>`;
+}
+
 function renderTrust(syncing = false) {
   const box = $("[data-trust]");
   if (!box) return;
-  if (shellState.demo) mount(box, html`<span>Beispieldaten</span>`);
+  if (shellState.demo) mount(box, html`<span>Beispieldaten · nichts wird abgerufen</span>`);
   else if (syncing) mount(box, html`<span class="spinner" aria-hidden="true"></span><span>Wird aktualisiert …</span>`);
   else if (shellState.has_data) mount(box, html`<button type="button" class="btn plain" data-sync>${icon("refresh", { size: 16 })} Aktualisieren</button>`);
   else box.replaceChildren();
@@ -424,16 +422,16 @@ function notFound(view, { missing = false } = {}) {
 // Titles for the shell's own notices (offline, a page that did not load), so the view still has a heading.
 const NOTICE_TITLES = {
   start: "Übersicht", prognose: "Prognose", hinweise: "Hinweise", buchungen: "Buchungen", analyse: "Ausgaben", budgets: "Budgets",
-  rueckblick: "Rückblick", vertraege: "Verträge", vermoegen: "Konten", verbindungen: "Bankverbindungen", ziele: "Sparziel", konto: "Konto",
+  rueckblick: "Rückblick", jahr: "Rein und raus", vertraege: "Verträge", vermoegen: "Konten", verbindungen: "Bankverbindungen", ziele: "Sparziel", konto: "Konto",
   mehr: "Einstellungen", mitteilungen: "Mitteilungen",
 };
 
 /** The shell's notice in place of a page: header (with ‹ back on detail pages), a callout and one button. */
-function shellNotice(view, route, { title, text, button, attr }) {
+function shellNotice(view, route, { title, text, button, attr, alert = false }) {
   const back = route.parent ? { label: route.parent.label, href: route.parent.href } : null;
   const heading = route.module === "vertraege" && route.params.id ? "Vertrag" : route.module === "analyse" && route.params.id ? "Kategorie" : NOTICE_TITLES[route.module] || "Kassensturz";
   mount(view, html`${pageHeader({ title: heading, back, modal: Boolean(route.modal) })}
-    <div class="card mt-3 shell-notice"><div class="callout">${icon("exclamation-circle")}<div><div class="title">${title}</div>
+    <div class="card mt-3 shell-notice" ${alert ? html`role="alert"` : ""}><div class="callout ${alert ? "alert" : ""}">${icon("exclamation-circle")}<div><div class="title">${title}</div>
     <div class="text">${text}</div></div></div><div class="mt-2"><button type="button" class="btn" ${attr}>${icon("refresh")} ${button}</button></div></div>`);
 }
 
@@ -502,11 +500,14 @@ async function importFailed(view, route) {
   return loadFailedView(view, route);
 }
 
-function errorView(view, error) {
+/**
+ * A page that failed while drawing (QA-03): its own header with the route's title and ‹ back or „Fertig", so there
+ * is always a way out (also in the home-screen app without a browser back button), and „Erneut versuchen".
+ */
+function errorView(view, route, error) {
   // Only our own German texts reach the screen; a program error says so in German.
-  const text = error instanceof ApiError ? error.message : "In der Anzeige ist ein Fehler aufgetreten. Lade die Seite neu; hilft das nicht, starte Kassensturz am Mac neu.";
-  mount(view, html`<div class="card mt-3"><div class="callout alert">${icon("exclamation-circle")}<div><div class="title">Diese Seite konnte nicht geladen werden</div>
-    <div class="text">${text}</div></div></div><div class="mt-2"><button type="button" class="btn" data-shell-reload>${icon("refresh")} Neu laden</button></div></div>`);
+  const text = error instanceof ApiError ? error.message : "In der Anzeige ist ein Fehler aufgetreten. Versuch es noch einmal; hilft das nicht, starte Kassensturz am Mac neu.";
+  shellNotice(view, route, { title: "Diese Seite konnte nicht geladen werden", text, button: "Erneut versuchen", attr: html`data-shell-retry`, alert: true });
 }
 
 /**
@@ -631,6 +632,7 @@ async function renderRoute({ keepScroll = false, refresh = false, focus = null }
       announced = true;
       syncTitle(view);
       fitMetas(view);
+      fitAmounts(view);
       normalizeHeadings(view);
       if (refresh) refocus(view, focusAgain);
       else if (!initial) focusNewPage(view, opener);
@@ -746,7 +748,7 @@ async function renderRoute({ keepScroll = false, refresh = false, focus = null }
   } catch (error) {
     if (token !== renderToken) return superseded(null);
     console.error(error);
-    errorView(view, error);
+    errorView(view, route, error);
   }
   if (token !== renderToken) return superseded(result);
   finish();
@@ -843,7 +845,7 @@ function watchKeyboard() {
   document.addEventListener("focusout", () => setTimeout(update, 0));
 }
 
-/** {demo, test_instance, has_data, intro_seen} from GET /api/onboarding (never from /api/auth/state). */
+/** {demo, test_instance, has_data, intro_seen, demo_allowed, today} from GET /api/onboarding (never from /api/auth/state). */
 async function loadState() {
   const state = await api.get("/api/onboarding", { passive: true });
   if (state && typeof state === "object") {
@@ -851,6 +853,11 @@ async function loadState() {
     shellState.demo = Boolean(state.demo);
     shellState.has_data = Boolean(state.has_data);
     if (typeof state.test_instance === "boolean") shellState.test_instance = state.test_instance;
+    // OWN-01: may this installation offer the sample data (false on the owner's Mac)? null = an older server.
+    shellState.demo_allowed = typeof state.demo_allowed === "boolean" ? state.demo_allowed : null;
+    // QA-19: the Mac's day, so „Heute" on every screen is the same day as the Mac's numbers.
+    shellState.today = typeof state.today === "string" ? state.today : "";
+    setToday(shellState.today);
   }
   renderTrust();
   return state;
@@ -869,6 +876,27 @@ async function maybeWelcome() {
     if (again || current?.path === "start") app.refresh();
     else app.navigate("#/start");
   }
+}
+
+// ---------------------------------------------------------------------------- notices that heal themselves (QA-18)
+
+// An in-page „Keine Verbindung …" notice (or the shell's own offline notice) tries again by itself: when the
+// device is back online, when the app comes back to the front, and every 30 s while it shows – like the
+// full-screen „Mac nicht erreichbar". It taps the page's own „Erneut versuchen" (a script click is no activity
+// of the owner, so it never keeps the session awake), and never while a sheet is open.
+const NOTICE_RETRY_MS = 30000;
+const RETRY_BUTTONS = "[data-retry], [data-shell-retry], [data-bk-retry], [data-action=bu-retry], [data-action=vt-retry]";
+
+function retryOfflineNotice() {
+  if (mode !== "shell" || document.visibilityState === "hidden") return;
+  if (document.documentElement.classList.contains("has-sheet")) return;
+  const view = document.getElementById("view");
+  if (!view || view.classList.contains("is-pending")) return;
+  const offline = (view.textContent || "").includes(OFFLINE_TEXT) || Boolean(view.querySelector("[data-shell-retry]"));
+  if (!offline) return;
+  const button = [...view.querySelectorAll(RETRY_BUTTONS)]
+    .find((b) => b.getAttribute("aria-busy") !== "true" && !b.disabled && b.getClientRects().length > 0);
+  button?.click();
 }
 
 // ---------------------------------------------------------------------------- wiping
@@ -897,6 +925,8 @@ function wipeDom() {
   root.dataset.presentation = "";
   delete root.dataset.nav;
   document.getElementById("app")?.replaceChildren();
+  // Nothing readable survives the wipe (security-model §3.7, RT3-03): no page title in the tab or the app switcher.
+  document.title = "Kassensturz";
   retire(leaving); // the page's own cleanup (timers, observers, window listeners), once its view is gone
   current = null;
   firstRender = true;
@@ -966,6 +996,7 @@ function onVisible() {
   checkIdle(); // wipes before the cover goes away
   hideCover();
   checkForUpdate();
+  retryOfflineNotice();
 }
 
 function onFocus() {
@@ -1080,6 +1111,43 @@ function focusPassword(root) {
   if (input) setTimeout(() => input.isConnected && input.focus({ preventScroll: true }), 50);
 }
 
+const AUTOFILL_MIN = 12;
+
+/**
+ * Face ID / password autofill (SW-08): a password that arrives in one piece – the field jumps from empty to at
+ * least 12 characters in one input event that is not typing (autofill: insertReplacementText or none, paste:
+ * insertFromPaste), or the :-webkit-autofill animation starts – submits the login or unlock form once by itself,
+ * so Face ID needs no extra tap. Typed passwords keep „Anmelden"/„Entsperren". After a failed attempt nothing is
+ * sent by itself again until the field was emptied. The security model is unchanged: the autofill itself stays
+ * behind Face ID on the phone.
+ */
+function autoSubmitOnAutofill(form) {
+  const input = form.elements.password;
+  if (!input) return;
+  let armed = true;
+  let before = input.value;
+  const fire = () => {
+    if (!armed || input.value.length < AUTOFILL_MIN || form.dataset.sending === "1") return;
+    armed = false;
+    if (typeof form.requestSubmit === "function") form.requestSubmit();
+    else form.dispatchEvent(new Event("submit", { cancelable: true }));
+  };
+  input.addEventListener("input", (event) => {
+    const was = before;
+    before = input.value;
+    if (!input.value) {
+      armed = true; // emptied: the next autofill may send again
+      return;
+    }
+    if (was === "" && event.inputType !== "insertText") fire();
+  });
+  input.addEventListener("animationstart", (event) => {
+    if (event.animationName !== "ks-autofill") return;
+    before = input.value;
+    fire();
+  });
+}
+
 /** Login (and, in dev mode only, the first password). Test copies show their notice and demo password. */
 function showAuth({ setup = false, testInstance = false, demoPassword = null } = {}) {
   mode = "auth";
@@ -1124,10 +1192,12 @@ function showAuth({ setup = false, testInstance = false, demoPassword = null } =
   }
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (form.dataset.sending === "1") return; // one request at a time (a tap during an autofill submit)
     const password = form.elements.password.value;
     if (!password) return setFormError(form, "Bitte gib dein Passwort ein.");
     if (setup && password !== form.elements.repeat.value) return setFormError(form, "Die Passwörter stimmen nicht überein.");
     setFormError(form, "");
+    form.dataset.sending = "1";
     await busy(form.querySelector("button[type=submit]"), async () => {
       try {
         await api.post(setup ? "/api/auth/setup" : "/api/auth/login", { password }, { stepUp: false });
@@ -1139,8 +1209,11 @@ function showAuth({ setup = false, testInstance = false, demoPassword = null } =
       }
       form.reset();
       enterShell();
+    }).finally(() => {
+      delete form.dataset.sending;
     });
   });
+  if (!setup) autoSubmitOnAutofill(form); // the login only, never the password setup or change
   focusPassword(root);
 }
 
@@ -1148,6 +1221,7 @@ function showAuth({ setup = false, testInstance = false, demoPassword = null } =
 function showLock(message = "") {
   mode = "lock";
   setSessionActive(false);
+  document.title = "Kassensturz"; // RT3-03: no page title survives the lock
   const root = screen(html`<div class="card auth-card">
       <div class="brand">${LOGO}<h1>Kassensturz</h1></div>
       <div class="lock-badge">${icon("lock", { size: 16 })}<span>Gesperrt</span></div>
@@ -1164,9 +1238,11 @@ function showLock(message = "") {
   wireEyes(form);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (form.dataset.sending === "1") return; // one request at a time (a tap during an autofill submit)
     const password = form.elements.password.value;
     if (!password) return setFormError(form, "Bitte gib dein Passwort ein.");
     setFormError(form, "");
+    form.dataset.sending = "1";
     await busy(form.querySelector("button[type=submit]"), async () => {
       try {
         await api.post("/api/auth/unlock", { password }, { stepUp: false });
@@ -1179,8 +1255,11 @@ function showLock(message = "") {
       form.reset();
       enterShell();
       checkForUpdate({ force: true });
+    }).finally(() => {
+      delete form.dataset.sending;
     });
   });
+  autoSubmitOnAutofill(form);
   root.querySelector("[data-logout]").addEventListener("click", (event) => busy(event.currentTarget, () => logout()));
   focusPassword(root);
 }
@@ -1216,11 +1295,11 @@ const BLOCKED = {
   },
   offline: {
     icon: "exclamation-circle", tone: "neutral", title: "Mac nicht erreichbar",
-    text: "Kassensturz antwortet gerade nicht. Läuft dein Mac, und ist Tailscale auf diesem Gerät an?",
+    text: "Kassensturz antwortet gerade nicht. Ist dein MacBook aufgeklappt, am Strom und wach, und ist Tailscale auf diesem Gerät an?",
     button: "Erneut versuchen", retryMs: 30000,
   },
   self_check: {
-    icon: "shield", tone: "critical", title: "Sicherheitsprüfung hat angeschlagen",
+    icon: "shield", tone: "critical", title: "Am Mac ist etwas zu erledigen",
     text: "Kassensturz zeigt keine Daten, bis das Problem am Mac behoben ist.",
     fix: "Was los ist und wie du es behebst, zeigt dir der Mac.", command: "kassensturz check",
   },
@@ -1322,10 +1401,23 @@ function lastContactText() {
   return `Letzter Kontakt: ${day}, ${time} Uhr.`;
 }
 
+/**
+ * „Tailnet Lock: Tailnet Lock ist aus. …" → „Tailnet Lock ist aus. …" (OWN-18): the check's name in front is
+ * dropped when the sentence itself starts with it.
+ */
+export function withoutRepeatedName(text) {
+  const value = typeof text === "string" ? text.trim() : "";
+  const match = /^([^:]{2,60}):\s+([\s\S]+)$/.exec(value);
+  if (!match) return value;
+  const name = match[1].trim().toLocaleLowerCase("de-DE");
+  return match[2].toLocaleLowerCase("de-DE").startsWith(name) ? match[2] : value;
+}
+
 /** Full-screen explanation for every reason Kassensturz shows no data (api-contract §1.4). */
 function showBlocked({ reason = "unknown", detail = "", emergency = null } = {}) {
   mode = "blocked";
   setSessionActive(false);
+  document.title = "Kassensturz"; // RT3-03
   if (emergency) lastEmergency = emergency;
   const key = BLOCKED[reason] ? reason : SELF_CHECK_IDS.has(reason) ? "self_check" : "unknown";
   const spec = BLOCKED[key];
@@ -1337,7 +1429,7 @@ function showBlocked({ reason = "unknown", detail = "", emergency = null } = {})
   if (serverText && (key === "self_check" || key === "unknown")) {
     // Self-check details read „<Titel>: <was los ist> Lösung: <was zu tun ist>" (our own fixed texts).
     const [what, how] = serverText.split(/\s*Lösung:\s*/);
-    text = what || spec.text;
+    text = withoutRepeatedName(what) || spec.text;
     if (how) {
       fix = how;
       command = "";
@@ -1556,7 +1648,15 @@ window.addEventListener("pageshow", onVisible);
 window.addEventListener("blur", showCover);
 window.addEventListener("focus", onFocus);
 window.addEventListener("scroll", markScrolled, { passive: true });
+window.addEventListener("online", retryOfflineNotice);
 setInterval(checkIdle, IDLE_CHECK_MS);
+setInterval(retryOfflineNotice, NOTICE_RETRY_MS);
+// Amounts fit their box again when the window changes its width (QA-05).
+let fitTimer = 0;
+window.addEventListener("resize", () => {
+  clearTimeout(fitTimer);
+  fitTimer = setTimeout(() => mode === "shell" && fitAmounts(document.getElementById("view")), 150);
+});
 watchKeyboard();
 navigator.serviceWorker?.addEventListener("message", onWorkerMessage);
 

@@ -62,7 +62,8 @@
 button.section-link { border: 0; background: none; padding: 0; cursor: pointer; }
 
 /* ---------------- Gehalt sheet ---------------- */
-.st-question { margin: 16px 4px 0; font: var(--t-headline); letter-spacing: var(--ls-headline); color: var(--ink); }
+/* D19: the question and the paragraph under it start where the card's text starts (16 px inside the sheet gutter) */
+.st-question { margin: 16px 16px 0; font: var(--t-headline); letter-spacing: var(--ls-headline); color: var(--ink); }
 .st-salary-list { margin-top: 8px; }
 .st-salary-list .group-head:first-child { margin-top: 12px; }
 
@@ -78,6 +79,8 @@ button.section-link { border: 0; background: none; padding: 0; cursor: pointer; 
 .st-accounts .disclosure-inner > .item { padding-left: 57px; }
 .st-accounts .disclosure-body .disclosure-inner > .item::before { left: 57px; }
 .st-accounts .disclosure-inner > .item .title { font: var(--t-body); letter-spacing: var(--ls-body); }
+/* D08: „Alltagskonten" and the Sparziel row share one title weight (headline 600) */
+.st-accounts > .item.disclosure .title { font: var(--t-headline); letter-spacing: var(--ls-headline); }
 
 /* ---------------- no accounts at all (§5.2 states) ---------------- */
 .st-empty .empty { padding-top: 48px; }
@@ -91,6 +94,8 @@ button.section-link { border: 0; background: none; padding: 0; cursor: pointer; 
 .pg-sentence { margin: 0; font: var(--t-body); letter-spacing: var(--ls-body); color: var(--ink); }
 .calc .form-row { min-height: 48px; }
 .calc .form-row > .label { flex: 1 1 auto; min-width: 0; }
+/* ST-10: what the pace leaves out, a second line under „Übliche Ausgaben" */
+.calc .calc-note { display: block; margin-top: 2px; font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--ink-2); }
 .calc .form-row.total > .label, .calc .form-row.total > .amount { font: var(--t-headline); letter-spacing: var(--ls-headline); }
 @media (min-width: 1200px) {
   .page.st-prognose { max-width: var(--content-max-wide); }

@@ -7,7 +7,7 @@
 // `url` is used only when it is an in-app route (`#/…`); anything else opens nothing.
 
 import { api } from "../lib/api.js";
-import { emptyState, group, groupHead, html, icon, iconTile, mount, on, pageHeader, row, section, sheet, showError, skeleton, toast } from "../lib/dom.js";
+import { emptyState, GLYPH, group, groupHead, html, icon, iconTile, mount, on, pageHeader, row, section, sheet, showError, skeleton, toast } from "../lib/dom.js";
 import { parseISO, todayISO } from "../lib/format.js";
 import { errorNotice } from "./prognose.js";
 
@@ -18,10 +18,11 @@ const BACK = { label: "Übersicht", href: "#/start" };
 const LIST = "#/start/hinweise";
 const ROUTE = /^#\/[A-Za-z0-9/_?=&.%-]*$/;
 const SEVERITIES = new Set(["alert", "warn", "good", "info"]);
+// The price increase and the Rückblick use the one glyph of their concept everywhere (D09, lib/dom.js GLYPH).
 const KIND_ICONS = {
   salary: "banknote", salary_missing: "clock", forecast: "trend", overdrawn: "exclamation-circle", low_balance: "bell",
-  unusual: "receipt", duplicate: "copy", refund: "arrow-down", contract_new: "doc", price: "arrow-up", overdue: "clock",
-  notice: "calendar", review: "chart", budget: "target", goal: "flag", weekend: "calendar", consent_expiry: "lock",
+  unusual: "receipt", duplicate: "copy", refund: "arrow-down", contract_new: "doc", price: GLYPH.priceUp, overdue: "clock",
+  notice: "calendar", review: GLYPH.review, budget: "target", goal: "flag", weekend: "calendar", consent_expiry: "lock",
   new_creditor: "shield", mini_transfer: "triangle", insight: "info",
 };
 

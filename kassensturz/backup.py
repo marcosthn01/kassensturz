@@ -75,11 +75,11 @@ KEY_AAD = b"kassensturz-sicherung-schluessel:"
 EXCLUDED_SETTINGS = (
     "sessions", "push_subscriptions", "pushed_keys", "vapid", "vault", "auth", "auto_unlock", "remote_lock",
     "emergency", "emergency_log", "security_migration", "wallet_token", "wallet_token_hash", "tailnet", SETTING, STATE,
-    "wallet_file_state", "security_check_push",
+    "wallet_file_state", "security_check_push", "wallet_link_revoked_at",
 )
 # Security state that a restore takes over from the database it replaces (the backup has none of it).
 CARRY_OVER = ("auth", "vault", "vapid", "auto_unlock", "tailnet", "security_migration", SETTING, "wallet_token_hash",
-              "remote_lock", "emergency", "emergency_log")
+              "remote_lock", "emergency", "emergency_log", "wallet_link_revoked_at")
 
 NOT_SET_UP = "Die verschlüsselten Sicherungen sind noch nicht eingerichtet. Am Mac: kassensturz setup (oder kassensturz sicherung)."
 WRONG_PASSWORD = "Mit diesem Passwort lässt sich die Sicherung nicht öffnen."

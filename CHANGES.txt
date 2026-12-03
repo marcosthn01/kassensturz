@@ -1,0 +1,5 @@
+v1.0.0
+- Die erste freigegebene Version: Kassensturz läuft auf deinem Mac, das iPhone kommt über Tailscale heran.
+- Nur lesen: DKB über Enable Banking, CSV-Dateien anderer Banken, Trade Republic, Apple Pay, Yahoo-Belege.
+- Noch frei bis zum Gehalt, Prognose, Verträge und Abos, Ausgaben, Budgets, Sparziele und Hinweise.
+- Jeden Tag eine verschlüsselte Sicherung; die Selbstprüfung am Mac: kassensturz check.

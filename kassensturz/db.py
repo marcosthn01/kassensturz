@@ -346,6 +346,24 @@ MIGRATIONS: list[str] = [
             VALUES (NEW.category_id, NEW.amount_cents, substr(NEW.created_at, 1, 10));
     END;
     """,
+    # 10: review round 3. `cash_credited`: a cash withdrawal credited once to the owner's cash account (api-contract
+    # §2.7, SW-02); the bookings stored before this version count as credited (the owner kept that balance by hand).
+    # The owner's correction of a contract's rhythm and amount (§2.9, SW-04). Account names never hold a full IBAN and
+    # are cut cleanly (§2.2, RT3-01); bank and third-party texts lose their direction marks (QA-11). The owner's own
+    # notes stay as they are. The SQL functions are registered on every connection (Database.conn).
+    """
+    ALTER TABLE transactions ADD COLUMN cash_credited INTEGER NOT NULL DEFAULT 0;
+    UPDATE transactions SET cash_credited = 1;
+    ALTER TABLE contracts ADD COLUMN user_interval TEXT;
+    ALTER TABLE contracts ADD COLUMN user_amount_cents INTEGER;
+    UPDATE accounts SET name = ks_account_label(name) WHERE name <> ks_account_label(name);
+    UPDATE transactions SET counterparty = ks_strip_bidi(counterparty), purpose = ks_strip_bidi(purpose),
+        booking_text = ks_strip_bidi(booking_text), merchant = ks_strip_bidi(merchant),
+        merchant_override = ks_strip_bidi(merchant_override)
+        WHERE ks_has_bidi(counterparty) OR ks_has_bidi(purpose) OR ks_has_bidi(booking_text) OR ks_has_bidi(merchant)
+           OR ks_has_bidi(merchant_override);
+    UPDATE contracts SET name = ks_mask_ibans(ks_strip_bidi(name)) WHERE ks_has_bidi(name) OR name <> ks_mask_ibans(name);
+    """,
 ]
 
 # user_version once the read-only migration has run. Below it the database may still hold the
@@ -398,6 +416,33 @@ def has_tag(tags: Optional[str], tag: Optional[str]) -> int:
     return int(bool(wanted) and any(part.casefold() == wanted for part in split_tags(tags)))
 
 
+def _strip_bidi(text: Optional[str]) -> Optional[str]:
+    """SQL function ks_strip_bidi(text): bank text without direction marks (NULL stays NULL)."""
+    from .engine.text import strip_bidi
+
+    return strip_bidi(text) if isinstance(text, str) else text
+
+
+def _has_bidi(text: Optional[str]) -> int:
+    from .engine.text import BIDI
+
+    return int(isinstance(text, str) and BIDI.search(text) is not None)
+
+
+def _account_label(text: Optional[str]) -> str:
+    """SQL function ks_account_label(name): an account name as it may be stored (engine.text.account_label)."""
+    from .engine.text import account_label
+
+    return account_label(text) or (text if isinstance(text, str) and text else "Konto")
+
+
+def _fold(text: Optional[str]) -> str:
+    """SQL function ks_fold(text): lower case, umlauts transliterated, accents removed (search, SW-07)."""
+    from .engine.text import search_fold
+
+    return search_fold(text if isinstance(text, str) else ("" if text is None else str(text)))
+
+
 def _mask_ibans(text: Optional[str]) -> str:
     """SQL function ks_mask_ibans(text): the text with every IBAN masked, as the app shows it."""
     from .engine.text import mask_ibans_in_text
@@ -407,6 +452,10 @@ def _mask_ibans(text: Optional[str]) -> str:
 
 class Database:
     """Thin wrapper around sqlite3 with one connection per thread."""
+
+    # True on the Mac (set by the app and the Terminal commands): the first real account removes sample data an older
+    # version left behind (engine.importer.ensure_account, api-contract §3.13).
+    no_sample_data = False
 
     def __init__(self, path: Path | str):
         self.path = str(path)
@@ -447,6 +496,10 @@ class Database:
             con.create_function("ks_has_tag", 2, has_tag, deterministic=True)
             # Search sees texts only as every answer shows them: IBANs masked (security-model §3.23).
             con.create_function("ks_mask_ibans", 1, _mask_ibans, deterministic=True)
+            con.create_function("ks_fold", 1, _fold, deterministic=True)
+            con.create_function("ks_strip_bidi", 1, _strip_bidi, deterministic=True)
+            con.create_function("ks_has_bidi", 1, _has_bidi, deterministic=True)
+            con.create_function("ks_account_label", 1, _account_label, deterministic=True)
             self._local.con = con
         return con
 

@@ -1,6 +1,8 @@
 """The network gate of the Mac installation (security-model §3.5). It runs before everything else.
 
-A request is served only if all of these hold, otherwise 403 with an empty body:
+A request is served only if all of these hold, otherwise 403 with an empty body (one exception: a browser page
+request from an unpinned device of the owner himself, condition 4, gets a tiny fixed German page that says the
+device is not allowed and how to allow one; no data, no script):
 
 1. it arrived on our Unix socket, or (TCP fallback) from a loopback peer;
 2. ``Host`` is exactly the pinned host (no port, case-insensitive);
@@ -42,6 +44,29 @@ IDENTITY = "tailscale-user-login"
 # Headers that only `tailscale serve` (or another proxy) sets. Any of them makes a request a forwarded one.
 FORWARDING = ("x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-forwarded-port", "forwarded",
               "x-real-ip")
+# The reason for an unpinned device of the owner himself (his identity, or the Mac's own address). A browser
+# there gets UNPINNED_PAGE instead of a blank page; everything else keeps the empty 403.
+UNPINNED_OWN = "device_unpinned"
+# Fixed German text, no data, no script, no external resource (the security headers wrap it like every answer;
+# the CSP allows only inline styles).
+UNPINNED_PAGE = """<!doctype html>
+<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex"><title>Kassensturz</title>
+<style>
+:root{color-scheme:light dark;--bg:#f2f2f7;--card:#fff;--ink:#1c1c1e;--muted:#6e6e73}
+@media (prefers-color-scheme:dark){:root{--bg:#000;--card:#1c1c1e;--ink:#f2f2f7;--muted:#98989d}}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:var(--bg);
+color:var(--ink);font:17px/1.45 -apple-system,system-ui,sans-serif;padding:24px;box-sizing:border-box}
+main{max-width:30em;background:var(--card);border-radius:18px;padding:28px 24px}
+h1{font-size:22px;margin:0 0 12px}p{margin:0 0 10px}p.muted{color:var(--muted);margin:0}
+code{font:15px ui-monospace,Menlo,monospace;white-space:nowrap}
+</style></head>
+<body><main>
+<h1>Dieses Gerät ist für Kassensturz nicht freigegeben.</h1>
+<p>Öffne Kassensturz auf deinem iPhone.</p>
+<p class="muted">Ein weiteres Gerät erlaubst du am Mac:<br><code>kassensturz geraete hinzufuegen</code></p>
+</main></body></html>
+""".encode("utf-8")
 
 
 def _normalized(name: bytes) -> str:
@@ -77,7 +102,8 @@ def arrived_locally(scope: dict, transport: str, socket_path: Optional[str]) -> 
 
 
 def check(scope: dict, pins: Optional[tailnet.Pins], transport: str, socket_path: Optional[str]) -> tuple[bool, str]:
-    """(allowed, reason code). The reason is for the log only; the client gets an empty 403."""
+    """(allowed, reason code). The reason is for the log; the client gets an empty 403, except the explanation page
+    for UNPINNED_OWN (see NetGate)."""
     if not arrived_locally(scope, transport, socket_path):
         return False, "not_local"
     headers: dict[str, list[bytes]] = {}
@@ -119,7 +145,7 @@ def check(scope: dict, pins: Optional[tailnet.Pins], transport: str, socket_path
         return False, "xff"
     device = pins.device_for(parts[0])
     if device is None:
-        return False, "device"
+        return False, UNPINNED_OWN if _owner_or_mac(headers.get(IDENTITY) or [], pins, parts[0]) else "device"
     # 6. The owner's identity. An identity header that is present must always be the owner's.
     login = headers.get(IDENTITY) or []
     if len(login) > 1:
@@ -130,6 +156,24 @@ def check(scope: dict, pins: Optional[tailnet.Pins], transport: str, socket_path
     elif not own_mac_address(pins, parts[0]):
         return False, "identity"
     return True, Verdict.ALLOW
+
+
+def _owner_or_mac(login: list, pins: tailnet.Pins, address: str) -> bool:
+    """An unpinned device of the owner himself: his identity, or (without one) the Mac's own address. Only such a
+    device may get the explanation page; anyone else in the tailnet keeps the empty 403."""
+    if len(login) > 1:
+        return False
+    if login:
+        return tailnet.same_login(login[0].decode("utf-8", "replace"), pins.owner_login)
+    return tailnet._ip(address) in set(pins.self_ips)
+
+
+def wants_page(scope: dict) -> bool:
+    """A browser opening a page: GET or HEAD, not an API path, and an Accept header that names text/html."""
+    if scope.get("method") not in ("GET", "HEAD") or str(scope.get("path") or "").startswith("/api/"):
+        return False
+    accept = b",".join(value for name, value in scope.get("headers") or [] if name.lower() == b"accept")
+    return b"text/html" in accept.lower()
 
 
 def own_mac_address(pins: tailnet.Pins, address: str) -> bool:
@@ -174,6 +218,15 @@ class NetGate:
             await self.app(scope, receive, send)
             return
         self._log(reason)
+        if reason == UNPINNED_OWN and wants_page(scope):
+            # The owner's own, not yet allowed device (e.g. Safari on the Mac): a word instead of a blank page.
+            body = b"" if scope.get("method") == "HEAD" else UNPINNED_PAGE
+            await send({"type": "http.response.start", "status": 403,
+                        "headers": [(b"content-type", b"text/html; charset=utf-8"),
+                                    (b"content-length", str(len(UNPINNED_PAGE)).encode()),
+                                    (b"cache-control", b"no-store")]})
+            await send({"type": "http.response.body", "body": body})
+            return
         await send({"type": "http.response.start", "status": 403,
                     "headers": [(b"content-length", b"0"), (b"cache-control", b"no-store")]})
         await send({"type": "http.response.body", "body": b""})

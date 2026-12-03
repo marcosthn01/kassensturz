@@ -36,7 +36,8 @@
 .bk-active .chip-x { flex: none; }
 
 /* every day group renders only when it comes near the screen (long lists, W22) */
-.bk-day { content-visibility: auto; contain-intrinsic-size: auto 600px; }
+/* D03: the page sets each day's own estimate (40 px + 63 px per row); `auto` keeps the real height once drawn */
+.bk-day { content-visibility: auto; contain-intrinsic-size: auto 220px; }
 
 /* ---------- summary line and the Stichwort collection ---------- */
 .bk-status { margin-top: 4px; }
@@ -132,4 +133,9 @@
 .bk-amount .amount-input { min-height: 64px; }
 .bk-amount-error { justify-content: center; margin: 0 16px 8px; }
 .bk-add .form-group { margin-top: 12px; }
+/* SW-02: no Bargeld-Konto yet – one short row at the top of the + sheet */
+.bk-cash { margin: 0 0 12px; }
+.bk-cash .item { align-items: center; }
+.bk-cash .item .title { white-space: normal; }
+.bk-bank-note { margin-top: 8px; }
 .bk-add .form-row input[type="date"] { -webkit-appearance: none; appearance: none; min-width: 0; }

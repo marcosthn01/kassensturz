@@ -97,7 +97,16 @@ export async function render(view, route, app) {
 - **No „…" on primary labels** (W08): tab labels shrink (to 10 px) and wrap, sheet titles wrap between words,
   settings row titles and category names wrap. Only the intended list-row truncation ends in „…": a row's
   single-line meta, the name in booking, contract and coming-payment rows, a settings row's value and the
-  booking sheet's value rows. The gate (`tools/gate.js`) checks this at 100 % and 130 % text.
+  booking sheet's value rows; an account name may take two lines in a list (`.acct-row`, the wallet card) and one
+  line in a contract's meta (`.vt-meta-acct`) before „…" (QA-17). The gate (`tools/gate.js`) checks this at 100 %
+  and 130 % text.
+- **Copy slips** (round 3, D05, D17; tests in `tests/test_web_shell.py`): German double quotes „…“ everywhere, never
+  ‚…‘; „im Monat" in sentences and rows, „pro Monat" only in heads (a hero label, a group head), never „/ Monat";
+  status words in a tag lowercase („erreicht", „bestätigt"), sentence case at the start of a line; „Partnerin oder
+  Partner" in sentences (a label such as „Partner/in" may stay); one label per switch everywhere („Rücklage von
+  „Noch frei“ abziehen").
+- **One glyph per concept** (D09): take the picture of Apple Pay, Bankverbindungen, the Rückblick and a price
+  increase from `GLYPH` in `lib/dom.js` (`card`, `link`, `calendar`, `arrow-up-right`), never another one.
 - **Storage** (security-model §3.12): `localStorage` holds only `ks-theme` (`ks-intro-seen` is only *read*,
   for screenshot scripts). No deep link is stored: the address stays in the URL during login and unlock.
   No IndexedDB, no `caches.open` outside `sw.js`, no `document.cookie`. Pages store nothing; per-session
@@ -353,7 +362,8 @@ New: `eurWhole(cents, {sign})` „1.991 €" · `eurAxis(cents)` „28 Tsd. €"
 `dateShortDE(iso)` „23. Dez." (year only if not this year) · `relDay(iso)` „heute … in 3 Tagen", else the date ·
 `weekdayShort(iso)` „Mi." · `dayHead(iso)` „Heute, Di. 1. Dez." · `periodLabel(start, end)` „27. Nov. – 23. Dez." ·
 `pctWords(ratio, {more, less})` „12 % weniger" („genauso viel" at 0) · `timeHM(isoUtc)` „9:12" ·
-`agoShort(isoUtc)` „vor 2 Std." · `maskIban(iban)` „DE…1234" · `todayISO()`.
+`agoShort(isoUtc)` „vor 2 Std." · `maskIban(iban)` „DE…1234" · `todayISO()` · `monthShortDE("2026-09")` „Sept."
+(„Jan.", „März", „Juli": the server's `label_short`, for month axes; Intl's stand-alone form drops the dot).
 Unchanged: `eur(cents, {sign, round})`, `eurParts`, `dateDE`, `dateShort`, `dayLabel`, `relativeDays`,
 `monthLabel`, `shiftMonth`, `currentMonth`, `pct` (now with a no-break space), `timeAgo`, `parseEuro`,
 `centsToInput`, `INTERVALS`, `ACCOUNT_TYPES`, `MONTHS`, `WEEKDAYS`. Minus is always U+2212.
@@ -399,8 +409,9 @@ Unchanged: `eur(cents, {sign, round})`, `eurParts`, `dateDE`, `dateShort`, `dayL
 - **Mac commands** (lead decision 6, design-spec §4.29a): `commandBlock(cmd, {lead, help = true, cls})` – one plain
   sentence (`lead`, default `MAC_LEAD` „Das machst du einmal am Mac. Aus Sicherheitsgründen geht das nur dort.";
   `""` when your own sentence stands right above), the command in monospace on `--fill` with „Kopieren" in the same
-  row (aria-label „Befehl … kopieren") and the plain „So geht das am Mac" (`macHelpSheet()`, the three Terminal
-  steps). `macHelpButton()` is that button alone, `macCommand(value)` → the command or `null` (only
+  row (aria-label „Befehl … kopieren") and the plain „So geht das am Mac" (`macHelpSheet(cmd)`, the three Terminal
+  steps; with the command it shows it large and step 2 „Tippe ein: {cmd} – oder füge ihn mit ⌘ + V ein …", OWN-11).
+  `macHelpButton(cmd)` is that button alone (pass the command of the block beside it), `macCommand(value)` → the command or `null` (only
   `kassensturz …` words). One delegated listener copies and opens the sheet, also on the shell's blocked screens.
   Never write a command into a sentence, a footer or a row meta.
 - `showWelcome({replay})` → `"connect"`\|`"demo"`\|`"later"` · `showHomeScreenHelp()` → `"now"`\|`"later"` ·
@@ -452,6 +463,12 @@ Unchanged: `eur(cents, {sign, round})`, `eurParts`, `dateDE`, `dateShort`, `dayL
 - The second review round's page items (W01–W23) have theirs, `tests/web/browser_round.cjs` (also run by
   `tests/test_web_shell.py`): late salary, Mindestlaufzeit, connect and CSV texts, push re-enable, 16 px
   fields, focus and names, large text, charts, dates, budgets, Konten, Hilfe, Buchungen and the welcome.
+- Review round 3 (web part B) has `tests/web/browser_round3_b.cjs`: the account page (balance line, last
+  bookings, settings below, depot), Konten (German months, Notgroschen in the minus, overdue goals), adding to a
+  goal, Verträge (Rhythmus and Betrag, Demnächst, Rücklage), Mitteilungen, Apple Pay without a link, the Finanzguru
+  import and the Mac help sheet. Where the demo lacks a state it rewrites one API answer with `page.route`.
+  `test_every_web_module_parses` runs `node --check` on every module: two fixers declaring the same name in one page
+  would otherwise only show as „Diese Seite ließ sich nicht laden.".
 
 ## 10. Open decisions (for the lead)
 

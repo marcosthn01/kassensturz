@@ -14,10 +14,10 @@ from typing import Optional
 
 from ..db import Database
 from . import recurring
-from .analysis import Classifier, load_transactions, variable_daily_spending
+from .analysis import Classifier, daily_spending, load_transactions
 from .analysis import first_booking as analysis_first_booking
 from .taxonomy import Categories
-from .text import add_months, days_in_month, month_bounds, month_name_de, month_short_de, to_date
+from .text import account_label, add_months, days_in_month, month_bounds, month_name_de, month_short_de, to_date
 
 # Calendar and Stichtag mode offer at least this many periods back (salary mode and older data: back to the first
 # booking). Only `months` of trend and category is capped at 1–36 (api-contract §3.5).
@@ -256,6 +256,16 @@ def periods_before(db: Database, period: Period, count: int, today: date) -> lis
             for k in range(1, count + 1)]
 
 
+def comparable_periods(db: Database, periods: list[Period], index: int, count: int = 6) -> list[Period]:
+    """„Üblich“: up to `count` periods before periods[index] that lie completely inside the imported history. In
+    salary mode only Gehaltsmonate: the calendar stub before the first salary booking is never compared (ST-09)."""
+    first = analysis_first_booking(db)
+    if first is None:
+        return []
+    salary_mode = bool(periods) and periods[0].mode == "salary"
+    return [p for p in periods[index + 1:index + 1 + count] if p.start >= first and (not salary_mode or p.mode == "salary")]
+
+
 def first_offset(db: Database, today: date, periods: Optional[list[Period]] = None) -> int:
     """The oldest offset whose period has bookings (0 when there are none)."""
     first = analysis_first_booking(db)
@@ -308,8 +318,8 @@ def expected_events(db: Database, start: date, end: date, today: date) -> list[d
 def _contract_identities(db: Database) -> dict[int, dict]:
     """Per contract: merchant key, mandates of its bookings and the grace window of its rhythm (event matching)."""
     out: dict[int, dict] = {}
-    for row in db.all("SELECT id, merchant_key, interval FROM contracts"):
-        interval = recurring.BY_KEY.get(row["interval"] or "")
+    for row in db.all("SELECT id, merchant_key, interval, user_interval FROM contracts"):
+        interval = recurring.BY_KEY.get(row["user_interval"] or row["interval"] or "")  # the owner's rhythm (SW-04)
         out[row["id"]] = {"merchant_key": row["merchant_key"], "mandates": set(),
                           "grace": recurring.grace_days(interval) if interval else 5.0}
     for row in db.all("SELECT DISTINCT contract_id, creditor_id, mandate_ref FROM transactions "
@@ -375,10 +385,13 @@ def build_forecast(db: Database, today: Optional[date] = None, horizon_days: int
         )
     start_balance = balance + pending
     buffer = int(db.get_setting("buffer_cents", 0) or 0)
-    # Rücklage für Jahresverträge: subtracted once per period when the owner switched it on.
-    reserve_monthly = recurring.reserve(db)["monthly"]
+    # Rücklage für Jahresverträge (ST-05): what should be put aside now, so the reserve builds up until a payment is
+    # due; subtracted from „Noch frei“ when the owner switched it on.
+    reserves = recurring.reserve(db)
+    reserve_monthly = reserves["monthly"]
+    reserve_held = reserve_held_now(reserves["items"], period)
     reserve_on = db.get_setting("reserve_in_free", False) is True
-    reserve = reserve_monthly if reserve_on else 0
+    reserve = reserve_held if reserve_on else 0
 
     events = expected_events(db, today, today + timedelta(days=horizon_days), today)
     events = _drop_matched_events(db, events, period, today, liquid_ids)
@@ -396,7 +409,8 @@ def build_forecast(db: Database, today: Optional[date] = None, horizon_days: int
     free = start_balance + income_in - fixed_out - buffer - reserve
 
     days_left = (period.end - today).days + 1
-    pace = variable_daily_spending(db, today)
+    spending = daily_spending(db, today)
+    pace = spending["pace"]
 
     # What was spent outside contracts since the period began (shown next to the allowance).
     classifier = Classifier(db)
@@ -444,9 +458,10 @@ def build_forecast(db: Database, today: Optional[date] = None, horizon_days: int
     else:
         status = "ok"
 
-    monthly_in = sum(e["amount"] for e in events if e["amount"] > 0 and e["date"] < (today + timedelta(days=365)).isoformat()) / 12
-    monthly_fixed = -sum(e["amount"] for e in events if e["amount"] < 0 and e["date"] < (today + timedelta(days=365)).isoformat()) / 12
-    monthly_net = int(monthly_in - monthly_fixed - pace * 30.44)
+    # „Auf Dauer“ (ST-01): the monthly sums of `GET /api/contracts` (every contract counted with its rhythm) minus the
+    # usual flexible spending of an average month.
+    totals = recurring.monthly_totals(db)
+    monthly_net = int(totals["monthly_in"] - totals["monthly_out"] - totals["monthly_savings"] - pace * 30.44)
 
     upcoming = [e for e in events if e["date"] <= (today + timedelta(days=30)).isoformat()]
     return {
@@ -466,6 +481,7 @@ def build_forecast(db: Database, today: Optional[date] = None, horizon_days: int
         "pending": pending,
         "buffer": buffer,
         "reserve": reserve,
+        "reserve_held": reserve_held,
         "reserve_monthly": reserve_monthly,
         "reserve_in_free": reserve_on,
         "fixed_out": fixed_out,
@@ -473,6 +489,8 @@ def build_forecast(db: Database, today: Optional[date] = None, horizon_days: int
         "free": free,
         "per_day": int(free / days_left) if days_left > 0 else free,
         "pace": pace,
+        # One-off big purchases left out of the pace (the „Größere Ausgabe“ rule, ST-10).
+        "pace_excluded": {"amount": spending["excluded_amount"], "count": spending["excluded_count"]},
         "spent_variable": spent_variable,
         "usual_rest": usual_rest,
         "projected_end": projected_end,
@@ -490,40 +508,66 @@ def build_forecast(db: Database, today: Optional[date] = None, horizon_days: int
         "curve": curve,
         "upcoming": upcoming,
         "has_salary": any(e["is_salary"] for e in events),
-        "accounts": [{"id": a["id"], "name": a["name"], "balance": a["balance_cents"]} for a in accounts],
+        "accounts": [{"id": a["id"], "name": account_label(a["name"]), "balance": a["balance_cents"]} for a in accounts],
     }
 
 
+def reserve_held_now(items: list[dict], period: Period) -> int:
+    """ST-05: per contract of the Rücklage (amount A, `next_date` d, yearly cost Y): n = the number of whole periods
+    from the period end until d (the smallest k ≥ 0 with add_months(period.end, k) ≥ d); nothing is held when n is 0
+    (the payment falls into this period and is in `fixed_out`), else max(0, A − n · Y/12). So the reserve grows by
+    about a twelfth of the yearly cost per period until the payment is due, and is 0 right after it."""
+    held = 0.0
+    for item in items:
+        try:
+            due = to_date(str(item["next_date"]))
+        except (TypeError, ValueError):
+            continue
+        n = 0
+        while add_months(period.end, n) < due and n < 600:
+            n += 1
+        if n:
+            held += max(0.0, item["amount"] - n * item["yearly"] / 12)
+    return int(round(held))
+
+
+EMERGENCY_PERIODS = 6  # the window of „üblich“ (budgets.SUGGESTION_PERIODS, reports.HISTORY_PERIODS)
+
+
 def emergency_fund(db: Database, today: Optional[date] = None) -> dict:
-    """How many months the money on everyday and savings accounts covers the usual spending."""
+    """How many months the money on everyday and savings accounts covers the usual spending (api-contract §3.10).
+
+    `monthly_expenses` is the average Ausgaben of the last up to 6 complete periods inside the imported history (the
+    window and filters of „üblich“, ST-13); `months` is never negative (QA-08: 0 when the accounts are in the minus)."""
+    from .analysis import summarize
+
     today = today or date.today()
     reserves = db.scalar(
         "SELECT COALESCE(SUM(balance_cents), 0) FROM accounts WHERE hidden=0 AND type IN ('giro', 'cash', 'savings', 'credit')"
     )
+    target = int(db.get_setting("emergency_months", 3))
     classifier = Classifier(db)
-    start = add_months(today.replace(day=1), -6)
-    end = today.replace(day=1) - timedelta(days=1)
-    first = analysis_first_booking(db)
-    if first is not None:
-        first_full = first if first.day == 1 else add_months(first.replace(day=1), 1)
-        start = max(start, first_full)
-    if start > end:
-        return {"reserves": reserves, "monthly_expenses": 0, "months": None,
-                "target_months": int(db.get_setting("emergency_months", 3))}
-    spent = 0
-    for tx in load_transactions(db, start, end):
-        if classifier.kind(tx) == "expense":
-            spent -= tx["amount_cents"]
-    months = max(1, (end.year - start.year) * 12 + end.month - start.month + 1)
-    monthly = int(spent / months)
+    summaries = [summarize(db, p.start, p.end, classifier)
+                 for p in comparable_periods(db, period_list(db, today, EMERGENCY_PERIODS), 0, EMERGENCY_PERIODS)]
+    spent = [s["expenses"] for s in summaries if s["income"] or s["expenses"]]
+    if not spent:
+        return {"reserves": reserves, "monthly_expenses": 0, "months": None, "target_months": target, "basis_months": 0}
+    monthly = int(round(sum(spent) / len(spent)))
+    if monthly <= 0:
+        months = None
+    elif reserves <= 0:
+        months = 0.0
+    else:
+        months = round(reserves / monthly, 1) or 0.0
     return {
         "reserves": reserves,
         "monthly_expenses": monthly,
-        "months": round(reserves / monthly, 1) if monthly > 0 else None,
-        "target_months": int(db.get_setting("emergency_months", 3)),
-        "basis_months": months,
+        "months": months,
+        "target_months": target,
+        "basis_months": len(spent),
     }
 
 
 __all__ = ["Period", "current_period", "period_list", "period_at", "period_for_month", "periods_before", "first_offset",
+           "comparable_periods", "reserve_held_now",
            "salary_contract", "salary_late", "label_for", "build_forecast", "expected_events", "emergency_fund", "days_in_month"]

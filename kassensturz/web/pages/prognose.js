@@ -111,11 +111,15 @@ export function periodText(period, { late = "" } = {}) {
   };
 }
 
-/** Hero status line (§5.2): ok / tight / short, always glyph + word; a late salary is a warning (W01). */
-export function heroStatus(f, words) {
+/**
+ * Hero status line (§5.2): ok / tight / short, always glyph + word; a late salary is a warning (W01).
+ * perDay: false leaves out „du kannst etwa … pro Tag ausgeben" – the Prognose hero shows what is likely left,
+ * not „Noch frei", so the clause would contradict its own number there (SW-10).
+ */
+export function heroStatus(f, words, { perDay = true } = {}) {
   const days = Number(f.period?.days_left) || 0;
   let extra = "";
-  if (isCents(f.per_day) && f.per_day > 0) extra = days === 1 ? `du kannst heute noch ${eurWhole(f.per_day)} ausgeben` : `du kannst etwa ${eurWhole(f.per_day)} pro Tag ausgeben`;
+  if (perDay && isCents(f.per_day) && f.per_day > 0) extra = days === 1 ? `du kannst heute noch ${eurWhole(f.per_day)} ausgeben` : `du kannst etwa ${eurWhole(f.per_day)} pro Tag ausgeben`;
   if (f.status === "short") return { tone: "critical", text: `Es fehlen ${eurWhole(Math.max(0, Number(f.shortfall) || 0))}` };
   if (words.late) return { tone: "warning", text: words.ok, extra };
   if (f.status === "tight") return { tone: "warning", text: "Wenig Spielraum", extra };
@@ -128,18 +132,22 @@ export function calcGroup(f, words) {
     { label: "Kontostand Alltagskonten", cents: f.balance },
     { label: "Vorgemerkte Zahlungen", cents: f.pending },
     { label: `Erwartete Einnahmen ${words.until}`, cents: f.income_in, income: true },
-    { label: "Noch fällige Verträge und Sparraten", cents: -(Number(f.fixed_out) || 0) },
+    // QA-09: no „−0,00 €" when nothing is due any more
+    { label: "Noch fällige Verträge und Sparraten", cents: -(Number(f.fixed_out) || 0) || 0 },
   ];
   if (f.buffer > 0) rows.push({ label: "Puffer", cents: -f.buffer });
-  if (f.reserve > 0) rows.push({ label: "Rücklage für Jahresverträge", cents: -f.reserve });
+  // ST-05: the reserve builds up until a yearly payment is due (api-contract §2.6 `reserve`, `reserve_held`).
+  if (f.reserve > 0) rows.push({ label: isCents(f.reserve_held) ? "Rücklage für Jahresverträge (angespart)" : "Rücklage für Jahresverträge", cents: -f.reserve });
   const amount = (r) => html`<span class="amount ${r.income && r.cents > 0 ? "pos" : ""}" role="cell">${eur(r.cents, { sign: Boolean(r.income) })}</span>`;
   // After „Noch frei": the usual spending until the end of the period and what is likely left then
   // (W16) – the Prognose hero shows that last number, so hero and table end in the same amount.
   const left = likelyLeft(f);
   const end = ISO.test(f.period?.end || "") ? dateShortDE(f.period.end) : "";
   const pace = isCents(f.pace) && f.pace > 0 ? ` (etwa ${eurWhole(f.pace)} pro Tag)` : "";
+  // ST-10: what the pace leaves out (api-contract §2.6 `pace_excluded`), so a big one-off never hides.
+  const excluded = paceExcluded(f);
   const usual = left !== null ? html`
-    <div class="form-row" role="row"><span class="label" role="rowheader">Übliche Ausgaben ${words.until}${pace}</span><span class="amount" role="cell">${eur(-f.usual_rest)}</span></div>
+    <div class="form-row" role="row"><span class="label" role="rowheader">Übliche Ausgaben ${words.until}${pace}${excluded ? html`<span class="calc-note">Ohne einmalige große Ausgaben (${eurWhole(excluded)})</span>` : ""}</span><span class="amount" role="cell">${eur(-f.usual_rest || 0)}</span></div>
     <div class="form-row total" role="row"><span class="label" role="rowheader">Voraussichtlich übrig${end ? ` am ${end}` : ""}</span><span class="amount ${left < 0 ? "alert" : ""}" role="cell">${eur(left)}</span></div>` : "";
   return html`<div class="group calc" role="table" aria-label="So rechnet Kassensturz">
     ${rows.map((r) => html`<div class="form-row" role="row"><span class="label" role="rowheader">${r.label}</span>${amount(r)}</div>`)}
@@ -150,6 +158,12 @@ export function calcGroup(f, words) {
 
 const CALC_FOOT = "Puffer und Rücklage stellst du unter Einstellungen › Berechnung ein. Welche Konten mitzählen, unter Einstellungen › Konten.";
 
+/** The sum of the one-off big spendings the pace leaves out (`forecast.pace_excluded.amount`, cents > 0), or 0. */
+export function paceExcluded(f) {
+  const amount = f?.pace_excluded && typeof f.pace_excluded === "object" ? f.pace_excluded.amount : null;
+  return isCents(amount) && amount > 0 ? amount : 0;
+}
+
 function paceSentence(f, words) {
   if (!isCents(f.pace) || f.pace <= 0) return "";
   const left = likelyLeft(f);
@@ -157,6 +171,7 @@ function paceSentence(f, words) {
   const then = left !== null && end ? ` Dann bleiben am ${end} etwa ${eurWhole(left)}.` : "";
   // „Bis zum Gehalt rechnet Kassensturz mit Ausgaben so wie bisher: etwa 43 € pro Tag. Dann bleiben am 23. Dez. etwa 5.706 €." (W16)
   const until = words.until.charAt(0).toUpperCase() + words.until.slice(1);
+  // What the pace leaves out stands in the table right above (ST-10), not a second time here.
   return `${until} rechnet Kassensturz mit Ausgaben so wie bisher: etwa ${eurWhole(f.pace)} pro Tag.${then}`;
 }
 
@@ -165,7 +180,7 @@ export function openCalcSheet(f, app) {
   const words = periodText(f.period, { late: salaryLate(f) });
   const pace = paceSentence(f, words);
   const s = sheet("So rechnet Kassensturz", html`
-    <p class="sheet-sub">‚Noch frei‘ ist, was du von deinen Alltagskonten noch ausgeben kannst, wenn ${words.until} alle erwarteten Zahlungen gebucht sind.</p>
+    <p class="sheet-sub">„Noch frei“ ist, was du von deinen Alltagskonten noch ausgeben kannst, wenn ${words.until} alle erwarteten Zahlungen gebucht sind.</p>
     ${calcGroup(f, words)}
     ${pace ? html`<p class="section-foot">${pace}</p>` : ""}
     <p class="section-foot">${CALC_FOOT}</p>`, {
@@ -230,6 +245,21 @@ function chartPoints(f) {
     .map((p) => ({ x: p.date, y: p.balance, events: Array.isArray(p.events) ? p.events.filter((e) => e && isCents(e.amount)) : [] }));
 }
 
+/**
+ * The „Tiefster Stand" of the drawn line (QA-07): within the period the server's `period_lowest` (the hero and
+ * the table name the same day); once the range goes beyond the period, or that day is not drawn, the lowest
+ * drawn point, so the marker never sits above a line that falls lower next to it. -1 without points.
+ */
+export function lowestIndex(points, f) {
+  if (!points.length) return -1;
+  const end = ISO.test(f?.period?.end || "") ? f.period.end : "";
+  const lowDate = f?.period_lowest?.date;
+  const serverIndex = ISO.test(lowDate || "") ? points.findIndex((p) => p.x === lowDate) : -1;
+  const beyond = Boolean(end) && points[points.length - 1].x > end;
+  if (serverIndex >= 0 && !beyond) return serverIndex;
+  return points.reduce((best, p, i) => (p.y < points[best].y ? i : best), 0);
+}
+
 function drawChart(host, f, words, days) {
   const all = chartPoints(f);
   const points = all.slice(0, Math.min(all.length, days + 1));
@@ -238,17 +268,21 @@ function drawChart(host, f, words, days) {
   // A late salary has no day: no salary marker and no „Gehalt am …" (W01).
   const salaryIndex = words.late ? -1 : salaryIndexOf(points);
   const salaryDate = words.late ? "" : salaryIndex >= 0 ? points[salaryIndex].x : words.salaryDate;
-  const lowDate = f.period_lowest?.date;
-  const lowIndex = ISO.test(lowDate || "") ? points.findIndex((p) => p.x === lowDate) : -1;
+  const lowIndex = lowestIndex(points, f);
+  const low = lowIndex >= 0 ? points[lowIndex] : null;
+  // QA-07: the first day the drawn line falls below 0 €, when it lies in the range.
+  const belowIndex = points.findIndex((p) => p.y < 0);
   if (salaryIndex > 0) markers.push({ index: salaryIndex, label: "Gehalt" });
   if (lowIndex >= 0 && lowIndex !== salaryIndex) markers.push({ index: lowIndex, label: "Tiefster Stand" });
+  if (belowIndex > 0 && belowIndex !== lowIndex && belowIndex !== salaryIndex) markers.push({ index: belowIndex, label: "Unter 0 €" });
   const last = points.length - 1;
   // The end of the line with its date, so the amount never reads like a total („31. Jan.: 9.854 €").
-  if (last > 0 && last !== salaryIndex && last !== lowIndex) markers.push({ index: last, label: `${axisDay(points[last], last)}: ${eurWhole(points[last].y)}` });
+  if (last > 0 && last !== salaryIndex && last !== lowIndex && last !== belowIndex) markers.push({ index: last, label: `${axisDay(points[last], last)}: ${eurWhole(points[last].y)}` });
   const buffer = Number(f.buffer) || 0;
   const threshold = buffer > 0 ? { value: buffer, label: `Puffer ${eurWhole(buffer)}` } : { value: 0, label: "0 €" };
-  const answer = lowIndex >= 0
-    ? sentence(`Tiefster Stand ${eurWhole(f.period_lowest.balance)} am ${dateShortDE(lowDate)}${salaryDate ? `, Gehalt am ${dateShortDE(salaryDate)}` : ""}`)
+  const below = belowIndex > 0 && belowIndex !== lowIndex ? `, unter 0 € ab ${dateShortDE(points[belowIndex].x)}` : "";
+  const answer = low
+    ? sentence(`Tiefster Stand ${eurWhole(low.y)} am ${dateShortDE(low.x)}${below}${salaryDate ? `, Gehalt am ${dateShortDE(salaryDate)}` : ""}`)
     : "Verlauf deiner Alltagskonten.";
   const chart = document.createElement("div");
   chart.className = "chart";
@@ -325,7 +359,7 @@ export async function render(view, route, app) {
       title: "Prognose", back,
       subtitle: { key: "prognose", explain: "So entwickeln sich deine Alltagskonten, wenn du so weitermachst wie bisher.", context: `Alltagskonten · ${n} ${n === 1 ? "Konto" : "Konten"}` },
     })}
-    ${hero({ id: "pg-hero", size: "md", ...heroSpec, status: heroStatus(f, words) })}
+    ${hero({ id: "pg-hero", size: "md", ...heroSpec, status: heroStatus(f, words, { perDay: false }) })}
     <div class="pg-range">${segmented({ fit: true, name: "pg-range", label: "Zeitraum der Prognose", value: rangeValue, options: RANGES.map((d) => ({ value: d, label: `${d} Tage` })) })}</div>
     <div class="card pg-chart-card">
       <figure class="chart-card">
@@ -336,7 +370,7 @@ export async function render(view, route, app) {
     </div>
     <div class="pg-pair">
       ${section({ title: "So rechnet Kassensturz", body: calcGroup(f, words), foot: CALC_FOOT })}
-      ${section({ title: words.due, count: String(due.count), body: due.body })}
+      ${section({ title: words.due, count: due.count ? `${due.count} ${due.count === 1 ? "Zahlung" : "Zahlungen"}` : undefined, body: due.body })}
     </div>
     ${run ? section({ title: "Auf Dauer", body: html`<div class="card"><p class="pg-sentence">${run}</p></div>` }) : ""}
     <div class="section">${group([row({ lead: iconTile("wallet"), title: "Welche Konten zählen?", href: "#/einstellungen/konten", kind: "setting" })])}</div>

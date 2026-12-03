@@ -176,6 +176,73 @@ const json = (status, body) => ({ status, contentType: "application/json", body:
     check("blocked_screen_network_gate", await page.waitForSelector("[data-screen=blocked-unreachable]", { timeout: 5000 }).then(() => true, () => false));
     await context.close();
 
+    // OWN-18: „Am Mac ist etwas zu erledigen", and the check's name is not said twice („Tailnet Lock: Tailnet Lock ist aus.")
+    ({ context, page } = await newPage(browser));
+    await page.route("**/api/auth/state", (r) => r.fulfill(json(200, { setup: true, logged_in: false, locked: false, blocked: "tailnet_lock", test_instance: false, demo_password: null })));
+    await page.route("**/api/onboarding", (r) => r.fulfill(json(503, { blocked: "tailnet_lock", detail: "Tailnet Lock: Tailnet Lock ist aus. Ohne Tailnet Lock zeigt Kassensturz keine Daten. Lösung: Tailnet Lock einschalten." })));
+    await page.goto(`${base}/`);
+    await page.waitForSelector("[data-screen=blocked-self_check]", { timeout: 5000 }).catch(() => {});
+    await page.waitForTimeout(400);
+    const lockScreen = await page.evaluate(() => ({
+      title: document.querySelector(".gate-title")?.textContent.trim(), text: document.querySelector(".gate-text")?.textContent.trim(), doc: document.title,
+    }));
+    check("blocked_tailnet_lock_wording", lockScreen.title === "Am Mac ist etwas zu erledigen" && /^Tailnet Lock ist aus\./.test(lockScreen.text || "") && lockScreen.doc === "Kassensturz", JSON.stringify(lockScreen));
+    await context.close();
+
+    // OWN-08: the Mac that does not answer – the MacBook lid, power and Tailscale in one question, with a retry
+    ({ context, page } = await newPage(browser));
+    await page.route("**/api/auth/state", (r) => r.abort());
+    await page.goto(`${base}/`);
+    await page.waitForSelector("[data-screen=blocked-offline]", { timeout: 15000 }).catch(() => {});
+    const offline = await page.evaluate(() => ({ text: document.querySelector(".gate-text")?.textContent.trim(), retry: Boolean(document.querySelector("[data-gate-retry]")) }));
+    check("offline_names_the_macbook_lid", offline.text === "Kassensturz antwortet gerade nicht. Ist dein MacBook aufgeklappt, am Strom und wach, und ist Tailscale auf diesem Gerät an?" && offline.retry, JSON.stringify(offline));
+    await context.close();
+
+    // SW-08: Face ID autofill unlocks without an extra tap; typing key by key never sends by itself
+    ({ context, page } = await newPage(browser));
+    await login(page);
+    await page.evaluate(() => fetch("/api/auth/lock", { method: "POST", headers: { "X-Kassensturz": "1" } }));
+    await page.reload();
+    await page.waitForSelector("[data-screen=lock] input[name=password]", { timeout: 8000 });
+    const sent = [];
+    page.on("request", (r) => {
+      if (new URL(r.url()).pathname === "/api/auth/unlock") sent.push(r.method());
+    });
+    await page.click("[data-screen=lock] input[name=password]");
+    await page.keyboard.type("falsch-aber-lang-genug", { delay: 15 });
+    await page.waitForTimeout(600);
+    const typedSent = sent.length;
+    await page.fill("[data-screen=lock] input[name=password]", "");
+    await page.evaluate((pw) => {
+      const input = document.querySelector("[data-screen=lock] input[name=password]");
+      input.value = pw;
+      input.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertReplacementText" }));
+    }, password);
+    const unlocked = await page.waitForSelector("#view:not(.is-pending)", { timeout: 8000 }).then(() => true, () => false);
+    check("autofill_unlocks_without_a_tap", typedSent === 0 && unlocked && sent.length === 1, JSON.stringify({ typedSent, sent, unlocked }));
+    // after a failed autofill nothing is sent by itself again until the field was emptied
+    await page.evaluate(() => fetch("/api/auth/lock", { method: "POST", headers: { "X-Kassensturz": "1" } }));
+    await page.reload();
+    await page.waitForSelector("[data-screen=lock] input[name=password]", { timeout: 8000 });
+    sent.length = 0;
+    const fill = (value, inputType) => page.evaluate(([v, t]) => {
+      const input = document.querySelector("[data-screen=lock] input[name=password]");
+      input.value = v;
+      input.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: t }));
+    }, [value, inputType]);
+    await fill("ganz-falsches-passwort", "insertReplacementText");
+    await page.waitForSelector("[data-screen=lock] [data-error]:not([hidden])", { timeout: 8000 }).catch(() => {});
+    await page.waitForTimeout(300);
+    await fill("noch-ein-falsches-pw", "insertReplacementText"); // not emptied in between: no second request
+    await page.waitForTimeout(800);
+    const afterFail = sent.length;
+    await fill("", "deleteContentBackward");
+    await fill(password, "insertReplacementText");
+    const again = await page.waitForSelector("#view:not(.is-pending)", { timeout: 8000 }).then(() => true, () => false);
+    check("autofill_waits_after_a_failure", afterFail === 1 && again && sent.length === 2, JSON.stringify({ afterFail, again, sent }));
+    await collectCsp(page);
+    await context.close();
+
     // 3. idle lock with the privacy cover: wipe first, then the lock screen; unlock again
     ({ context, page } = await newPage(browser, { clock: true }));
     await login(page);
@@ -232,6 +299,8 @@ const json = (status, body) => ({ status, contentType: "application/json", body:
       text: document.getElementById("app").innerText,
     }));
     check("idle_lock_wipes_view", before === 1 && locked && after.views === 0 && !/€|Übersicht|Buchungen/.test(after.text), JSON.stringify(after));
+    // RT3-03: nothing readable survives the wipe – not the page title either
+    check("idle_wipe_resets_the_title", (await page.title()) === "Kassensturz", await page.title());
     // The client's idle wipe also locks the server session at once (POST /api/auth/lock, passive, no body).
     await page.waitForTimeout(300);
     const lockCall = lockCalls[0];

@@ -19,13 +19,13 @@
 
 import { api, ApiError } from "../lib/api.js";
 import {
-  $, actionSheet, amountInput, avatar, busy, CHEVRON, chips, copyText, dateField, dateTile, disclosure, emptyState, group, groupHead, hero,
+  $, actionSheet, amountInput, avatar, busy, CHEVRON, chips, copyText, dateField, dateTile, disclosure, emptyState, GLYPH, group, groupHead, hero,
   hold, html, icon, iconTile, menu, mount, on, pageHeader, row, section, segmented, sheet, showError, skeleton, submitState, switchRow, tag,
   toast,
 } from "../lib/dom.js";
 import {
   centsToInput, dateShortDE, eur, eurParts, eurSpoken, eurWhole, INTERVALS, isoDate, MONTHS, parseEuro, parseISO, relDay, relativeDays,
-  todayISO,
+  todayISO, weekdayShort,
 } from "../lib/format.js";
 import { accounts as loadAccounts, categories as loadCategories, invalidateCaches, openTransaction, pickAccount, pickCategory } from "../lib/shared.js";
 
@@ -181,7 +181,7 @@ function rowTag(c) {
   if (isIgnored(c)) return tag("neutral", "kein Vertrag", "eye-off");
   if (c.status === "ended") return tag("neutral", "beendet", "close-circle");
   if (deadlineSoon(c)) return tag("warning", "Frist läuft ab", "clock");
-  if (recentIncrease(c)) return tag("warning", "teurer", "arrow-up-right");
+  if (recentIncrease(c)) return tag("warning", "teurer", GLYPH.priceUp);
   if (isOverdue(c)) return tag("neutral", "nicht abgebucht", "pause");
   return "";
 }
@@ -343,7 +343,7 @@ function urgentRows(items) {
     }
     if (rank === 1) {
       return row({
-        lead: iconTile("arrow-up-right", { tone: "warning" }), title: rowTitle(c),
+        lead: iconTile(GLYPH.priceUp, { tone: "warning" }), title: rowTitle(c),
         meta: c.price_increase && recentIncrease(c)
           ? `${eur(cents(c.price_increase.per_month) || cents(c.price_increase.diff))} teurer im Monat · Sonderkündigung meist möglich`
           : `Preisänderung angekündigt am ${nb(dateShortDE(c.price_notice.date))} · Sonderkündigung meist möglich`,
@@ -425,6 +425,8 @@ async function renderList(view, route, app) {
       title: "Rücklage für Jahresverträge",
       meta: `${eurWhole(reserveMonthly)} im Monat für ${reserveItems.length} ${reserveItems.length === 1 ? "Vertrag" : "Verträge"}`,
       action: "vt-reserve",
+      // Both rows under the hero lead somewhere, so both carry the chevron (SW-14).
+      chevron: true,
     }));
   }
   if (abosYearly > 0) {
@@ -526,32 +528,53 @@ async function renderList(view, route, app) {
 
 // ---------------------------------------------------------------------------- Rücklage sheet (§5.10.3)
 
+/** The reserve switch's label: word for word the same in Einstellungen › Berechnung (pages/mehr.js, D17). */
+const RESERVE_SWITCH = "Rücklage von „Noch frei“ abziehen";
+
 async function openReserve({ reserveMonthly, reserveItems }) {
   let settings;
+  let overview = null;
   try {
-    settings = await api.get("/api/settings");
+    // ST-05: what has built up so far comes with the forecast (api-contract §2.6 `reserve_held`).
+    [settings, overview] = await Promise.all([
+      api.get("/api/settings"),
+      api.get("/api/overview").catch((error) => {
+        if (error?.cancelled) throw error;
+        return null;
+      }),
+    ]);
   } catch (error) {
     if (!error?.cancelled) showError(error);
     return;
   }
+  const heldValue = overview?.forecast?.reserve_held;
+  const held = typeof heldValue === "number" && Number.isFinite(heldValue) ? Math.max(0, heldValue) : null;
   const period = settings?.period_mode === "salary" ? "Gehaltsmonat" : "Monat";
   const amount = eurWhole(reserveMonthly);
+  // The rows with cents and one unit phrase, „18,36 € im Monat" (D05); the header above stays in whole euros.
   const rows = reserveItems.map((r) => row({
     lead: avatar(text(r.group_key, "ohne"), r.icon),
     title: text(r.name, "Ohne Namen"),
     meta: `${eurWhole(Math.abs(cents(r.amount)))}${validISO(r.next_date) ? ` im ${monthName(r.next_date)}` : ""} · ${text(r.interval_label, "regelmäßig")}`,
-    amount: `${eurWhole(Math.abs(cents(r.monthly_share)))} / Monat`,
+    // „18,36 €" over „im Monat", like the rhythm under a contract row's amount: the name keeps its width
+    amount: eur(Math.abs(cents(r.monthly_share))),
+    endMeta: "im Monat",
     href: `#/vertraege/${Number(r.id)}`,
     cls: "vt-reserve-row",
   }));
   const s = sheet("Rücklage für Jahresverträge", html`<div class="vt-reserve">
       <p class="sheet-amount vt-reserve-amount">${amount} im Monat</p>
+      ${held !== null ? html`<p class="vt-reserve-held">Zurzeit angespart: ${eurWhole(held)}</p>` : ""}
       <p class="vt-reserve-text">Diese Verträge kommen nicht jeden Monat. Leg dafür jeden Monat ${amount} zurück, dann trifft dich keine Jahresrechnung unvorbereitet.</p>
       ${group(rows, { cls: "vt-reserve-list" })}
       <div class="group vt-reserve-switch">${switchRow({
         name: "reserve_in_free",
-        label: "Von ‚Noch frei‘ abziehen",
-        help: `Dann zieht Kassensturz jeden ${period} ${amount} von ‚Noch frei‘ ab.`,
+        // One label for this switch everywhere (D17), here and in Einstellungen › Berechnung.
+        label: RESERVE_SWITCH,
+        // ST-05: the reserve builds up per contract until its payment and is free again in that month.
+        help: held !== null
+          ? "Kassensturz hält für jeden Jahresvertrag zurück, was sich seit der letzten Zahlung angesammelt hat. Im Monat der Zahlung wird es frei."
+          : `Dann zieht Kassensturz jeden ${period} ${amount} von „Noch frei“ ab.`,
         checked: settings?.reserve_in_free === true,
       })}</div>
       <p class="section-foot">Auch vierteljährliche und halbjährliche Zahlungen.</p>
@@ -562,7 +585,7 @@ async function openReserve({ reserveMonthly, reserveItems }) {
     const release = hold(input);
     try {
       await api.patch("/api/settings", { reserve_in_free: wanted });
-      toast(wanted ? "Wird ab jetzt von ‚Noch frei‘ abgezogen." : "Wird nicht mehr von ‚Noch frei‘ abgezogen.");
+      toast(wanted ? "Wird ab jetzt von „Noch frei“ abgezogen." : "Wird nicht mehr von „Noch frei“ abgezogen.");
     } catch (error) {
       input.checked = !wanted;
       if (!error?.cancelled) showError(error);
@@ -573,6 +596,15 @@ async function openReserve({ reserveMonthly, reserveItems }) {
 }
 
 // ---------------------------------------------------------------------------- new contract (§5.10.4)
+
+/**
+ * „Rhythmus" as a menu row like every other (D22): the native select stays (its picker, its value), but it
+ * shows the 13 px chevron-down of the menu rows instead of the system triangle.
+ */
+function rhythmRow(id) {
+  return html`<div class="form-row vt-rhythm"><label for="vt-int-${id}">Rhythmus</label>
+    <span class="vt-select-wrap"><select id="vt-int-${id}" name="interval" class="vt-select">${INTERVALS.map(([value, label]) => html`<option value="${value}" ${value === "monthly" ? "selected" : ""}>${label}</option>`)}</select>${icon("chevron-down", { size: 13, stroke: 2.4, cls: "vt-select-chev" })}</span></div>`;
+}
 
 const RHYTHM_MONTHS = { monthly: 1, bimonthly: 2, quarterly: 3, fourmonthly: 4, halfyearly: 6, yearly: 12 };
 
@@ -607,7 +639,7 @@ function addContractFromBooking(booking, onSaved) {
       </div>
       <div class="form-group">
         <div class="form-row"><label for="vt-name-${id}">Name</label><input id="vt-name-${id}" name="name" maxlength="80" value="${String(booking.name || "").slice(0, 80)}" autocomplete="off" enterkeyhint="next"></div>
-        <div class="form-row"><label for="vt-int-${id}">Rhythmus</label><select id="vt-int-${id}" name="interval" class="vt-select">${INTERVALS.map(([value, label]) => html`<option value="${value}" ${value === "monthly" ? "selected" : ""}>${label}</option>`)}</select></div>
+        ${rhythmRow(id)}
         ${dateField({ id: `vt-date-${id}`, name: "next_date", label: "Nächste Zahlung", value: nextAfter(booking.date, "monthly"), required: true })}
       </div>
       <p class="section-foot">Betrag, Konto und Kategorie kommen aus der Buchung. Spätere Buchungen desselben Händlers mit ähnlichem Betrag zählen dann zu diesem Vertrag.</p>
@@ -615,7 +647,7 @@ function addContractFromBooking(booking, onSaved) {
     detent: "auto",
     className: "vt-sheet",
     lead: { label: "Abbrechen" },
-    trail: { label: "Sichern", strong: true, action: () => save() },
+    trail: { label: "Hinzufügen", strong: true, action: () => save() },
   });
   const root = $("[data-vt-add]", s.element);
   const name = $("input[name=name]", root);
@@ -714,7 +746,7 @@ export async function addContract(app, { fromTransaction = null, onSaved = null 
       <p class="field-error vt-amount-error" id="vt-amount-error-${id}" data-vt-amount-error hidden>${icon("exclamation-circle", { size: 13 })}<span>Bitte einen Betrag eingeben, z. B. 12,99.</span></p>
       <div class="form-group">
         <div class="form-row"><label for="vt-name-${id}">Name</label><input id="vt-name-${id}" name="name" maxlength="80" placeholder="z. B. Fitnessstudio" autocomplete="off" enterkeyhint="next"></div>
-        <div class="form-row"><label for="vt-int-${id}">Rhythmus</label><select id="vt-int-${id}" name="interval" class="vt-select">${INTERVALS.map(([value, label]) => html`<option value="${value}" ${value === "monthly" ? "selected" : ""}>${label}</option>`)}</select></div>
+        ${rhythmRow(id)}
         ${dateField({ id: `vt-date-${id}`, name: "next_date", label: "Nächste Zahlung", value: todayISO(), required: true })}
         <button type="button" class="form-row as-button" data-vt-pick="category"><span class="label">Kategorie</span><span class="form-value" data-vt-category>${categoryValue()}</span></button>
         <button type="button" class="form-row as-button" data-vt-pick="account"><span class="label">Konto</span><span class="form-value" data-vt-account>${accountValue()}</span></button>
@@ -724,7 +756,7 @@ export async function addContract(app, { fromTransaction = null, onSaved = null 
     detent: "large",
     className: "vt-sheet",
     lead: { label: "Abbrechen" },
-    trail: { label: "Sichern", strong: true, action: () => save() },
+    trail: { label: "Hinzufügen", strong: true, action: () => save() },
   });
 
   const root = $("[data-vt-add]", s.element);
@@ -756,6 +788,7 @@ export async function addContract(app, { fromTransaction = null, onSaved = null 
     if (!errorLine.hidden && amountCents()) showAmountError(false);
     refresh();
   });
+  refresh(); // D06: dimmed from the start until amount, name and date are there
   date.addEventListener("change", refresh);
   amount.addEventListener("blur", () => showAmountError(Boolean(amount.value.trim()) && !amountCents()));
   root.addEventListener("keydown", (event) => {
@@ -866,7 +899,12 @@ function topBlock(c, back) {
   // When the owner marked it (api-contract §2.9 `cancelled_at`): the day of the mark, not a claim about the letter.
   else if (isCancelled(c) && validISO(c.cancelled_at)) when = `Als ${c.direction === "in" || isSaving(c) ? "beendet" : "gekündigt"} markiert am ${dateShortDE(c.cancelled_at)}`;
   else if (c.last_date) when = `Zuletzt am ${dateShortDE(c.last_date)}`;
-  const meta = [when, text(c.account_name)].filter(Boolean).join(" · ");
+  // The account name keeps to one line and ends in „…" (QA-17): a long bank name never turns the meta into a
+  // block of five lines. Details › Konto shows it whole.
+  const account = text(c.account_name);
+  const meta = when || account
+    ? html`${when ? html`<span class="vt-meta-when">${when}</span>` : ""}${when && account ? " · " : ""}${account ? html`<span class="vt-meta-acct">${account}</span>` : ""}`
+    : "";
   // A <p> may not carry an aria-label (axe aria-prohibited-attr, W11): the spoken amount sits in a
   // visually hidden span and the visible digits are hidden from VoiceOver, as in hero() in dom.js.
   const spoken = `${c.variable ? "etwa " : ""}${c.direction === "in" ? "plus " : ""}${eurSpoken(pay)} ${per}`;
@@ -902,7 +940,7 @@ function priceCard(c) {
   return html`<div class="card vt-price" id="preis" tabindex="-1">
     ${pn ? html`<p class="vt-price-title">${icon("mail", { size: 17 })}<span>Preisänderung angekündigt am ${nb(dateShortDE(pn.date))}${pn.sender_domain ? ` · ${pn.sender_domain}` : ""}</span></p>
       ${pn.subject ? html`<p class="vt-sender-label">Betreff (Text des Absenders)</p><p class="vt-sender-text">${pn.subject}</p>` : ""}` : ""}
-    ${pi ? html`<p class="vt-price-title ${pn ? "vt-price-next" : ""}">${icon("arrow-up-right", { size: 17 })}<span>${eur(Math.abs(cents(pi.diff)) || Math.abs(pi.new - pi.old))} teurer seit ${monthName(pi.date)}</span></p>
+    ${pi ? html`<p class="vt-price-title ${pn ? "vt-price-next" : ""}">${icon(GLYPH.priceUp, { size: 17 })}<span>${eur(Math.abs(cents(pi.diff)) || Math.abs(pi.new - pi.old))} teurer seit ${monthName(pi.date)}</span></p>
       <p class="vt-price-text">Vorher ${eur(Math.abs(cents(pi.old)))}: ${eurWhole(Math.abs(cents(pi.per_year)))} mehr im Jahr.</p>` : ""}
     <p class="vt-price-text">${sentence}</p>
     ${letterable(c) && (recent || announced) ? html`<button type="button" class="btn plain vt-price-btn" data-action="vt-letter-price">Wegen der Preiserhöhung kündigen</button>` : ""}
@@ -1000,10 +1038,18 @@ function upcomingSection(c) {
   const dates = list(c.upcoming).filter((d) => validISO(d) && daysUntil(d) >= 0 && (end === null || (end && d <= end))).slice(0, 3);
   if (!dates.length || isIgnored(c) || c.status === "ended") return "";
   const signed = c.direction === "in" ? perPayment(c) : -perPayment(c);
+  const account = text(c.account_name);
   return section({
     title: "Demnächst",
-    // The tile shows the date; the title says how far away it is (never the date a second and third time, W19).
-    body: group(dates.map((d) => row({ lead: dateTile(d), title: relativeDays(d), amount: signed }))),
+    // D12: the title is the date („Mo. 14. Dez."), the meta how far away it is and from which account
+    // („in 12 Tagen · DKB Girokonto"), like the day heads of Buchungen.
+    body: group(dates.map((d) => row({
+      lead: dateTile(d),
+      // the year only for a date more than 300 days away, as in the list rows (comingDate)
+      title: `${weekdayShort(d)} ${nb(daysUntil(d) <= 300 ? DAY_MONTH.format(parseISO(d)) : dateShortDE(d))}`,
+      meta: html`<span class="nowrap">${relativeDays(d)}</span>${account ? html` · <span class="vt-acct">${account}</span>` : ""}`,
+      amount: signed,
+    }))),
     cls: "vt-upcoming",
   });
 }
@@ -1020,7 +1066,7 @@ function paymentsSection(c) {
   }
   const rows = bookings.slice(0, 6).map((b) => row({
     title: dateShortDE(b.booking_date),
-    titleGlyph: raised.has(b.id) ? tag("warning", "teurer", "arrow-up-right") : null,
+    titleGlyph: raised.has(b.id) ? tag("warning", "teurer", GLYPH.priceUp) : null,
     amount: b.amount_cents,
     action: "vt-tx",
     data: { tx: b.id },
@@ -1041,6 +1087,29 @@ function categoryValue(c) {
   return html`<span>${c.category}</span>${CHEVRON}`;
 }
 
+/** „monatlich" for an interval key (INTERVALS of lib/format.js), "" for anything else. */
+const intervalLabel = (key) => INTERVALS.find(([value]) => value === key)?.[1] || "";
+
+/**
+ * Rhythmus and Betrag of a detected contract can be corrected (SW-04): the payload then carries the detected
+ * values `interval_auto` / `amount_auto`; without them (an older server, a contract made by hand) the rows
+ * stay plain text.
+ */
+const intervalEditable = (c) => Boolean(intervalLabel(c.interval_auto));
+const amountEditable = (c) => isCents(c.amount_auto) && c.amount_auto !== 0;
+
+function detailRhythmRow(c) {
+  if (!intervalEditable(c)) return html`<div class="form-row"><span class="label">Rhythmus</span><span class="form-value">${c.interval_label}</span></div>`;
+  return html`<button type="button" class="form-row as-button vt-menu-row" data-action="vt-interval" aria-haspopup="menu" aria-expanded="false">
+    <span class="label">Rhythmus</span><span class="form-value"><span>${c.interval_label}</span>${icon("chevron-down", { size: 13, stroke: 2.4, cls: "vt-menu-chev" })}</span></button>`;
+}
+
+function detailAmountRow(c) {
+  if (!amountEditable(c)) return "";
+  return html`<button type="button" class="form-row as-button" data-action="vt-amount"><span class="label">Betrag</span>
+    <span class="form-value"><span>${eur(Math.abs(c.amount_cents))}</span>${CHEVRON}</span></button>`;
+}
+
 function detailsSection(c, uid) {
   return section({
     title: "Details",
@@ -1049,7 +1118,8 @@ function detailsSection(c, uid) {
       <div class="form-row"><label for="vt-dname-${uid}">Name</label><input id="vt-dname-${uid}" name="user_name" maxlength="80" value="${c.name}" autocomplete="off" enterkeyhint="done"></div>
       <button type="button" class="form-row as-button" data-action="vt-category"><span class="label">Kategorie</span><span class="form-value" data-vt-category>${categoryValue(c)}</span></button>
       <div class="form-row"><span class="label">Konto</span><span class="form-value">${text(c.account_name, "Kein bestimmtes Konto")}</span></div>
-      <div class="form-row"><span class="label">Rhythmus</span><span class="form-value">${c.interval_label}</span></div>
+      ${detailRhythmRow(c)}
+      ${detailAmountRow(c)}
       ${c.direction === "out" && !isSaving(c) ? html`
         <div class="form-row"><label for="vt-demail-${uid}">Anbieter-E‑Mail</label><input type="email" id="vt-demail-${uid}" name="provider_email" inputmode="email" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="254" placeholder="Optional" value="${text(c.provider_email)}" enterkeyhint="done" aria-describedby="vt-demail-error-${uid}"></div>
         <div class="form-row vt-stack"><label for="vt-daddr-${uid}">Anbieter-Adresse</label><textarea id="vt-daddr-${uid}" name="provider_address" rows="${rowsFor(c.provider_address)}" maxlength="300" placeholder="Optional, für das Kündigungsschreiben">${text(c.provider_address)}</textarea></div>` : ""}
@@ -1057,6 +1127,98 @@ function detailsSection(c, uid) {
     </div>
     <p class="field-error" id="vt-demail-error-${uid}" data-vt-email-error hidden>${icon("exclamation-circle", { size: 13 })}<span>Bitte eine gültige E‑Mail-Adresse eingeben, z. B. kuendigung@anbieter.de.</span></p>`,
   });
+}
+
+const MAX_CONTRACT_CENTS = 100_000_000; // 1 Mio. €, the server's limit for a corrected amount (SW-04)
+
+/**
+ * „Betrag" of a detected contract (SW-04): the amount per payment Kassensturz counts with. „Automatisch
+ * erkannt (12,99 €)" goes back to the detected amount (only offered while a corrected one is set).
+ * onSaved() runs after a successful PATCH /api/contracts/{id} {user_amount_cents}.
+ */
+function openAmountSheet(c, { onSaved }) {
+  const uid = ++seq;
+  const auto = Math.abs(cents(c.amount_auto));
+  const corrected = isCents(c.user_amount_cents) && c.user_amount_cents !== 0;
+  const s = sheet("Betrag", html`<form class="vt-amount-form" data-vt-amount-form novalidate>
+      <div class="vt-amount-in vt-amount-unit">${amountInput("amount", Math.abs(c.amount_cents), { label: "Betrag pro Zahlung", placeholder: "0,00" })}<span class="vt-unit" aria-hidden="true">€</span></div>
+      <p class="field-error vt-amount-error" id="vt-amount-err-${uid}" data-err hidden>${icon("exclamation-circle", { size: 13 })}<span>Bitte einen Betrag über 0 € eingeben, z. B. 12,99.</span></p>
+      <p class="section-foot">Mit diesem Betrag pro Zahlung rechnet Kassensturz ab jetzt: in den festen Kosten, der Prognose und der Rücklage. An deinen Buchungen ändert sich nichts.</p>
+      ${corrected ? html`<div class="vt-reset"><button type="button" class="btn plain" data-vt-amount-auto>Automatisch erkannt (${eur(auto)})</button></div>` : ""}
+    </form>`, {
+    detent: "auto",
+    className: "vt-sheet vt-amount-sheet",
+    lead: { label: "Abbrechen" },
+    trail: { label: "Sichern", strong: true, action: () => save() },
+  });
+  const form = $("[data-vt-amount-form]", s.element);
+  const input = $("input[name=amount]", form);
+  const errLine = $("[data-err]", form);
+  const saveButton = $("[data-sheet-trail]", s.element);
+  input.setAttribute("aria-describedby", `vt-amount-err-${uid}`);
+  let saving = false;
+  // The field as wide as its text (Safari has no field-sizing), so the amount and its „€" stay centred.
+  const fit = () => {
+    input.style.width = `${Math.max(2, (input.value || input.placeholder || "").length) + 0.5}ch`;
+  };
+  fit();
+  const value = () => {
+    const parsed = parseEuro(input.value);
+    return parsed !== null && parsed > 0 && parsed <= MAX_CONTRACT_CENTS ? parsed : null;
+  };
+  const send = async (body, button) => {
+    if (saving) return;
+    saving = true;
+    try {
+      await busy(button, () => api.patch(`/api/contracts/${c.id}`, body));
+    } catch (error) {
+      saving = false;
+      if (!error?.cancelled) showError(error);
+      return;
+    }
+    invalidateCaches();
+    s.markClean();
+    s.close("saved");
+    toast(body.user_amount_cents === null ? "Es gilt wieder der erkannte Betrag." : "Gespeichert.");
+    onSaved?.();
+  };
+  async function save() {
+    const cents = value();
+    if (cents === null) {
+      errLine.hidden = false;
+      input.setAttribute("aria-invalid", "true");
+      input.focus();
+      return;
+    }
+    if (cents === Math.abs(c.amount_cents)) {
+      s.markClean();
+      s.close();
+      return;
+    }
+    await send({ user_amount_cents: cents }, saveButton);
+  }
+  form.addEventListener("submit", (event) => event.preventDefault());
+  input.addEventListener("input", () => {
+    if (value() !== null) {
+      errLine.hidden = true;
+      input.removeAttribute("aria-invalid");
+    }
+    fit();
+    s.markDirty();
+  });
+  input.addEventListener("blur", () => {
+    const parsed = parseEuro(input.value);
+    if (parsed !== null && parsed > 0) input.value = (parsed / 100).toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    fit();
+  });
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      save();
+    }
+  });
+  on(form, "click", "[data-vt-amount-auto]", (_event, button) => send({ user_amount_cents: null }, button));
+  return s;
 }
 
 function dangerMarkup(c) {
@@ -1317,6 +1479,23 @@ async function renderDetail(view, route, app) {
         mount($("[data-vt-avatar]", view), avatar(c.group_key, c.icon, { size: 56 }));
         button.focus({ preventScroll: true });
       }
+    }),
+    // Rhythmus (SW-04): the intervals and „Automatisch erkannt (monatlich)"; the whole page follows the new
+    // rhythm (per-month amount, Demnächst), so it is drawn again.
+    on(view, "click", "[data-action=vt-interval]", async (_event, button) => {
+      if (!intervalEditable(c)) return;
+      const own = intervalLabel(c.user_interval) ? c.user_interval : null;
+      const picked = await menu(button, [
+        { value: "auto", label: `Automatisch erkannt (${intervalLabel(c.interval_auto)})`, checked: own === null },
+        ...INTERVALS.map(([value, label], i) => ({ value, label, checked: own === value, separatorBefore: i === 0 })),
+      ], { label: "Rhythmus" });
+      if (picked === undefined || disposed) return;
+      const next = picked === "auto" ? null : intervalLabel(picked) ? picked : undefined;
+      if (next === undefined || next === own) return;
+      if (await saveField("user_interval", next) && !disposed) refreshPage();
+    }),
+    on(view, "click", "[data-action=vt-amount]", () => {
+      if (amountEditable(c)) openAmountSheet(c, { onSaved: refreshPage });
     }),
   );
 

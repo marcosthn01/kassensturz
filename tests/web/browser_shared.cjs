@@ -503,26 +503,16 @@ const settled = (page, prefix) => page.waitForFunction((p) => {
     await collectCsp(page);
     await context.close();
 
-    // desktop sidebar: „Automatisch" is not cut at 1360 px; settings cells at 160 % text neither
+    // desktop sidebar (D21): no „Darstellung" control any more (Einstellungen has it), only the trust line;
+    // the settings cell at 160 % text is not cut
     ({ context, page } = await newPage(browser, { options: { viewport: { width: 1360, height: 900 }, isMobile: false, hasTouch: false } }));
     await login(page, "#/einstellungen");
-    // W48: one menu row „Darstellung  Automatisch ⌄" (no 3-segment control that shrinks to 11 px)
-    const sidebar = await page.evaluate(() => {
-      const row = document.querySelector(".sidebar [data-side-theme]");
-      if (!row) return null;
-      const box = row.getBoundingClientRect();
-      return { text: row.textContent.replace(/\s+/g, " ").trim(), cut: [...row.querySelectorAll("span")].some((s) => s.scrollWidth > s.clientWidth + 1), height: box.height,
-        segments: document.querySelectorAll('.sidebar [data-seg="theme"]').length };
-    });
-    let options = [];
-    if (sidebar) {
-      await page.click(".sidebar [data-side-theme]");
-      await page.waitForSelector(".popover .menu-item");
-      options = await page.evaluate(() => [...document.querySelectorAll(".popover .menu-item")].map((b) => b.textContent.trim()));
-      await page.keyboard.press("Escape");
-    }
-    check("sidebar_theme_not_cut", Boolean(sidebar) && /^Darstellung ?(Automatisch|Hell|Dunkel)$/.test(sidebar.text) && !sidebar.cut && sidebar.height >= 44
-      && sidebar.segments === 0 && options.join("|") === "Automatisch|Hell|Dunkel", JSON.stringify({ sidebar, options }));
+    const sidebar = await page.evaluate(() => ({
+      theme: document.querySelectorAll(".sidebar [data-side-theme], .sidebar [data-seg=\"theme\"]").length,
+      foot: [...(document.querySelector(".sidebar .side-foot")?.children || [])].map((el) => el.className),
+      settings: document.querySelectorAll('#view [data-action="ms-theme"]').length,
+    }));
+    check("sidebar_has_no_theme_control", sidebar.theme === 0 && sidebar.foot.length === 1 && /trust-line/.test(sidebar.foot[0]) && sidebar.settings === 1, JSON.stringify(sidebar));
     await collectCsp(page);
     await context.close();
     ({ context, page } = await newPage(browser));

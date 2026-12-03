@@ -33,7 +33,8 @@ def build_parser() -> GermanParser:
     serve.add_argument("--host", help="Adresse (nur die Testversion darf eine Netzwerk-Adresse nutzen)")
     serve.add_argument("--port", type=int, help="Anschluss (Port)")
     serve.add_argument("--open", action="store_true", help="Browser öffnen (nur in der Entwicklung)")
-    sub.add_parser("check", help="Selbstprüfung des Macs: zeigt, was in Ordnung ist und was du tun musst")
+    check = sub.add_parser("check", help="Selbstprüfung des Macs: zeigt, was in Ordnung ist und was du tun musst")
+    check.add_argument("--alle", action="store_true", help="Jede Prüfung einzeln zeigen, auch die in Ordnung")
     export = sub.add_parser("export", help="Alle Umsätze als CSV-Datei speichern (nur hier am Mac; unverschlüsselt)")
     export.add_argument("datei", nargs="?", help="Zieldatei, z. B. ~/Downloads/kassensturz.csv")
     export.add_argument("--jahr", type=int, help="Nur ein Jahr, z. B. --jahr 2026")
@@ -135,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
     if command == "check":
         from . import selfcheck
 
-        return selfcheck.terminal(config)
+        return selfcheck.terminal(config, alle=bool(getattr(args, "alle", False)))
     if command == "export":
         from . import export
 
@@ -157,6 +158,7 @@ def main(argv: list[str] | None = None) -> int:
 
     db = Database(config.db_path)
     mac_mode = getattr(config, "mode", None) == "mac"
+    db.no_sample_data = mac_mode  # never sample data next to real accounts on the Mac (api-contract §3.13)
     if command == "umstieg":
         if db.security_migration_pending:
             print("Die Umstellung auf die Nur-Lesen-Version hat noch nicht stattgefunden. Am Mac: kassensturz setup")

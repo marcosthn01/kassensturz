@@ -13,13 +13,13 @@
 import { api } from "../lib/api.js";
 import { lineChart, meter, sentence } from "../lib/charts.js";
 import {
-  avatar, busy, CHEVRON, dateTile, disclosure, emptyState, focusTitle, group, groupHead, hero, html, icon, iconTile, mount, on, pageHeader, row,
+  avatar, busy, CHEVRON, dateTile, demoAllowed, disclosure, emptyState, focusTitle, group, groupHead, hero, html, icon, iconTile, mount, on, pageHeader, row,
   section, setHeroExplain, sheet, showError, skeleton, tag, toast,
 } from "../lib/dom.js";
 import { ACCOUNT_TYPES, agoShort, dateShortDE, eur, eurWhole, isoDate, monthLabel, timeHM, todayISO, weekdayShort } from "../lib/format.js";
 import { showHomeScreenHelp } from "../lib/onboarding.js";
 import { enablePush, IOS_ALLOW_STEPS, isIOS, PUSH_HELP, PUSH_REENABLE_TEXT, pushNeedsReenable, pushStatus } from "../lib/push.js";
-import { attentionRows, budgetWords, needsAttention } from "../lib/shared.js";
+import { attentionRows, budgetSummaryRow, budgetWords, needsAttention } from "../lib/shared.js";
 import { collapse, hintRow, validHint, wireHints } from "./hinweise.js";
 import { dayWord, errorNotice, heroStatus, lateSentence, nearDay, openCalcSheet, periodText, salaryIndexOf, salaryLate } from "./prognose.js";
 
@@ -56,12 +56,12 @@ function sharedLiquid(data) {
 }
 
 function heroBlock(f, words, data) {
-  // A shared Alltagskonto counts in: the hero says so in its own line (W16). Excluding it stays the
-  // „Zählt zu Alltagskonten" switch on the account's page.
+  // A shared Alltagskonto counts in: the hero says so in a sentence of its own (W16, D17: „Das
+  // Gemeinschaftskonto (3.128 €) zählt mit."). Excluding it stays the „Zählt zu Alltagskonten" switch on the account's page.
   const shared = sharedLiquid(data);
   const sum = shared.reduce((total, a) => total + a.balance, 0);
   const sharedLine = shared.length
-    ? html`<span class="st-shared-line">inkl. ${shared.length === 1 ? "Gemeinschaftskonto" : `${shared.length} Gemeinschaftskonten`} (${eurWhole(sum)})</span>`
+    ? html`<span class="st-shared-line">${shared.length === 1 ? "Das Gemeinschaftskonto" : `Die ${shared.length} Gemeinschaftskonten`} (${eurWhole(sum)}) ${shared.length === 1 ? "zählt" : "zählen"} mit.</span>`
     : "";
   const text = words.late ? lateSentence(words.late) : "Miete, Abos und Sparraten sind abgezogen.";
   return hero({
@@ -263,7 +263,7 @@ function incomeRow(contract) {
 }
 
 function openSalarySheet(found, { onDone }) {
-  const FOOTER = "Kassensturz rechnet ‚Noch frei‘ bis zum nächsten Gehalt. Ohne festes Gehalt rechnet es bis zum Monatsende.";
+  const FOOTER = "Kassensturz rechnet „Noch frei“ bis zum nächsten Gehalt. Ohne festes Gehalt rechnet es bis zum Monatsende.";
   const candidate = found && idOk(found.contract_id) && isCents(found.amount) ? found : null;
   const day = candidate && Number.isInteger(candidate.day) && candidate.day >= 1 && candidate.day <= 31 ? candidate.day : null;
   const top = candidate
@@ -355,12 +355,8 @@ function budgetsSection(data, f) {
       ${CHEVRON}</a>`;
   });
   const rest = count - risk.length;
-  if (!risk.length) {
-    rows.push(html`<a class="item no-lead st-budget-sum" href="#/ausgaben/budgets">
-      <span class="body"><span class="title">${count === 1 ? "Dein Budget" : `Alle ${count} Budgets`}</span>
-        ${isCents(data.budgets_left) ? html`<span class="meta">${count === 1 ? "noch" : "zusammen noch"} ${eurWhole(data.budgets_left)} übrig</span>` : ""}</span>
-      <span class="end">${tag("good", "im Plan")}</span>${CHEVRON}</a>`);
-  }
+  // D08: the same summary row and words as on Ausgaben („Alle 4 Budgets · zusammen noch 1.317 € übrig · im Plan").
+  if (!risk.length) rows.push(budgetSummaryRow({ count, left: isCents(data.budgets_left) ? data.budgets_left : null, cls: "st-budget-sum" }));
   // The other budgets are reached through „Alle 4" in the head, not an extra row: the Übersicht stays
   // within 1,950 px (design-spec §1.2) and shows only the budgets that need a look.
   return section({
@@ -393,10 +389,15 @@ function goalRow(goal) {
     const tick = goal.deadline && isCents(goal.expected_now) ? Math.max(0, Math.min(1, goal.expected_now / goal.target)) : null;
     const meta = [`${wholeNumber(saved)} von ${eurWhole(goal.target)}`];
     // „109 € pro Monat bis Juni 2027" – not „noch 109 € im Monat", which reads as „still this month" (W21).
-    const until = /^\d{4}-\d{2}/.test(String(goal.deadline_month || goal.deadline || "")) ? monthLabel(String(goal.deadline_month || goal.deadline).slice(0, 7)) : "";
-    if (isCents(goal.per_month_needed) && goal.per_month_needed > 0) meta.push(`${eurWhole(goal.per_month_needed)} pro Monat${until ? ` bis ${until}` : ""}`);
+    const month = /^\d{4}-\d{2}/.test(String(goal.deadline_month || goal.deadline || "")) ? String(goal.deadline_month || goal.deadline).slice(0, 7) : "";
+    const until = month ? monthLabel(month) : "";
+    // A deadline that is over (QA-10: `status: "overdue"`, no rate) says so instead of a monthly rate.
+    const overdue = goal.status !== "done" && (goal.status === "overdue" || (month && month < todayISO().slice(0, 7)));
+    if (overdue) meta.push(`Zieldatum vorbei – noch ${eurWhole(Math.max(0, goal.target - saved))}`);
+    else if (isCents(goal.per_month_needed) && goal.per_month_needed > 0) meta.push(`${eurWhole(goal.per_month_needed)} pro Monat${until ? ` bis ${until}` : ""}`);
+    // D08: the same lead style as „Alltagskonten" above it (an icon tile).
     return html`<a class="item st-goal" href="#/konten/ziel/${Number(goal.id)}">
-      ${avatar("", goal.icon || "target")}
+      ${iconTile(goal.icon || "target")}
       <span class="body"><span class="title">${goal.name || "Sparziel"}</span>
         ${meter(progress, "ok", tick, { dense: true, hidden: true })}
         <span class="meta">${meta.join(" · ")}</span></span>
@@ -457,18 +458,18 @@ function trustLine(data) {
 
 // ---------------------------------------------------------------------------- states
 
-function noData(data) {
-  const actions = data.test_instance
-    ? html`<button type="button" class="btn primary block" data-demo>Erst mit Beispieldaten ansehen</button>`
-    : html`<a class="btn primary block" href="#/konten/verbinden">Konto verbinden</a>
-      <button type="button" class="btn plain" data-demo>Erst mit Beispieldaten ansehen</button>`;
+function noData(data, { demo = true } = {}) {
+  // OWN-01 (lead decision 2): on the owner's Mac no sample data, so no button for it.
+  let actions = html`<a class="btn primary block" href="#/konten/verbinden">Konto verbinden</a>`;
+  if (data.test_instance) actions = demo ? html`<button type="button" class="btn primary block" data-demo>Erst mit Beispieldaten ansehen</button>` : "";
+  else if (demo) actions = html`${actions}<button type="button" class="btn plain" data-demo>Erst mit Beispieldaten ansehen</button>`;
   return html`<div class="st-empty">${emptyState({
     icon: "wallet",
     title: "Noch keine Konten",
     text: data.test_instance
       ? "In der Testversion probierst du Kassensturz mit Beispieldaten aus. Bankverbindungen sind hier aus."
       : "Deine Bank verbindest du einmal am Mac – Kassensturz kann dort nur lesen. Danach siehst du hier, wie viel bis zum Gehalt noch frei ist.",
-    action: html`<div class="st-empty-actions">${actions}</div>`,
+    action: actions ? html`<div class="st-empty-actions">${actions}</div>` : "",
   })}</div>`;
 }
 
@@ -502,7 +503,7 @@ export async function render(view, _route, app) {
   const top = html`${securityBanners(data.security?.red)}${attentionRows(attention)}${data.has_data && f ? pushNotice() : ""}`;
 
   if (!data.has_data || !f) {
-    mount(view, html`${header}${top}${data.has_data ? errorNotice("Die Übersicht konnte nicht geladen werden.") : noData(data)}`);
+    mount(view, html`${header}${top}${data.has_data ? errorNotice("Die Übersicht konnte nicht geladen werden.") : noData(data, { demo: demoAllowed(app.state) })}`);
     on(view, "click", "[data-retry]", () => app.refresh());
     on(view, "click", "[data-demo]", (_e, button) => busy(button, async () => {
       try {

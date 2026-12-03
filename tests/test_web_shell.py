@@ -36,6 +36,8 @@ NODE_TESTS = sorted((ROOT / "tests" / "web").glob("*.test.mjs"))
 BROWSER_TEST = ROOT / "tests" / "web" / "browser_shell.cjs"
 SHARED_TEST = ROOT / "tests" / "web" / "browser_shared.cjs"
 ROUND_TEST = ROOT / "tests" / "web" / "browser_round.cjs"
+ROUND3_B_TEST = ROOT / "tests" / "web" / "browser_round3_b.cjs"
+ROUND3_A_TEST = ROOT / "tests" / "web" / "browser_round3a.cjs"
 TEXT_SUFFIXES = {".js", ".mjs", ".css", ".html", ".webmanifest", ".json", ".svg"}
 
 
@@ -494,7 +496,7 @@ def test_shared_pieces_in_chromium(live_server):
         "popover_tap_in_sheet_picks", "sheet_grabber_44", "sheet_grabber_leaves_buttons", "sheet_long_title", "sheet_long_title_text130",
         "search_field_target_44", "removable_chip_calm", "gear_label", "table_rows_lazy", "attention_rows", "tx_rows",
         "copy_text_success", "copy_text_failure", "booking_sheet_receipts", "setting_row_title_whole", "line_axis_labels",
-        "column_chart_axis_and_average", "sidebar_theme_not_cut", "settings_theme_not_cut_text160",
+        "column_chart_axis_and_average", "sidebar_has_no_theme_control", "settings_theme_not_cut_text160",
     }
     assert expected <= set(report["checks"]), expected - set(report["checks"])
 
@@ -550,3 +552,136 @@ def test_review_round_in_chromium(live_server):
         "applepay_picker_flush_with_its_title",
     }
     assert expected <= set(report["checks"]), expected - set(report["checks"])
+
+
+# -- review round 3, web part B ------------------------------------------------------------------------------
+
+
+def _web_sources():
+    return [path for path in sorted(WEB.rglob("*")) if path.suffix in {".js", ".html", ".css"} and path.is_file()]
+
+
+def test_every_web_module_parses():
+    """Two fixers editing one page in parallel can leave a name declared twice: the module then never loads
+    („Diese Seite ließ sich nicht laden."). `node --check` as an ES module catches it before a browser does."""
+    node = _node()
+    problems = []
+    for path in sorted(WEB.rglob("*.js")):
+        if path.name == "sw.js":
+            continue
+        result = subprocess.run([node, "--experimental-default-type=module", "--check", str(path)], capture_output=True, text=True, timeout=60)
+        if result.returncode != 0:
+            problems.append(f"{path.relative_to(ROOT)}: {result.stderr.strip().splitlines()[-1] if result.stderr.strip() else result.returncode}")
+    assert problems == []
+
+
+def test_web_texts_use_german_double_quotes():
+    """D17: „…" everywhere, never the single ‚…‘ (U+201A / U+2018); the apostrophe ’ stays allowed."""
+    found = [f"{path.relative_to(ROOT)}:{n}" for path in _web_sources()
+             for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1) if "‚" in line or "‘" in line]
+    assert found == []
+
+
+def test_one_unit_phrase_for_a_month():
+    """D05: „im Monat" in sentences and rows, „pro Monat" only in heads, never „/ Monat"."""
+    found = [f"{path.relative_to(ROOT)}:{n}" for path in _web_sources()
+             for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1) if re.search(r"/\s?Monat\b", line)]
+    assert found == []
+
+
+def test_one_glyph_per_concept():
+    """D09: the concept map in lib/dom.js, and its users never fall back to another picture."""
+    dom = (WEB / "lib" / "dom.js").read_text(encoding="utf-8")
+    assert 'GLYPH = Object.freeze({ applePay: "card", connections: "link", review: "calendar", priceUp: "arrow-up-right" })' in dom
+    source = "\n".join(path.read_text(encoding="utf-8") for path in sorted(WEB.rglob("*.js")))
+    # Apple Pay is a card, Bankverbindungen a link: wherever a row or tag stands for them
+    assert not re.search(r'iconTile\("(?!card)[a-z-]+"\)[^\n]{0,40}title: "Apple Pay"', source)
+    assert not re.search(r'iconTile\("(?!link)[a-z-]+"\)[^\n]{0,40}title: "Bankverbindungen"', source)
+    assert not re.search(r'`Apple Pay[^`]*`, "(?!card)[a-z-]+"\)', source)
+    hints = (WEB / "pages" / "hinweise.js").read_text(encoding="utf-8")
+    assert "price: GLYPH.priceUp" in hints and "review: GLYPH.review" in hints
+    # a price increase is never the plain arrow up (that one is the hero's delta)
+    for name in ("vertraege.js", "rueckblick.js", "hinweise.js"):
+        text = (WEB / "pages" / name).read_text(encoding="utf-8")
+        assert not re.search(r'teurer", "arrow-up"\)', text), name
+
+
+def test_the_reserve_switch_has_one_label():
+    """D17: the Rücklage sheet and Einstellungen › Berechnung name the same switch with the same words."""
+    label = "Rücklage von „Noch frei“ abziehen"
+    assert f'const RESERVE_SWITCH = "{label}";' in (WEB / "pages" / "vertraege.js").read_text(encoding="utf-8")
+    assert f'label: "{label}"' in (WEB / "pages" / "mehr.js").read_text(encoding="utf-8")
+
+
+def test_the_mac_help_sheet_knows_its_command():
+    """OWN-11: „So geht das am Mac" carries the command of its block, and the sheet shows it large."""
+    shared = (WEB / "lib" / "shared.js").read_text(encoding="utf-8")
+    assert "${help ? macHelpButton(cmd) : \"\"}" in shared
+    assert 'data-cmd-help="${macCommand(command) || ""}"' in shared
+    assert "macHelpSheet(help.getAttribute(\"data-cmd-help\"))" in shared
+    assert "klappt mit Handoff" in shared
+
+
+def test_review_round3_web_b_in_chromium(live_server):
+    """Review round 3, web part B: Konto with its balance line and last bookings (SW-06), the depot page (SW-17),
+    German months and Teilfreistellung on Konten (D16, ST-12), Notgroschen in the minus (QA-08), overdue goals
+    (QA-10), adding to a goal (SW-11), Verträge (SW-04, SW-13, SW-14, SW-16, D05, D12, QA-17, D17), Mitteilungen
+    (D11), Apple Pay without a link (OWN-02), the Finanzguru import (SW-01) and the Mac help sheet (OWN-11)."""
+    report = _run_browser(ROUND3_B_TEST, live_server, timeout=300)
+    failed = {name: value for name, value in report["checks"].items() if value is not True}
+    assert report["errors"] == []
+    assert failed == {}
+    assert report["csp"] == []
+    expected = {
+        "konto_data_before_settings", "konto_recent_five_rows_and_all", "konto_balance_chart_90_days", "konto_pending_opens_pending_bookings",
+        "konto_chart_hidden_without_history", "depot_value_word_and_switches", "vermoegen_chart_german_months", "notgroschen_in_the_minus",
+        "capital_note_teilfreistellung", "goal_row_overdue", "connections_row_link_glyph", "start_goal_overdue", "goal_add_amount",
+        "reserve_row_has_a_chevron", "reserve_rows_with_cents_im_monat", "reserve_switch_one_label", "shared_tag_is_neutral",
+        "contract_meta_account_one_line", "category_value_wraps", "upcoming_rows_date_title", "contract_rhythm_editable",
+        "contract_amount_editable", "mitteilungen_always_on_explained", "applepay_create_state", "applepay_renew_state",
+        "settings_applepay_not_set_up", "import_result_per_account", "finanzguru_way", "mac_help_shows_the_command",
+    }
+    assert expected <= set(report["checks"]), expected - set(report["checks"])
+
+
+# -- review round 3, web part A ------------------------------------------------------------------------------
+
+
+def test_review_round3_web_a_in_chromium(live_server):
+    """Review round 3, web part A: money words (−0, Mio./Mrd. axes, the Mac's today, „geplant"), transfer rows, budgets
+    equal to their rows (D01, ST-21, D07), the Prognose (SW-10, ST-05, ST-10, QA-07, QA-09, D22), the Rückblick (SW-19,
+    D10, ST-22, ST-08) and amounts that never end in „…" (QA-05), the Übersicht and Ausgaben (D08, D15, D18, D20, ST-04),
+    the year overview and 12 periods per category (SW-05), the booking sheet (D02, D19, QA-01, QA-02, SW-09), the
+    Buchungen list and its + sheet (D03, D22, SW-02, D06, D14, QA-14), error states (QA-03), self-healing notices and
+    one spinner (QA-18), the sidebar foot (D21) and no sample data on the owner's Mac (OWN-01)."""
+    report = _run_browser(ROUND3_A_TEST, live_server, timeout=400)
+    failed = {name: value for name, value in report["checks"].items() if value is not True}
+    assert report["errors"] == []
+    assert failed == {}
+    assert report["csp"] == []
+    expected = {
+        "eur_never_minus_zero", "axis_zero_mio_mrd", "today_from_the_mac", "future_booking_is_geplant", "transfer_titles_name_the_other_account",
+        "budget_refund_from_refunded", "budget_total_equals_rows", "lowest_marker_on_the_drawn_line", "scoped_bilanz_subtracts_money_out",
+        "review_one_plain_sentence", "income_moved_footnotes", "prognose_status_without_per_day", "prognose_reserve_built_up",
+        "prognose_pace_leaves_out_one_offs", "prognose_no_minus_zero", "prognose_due_counts_payments", "prognose_lowest_and_below_zero",
+        "review_sentence", "review_price_increase_in_words", "review_rate_names_the_joint_account", "review_moved_income_footnote",
+        "amounts_never_cut_at_375", "budgets_hero_equals_the_rows", "budgets_same_total_on_the_uebersicht", "budget_carry_from_earlier_months",
+        "budget_amount_centred_and_round", "section_titles_align_with_the_cards", "konten_rows_one_style", "bars_blur_stronger",
+        "categories_table_inside_the_card", "budget_summary_one_row", "year_row_on_ausgaben", "scoped_view_own_accounts_tile",
+        "year_overview_twelve_pairs", "category_twelve_periods", "transfer_legs_read_differently", "booking_sheet_category_on_one_line",
+        "booking_sheet_actions_own_group", "failed_switch_goes_back", "failed_note_keeps_the_sheet", "note_saved_when_the_mac_is_back",
+        "learn_all_one_message_with_undo", "learn_undo_restores_the_others", "buchungen_height_close_to_drawn", "search_alone_says_suche_loeschen",
+        "add_sheet_title_and_verb", "add_sheet_no_bank_account_preselected", "add_sheet_date_limits", "add_sheet_cash_account_made_and_chosen",
+        "add_sheet_bank_account_footnote", "contract_sheet_dimmed_and_hinzufuegen", "goal_sheet_dimmed_and_hinzufuegen",
+        "goal_value_short_with_footer", "footers_left_version_centred", "manual_account_button_full_width", "offline_notice_heals_itself",
+        "one_spinner_place", "error_states_keep_a_way_back", "sidebar_foot_trust_line_only", "no_demo_choice_on_the_mac", "welcome_glyphs_calm",
+    }
+    assert expected <= set(report["checks"]), expected - set(report["checks"])
+
+
+def test_the_shell_checks_round3():
+    """SW-08, RT3-03, OWN-08, OWN-18 are checked in browser_shell.cjs; the test there must list them."""
+    shell = BROWSER_TEST.read_text(encoding="utf-8")
+    for name in ("autofill_unlocks_without_a_tap", "autofill_waits_after_a_failure", "idle_wipe_resets_the_title",
+                 "offline_names_the_macbook_lid", "blocked_tailnet_lock_wording"):
+        assert f'check("{name}"' in shell, name

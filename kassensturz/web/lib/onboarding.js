@@ -7,7 +7,7 @@
 // localStorage. Within a session sessionStorage keeps the sheet from showing twice.
 
 import { api } from "./api.js";
-import { html, icon, LOGO, mount, sheet, shellState, hero, tag } from "./dom.js";
+import { demoAllowed, html, icon, LOGO, mount, sheet, shellState, hero, tag } from "./dom.js";
 
 const SEEN_KEY = "ks-intro-seen";
 
@@ -53,9 +53,9 @@ function homeScreenContent() {
     <p>Dann startet Kassensturz wie eine App und kann dir Mitteilungen schicken.</p>
     <ol class="group" aria-label="So geht es">
       <li class="item"><span class="step-no" aria-hidden="true">1</span><span class="body"><span class="title">Tippe unten auf <span class="hs-glyph" aria-hidden="true">${icon("dots", { size: 17 })}</span><span class="sr-only">die drei Punkte</span> (oder direkt auf <span class="hs-glyph" aria-hidden="true">${icon("share", { size: 17 })}</span> Teilen).</span></span></li>
-      <li class="item"><span class="step-no" aria-hidden="true">2</span><span class="body"><span class="title">Tippe auf ‚Teilen‘.</span></span></li>
-      <li class="item"><span class="step-no" aria-hidden="true">3</span><span class="body"><span class="title">Wähle ‚Zum Home-Bildschirm‘.</span></span></li>
-      <li class="item"><span class="step-no" aria-hidden="true">4</span><span class="body"><span class="title">Lass den Schalter ‚Als Web-App‘ an und tippe ‚Hinzufügen‘.</span></span></li>
+      <li class="item"><span class="step-no" aria-hidden="true">2</span><span class="body"><span class="title">Tippe auf „Teilen“.</span></span></li>
+      <li class="item"><span class="step-no" aria-hidden="true">3</span><span class="body"><span class="title">Wähle „Zum Home-Bildschirm“.</span></span></li>
+      <li class="item"><span class="step-no" aria-hidden="true">4</span><span class="body"><span class="title">Lass den Schalter „Als Web-App“ an und tippe „Hinzufügen“.</span></span></li>
     </ol>
     <p class="foot-note">Danach öffnest du Kassensturz über das neue Symbol und meldest dich dort einmal an.</p>
   </div>`;
@@ -100,10 +100,15 @@ function welcomeContent(testInstance = false) {
   </div>`;
 }
 
-function welcomeFoot({ testInstance, hasData }) {
-  if (testInstance) {
+function welcomeFoot({ testInstance, hasData, demo }) {
+  if (testInstance && demo) {
     return html`<button type="button" class="btn primary block" data-welcome="demo">Beispieldaten ansehen</button>
       <p class="footnote">Testversion: Bankverbindungen sind hier aus. Nach 15 Minuten ohne Nutzung wird alles zurückgesetzt.</p>`;
+  }
+  // OWN-01 (lead decision 2): on the owner's Mac there are no sample data – „Konto verbinden" or a plain „Später".
+  if (!demo) {
+    return html`<button type="button" class="btn primary block" data-welcome="connect">Konto verbinden</button>
+      <button type="button" class="btn plain" data-welcome="later">Später</button>`;
   }
   return html`<button type="button" class="btn primary block" data-welcome="connect">Konto verbinden</button>
     <button type="button" class="btn plain" data-welcome="demo">${hasData ? "Weiter mit Beispieldaten" : "Erst mit Beispieldaten ansehen"}</button>`;
@@ -112,15 +117,17 @@ function welcomeFoot({ testInstance, hasData }) {
 /**
  * Welcome sheet (§6.1): large, not dismissible, two choices. Resolves "connect" | "demo" | "later".
  * The caller navigates: "connect" → #/konten/verbinden, "demo" → #/start, "later" → stay.
+ * Where the server allows no sample data (`demo_allowed` false, OWN-01) the second choice is „Später" ("later").
  * With replay: true both buttons only close it (nothing is loaded or navigated: resolves "later").
  */
 export function showWelcome({ replay = false } = {}) {
   const testInstance = Boolean(shellState.test_instance);
   const hasData = Boolean(shellState.has_data);
+  const demo = demoAllowed(shellState);
   const s = sheet("", welcomeContent(testInstance), {
     detent: "large",
     dismissible: false,
-    foot: welcomeFoot({ testInstance, hasData }),
+    foot: welcomeFoot({ testInstance, hasData, demo }),
     ariaLabel: "Willkommen bei Kassensturz",
     className: "welcome-sheet",
   });
@@ -149,7 +156,12 @@ export function showWelcome({ replay = false } = {}) {
       s.close("later");
       return;
     }
-    if (choice === "demo" && !hasData && !testInstance) {
+    if (choice === "later") {
+      await markSeen();
+      s.close("later");
+      return;
+    }
+    if (choice === "demo" && demo && !hasData && !testInstance) {
       button.setAttribute("aria-busy", "true");
       try {
         await api.post("/api/demo/load");
@@ -159,7 +171,7 @@ export function showWelcome({ replay = false } = {}) {
         /* the Übersicht shows its own empty state with the same button */
       }
     }
-    let result = testInstance ? "later" : choice;
+    let result = testInstance || (choice === "demo" && !demo) ? "later" : choice;
     if (!testInstance && isIOSSafariNotInstalled()) {
       const step = await swapToHomeScreen();
       if (step === "now") result = "later";

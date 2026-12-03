@@ -63,14 +63,17 @@ function niceTicks(min, max, count = 3) {
 }
 
 /**
- * One unit per axis (W48): once the largest tick reaches 10.000 €, every tick reads „Tsd. €" (with one
- * decimal only when a tick needs it), else whole euros. → (cents) => label
+ * One unit per axis (W48): once the largest tick reaches 10.000 €, every tick reads „Tsd. €", from 1 Mio. €
+ * „Mio. €", from 1 Mrd. € „Mrd. €" (with one decimal only when a tick needs it), else whole euros. The zero
+ * line always reads „0 €" (QA-05). → (cents) => label
  */
 function axisFormat(ticks) {
-  if (!ticks.some((t) => Math.abs(t) >= 1000000)) return (t) => eurAxis(t);
-  const decimals = ticks.some((t) => Math.round(Math.abs(t) / 100) % 1000 !== 0) ? 1 : 0;
+  const top = Math.max(0, ...ticks.map((t) => Math.abs(t)));
+  if (top < 1000000) return (t) => eurAxis(t);
+  const [size, word] = top >= 1e11 ? [1e11, "Mrd."] : top >= 1e8 ? [1e8, "Mio."] : [1e5, "Tsd."];
+  const decimals = ticks.some((t) => Math.round(Math.abs(t) / (size / 1000)) % 1000 !== 0) ? 1 : 0;
   const number = new Intl.NumberFormat("de-DE", { minimumFractionDigits: 0, maximumFractionDigits: decimals });
-  return (t) => `${t < 0 ? "\u2212" : ""}${number.format(Math.abs(t) / 100000)}\u00a0Tsd.\u00a0€`;
+  return (t) => (Math.abs(t) < size / 2000 ? "0\u00a0€" : `${t < 0 ? "\u2212" : ""}${number.format(Math.abs(t) / size)}\u00a0${word}\u00a0€`);
 }
 
 function rootFontPx() {

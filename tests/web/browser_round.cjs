@@ -212,7 +212,8 @@ const digits = (text) => String(text || "").replace(/[^\d−-]/g, "").replace("�
     check("start_hero_per_day", /^du kannst (etwa [\d.]+ € pro Tag|heute noch [\d.]+ €) ausgeben$/.test(start.extra.replace(/^·\s*/, "")), start);
     const sharedAccounts = await api(page, "GET", "/api/overview");
     const sharedLiquid = (sharedAccounts.json?.liquid?.accounts || []).filter((a) => Number(a.shared) === 1);
-    check("start_hero_names_the_shared_account", sharedLiquid.length ? /inkl\. Gemeinschaftskonto \([\d.]+ €\)/.test(start.explain) : !/inkl\./.test(start.explain),
+    // D17 (round 3): a sentence of its own, „Das Gemeinschaftskonto (3.128 €) zählt mit."
+    check("start_hero_names_the_shared_account", sharedLiquid.length ? /Das Gemeinschaftskonto \([\d.]+ €\) zählt mit\./.test(start.explain) : !/Gemeinschaftskont/.test(start.explain),
       { explain: start.explain, shared: sharedLiquid.length });
     const compact = await page.evaluate(() => {
       const card = document.querySelector("#view .st-forecast");
@@ -264,7 +265,7 @@ const digits = (text) => String(text || "").replace(/[^\d−-]/g, "").replace("�
       };
     }).then(norm);
     check("prognose_hero_equals_table_end", prog.label === "Voraussichtlich übrig bis zum Gehalt" && /^Voraussichtlich übrig am /.test(prog.lastLabel || "")
-      && digits(prog.value) === digits(prog.lastAmount) && /^Übliche Ausgaben bis zum Gehalt \(etwa [\d.]+ € pro Tag\)$/.test(prog.usual), prog);
+      && digits(prog.value) === digits(prog.lastAmount) && /^Übliche Ausgaben bis zum Gehalt \(etwa [\d.]+ € pro Tag\)(Ohne einmalige große Ausgaben \([\d.]+ €\))?$/.test(prog.usual), prog);
     check("prognose_chart_svg_hidden", prog.svgs.length > 0 && prog.svgs.every((v) => v === "true"), prog);
     check("segmented_choice_is_a_radiogroup", prog.seg.role === "radiogroup" && prog.seg.radios.length === 3 && prog.seg.radios.filter((v) => v === "true").length === 1, prog);
     // arrow keys move the choice

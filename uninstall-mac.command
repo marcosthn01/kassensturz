@@ -93,12 +93,27 @@ remove_serve() {
 }
 
 remove_zprofile_block() {
-  # Den Block zwischen den kassensturz-Markierungen aus ~/.zprofile entfernen; eine Datei, die die Einrichtung
-  # angelegt hat und die jetzt leer ist, kommt ganz weg.
-  local file="$HOME/.zprofile" tmp
+  # Den Block zwischen den kassensturz-Markierungen aus ~/.zprofile entfernen – nur, wenn beide Markierungen da sind
+  # und das Ende nach dem Anfang kommt (wie setup_mac.remove_zprofile_block). Fehlt das Ende, bleibt die Datei, wie
+  # sie ist: Sonst ginge alles nach dem Anfang verloren. Eine Datei, die die Einrichtung angelegt hat und die jetzt
+  # leer ist, kommt ganz weg.
+  local file="$HOME/.zprofile" tmp begin end other
   [ -f "$file" ] || return 0
+  begin="$(awk '$0 == "# >>> kassensturz >>>" { print NR; exit }' "$file")"
+  [ -n "$begin" ] || return 0
+  end="$(awk -v b="$begin" 'NR > b && $0 == "# <<< kassensturz <<<" { print NR; exit }' "$file")"
+  other=""
+  if [ -n "$end" ]; then
+    other="$(awk -v b="$begin" -v e="$end" 'NR > b && NR < e && $0 == "# >>> kassensturz >>>" { print NR; exit }' "$file")"
+  fi
+  if [ -z "$end" ] || [ -n "$other" ]; then
+    say "Entferne den Kassensturz-Block in ~/.zprofile selbst."
+    return 0
+  fi
   tmp="$(mktemp)"
-  sed '/^# >>> kassensturz >>>$/,/^# <<< kassensturz <<<$/d' "$file" > "$tmp" && cat "$tmp" > "$file"
+  if awk -v b="$begin" -v e="$end" 'NR < b || NR > e' "$file" > "$tmp"; then
+    cat "$tmp" > "$file"
+  fi
   rm -f "$tmp"
   if [ "$1" = "1" ] && ! grep -q '[^[:space:]]' "$file"; then
     rm -f "$file"

@@ -99,10 +99,18 @@ const isTemplate = (value) => value instanceof Raw;
 // ---------------------------------------------------------------------------- shell state
 
 /**
- * Filled by app.js (GET /api/auth/state) and read by pageHeader: {demo, test_instance, has_data,
- * intro_seen, attention}. Pages never write it, except through setAttention().
+ * Filled by app.js (GET /api/auth/state, GET /api/onboarding) and read by pageHeader: {demo, test_instance,
+ * has_data, intro_seen, attention, demo_allowed, today}. Pages never write it, except through setAttention().
  */
-export const shellState = { demo: false, test_instance: false, has_data: true, intro_seen: true, attention: 0, navSeq: 0 };
+export const shellState = { demo: false, test_instance: false, has_data: true, intro_seen: true, attention: 0, navSeq: 0, demo_allowed: null, today: "" };
+
+/**
+ * May this installation offer the sample data (OWN-01, lead decision 2)? The server says so in GET
+ * /api/onboarding `demo_allowed` (false on the owner's Mac); an older server without the field: only a test copy.
+ */
+export function demoAllowed(state = shellState) {
+  return typeof state?.demo_allowed === "boolean" ? state.demo_allowed : Boolean(state?.test_instance);
+}
 
 /** app.js calls this once per real navigation (not on refresh), for the adaptive subtitles. */
 export function noteNavigation() {
@@ -234,6 +242,13 @@ const ALIASES = {
 };
 
 export const ICON_NAMES = Object.keys(PATHS);
+
+/**
+ * One glyph per concept (D09): every row, tile, tag and Hinweis that stands for one of these things uses
+ * the same picture, so the owner learns it once. Apple Pay is a card, Bankverbindungen a link, a Rückblick
+ * a calendar and a price increase the arrow up and to the right.
+ */
+export const GLYPH = Object.freeze({ applePay: "card", connections: "link", review: "calendar", priceUp: "arrow-up-right" });
 
 /**
  * Inline SVG icon: icon(name, {size, filled, cls}). 24-unit viewBox, stroke 1.8 (2 at <= 17 px).
@@ -596,10 +611,12 @@ export function amountInput(name, cents, { label = "Betrag", placeholder = "0,00
  * transparent, so an iPhone set to English never shows „12/02/2026". The <input type="date"> keeps the
  * name, the label and the value; a tap opens its picker. dateField({id, name, label, value, required})
  */
-export function dateField({ id, name, label, value = "", required = false } = {}) {
+export function dateField({ id, name, label, value = "", required = false, min = "", max = "" } = {}) {
+  // min/max: the range the server accepts (QA-14), as "YYYY-MM-DD"; anything else is left out.
+  const day = (text) => (typeof text === "string" && /^\d{4}-\d{2}-\d{2}$/.test(text) ? text : "");
   return html`<div class="form-row date-row"><label for="${id}">${label}</label>
     <span class="date-field"><span class="date-text" aria-hidden="true">${value ? dateShortDE(value) : "Datum wählen"}</span>
-    <input type="date" class="date-native" id="${id}" name="${name}" value="${value}" ${required ? raw("required") : ""}></span></div>`;
+    <input type="date" class="date-native" id="${id}" name="${name}" value="${value}" ${day(min) ? html`min="${day(min)}"` : ""} ${day(max) ? html`max="${day(max)}"` : ""} ${required ? raw("required") : ""}></span></div>`;
 }
 
 /**
@@ -1482,6 +1499,27 @@ export function fitMetas(root) {
     }
     if (!cut.length) return;
     for (const [node, at] of cut) node.nodeValue = node.nodeValue.slice(0, at);
+  }
+}
+
+/**
+ * Money values never end in „…" and never push the page sideways (QA-05): a hero amount or a tile value that
+ * is wider than its box gets a smaller font until it fits (at least 12 px). Runs after every render (the
+ * shell) and after a page redraws its content in place; the next run starts again from the CSS size.
+ */
+export function fitAmounts(root) {
+  if (!root) return;
+  for (const el of root.querySelectorAll(".hero-value, .tile .value, .sheet-amount")) {
+    el.style.removeProperty("font-size");
+    if (!el.isConnected || !el.clientWidth || el.scrollWidth <= el.clientWidth + 1) continue;
+    const size = parseFloat(getComputedStyle(el).fontSize) || 0;
+    if (!size) continue;
+    let next = Math.max(12, Math.floor((size * el.clientWidth) / el.scrollWidth));
+    el.style.fontSize = `${next}px`;
+    while (next > 12 && el.scrollWidth > el.clientWidth + 1) {
+      next -= 1;
+      el.style.fontSize = `${next}px`;
+    }
   }
 }
 

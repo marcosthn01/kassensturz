@@ -66,7 +66,7 @@ types), the error codes, and the push kinds.
 
 | Kind | Format |
 |---|---|
-| Money | Integer **cents** in every response (`amount`, `amount_cents`, `balance`, `total`, …). Negative = money out. Requests take either a `*_cents` integer or a text amount parsed like German input (`"1.234,56"`, `"12,5"`, `"-20"`; a JSON number in an amount-text field counts as euros), as documented per field. |
+| Money | Integer **cents** in every response (`amount`, `amount_cents`, `balance`, `total`, …). Negative = money out. Requests take either a `*_cents` integer or a text amount parsed like German input (`"1.234,56"`, `"12,5"`, `"-20"`; a JSON number in an amount-text field counts as euros), as documented per field. Amounts the server writes into a text (Hinweis bodies, error sentences) use the real minus sign U+2212 („Kontostand −39.719,00 €“), like `web/lib/format.js` (QA-15). |
 | Dates | ISO `YYYY-MM-DD`. Months are `YYYY-MM`. Timestamps are ISO UTC strings (`2026-11-30T08:12:00Z`). The exception is job `started_at` / `finished_at`, which are Unix seconds (float). |
 | Booleans | JSON `true`/`false`. A few older account flags come back as `0`/`1` integers; they are marked per field. |
 | Texts | Every error and status text is German, uses „du" and can be shown as is. Third-party text (counterparty names, the purpose text) is data: show it labelled, never inside a system sentence (security-model §3.23). |
@@ -93,7 +93,7 @@ Every error body is a JSON object with a German `detail` string, plus the extra 
 | 423 | The vault is locked (an action needs it: sync, revoke, test push) | `{detail, locked: true}` (no `blocked`) |
 | 423 | **Notfall-Sperre** active | `{blocked: "remote_lock", detail}` (§1.4) |
 | 429 | Too many password checks queued | `{detail}` |
-| 502 | Enable Banking or the network could not be reached | `{detail}` (a fixed German text) |
+| 502 | Enable Banking or the network could not be reached | `{detail}` (a fixed German text). An Enable Banking call without an answer (no network, timeout) says which service (OWN-09): „Enable Banking (der Dienst für deinen Bankzugang) antwortet gerade nicht. Hat dein Mac Internet? Versuch es in ein paar Minuten noch einmal." The generic texts say „der Dienst", never „der Server" |
 | 500 | Unexpected error | `{detail: "Unerwarteter Fehler. Die Einzelheiten stehen im Protokoll am Mac."}` |
 | 503 | **Blocked mode**: the server serves no data | `{blocked: "<reason>", detail}` (§1.4) |
 
@@ -201,7 +201,7 @@ capped at 1–36.
 | Field | Type | Notes |
 |---|---|---|
 | `id` | int | |
-| `name`, `institution` | string | `institution` is `""` for an account made by hand unless the owner named one (older placeholder „Manuell“ rows are migrated to `""`) |
+| `name`, `institution` | string | `institution` is `""` for an account made by hand unless the owner named one (older placeholder „Manuell“ rows are migrated to `""`). `name` **never holds a full IBAN** (security-model §3.23): every writer and every reader passes it through one helper (`engine.text.account_label`: every IBAN masked „DE…1234“, no direction marks, one line, at most 60 characters, a longer name cut at a word boundary with „…“); migration 10 rewrote stored names once. The same holds for every other place an account name appears (`account_name` of bookings and contracts, `peer.account_name`, `transfer_account_name`, `forecast.accounts[].name`, `liquid.accounts[].name`, goals, Hinweis subjects) |
 | `type` | string | `giro`, `credit`, `cash`, `savings`, `depot`, `other` |
 | `currency` | string | `EUR` |
 | `balance_cents` | int\|null | |
@@ -270,6 +270,8 @@ built-in name „Sparen & Umbuchungen" or „Umbuchungen" is renamed at start, a
 | `sender_text` | string | **Third-party text** (the purpose / Verwendungszweck). Show it only under the label „Text des Absenders". |
 | `account_name` | string | |
 | `account_shared` | 0\|1 | |
+| `transfer_account_id` | int\|null | „Zwischen deinen Konten“: the other account of the transfer; `null` when `is_transfer` is 0 or the other side is unknown (SW-12) |
+| `transfer_account_name` | string\|null | That account's name (masked like every account name, §2.2); `null` in the same cases. Show „an {name}“ (money out) / „von {name}“ (money in) |
 | `emails` | int | Number of linked receipts |
 | `split` | bool | The owner split this booking across categories („aufgeteilt", §3.4). Show the split glyph and „aufgeteilt" in the meta line. The booking's own category info below is then only its former category; the parts count instead |
 | `part_amount_cents` | int\|null | Only where a list is about one category: in `GET /api/transactions?category=` and the category report's `bookings`. For a split booking the sum of its parts in that category (incl. sub-categories), signed like `amount_cents`; show it as the row amount („Teil von {amount_cents}"). `null` for a booking that is not split, and everywhere else |
@@ -309,12 +311,14 @@ detail, contract bookings, category report, CSV import answer).
 | `income_in` | int | Erwartete Einnahmen bis zum Periodenende |
 | `fixed_out` | int | Noch fällige Verträge und Sparraten (positive number) |
 | `buffer` | int | Puffer (setting `buffer_cents`) |
-| `reserve` | int | Rücklage für Jahresverträge subtracted this period: `reserve_monthly` when `reserve_in_free` is on, else 0 |
-| `reserve_monthly` | int | The monthly reserve (same as `GET /api/contracts` → `reserve.monthly`) |
+| `reserve` | int | Rücklage für Jahresverträge subtracted this period: `reserve_held` when `reserve_in_free` is on, else 0 |
+| `reserve_held` | int | What should be put aside **now** for the contracts of `reserve.items` (always computed, also when the switch is off): per contract with amount A, `monthly_share` s and `next_date` d, n = the number of whole periods from the period end until d (the smallest k ≥ 0 with `add_months(period.end, k) ≥ d`); held = 0 when n = 0 (the payment falls into this period and is in `fixed_out` already), else `max(0, A − n·s)`. So the reserve builds up by about s per period until the payment is due and is 0 right after it: „Noch frei“ moves by about −s per period, never by the whole amount (ST-05) |
+| `reserve_monthly` | int | The monthly reserve (same as `GET /api/contracts` → `reserve.monthly`); kept for the „So rechnet Kassensturz“ explanation |
 | `reserve_in_free` | bool | |
 | `free` | int | **Noch frei** = `balance + pending + income_in − fixed_out − buffer − reserve` (the „So rechnet Kassensturz" table sums to it exactly) |
 | `per_day` | int | `free / days_left` |
-| `pace` | int | Usual flexible spending per day |
+| `pace` | int | Usual flexible spending per day: the spending outside contracts on Alltagskonten of the last 90 days per day, **without one-off big purchases** („Größere Ausgabe“ rule: per category the median of the last 365 days; with ≥ 5 bookings a booking ≥ max(4 × median, 100 €) is unusual, with fewer the comparison with all spending) |
+| `pace_excluded` | `{amount: int, count: int}` | The one-off purchases left out of `pace` (cents ≥ 0, how many), e.g. `{amount: 64900, count: 1}` for the MediaMarkt purchase of the demo. Show „ohne einmalige Käufe (649 €)“ when `count` > 0 |
 | `spent_variable` | int | Flexible spending in this period so far |
 | `usual_rest` | int | The usual flexible spending the forecast assumes from today to the period end (`pace × (days_left − 1)`, ≥ 0). „Übliche Ausgaben bis zum Gehalt" |
 | `projected_end` | int | What is expected to be left at the period end: `free − usual_rest` (so the Puffer and the reserve are subtracted, like in `free`) |
@@ -324,7 +328,7 @@ detail, contract bookings, category report, CSV import answer).
 | `period_lowest` | `{balance, date}` | Lowest point until the period end |
 | `lowest` | `{balance, date}` | Lowest point over the whole horizon |
 | `runway` | `{date, days, horizon_days}` | First day below 0 (`date`/`days` null if never within the horizon) |
-| `monthly_net` | int | Average left over per month in the long run |
+| `monthly_net` | int | Average left over per month in the long run („Auf Dauer“): `monthly_in − monthly_out − monthly_savings − pace × 30.44`, where the three sums are exactly those of `GET /api/contracts` (every active shown contract counted with its rhythm, e.g. 12 times a year for a monthly one), so a contract due today counts the same today and tomorrow (ST-01) |
 | `curve` | `[{date, balance, events?}]` | Today + 120 days. `events` = `[{name: string, amount: int, is_salary: bool}]`, present only on days with contract bookings. In salary mode the first event with `is_salary: true` lies on `period.salary_date` (a test pins it): place the „Gehalt“ marker by `is_salary`. |
 | `upcoming` | Event[] | Expected bookings in the next 30 days |
 
@@ -349,6 +353,16 @@ creditor id and mandate reference), within ±20 % of the amount and inside the c
 | `groups` | `[{id, key, name, icon, total, fixed, variable, count, categories: [{id, name, total}], merchants: [{name, total}] (≤ 8)}]`, largest first. `fixed` = the group's contract bookings, `variable` = the rest; `fixed + variable = total` |
 | `incomes` | `[{id, name, total}]` |
 
+**Bargeld with a cash account (SW-02).** As soon as the owner keeps a visible cash account (an account made by hand
+with `type` `cash`, not hidden; the oldest one counts), a withdrawal (category „Bargeldabhebung“, money out) on any
+other account booked **on or after the day that cash account was created** is money moved between own accounts
+(kind `transfer`): it counts in no Ausgaben, budget, Bilanz, Rückblick, pace or Hinweis — the cash purchases entered
+on the cash account count instead. Each such withdrawal (booked, not excluded) is credited **once** to the cash
+account's balance by the next evaluation (`transactions.cash_credited`, migration 10); deleting or excluding it later
+does not take that back (the owner corrects the cash balance by hand). Withdrawals from before the cash account
+existed stay Bargeld expenses. Without a cash account nothing changes. No new fields: the page explains the rule in the
+Bargeld setup and the + sheet.
+
 ### 2.8 Budget status
 
 `GET /api/budgets` items, `overview.budgets_at_risk[]`, `overview.budgets[]`, category report `budget`.
@@ -357,17 +371,22 @@ creditor id and mandate reference), within ±20 % of the amount and inside the c
 |---|---|---|
 | `category_id` | int | |
 | `key`, `name`, `icon`, `group_key` | string | |
-| `amount` | int | Budget per period: the amount valid at the period's start (a changed amount applies from the period it was changed in; earlier periods keep theirs) |
+| `amount` | int | Budget per period: the amount valid at the period's start (a changed amount applies from the period it was changed in; earlier periods keep theirs). A budget exists from the period that contains its `created_at` on: for a period that ends before that day it is not listed at all (`GET /api/budgets?offset=…`, the Rückblick) (ST-02) |
 | `rollover` | bool | Rest in den nächsten Gehaltsmonat übertragen |
-| `carry` | int | Carried over from every earlier period since the budget began (negative = overspent before). Each period adds its own amount minus its spending; the running carry never goes below minus one period's amount, so `available` is never negative |
+| `carry` | int | Carried over from every earlier period since the budget began, **including the period that contains its `created_at`** (negative = overspent before). Each period adds its own amount minus its spending (spending clamped at 0, so a period with only refunds adds its amount, not more); the running carry never goes below minus one period's amount, so `available` is never negative |
 | `available` | int | `amount + carry` (≥ 0) |
-| `spent` | int | In this period |
+| `spent` | int | In this period, **≥ 0**: only money that has gone, i.e. bookings dated up to `min(today, period end)` (the cut of the Ausgaben analysis, QA-04); refunds lower it, but never below 0 (D01) |
+| `refunded` | int | `max(0, −raw spending)`: when the refunds of the period are larger than its spending, the rest (cents ≥ 0), e.g. a Shopping budget with only a 59,95 € refund: `spent` 0, `refunded` 5995, `left` = `available`. 0 otherwise |
 | `left` | int | `available − spent` |
-| `projected` | int | Spent + the usual spending outside contracts per day (last 90 days, bookings of a contract left out) × days left + the contract payments of the category still expected in the period |
-| `per_day` | int | What may still be spent per remaining day (0 for a past period or when nothing is left) |
+| `projected` | int | `spent` + the usual spending outside contracts per day (last 90 days, bookings of a contract left out) × days left + the contract payments of the category still expected in the period + the **future-dated bookings** of the category in the period (e.g. vorgemerkte direct debits with a later date; they are in `projected` only, never in `spent`, QA-04) |
+| `per_day` | int | What may still be spent per remaining day: `max(0, available − spent − expected) / remaining days`, where `expected` = the contract payments of the category still expected in the period and its future-dated bookings (as in `projected`), so the room per day leaves space for them (ST-16; 0 for a past period or when nothing is left). A future-dated booking of a contract's merchant within ±20 % stands for that expected payment (it is counted once) |
 | `ratio` | number | `spent / available` |
 | `state` | `ok`\|`warn`\|`over` | `over` when `spent > available`; else `warn` when `ratio ≥ 0.8` („fast aufgebraucht") or when the projection is clearly over („wird knapp": `projected > available × 1.10` and `projected − available ≥ 20 €`, and in the first 7 days of a period only when more than half of `available` is already spent); else `ok` |
 | `nested_in` | int\|null | A sub-category budget whose main category has a budget too: that main category's id (its budget already contains this spending and amount). `null` for a budget that stands on its own. **Leave nested budgets out of every sum** (or use `GET /api/budgets` → `total`). |
+
+One rule for refunds everywhere (D01): `spent`, `left`, `per_day`, `ratio`, `state` and `projected` use the clamped
+`spent`, and `GET /api/budgets` → `total` sums the same clamped values over the top-level budgets, so
+`total.left == Σ items.left` (top-level) and `overview.budgets_left` equals it.
 
 ### 2.9 Contract
 
@@ -382,8 +401,11 @@ creditor id and mandate reference), within ±20 % of the amount and inside the c
 | `account_name` | string\|null | |
 | `account_shared` | bool | |
 | `direction` | `out`\|`in` | |
-| `interval`, `interval_label` | string | §5.2 |
-| `amount_cents` | int | Per payment, signed: the median of the last three payments. After a price increase of an outgoing contract (the latest `price_history` entry is an increase) it is the new price at once (the median of the payments since the change), so it matches `price_increase.new`; a price cut or a change of an income waits for the median |
+| `interval`, `interval_label` | string | §5.2. **Effective**: the owner's `user_interval` when set, else the detected rhythm |
+| `amount_cents` | int | Per payment, signed. **Effective**: the owner's `user_amount_cents` when set, else the detected amount: the median of the last three payments. After a price increase of an outgoing contract (the latest `price_history` entry is an increase) it is the new price at once (the median of the payments since the change), so it matches `price_increase.new`; a price cut or a change of an income waits for the median |
+| `interval_auto`, `amount_auto` | string / int | The detected (or, for a contract added by hand, the entered) rhythm and amount, also while the owner corrected them (SW-04) |
+| `user_interval` | string\|null | The owner's correction of the rhythm (an interval key of §5.2), `null` = detected |
+| `user_amount_cents` | int\|null | The owner's correction of the amount per payment, signed like the contract, `null` = detected. Detection never overwrites `user_*` values; every evaluation (forecast, budgets, Rücklage, monthly sums, letter) uses the effective values |
 | `monthly`, `yearly` | int | Cost per month / year (positive), from `amount_cents` |
 | `variable` | 0\|1 | |
 | `first_date`, `last_date`, `next_date` | date\|null | A contract added by hand has no bookings: once its `next_date` has passed, it moves to the next date of its rhythm (at creation and with the daily refresh), so it never stays „Erwartet am …" in the past |
@@ -401,7 +423,7 @@ creditor id and mandate reference), within ±20 % of the amount and inside the c
 | `term_end` | date\|null | As entered |
 | `effective_term_end` | date\|null | The term end rolled forward in 12-month steps (see §3.8); for a cancelled contract the end its cancellation was in time for (it does not roll on, also once it has passed) |
 | `cancel_by` | date\|null | „Spätestens kündigen am" |
-| `cancel_text` | string\|null | `monthly` only: `"jederzeit, mit 1 Monat Frist"` |
+| `cancel_text` | string\|null | `monthly` (and `min_term` after its minimum term): `"jederzeit, mit 1 Monat Frist"`; `custom` with notice days and **no** term end: `"jederzeit, mit {n} Tagen Frist"` („1 Tag“ singular; `cancel_by` stays null, ST-19) |
 | `provider_email` | string\|null | |
 | `provider_address` | string\|null | Multi-line text |
 | `price_history` | `[{date, old, new}]` | Signed amounts per payment |
@@ -491,7 +513,7 @@ Body wording (titles stay fixed; a stored Hinweis gets the new body at the next 
 |---|---|
 | Kündigungsfrist läuft ab | „Bis {13. Dez.} kündigen, sonst verlängert sich der Vertrag." |
 | Budget wird knapp | „{over} über Plan, wenn du so weitermachst. Noch {left} übrig bis zum Gehalt." (calendar mode „… bis Monatsende.", Stichtag mode „… bis {day}.") Both amounts in whole euros like the budget rows („6 € über Plan … Noch 160 € übrig …"); a positive amount under 1 € reads „weniger als 1 €". The other budget bodies („Budget fast aufgebraucht", „Budget überschritten") use whole euros the same way |
-| Größere Ausgabe | „{amount} für {Kategorie} – sonst meist um {typical, whole euros}." |
+| Größere Ausgabe | „{amount} für {Kategorie} – sonst meist um {typical, whole euros}." when compared within the category (≥ 5 bookings in the last 365 days); with fewer, compared with all spending (ST-11): „{amount} für {Kategorie} – deine Ausgaben liegen sonst meist um {typical}." The same rule leaves such one-off purchases out of `forecast.pace` (§2.6) |
 | Dein {Monat} im Rückblick | „Rein {income}, raus {expenses}, gespart {saved}." (whole euros; the words of the Rückblick tiles) plus „Am meisten ging für {Gruppe} drauf." |
 | Doppelt abgebucht? | „Zweimal {amount}, am {d1} und {d2}. Ist eine davon falsch, hol sie bei deiner Bank zurück – bei einer Lastschrift geht das 8 Wochen lang." |
 | Preisänderung angekündigt | „Für diesen Vertrag wurde per E-Mail eine Preisänderung angekündigt. Bis die neuen Preise gelten, darfst du meist kündigen." (no contract match: „Ein Anbieter hat per E-Mail eine Preisänderung angekündigt. Bis die neuen Preise gelten, darfst du meist kündigen.") |
@@ -526,10 +548,10 @@ pushed once with the always-on kind `consent_expiry` (§4) and disappears by its
 | `deadline_month` | `YYYY-MM`\|null | |
 | `created_at` | date | |
 | `progress` | number | `min(1, saved/target)`, 4 decimals |
-| `months_left` | int\|null | With a deadline: whole months from this month to the deadline month, both counted, at least 1 |
-| `per_month_needed` | int\|null | With a deadline: `ceil(max(0, target − saved) / months_left)` |
+| `months_left` | int\|null | With a deadline: whole months from this month to the deadline month, both counted, at least 1; **0** when the deadline month lies before this month and the goal is not reached (`overdue`) |
+| `per_month_needed` | int\|null | With a deadline: `ceil(max(0, target − saved) / months_left)`; `null` when `overdue` |
 | `expected_now` | int\|null | With a deadline: `target × elapsed/total` days from `created_at` to the deadline (the meter tick) |
-| `status` | `done`\|`on_track`\|`behind`\|`open` | `done` when `saved ≥ target`; `open` without a deadline; `on_track` when `saved ≥ 0.95 × expected_now`; else `behind` |
+| `status` | `done`\|`on_track`\|`behind`\|`open`\|`overdue` | `done` when `saved ≥ target`; `open` without a deadline; `overdue` when the deadline month lies before this month (QA-10: „Frist vorbei“, no rate); `on_track` when `saved ≥ 0.95 × expected_now`; else `behind`. A deadline in this month keeps a rate |
 | `archived` | bool | |
 | `sort` | int | |
 
@@ -630,7 +652,9 @@ devices stay as they are. Blocked mode answers 503/423 like any other path (§1.
 
 #### `POST /api/logout-everywhere`
 „Überall abmelden" (no step-up). Body `{rotate_wallet?: bool}` (default `true`: the Apple-Pay link stops working;
-the checkbox „Apple-Pay-Link erneuern", default on). → `{ok: true, wallet: "rotated"|"kept"}`. Ends **every** session
+the checkbox „Apple-Pay-Link erneuern", default on). → `{ok: true, wallet: "rotated"|"kept"}`. `rotated` means the
+link was **ended** (OWN-02): no new hidden link is made, `GET /api/wallet` then has `has_link: false` and `revoked_at`
+set; the owner makes a new one with „Link erstellen“ when he needs it. Ends **every** session
 and removes **every** push device; deletes the cookie; `Clear-Site-Data`. 400 for another key or a non-boolean.
 **Test instance:** always **403** `{detail: "In der Testversion ausgeschaltet. In deinem Kassensturz am Mac meldet das
 alle Geräte ab."}` (the public test copy is shared by many visitors; one must not log out the others). Nothing changes.
@@ -662,7 +686,7 @@ Every step reports its own result:
 | `bank` | `revoked` · `no_session` · `none` · `not_revoked` | „Bankfreigabe beendet" · „Es bestand keine Bankfreigabe" · (nothing) · **„Bankfreigabe konnte nicht beendet werden"** with the two ways to finish: password form (`POST /api/emergency/bank`) or „Application im Enable-Banking-Kontrollzentrum löschen" |
 | `sessions` | `ended` · `failed` | „Alle Anmeldungen beendet" |
 | `push` | `removed` · `failed` | „Alle Geräte für Mitteilungen entfernt" |
-| `wallet` | `rotated` · `failed` | „Apple-Pay-Link erneuert (der alte funktioniert nicht mehr)" |
+| `wallet` | `rotated` · `failed` | „Apple-Pay-Link beendet (der alte funktioniert nicht mehr)" — `rotated` = the link was ended, no new one exists until the owner makes one (OWN-02) |
 | `vault` | `locked` | „Tresor gesperrt" |
 | `keychain` | `deleted` · `absent` · `unavailable` · `failed` | „Schlüssel aus dem Schlüsselbund gelöscht" · „Kein Schlüssel im Schlüsselbund" · (nothing) · „Schlüssel ließ sich nicht löschen" |
 | `remote_lock` | `set` · `failed` | „Kassensturz auf allen Geräten gesperrt" · „Die Sperre ließ sich nicht setzen"; the command `kassensturz entsperren` comes separately in the shared command block |
@@ -767,6 +791,14 @@ Only these keys; any other key → 400 `"Dieses Feld lässt sich hier nicht änd
 #### `DELETE /api/accounts/{id}`
 Deletes the account **and its bookings**. → `{ok: true}`. **Step-up** (403 `{step_up: true}`) when the account has bookings.
 
+#### `GET /api/accounts/{id}/history?days=90`
+Balance history of one account (SW-06, the line on the account page). `days` 30–365 (default 90; outside → clamped).
+→ `{points: [{date: date, balance: int}]}`, oldest first, one point per day from `today − days` up to today. Computed
+from the current balance minus the booked bookings after each day (the rule of the Vermögen history; vorgemerkte
+bookings are ignored), so the last point equals `balance_cents` and the difference between two days equals the
+booked bookings in between. An account without a balance → `{points: []}`. 404 `"Konto nicht gefunden."` for an
+unknown or hidden account.
+
 ### 3.4 Bookings and Stichwörter
 
 #### `GET /api/transactions`
@@ -774,11 +806,11 @@ Query (all optional):
 
 | Param | Meaning |
 |---|---|
-| `q` | Text search (merchant, counterparty, purpose, note, tags), or an amount (`49,99`) to match the absolute amount; a whole number (`2051`) matches the amount or the text. The text search sees the texts **as every answer shows them, IBANs masked** („DE…2051", security-model §3.23): searching for the digits of a masked IBAN finds nothing, its last four digits do. `%` and `_` are searched literally |
+| `q` | Text search (merchant, counterparty, purpose, note, tags, and the name of the booking's category and of its main category: „Restaurant“ finds the Restaurant bookings), or an amount to match the absolute amount: `49,99`, `1.234,56`, `−12,49` (also with `-`), `12,49 €`; a whole number (`2051`) matches the amount or the text. The text search **ignores letter case, umlauts and accents** („MÜNCHEN“, „münchen“ and „muenchen“ find the same; „öko“ finds „Ökomarkt“). It sees the texts **as every answer shows them, IBANs masked** („DE…2051", security-model §3.23): searching for the digits of a masked IBAN finds nothing, its last four digits do. `%` and `_` are searched literally |
 | `account` | Comma-separated account ids, or `shared` (Gemeinschaftskonten) / `private` |
 | `category` | Category id; a main category includes its sub-categories |
 | `start`, `end` | Date range (booking date) |
-| `kind` | `income`, `expense`, `transfer`, `pending`, `excluded`, `uncategorized` |
+| `kind` | `income`, `expense`, `transfer`, `pending`, `excluded`, `uncategorized`. The same rule as the reports (ST-15): `expense` = not „Zwischen deinen Konten“ and a category of kind expense (refunds in expense categories included, so `sum` is −Ausgaben; a Kreditkartenabrechnung counts as expense, as in the reports); `income` = not a transfer and a category of kind income; `transfer` = „Zwischen deinen Konten“ or a category of kind neutral (Sparen & eigene Konten, e.g. a Sparplan) |
 | `contract` | Contract id |
 | `merchant` | `merchant_key` (with `start`/`end` this lists e.g. both bookings of „Doppelt abgebucht?") |
 | `tag` | **Stichwort**: exact, case-insensitive match against one comma-separated element, trimmed. `tag=hochzeit` finds „Urlaub Kreta, Hochzeit"; `tag=Urlaub` does not find „Urlaub Kreta". |
@@ -835,7 +867,17 @@ Body (any subset of these keys; any other key → 400 `"Dieses Feld lässt sich 
 | `category_id` | int | Set the category (must exist). **A split booking** answers 400 „Diese Buchung ist aufgeteilt. Ändere die Kategorien unter „Aufteilen" oder heb die Aufteilung auf." |
 | `learn` | bool | With `category_id`: also apply to similar bookings (creates a rule) (JSON boolean) |
 
-→ `{ok: true, changed_others: int}`. Errors 400, 404.
+→ `{ok: true, changed_others: int, undo_id: string|null}`. Errors 400, 404. `undo_id` (an opaque random string) is
+set when `learn` created a rule; `null` otherwise.
+
+#### `POST /api/transactions/learn-undo`
+„Rückgängig“ after „Für alle {n}“ (SW-09). Body `{undo_id: string}` (the write header as for every change).
+The server keeps the last 20 undo records in memory for 15 minutes (a restart forgets them). It puts every booking
+that the learning re-categorised back to its old category and source — only where the booking still has the learned
+category and source `rule` (a booking the owner changed in between is left alone) —, deletes the created rule (if it
+still exists), restores the rule it replaced, and re-evaluates. → `{restored: int}`. Unknown or expired `undo_id` →
+404 `"Rückgängig geht nicht mehr."` (also when it was used already). The booking the owner changed himself keeps his
+category (undo it with a `PATCH` of its own).
 
 #### `PUT /api/transactions/{id}/split`
 „Aufteilen": split one booking across categories (Finanzguru „Buchung aufteilen"). It changes only Kassensturz's
@@ -865,6 +907,9 @@ split). 404 `"Buchung nicht gefunden."`.
 
 #### `POST /api/transactions`
 Manual booking. Body `{account_id: int, amount: amount text, date?: date (default today), direction?: "out" (default)|"in", counterparty?: string, purpose?: string, category_id?: int (must exist), note?: string (≤ 500)|null}`.
+`date` must lie between today − 10 years (1 Jan of that year) and today + 1 year (QA-14; the date input uses the same
+`min`/`max`, from `onboarding.today`); otherwise (also an absurd date like 9999-12-31) 400 „Bitte ein Datum zwischen
+{1. Jan. 2016} und {2. Dez. 2027} wählen.“ (German dates, computed from the Mac's today).
 → `{id}`. The note is stored with the booking in the same request (the „Notiz" of the new-booking sheet; no second
 `PATCH` needed). A manual account's balance moves with it. Errors 400 `"Bitte ein Konto wählen."`, `"Bitte Betrag und
 Datum angeben."`, `"Bitte einen Text angeben."` (a `note` that is not a string), `"Die Notiz darf höchstens 500 Zeichen
@@ -893,7 +938,8 @@ Query: `offset` (int ≤ 0, default 0), `month` (`YYYY-MM`, wins over `offset`),
 | `typical_spent` | int\|null | „Üblich" for `expenses`, from the ≤ 6 previous complete periods; null when fewer than 2 exist. **Past period:** their average (whole periods). **Running period:** `typical_variable + min(fixed, typical_fixed)` — the flexible spending compared „bis zum gleichen Tag", the contract payments counted as usual up to a whole usual period. So rent on day 5 this time and on day 6 last time is never „11-mal so viel"; only flexible spending above the usual or fixed costs above a whole usual period make it more. |
 | `typical_variable` | int\|null | Average flexible spending (bookings without a contract) of those periods; for the running period each cut to the same number of days. null with < 2 periods. Compare with `variable`. |
 | `typical_fixed` | int\|null | Average contract spending of those periods, always over **whole** periods. null with < 2 periods. Compare with `fixed`. |
-| `typical_income` | int\|null | Average income of those periods; for the running period each cut to the same number of days. null with < 2 periods. |
+| `typical_income` | int\|null | Average income of those periods; null with < 2 periods. **Past period:** their average (whole periods). **Running period:** the same fair rule as for spending (ST-14): the income outside contracts to the same day plus `min(contract income so far, typical whole-period contract income)` — so the salary that came on day 1 is not „mehr als üblich“ and a normal month never reads „6 % weniger als üblich“. It equals `typical` of the Einnahmen group in `GET /api/analysis/category/{id}?by=period`. |
+| `income_fixed`, `income_variable` | int | Income from contracts (salary, regular payments) and the rest; `income_fixed + income_variable = income` |
 | `history_periods` | int | How many periods „üblich" is based on |
 | `groups[]` | | Summary groups (with `fixed`, `variable`, §2.7) plus `typical`, `typical_variable`, `typical_fixed` (the same rules per group; `typical_*` are null without history), `average` (full-period average), `previous` (previous period's total or null), `budget` (`{available, spent, left, state}` or null; running period only) |
 
@@ -904,7 +950,8 @@ group. For a past period `typical_spent` is simply the average of whole periods 
 | `merchants` | `[{name, key, total, count, group_key, icon}]` | Top 10 over all groups |
 | `previous` | `{income, expenses, saved}`\|null | The period before |
 | `month`, `history_months`, `avg_expenses`, `avg_income` | | Compatibility with `/api/analysis/month` |
-| `transfers_in` | int\|null | Only with `accounts` (a scope): money that came **into** the scoped accounts from the owner's other accounts — the sum (cents, ≥ 0) of incoming bookings marked „Zwischen deinen Konten" (`is_transfer`) whose other side is outside the scope or unknown, in the counted days. Not income (it is the owner's own money), so `income`/`left` do not contain it; show it as its own line („Von deinen Konten eingezahlt", e.g. the monthly 1.150 € into the joint account). `null` without `accounts` |
+| `transfers_in` | int\|null | Only with `accounts` (a scope): money that came **into** the scoped accounts from the owner's other accounts — the sum (cents, ≥ 0) of incoming booked bookings marked „Zwischen deinen Konten" (`is_transfer`) whose other side is outside the scope or unknown, in the counted days. Not income (it is the owner's own money), so `income`/`left` do not contain it; show it as its own line („Von deinen Konten eingezahlt", e.g. the monthly 1.150 € into the joint account). `null` without `accounts` |
+| `transfers_out` | int\|null | The mirror (ST-04): money that went **out of** the scoped accounts to the owner's other accounts outside the scope (or an unknown own account) — outgoing booked transfers, cents ≥ 0, counted days only (e.g. the 1.150 € from „Privat“ into the joint account). `null` without `accounts`. **Scoped Bilanz** = `income + transfers_in − transfers_out − expenses`; the scoped Bilanzen of „Privat“ and the joint account then add up to the unscoped one. Show it as „An deine anderen Konten“ |
 
 Errors: 404 `"Kein Zeitraum mit Daten."` (offset > 0, before the first data, or an unknown month), 400 bad month.
 
@@ -924,7 +971,8 @@ its largest spending. Top-level `total` = Σ `items[].total` (equals the period'
 Query: `by=period`, `months` (1–36, default 12; the number of periods), `end_offset` (≤ 0, default 0), `accounts`.
 → oldest first, periods before the first booking left out:
 `[{start, end, label_month, label_short, offset, income, expenses, saved, net, left, fixed, running}]`.
-Consecutive rows touch (`end + 1 day = next start`).
+Consecutive rows touch (`end + 1 day = next start`). With `accounts` every row also carries `transfers_in` and
+`transfers_out` (as in `GET /api/analysis/period`).
 Without `by` (or `by=month`) the old calendar trend stays: query `months`, `end` (`YYYY-MM`), `accounts` →
 `[{month, income, expenses, saved, net, fixed, groups: {group_key: total}}]`. Other `by` → 400.
 
@@ -963,12 +1011,13 @@ Rückblick for the period whose `label_month` is `month`.
 | `offset` | int | |
 | `income`, `expenses`, `saved`, `net`, `left` | int | `left = income − expenses` („Übrig im {Monat}"); `expenses` equals `analysis/period?month=` |
 | `savings_rate` | number\|null | |
-| `typical` | `{income, expenses, net, left, periods}`\|null | Average of the ≤ 6 previous complete periods (for a running period each cut to the same number of days; the page shows „läuft noch" then) |
+| `typical` | `{income, expenses, net, left, periods}`\|null | Average of the ≤ 6 previous complete periods (for a running period each cut to the same number of days; the page shows „läuft noch" then). In salary mode a period that starts before the first salary booking (the calendar stub before it) is never part of „üblich“ (ST-09), here, in `GET /api/analysis/period` and in the budget suggestions |
 | `net_rank` | `{better_than: int, of: int}` | In how many of those periods `left` was lower („mehr als in {k} der letzten {n} Monate") |
 | `groups_top` | `[{id, key, name, icon, total, typical}]` | ≤ 3 |
-| `contracts_new` | `[{id, name, amount, direction, interval, interval_label}]` | First booking inside the period |
+| `contracts_new` | `[{id, name, amount, direction, interval, interval_label}]` | First booking inside the period, and only a contract that really started then (ST-20): a detected contract counts as new only when its first booking lies at least one rhythm (its interval in days, at least 28) after the first imported booking of its account (a contract that runs since before the import is not „neu“); a contract added by hand only after the first booking overall |
+| `income_moved` | `[{contract_id, name, count, dates: [date]}]` | ST-08, a note only (the period stays cash-based): every active monthly incoming contract other than the salary whose bookings in the period are not exactly one — `count` 0 (it moved into a neighbouring period) or ≥ 2 (two payments landed here), with their dates. Show „{name}: diesmal {count}-mal ({dates})“. `[]` when nothing moved |
 | `price_increases` | `[{id, name, old, new, date, per_month_diff}]` | Increases dated inside the period (`old`/`new` per payment) |
-| `budgets` | `[{category_id, name, group_key, icon, available, spent, left, state, nested_in}]` | Outcome for that period (`nested_in` as in §2.8) |
+| `budgets` | `[{category_id, name, group_key, icon, available, spent, left, state, nested_in}]` | Outcome for that period (`nested_in` as in §2.8); a budget created after the period is not listed (§2.8) |
 
 Errors: 400 missing or bad month (`"Bitte den Monat als JJJJ-MM angeben."`), 404 `"Für diesen Monat gibt es noch keine Daten."`.
 
@@ -978,7 +1027,8 @@ Errors: 400 missing or bad month (`"Bitte den Monat als JJJJ-MM angeben."`), 404
 → `{period: Period, offset: int, items: BudgetStatus[], total: {available: int, spent: int, left: int, count: int},
 suggestions: [{category_id, key, name, icon, group_key, average, suggested}]}`.
 `items` are sorted by `ratio`, highest first. For a past period, `projected == spent` and `per_day == 0`.
-`total` is the hero sum with **every booking once**: over the budgets with `nested_in: null` only. When a main
+`total` is the hero sum with **every booking once**: over the budgets with `nested_in: null` only, of the clamped
+values (§2.8, D01), so `total.left == Σ items.left` over those budgets. When a main
 category and one of its sub-categories both have a budget (Essen & Trinken 240 € and Lieferdienst 60 €), both items
 count the delivery booking in `spent`, but the total counts the main budget alone (its amount and spending contain the
 sub-category). `count` = how many budgets the total covers. `overview.budgets_left == total.left`.
@@ -1031,6 +1081,8 @@ Body (any subset of these keys; any other key → 400 `"Dieses Feld lässt sich 
 | `provider_email` | string | A valid e-mail address (≤ 254), `""` clears |
 | `provider_address` | string | ≤ 300, multi-line; `""` clears |
 | `is_salary` | bool | „Ist das dein Gehalt?" (§3.9) |
+| `user_interval` | interval key\|null | „Rhythmus korrigieren“ (SW-04): the contract's rhythm from now on; `null` resets to the detected one. Unknown key → 400 „Unbekannter Rhythmus.“. With a rhythm of its own `next_date` becomes the last booking date plus the new rhythm |
+| `user_amount_cents` | int (cents, > 0)\|null | „Betrag korrigieren“: the amount per payment (stored with the contract's sign); `null` resets. 0, negative or above 1 Mio € → 400 „Bitte einen Betrag zwischen 0,01 € und 1.000.000 € angeben.“ |
 
 → `{ok: true}`. Errors 400 (German), 404.
 
@@ -1072,9 +1124,12 @@ Kündigungsschreiben. `reason`: empty or `price` (else 400).
   name (the owner's name for it, else the detected one, e.g. „Spotify"), never the payment service, and the sentence
   revoking the SEPA mandate is left out (that mandate belongs to the payment service and pays other things too).
   Otherwise the letter adds „Das SEPA-Lastschriftmandat (Mandatsreferenz …) widerrufe ich zum Vertragsende." when the
-  booking has a mandate reference. `mailto` always carries the same text. When the first `provider_address` line equals
-  the company line (ignoring letter case and runs of spaces), the company line is left out, so the name never appears
-  twice. The owner's own address is **never stored** (security-model §3.21): the letter keeps „[Straße Hausnummer]" and
+  booking has a mandate reference. `mailto` always carries the same text. When the first `provider_address` line names
+  the same company as the company line, the company line is left out, so the name never appears twice (SW-03): both
+  are folded (letter case, umlauts and accents), „+“, „&“ and „und“ count as the same word, punctuation is dropped,
+  and the word sets are equal or overlap by a Jaccard similarity ≥ 0.8 („Telefonica Germany GmbH + Co. OHG“ =
+  „Telefónica Germany GmbH & Co. OHG“). And when that first line contains a legal form (GmbH, mbH, AG, OHG, KG, SE, UG,
+  e.V., Ltd, Inc), the bank's creditor name is never added: the owner's address names the company already. The owner's own address is **never stored** (security-model §3.21): the letter keeps „[Straße Hausnummer]" and
   „[PLZ Ort]" for the owner to fill in. The owner's name comes from the setting `owner_name` („[Dein Name]" when empty).
 
 ### 3.8 Kündigungsfrist presets (`notice_kind`)
@@ -1085,14 +1140,15 @@ Kündigungsschreiben. `reason`: empty or `price` (else 400).
 | 1 Monat zum Laufzeitende | `{notice_kind: "term_end", cancel_notice_days: 30, term_end: "YYYY-MM-DD"}` | |
 | 3 Monate zum Laufzeitende | `{notice_kind: "term_end", cancel_notice_days: 90, term_end: "YYYY-MM-DD"}` | |
 | Mindestlaufzeit, danach monatlich | `{notice_kind: "min_term", term_end: "YYYY-MM-DD"}` (`term_end` = end of the minimum term, required) | days 30 |
-| Eigene … | `{notice_kind: "custom", cancel_notice_days: n, term_end?: date}` | |
+| Eigene … | `{notice_kind: "custom", cancel_notice_days: n, term_end?: date}` | without `term_end`: `cancel_by: null`, `cancel_text: "jederzeit, mit {n} Tagen Frist"` („1 Tag“) |
 | (none) | `{notice_kind: null}` | clears all three |
 
 `term_end` requires a term end and exactly 30 or 90 days; `min_term` requires a term end; `custom` requires
 1–730 days. Otherwise 400.
-**Calendar months**: for `term_end` (and `min_term`) 30 days mean 1 month and 90 days 3 months:
-`cancel_by = add_months(effective_term_end + 1 day, −n) − 1 day` (31 Dec with 3 months → 30 Sep; 31 Mar with
-1 month → 28 Feb). `custom` counts plain days: `cancel_by = effective_term_end − cancel_notice_days`. The term
+**Calendar months**: for `term_end` (and `min_term`) 30 days mean 1 month and 90 days 3 months: `cancel_by` is the
+latest day X with `add_months(X, n) ≤ effective_term_end` (`add_months` clamps to the month's last day, § 188 (3) BGB;
+ST-18): 31 Dec with 3 months → 30 Sep; 31 Mar with 1 month → 28 Feb; 30 Mar 2027 → 28 Feb 2027; 28 Mar 2027 → 28 Feb
+2027; 30 Apr → 31 Mar. `custom` counts plain days: `cancel_by = effective_term_end − cancel_notice_days`. The term
 end rolls forward in 12-month steps from the original `term_end` (`add_months(term_end, 12·k)`, so 29 Feb 2024
 rolls to 29 Feb 2028) while it lies in the past, **and once more when its `cancel_by` has passed** (the contract
 renewed), so `cancel_by` is always the next date that still matters. Examples: `term_end` 2027-03-31 with 90 days
@@ -1134,7 +1190,7 @@ changes immediately (next `GET /api/overview`).
 | `change_30` | int\|null | Change in 30 days (kept for older pages) |
 | `change_since_start` | int\|null | Change since `history[0].date` (kept for older pages) |
 | `positions` | `[{id, account_id, account_name, isin, name, quantity, price, value_cents, cost_cents, currency, updated_at}]` | Depot positions. For Trade Republic they come from the imported CSV trade history (§3.15): `quantity` = buys − sells, `price` = the last price in the export, `cost_cents` = average cost. `updated_at` = **Stand des Kurses**: for positions from a CSV export the time of the trade whose price is used (ISO timestamp, or a date `YYYY-MM-DD` when the export has no time), never the import time; show „Kurs vom {date}". Live sources (none today) would use the time of their price. |
-| `emergency` | `{reserves, monthly_expenses, months: number\|null, target_months, basis_months?}` | Notgroschen |
+| `emergency` | `{reserves, monthly_expenses, months: number\|null, target_months, basis_months?}` | Notgroschen. `monthly_expenses` = the average Ausgaben of the last up to 6 complete periods (Gehaltsmonate) inside the imported history — the same window and filters as „üblich“ (ST-13); `basis_months` = how many. `months` = `reserves / monthly_expenses` (one decimal), **0** (never negative, never `-0.0`) when `reserves ≤ 0` (QA-08: accounts in the minus); `reserves` stays the real, possibly negative sum; `null` without expenses |
 | `capital_income_ytd` | int | Kapitalerträge this calendar year: sum of the booked „Zinsen & Dividenden" bookings and its sub-categories (not excluded, not transfers, not on hidden accounts; tax corrections lower it). Split bookings count by their parts: only a part in this category counts, also when the booking itself is elsewhere. Realised gains from sales are **not** included (not reliably computable from the exports; the page says so) |
 | `capital_income_year` | int | The year |
 | `saver_allowance` | int | Sparer-Pauschbetrag (setting `saver_allowance_cents`, default 100000) |
@@ -1240,8 +1296,12 @@ checked after the test-instance refusal).
 Show the consent sheet text of security-model §3.4 before opening the URL.
 
 #### `GET /api/eb/callback`
-The bank redirects the browser here. HTML page (not JSON) with fixed German texts; on success it links to
-`/#/konten/verbindungen` and starts a sync. The web app never calls it.
+The bank redirects the browser here. HTML page (not JSON) with fixed German texts in the app's own look (OWN-10:
+system font, the colours of `web/styles.css` for light and dark, an inline check mark on success, no external
+resource, no script). On success it starts a sync and says „Fertig: 1 Konto verbunden." / „Fertig: 2 Konten
+verbunden.", then „Wechsle zurück zur Kassensturz-App auf deinem Home-Bildschirm – dort geht es von selbst weiter."
+— **no link** (it would open Safari, not the Home-Screen app). Error pages keep their texts in the same look. The web
+app never calls it.
 
 #### `POST /api/connections/{id}/sync`
 → Job. 423 `{detail, locked: true}` when the vault is locked; 400 `"Verbindung nicht gefunden."`.
@@ -1256,11 +1316,18 @@ The bank redirects the browser here. HTML page (not JSON) with fixed German text
 
 #### `GET /api/onboarding`
 First-run state (design-spec §7.16), after login.
-→ `{intro_seen: bool, setup_dismissed: bool, salary_confirmed: bool, demo: bool, has_data: bool, test_instance: bool}`.
+→ `{intro_seen: bool, setup_dismissed: bool, salary_confirmed: bool, demo: bool, has_data: bool, test_instance: bool,
+demo_allowed: bool, today: date}`. `demo_allowed` is **false in the Mac installation** (OWN-01: offer „Beispieldaten
+ansehen“ only when true). `today` is the Mac's date (QA-19): use it for „heute“ and the date inputs' `min`/`max`,
+not the phone's clock.
 Set the flags with `PATCH /api/settings` (`intro_seen`, `setup_dismissed`, `salary_confirmed`).
 
 #### `POST /api/demo/load`
 Loads the sample household (14 months). → `{transactions: {…}, pipeline: {…}}`. 400 when real accounts exist.
+**403** in the Mac installation („Auf deinem Mac gibt es keine Beispieldaten. Sie zeigt dir die Testversion.“, OWN-01);
+development and test copies keep it. Safety net for older Mac databases: there the first real account (bank
+connection, CSV import, an account by hand) removes any sample data left in the database, in the same transaction, so
+forecast and Vermögen never mix sample and real money. `kassensturz demo` refuses on the Mac too.
 The household shows every block: salary, rent and subscriptions, a joint account, a Visa card, Tagesgeld,
 a Trade Republic account and depot; four budgets: Lebensmittel (650 €, with Übertrag), Shopping (300 €; „überschritten"
 while the MediaMarkt purchase of 10 days ago lies in the period), and Essen & Trinken and Freizeit, whose amounts (whole
@@ -1314,11 +1381,17 @@ Body `{pattern: string (≤ 100), category_id: int, amount_sign?: -1|0|1}`. → 
 Multipart form: `file` (the CSV, ≤ 20 MB, ≤ 50.000 bookings), optional `account_id`. Recognises DKB (giro, Visa,
 2023 and 2024 formats), Trade Republic Transaktionsexport, ING, Sparkasse (CAMT), comdirect (only its Girokonto
 section; Kreditkarte and Depot sections are skipped with a warning), Volksbank (old and new), Commerzbank,
-Postbank/Deutsche Bank, Consorsbank, N26 (old and new) and similar CSVs; duplicates are skipped. UTF-16, any line
+Postbank/Deutsche Bank, Consorsbank, N26 (old and new), the **Finanzguru export** (all accounts in one file, see below)
+and similar CSVs; duplicates are skipped. UTF-16, any line
 ending and Excel's quoting are understood; a line that cannot be read is reported in `warnings` („{n} Zeilen konnten
 nicht gelesen werden.").
 → `{format: string, account_id: int, created: bool, inserted: int, skipped: int, warnings: string[], contracts: int,
-depot_account_id: int|null}` (`created`: a new account was made for the file). 400 with a German reason when nothing
+depot_account_id: int|null, accounts: [{id: int, name: string, created: bool, inserted: int, skipped: int}]}`
+(`created`: a new account was made for the file). `accounts` lists every account the file went into, for **every**
+format (one entry for a single-account file; `name` masked like every account name, §2.2); `account_id`, `created`,
+`inserted` and `skipped` at the top are the first account's and the sums over all (`inserted`/`skipped`), so a page
+that shows only the top fields stays right. Show „{inserted} neue Buchungen in {n} Konten“ when `accounts` has more
+than one entry. 400 with a German reason when nothing
 could be read („Die Datei ist keine lesbare CSV-Datei. Bitte die Originaldatei aus dem Online-Banking wählen, nicht
 eine in Excel oder Numbers gespeicherte.", „Die Datei hat mehr als 50.000 Buchungen. Exportiere einen kürzeren
 Zeitraum.", …); **403** on the test instance („In der Testversion lassen sich keine Kontoauszüge einlesen …",
@@ -1337,7 +1410,12 @@ Buchung" of the newest row, the DKB preamble), dated by the file, and only when 
 one; any other file leaves the balance alone (a new account then has none, `null`, and the owner can enter it).
 Trade Republic: after every import the cash balance is the sum of all booked cash bookings of the account, dated by
 the newest one; `warnings` says „Exportiere den ganzen Zeitraum …" when the file does not reach back to the oldest
-stored booking.
+stored booking. **When that sum is negative** (Trade Republic cash cannot be; the export does not reach back far enough)
+the balance is not set — the previous one stays, or there is none — and `warnings` carries the same sentence, also on a
+first import (RT3-02). **A Trade Republic export goes only into the Trade Republic account** (institution „Trade
+Republic“, type `giro`, made by a Trade Republic import) or a new one the import creates: an `account_id` of any other
+account answers **400** „Diese Datei ist ein Trade-Republic-Export. Wähl „Automatisch erkennen“ oder dein
+Trade-Republic-Konto.“ before anything is stored (another account's balance is never overwritten).
 **Never into sample data:** the automatic recognition (no `account_id`: by IBAN, card number, or the Trade Republic
 account) only ever picks a real account (`demo` 0); with the sample household loaded a real export gets its own new
 account, even when its IBAN equals a sample IBAN. An `account_id` of a sample account answers **400** „Beispielkonten
@@ -1347,6 +1425,22 @@ the sample data (§3.13) never touches imported bookings. In the Zielkonto picke
 update the depot account „Trade Republic Depot" (type `depot`, `depot_account_id`) and its positions from the whole
 imported history. Importing the same file again adds nothing. Shares without money (gifts, transfers in) are not
 counted; `warnings` then says so, as it does when a sale has no matching purchase in the imported files.
+**Finanzguru export** (SW-01; `format` „Finanzguru (CSV)“; recognised by the columns „Referenzkonto“ and
+„Analyse-Hauptkategorie“): one file holds the bookings of every account Finanzguru knows. Each booking goes to **its
+own account** by its „Referenzkonto“ IBAN: the existing real account with that IBAN (also a bank connection's), else a
+new account (name from „Name Referenzkonto“, IBAN-masked; type `savings` for Tagesgeld/Extra-Konto/Sparkonto, `credit`
+for Kreditkarte/Visa/Mastercard, else `giro`; the bank from the name's first word: DKB, ING, Sparkasse, comdirect, N26,
+Commerzbank, Postbank, Consorsbank, Volksbank …). Payee = „Begünstigter/Auftraggeber“ (never Finanzguru's category
+word), purpose, IBAN, mandate and creditor id are taken over; Finanzguru's category becomes a hint (its sub-category
+first, then its main category, mapped to Kassensturz's categories; unknown → Kassensturz's own guess; the owner's
+rules always win). „Analyse-Umbuchung“ = ja marks money between own accounts (neither income nor spending; „Sparen“
+when its main category is Sparen). Balance: per account the „Kontostand“ of its newest row that has one, dated by that
+row — never on a connected account or over a newer stored balance. Bookings are stored with `source` `finanzguru`:
+a booking that a bank CSV or the bank connection already delivered (same account, same amount, ±2 days, similar
+names) is skipped, and a later bank sync skips the Finanzguru ones, so nothing counts twice; importing the same file
+again adds nothing. Finanzguru bookings can be deleted like CSV bookings. A chosen Zielkonto (`account_id`) is only
+allowed when the file holds exactly one Referenzkonto; otherwise **400** „Diese Finanzguru-Datei enthält mehrere
+Konten. Wähl „Automatisch erkennen“, dann landet jede Buchung in ihrem Konto.“
 
 #### Export: **not available in the app**
 There is no export over the network (security-model §3.13): `/api/export/…` answers 404. The full CSV export is
@@ -1469,13 +1563,17 @@ payment is given up and no longer looked at.
 #### `GET /api/wallet`
 No state change; no link. → `{has_link: bool, available: bool, cards: string[], mapping: {card: account_id},
 default_account: int|null, events: [{id, ts, merchant, amount_cents, card, tx_id, pending_tx_id}]}`.
-`has_link`: a link exists (it was shown when it was made). `available`: false on the test instance (no link there).
+`has_link`: a link exists (it was shown when it was made); **false on a fresh install** (OWN-02: no hidden random
+link is made at setup). `available`: false on the test instance (no link there). `revoked_at`: UTC timestamp\|null —
+set when a link that existed was ended by the Notfall-Sperre or „Überall abmelden“ (then `has_link` is false and the
+old link answers 404); `null` when no link was ever revoked or after a new link was made. Show „Der Apple-Pay-Link
+wurde beendet. Erstell einen neuen, wenn du ihn wieder brauchst.“ when it is set.
 Page text: „Den Link siehst du nur einmal, direkt nach „Link erneuern“."
 
 #### `POST /api/wallet/token`
-„Link erneuern". **Step-up.** → `{path: "/api/hooks/wallet/<token>", detail}`. Show `path` (as a full URL with the
-page's origin) **this once**, with a copy button and `detail`; never store it in the browser. The old link stops
-working at once. 403 on the test instance.
+„Link erstellen“ / „Link erneuern". **Step-up.** → `{path: "/api/hooks/wallet/<token>", detail}`. Show `path` (as a
+full URL with the page's origin) **this once**, with a copy button and `detail`; never store it in the browser. The old
+link stops working at once; `revoked_at` is cleared. 403 on the test instance.
 
 #### `PATCH /api/wallet`
 Body `{mapping?: {card: account_id}, default_account?: int|null}` (ids as integers). Any other key (also the old
@@ -1539,18 +1637,19 @@ auf deinem Mac."; no `command`). **On the test instance** the `backup` row is `o
 | `node_key` | Tailscale-Schlüssel des Macs | warn |
 | `local_users` | Andere Benutzer und Programme | warn |
 | `connectors` | Nur lesende Bankzugänge | block |
-| `eb_consent` | Bankfreigabe | warn |
-| `eb_app` | Enable-Banking-Application | block on `fail`; `unknown` (e.g. vault locked) does not block |
+| `eb_consent` | Bankfreigabe | warn; no connection yet: `ok` with `neutral: true` |
+| `eb_app` | Enable-Banking-Application | block on `fail`; `unknown` (e.g. vault locked, Enable Banking unreachable) does not block; no connection yet: `ok` with `neutral: true` |
 | `vault` | Tresor | block |
 | `files` | Dateirechte | warn (repaired automatically) |
-| `timemachine` | Time Machine | warn |
+| `timemachine` | Time Machine | warn; no Time Machine at all: `ok` (the note in `detail`, the tip in `fix`) |
 | `backup` | Verschlüsselte Sicherungen | warn |
 | `macos` | Mac-Einstellungen | warn |
 | `packages` | Programmversionen | warn |
+| `updates` | Updates | always `ok` (Mac only; reads `setup.json`): after 60 days without looking for a new version the `detail` says „Seit N Tagen nicht nach Updates geschaut.", `fix` and `command` `"kassensturz update"` are a tip |
 | `push` | Mitteilungen | warn |
 | `mail` | Belege aus dem Yahoo-Postfach | warn: an error of the fetcher, no run for 2 hours, the receipts stuck on one mail (`stuck`), or running without its sandbox — in the Terminal run the installed `de.kassensturz.mail` agent must start the fetcher through `/usr/bin/sandbox-exec -f <program>/macos/kassensturz-mail.sb` unless the owner declined the sandbox. Not set up: `ok` with `neutral: true`, the detail „Nicht eingerichtet (freiwillig)." and `command` `"kassensturz yahoo einrichten"` (nothing to do); outside the Mac installation `ok`, `neutral: true`, „Gibt es nur in der Installation auf deinem Mac." |
 | `emergency` | Notfall-Sperre | red |
-| `migration` | Umstiegs-Liste | red |
+| `migration` | Umstiegs-Liste | red; a fresh install without a list: `ok` with `neutral: true` |
 
 Show a symbol per status (ok ✓, warn !, fail ✗, unknown ?; `neutral` –), `title`, `detail` and, unless `ok`, `fix`
 and `command`; `details` only behind „Details".

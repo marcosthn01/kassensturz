@@ -13,9 +13,9 @@
 import { api } from "../lib/api.js";
 import { lineChart, meter, tableView } from "../lib/charts.js";
 import {
-  avatar, busy, emptyState, group, groupHead, hero, html, icon, iconTile, mount, on, pageHeader, row, section, sheet, showError, skeleton, tag, toast,
+  avatar, busy, emptyState, GLYPH, group, groupHead, hero, html, icon, iconTile, mount, on, pageHeader, row, section, sheet, showError, skeleton, tag, toast,
 } from "../lib/dom.js";
-import { ACCOUNT_TYPES, agoShort, dateShortDE, eur, eurWhole, isoDate, parseEuro, relDay, todayISO } from "../lib/format.js";
+import { ACCOUNT_TYPES, agoShort, dateShortDE, eur, eurWhole, isoDate, monthShortDE, parseEuro, relDay, todayISO } from "../lib/format.js";
 import { attentionRows, needsAttention } from "../lib/shared.js";
 import { goalRow, openGoalSheet } from "./ziele.js";
 
@@ -85,10 +85,11 @@ export function euroField(input) {
   });
 }
 
-/** „3,9 Monate", „1 Monat". */
+/** „3,9 Monate", „1 Monat"; never „-0 Monate" (QA-08: a value at or below zero reads „0 Monate"). */
 export function monthsText(value) {
-  const text = Number(value).toLocaleString("de-DE", { maximumFractionDigits: 1 });
-  return `${text} ${Number(value) === 1 ? "Monat" : "Monate"}`;
+  const n = Number(value) > 0 ? Number(value) : 0;
+  const text = n.toLocaleString("de-DE", { maximumFractionDigits: 1 });
+  return `${text} ${n === 1 ? "Monat" : "Monate"}`;
 }
 
 /** Error card with „Erneut versuchen" (data-retry). */
@@ -103,24 +104,18 @@ export function errorCard(title, error) {
 
 // ---------------------------------------------------------------------------- hero and chart
 
-const monthShort = new Intl.DateTimeFormat("de-DE", { month: "short" });
-
-function pointDate(iso) {
-  const [y, m] = String(iso).split("-").map(Number);
-  return { y, m };
-}
-
 /** „Heute", else the point's day („2. Nov.", „2. Dez. 2025"): the history is sampled on today's day of month (B14). */
 function pointTitle(point) {
   if (point.date === todayISO()) return "Heute";
   return dateShortDE(point.date);
 }
 
+/** „heute", „Jan.", „Juli", „Sept." (D16: the short month of the Verlauf); another year adds „25". */
 function axisLabel(point) {
   if (point.x === todayISO()) return "heute";
-  const { y, m } = pointDate(point.x);
-  const text = monthShort.format(new Date(y, m - 1, 1));
-  return y !== new Date().getFullYear() ? `${text} ${String(y).slice(2)}` : text;
+  const text = monthShortDE(point.x);
+  const year = Number(String(point.x).slice(0, 4));
+  return year !== new Date().getFullYear() ? `${text} ${String(year).slice(2)}` : text;
 }
 
 /**
@@ -157,14 +152,28 @@ function depotStamp(accounts) {
   return day ? `Depotwert vom ${day}${day.endsWith(".") ? "" : "."}` : "";
 }
 
+/**
+ * ST-22: the household's Vermögen includes the joint account – said in the hero's own words, like the Übersicht
+ * (D17): „Das Gemeinschaftskonto (3.128 €) zählt mit." "" when no shared account counts.
+ */
+export function sharedNote(accounts) {
+  const shared = list(accounts).filter((a) => a && flag(a.shared) && !flag(a.hidden) && flag(a.include_networth) && isCents(a.balance_cents));
+  if (!shared.length) return "";
+  const sum = shared.reduce((total, a) => total + a.balance_cents, 0);
+  return shared.length === 1
+    ? `Das Gemeinschaftskonto (${eurWhole(sum)}) zählt mit.`
+    : `Die ${shared.length} Gemeinschaftskonten (${eurWhole(sum)}) zählen mit.`;
+}
+
 function heroBlock(w, points, accounts) {
   const stamp = depotStamp(accounts);
+  const shared = sharedNote(accounts);
   return hero({
     label: "Vermögen",
     cents: isCents(w.total) ? w.total : 0,
     size: "md",
     delta: heroDelta(w, points),
-    explain: `Alles, was du hast: Konten, Tagesgeld und Depot, minus offene Kreditkarte.${stamp ? ` ${stamp}` : ""}`,
+    explain: `Alles, was du hast: Konten, Tagesgeld und Depot, minus offene Kreditkarte.${shared ? ` ${shared}` : ""}${stamp ? ` ${stamp}` : ""}`,
   });
 }
 
@@ -174,9 +183,10 @@ function historyPoints(w) {
 
 function chartCard(points) {
   if (points.length < 2) return "";
+  // „Verlauf · letzte 12 Monate" (D16): the hero right above already says „Vermögen".
   const sub = points.length >= 12 ? "letzte 12 Monate" : `seit ${pointTitle(points[0])}`;
   return html`<div class="card kt-chart-card"><figure class="chart-card">
-    <figcaption><span class="chart-title">Vermögen</span><span class="chart-sub">${sub}</span></figcaption>
+    <figcaption><span class="chart-title">Verlauf</span><span class="chart-sub">${sub}</span></figcaption>
     <div class="chart" data-kt-chart></div>
     ${tableView(["Stand", "Vermögen"], points.map((p) => [pointTitle(p), eur(p.value)]), [1])}
   </figure></div>`;
@@ -233,7 +243,7 @@ function otherAccounts(items) {
       amountTone: "muted",
       href: `#/konten/${Number(a.id)}`,
       kind: "setting",
-      cls: "kt-other",
+      cls: "kt-other acct-row",
     })), { cls: "kt-others" })}`;
 }
 
@@ -268,7 +278,7 @@ function connectionsGroup(connections, failed) {
     cls: "kt-conn",
     body: group([
       row({ lead: iconTile("plus", { tint: true }), title: "Konto verbinden", href: "#/konten/verbinden", kind: "setting", chevron: false, cls: "kt-connect" }),
-      row({ lead: iconTile("bank"), title: "Bankverbindungen", meta: meta || undefined, value, href: "#/konten/verbindungen", kind: "setting" }),
+      row({ lead: iconTile(GLYPH.connections), title: "Bankverbindungen", meta: meta || undefined, value, href: "#/konten/verbindungen", kind: "setting" }),
     ]),
   });
 }
@@ -322,8 +332,15 @@ function emergencyRow(e) {
       <span class="meta wrap">Sobald es Ausgaben aus einem ganzen Monat gibt, rechnet Kassensturz aus, wie lange deine Rücklagen reichen.</span>
     </span></div>`;
   }
-  const enough = target ? months >= target : true;
   const reserves = isCents(e.reserves) ? e.reserves : 0;
+  // In the minus there is no Notgroschen (QA-08): a critical tag and one plain sentence, never „-0 Monate".
+  if (reserves <= 0 || months <= 0) {
+    return html`<div class="item no-lead kt-reserve kt-reserve-minus"><span class="body">
+      <span class="kt-head"><span class="title">Notgroschen</span>${tag("critical", "reicht nicht")}</span>
+      <span class="meta wrap">Deine Konten sind im Minus – es gibt keinen Notgroschen.</span>
+    </span></div>`;
+  }
+  const enough = target ? months >= target : true;
   const meta = `${eurWhole(reserves)} decken ${monthsText(months)} deiner üblichen Ausgaben${target ? ` · Ziel ${monthsText(target)}` : ""}`;
   return html`<div class="item no-lead kt-reserve"><span class="body">
     <span class="kt-head"><span class="title">Notgroschen</span>${tag(enough ? "good" : "warning", `reicht ${monthsText(months)}`)}</span>
@@ -341,7 +358,7 @@ function capitalRow(w) {
     <span class="kt-head"><span class="title">Kapitalerträge ${year}</span>${over ? tag("warning", "über dem Sparer-Pauschbetrag") : html`<span class="kt-head-value">${eurWhole(ytd)}</span>`}</span>
     ${allowance ? meter(Math.max(0, ytd) / allowance, "neutral", null, { hidden: true }) : ""}
     <span class="meta wrap">${allowance ? `${eurWhole(ytd)} von ${eurWhole(allowance)} steuerfrei (Sparer-Pauschbetrag)` : `${eurWhole(ytd)} Zinsen und Dividenden`}</span>
-    ${allowance ? html`<span class="meta wrap kt-capital-note">Ohne Gewinne aus Verkäufen und ohne Vorabpauschale.</span>` : ""}
+    ${allowance ? html`<span class="meta wrap kt-capital-note">Ohne Gewinne aus Verkäufen und ohne Vorabpauschale. Ausschüttungen von Aktienfonds zählen nur zu 70 %.</span>` : ""}
   </span></div>`;
 }
 

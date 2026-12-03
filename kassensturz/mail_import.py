@@ -98,7 +98,9 @@ def config_dir(home: Optional[Path] = None) -> Path:
 
 
 def _line(value: Any, limit: int, *, empty: bool = False) -> Optional[str]:
-    """A one-line printable string of at most ``limit`` characters, else None."""
+    """A one-line printable string of at most ``limit`` characters, else None. Direction marks are not printable:
+    a receipt that carries one is refused as a whole, so none is ever stored (QA-11; the fetcher already writes
+    every field through engine.text.subject_text, which removes them)."""
     if not isinstance(value, str) or len(value) > limit or (not value and not empty):
         return None
     if any(not ch.isprintable() for ch in value) or value != value.strip():

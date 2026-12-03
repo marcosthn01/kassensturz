@@ -125,8 +125,8 @@ html { font-size: 106.25%; }
   --meter-tick: var(--ink);
 
   /* ---------- materials: ONLY on floating chrome ---------- */
-  --mat-blur: blur(20px) saturate(180%);
-  --mat-bar: rgba(242, 242, 247, 0.82);      /* collapsed nav bar */
+  --mat-blur: blur(30px) saturate(180%);     /* D20: text under the bars blurs to a tone, like iOS */
+  --mat-bar: rgba(242, 242, 247, 0.92);      /* collapsed nav bar */
   --mat-glass: rgba(250, 250, 252, 0.86);    /* tab bar, title-row buttons, toasts */
   --mat-glass-lens: rgba(0, 0, 0, 0.06);     /* pill under the active tab */
   --mat-edge: inset 0 0.5px 0 rgba(255, 255, 255, 0.9), inset 0 0 0 0.5px rgba(0, 0, 0, 0.06);
@@ -289,7 +289,7 @@ html { font-size: 106.25%; }
     --meter-warn-track: #44371c;
     --meter-warn-fill: var(--warning);
     --meter-over-track: #422224;
-    --mat-bar: rgba(18, 18, 20, 0.8);
+    --mat-bar: rgba(18, 18, 20, 0.88);
     --mat-glass: rgba(28, 28, 30, 0.88);
     --mat-glass-lens: rgba(255, 255, 255, 0.1);
     --mat-edge: inset 0 0.5px 0 rgba(255, 255, 255, 0.16), inset 0 0 0 0.5px rgba(255, 255, 255, 0.08);
@@ -361,7 +361,7 @@ html { font-size: 106.25%; }
   --meter-warn-track: #44371c;
   --meter-warn-fill: var(--warning);
   --meter-over-track: #422224;
-  --mat-bar: rgba(18, 18, 20, 0.8);
+  --mat-bar: rgba(18, 18, 20, 0.88);
   --mat-glass: rgba(28, 28, 30, 0.88);
   --mat-glass-lens: rgba(255, 255, 255, 0.1);
   --mat-edge: inset 0 0.5px 0 rgba(255, 255, 255, 0.16), inset 0 0 0 0.5px rgba(255, 255, 255, 0.08);
@@ -587,17 +587,9 @@ svg.chev.down { width: 15px; height: 9px; transition: transform var(--dur-base) 
 .side-link:focus-visible { outline-offset: -3px; }
 .side-spacer { flex: 1; }
 .side-foot { display: flex; flex-direction: column; gap: 4px; padding: 12px 0 0; }
-/* „Darstellung: Automatisch ⌄" – a menu row like Einstellungen (value --ink-2, chevron-down) */
-.side-theme {
-  display: flex; align-items: center; gap: 6px; width: 100%; min-height: 44px; padding: 0 12px; border: 0; border-radius: var(--r-sm);
-  background: none; color: var(--ink); font: var(--t-subhead); letter-spacing: var(--ls-subhead); text-align: left; cursor: pointer;
-}
-.side-theme-label { flex: 1 1 auto; min-width: 0; }
-.side-theme-value { flex: none; color: var(--ink-2); }
-.side-theme svg { width: 13px; height: 13px; flex: none; color: var(--ink-2); }
-.side-theme:focus-visible { outline-offset: -3px; }
-@media (hover: hover) { .side-theme:hover { background: var(--fill); } }
-.side-foot .trust-line { margin: 8px 0 0; }
+/* D21: only the trust line, left-aligned with the link texts (24 px); „Darstellung" lives in Einstellungen */
+.side-foot .trust-line { margin: 8px 0 0; padding: 0 12px; justify-content: flex-start; text-align: left; }
+.side-foot .trust-line .btn.plain { padding-left: 0; }
 @media (hover: hover) {
   .side-link:hover { background: var(--fill); }
   .side-link[aria-current="page"]:hover { background: var(--tint-soft); }
@@ -731,7 +723,7 @@ svg.chev.down { width: 15px; height: 9px; transition: transform var(--dur-base) 
 
 /* ---------------- 4.6 sections ---------------- */
 .section { margin-top: var(--section-gap); min-width: 0; }
-.section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 0 4px var(--section-head-gap); min-width: 0; }
+.section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 0 0 var(--section-head-gap); min-width: 0; }
 .section-head h2 { margin: 0; font: var(--t-title3); font-weight: 700; letter-spacing: var(--ls-title3); min-width: 0; }
 .section-link { font: var(--t-body); letter-spacing: var(--ls-body); color: var(--tint); min-height: 44px; min-width: 44px; display: inline-flex; align-items: center; justify-content: flex-end; margin: -12px 0; flex: none; text-decoration: none; }
 .section-link:active { opacity: 0.5; }
@@ -777,6 +769,9 @@ ul.group, ol.group { list-style: none; margin: 0; padding: 0; }
 .item.date-lead > .body > .meta { grid-area: meta; white-space: normal; }
 .item.date-lead > .end { grid-area: end; justify-self: end; max-width: none; }
 .item.date-lead > svg.chev { grid-area: chev; }
+/* D12: a date row without a meta line has one line: title and amount sit in the middle of the date tile */
+.item.date-lead:not(:has(> .body > .meta)) { grid-template-areas: "lead title end"; align-items: center; }
+.item.date-lead:has(> svg.chev):not(:has(> .body > .meta)) { grid-template-areas: "lead title end chev"; }
 .item.setting + .item::before, .item + .item.setting::before { left: var(--row-inset-sm); }
 .item.setting.no-lead + .item::before { left: 16px; }
 .item .body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
@@ -817,6 +812,10 @@ a.item:active, button.item:active, label.item:active { background: var(--fill-pr
 /* settings row */
 .item.setting { min-height: var(--row-min); padding-top: 8px; padding-bottom: 8px; }
 .item.setting .title { font: var(--t-body); letter-spacing: var(--ls-body); white-space: normal; overflow-wrap: break-word; }  /* wraps, never „…" */
+/* QA-17: an account name in a list (Einstellungen › Konten, Weitere Konten) takes at most two lines, then „…";
+   the account page shows it whole */
+.item.acct-row .title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
+:root.large-text .item.acct-row .title { -webkit-line-clamp: 4; line-clamp: 4; }
 /* flex-basis auto and a near-zero shrink weight: Chromium cuts a title after shrinking it by 0.03 px */
 .item.setting > .body { flex: 1 0.001 auto; }
 .item.setting > .value { flex: 0 100 auto; min-width: 0; }
@@ -914,7 +913,10 @@ a.item:active, button.item:active, label.item:active { background: var(--fill-pr
 .tag.warning, .badge.warn { background: var(--warning-soft); color: var(--warning-text); }
 .tag.critical, .badge.alert { background: var(--critical-soft); color: var(--critical-text); }
 .tag.neutral, .badge.info { background: var(--fill); color: var(--ink-2); }
-.tag.shared, .badge.accent { background: var(--tint-soft); color: var(--tint); }
+/* „Gemeinsam" is a fact, not something to tap: neutral like the other facts, with the two-persons glyph (SW-13;
+   blue means „tippen", Hilfe rule 1) */
+.tag.shared { background: var(--fill); color: var(--ink-2); }
+.badge.accent { background: var(--tint-soft); color: var(--tint); }
 .tag-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; }
 
 /* ---------------- 4.11 buttons ---------------- */
@@ -1175,7 +1177,8 @@ table.data tr:last-child td { border-bottom: 0; }
 .tile, .kpi { padding: 14px 16px; border-radius: var(--r-lg); background: var(--surface); min-width: 0; }
 .card .tile, .card .kpi, .sheet .tile, .sheet .kpi { background: var(--surface-2); border-radius: var(--r-md); }
 .tile .label, .kpi .label { font: var(--t-footnote); font-weight: 600; letter-spacing: var(--ls-footnote); color: var(--ink-2); }
-.tile .value, .kpi .value { font: var(--t-title2); letter-spacing: var(--ls-title2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+/* an amount never ends in „…": fitAmounts() (lib/dom.js) makes a value that is too wide smaller (QA-05) */
+.tile .value, .kpi .value { font: var(--t-title2); letter-spacing: var(--ls-title2); white-space: nowrap; overflow: hidden; text-overflow: clip; margin-top: 2px; font-variant-numeric: tabular-nums; }
 .tile .delta, .kpi .hint { display: block; font: var(--t-footnote); font-weight: 500; letter-spacing: var(--ls-footnote); color: var(--ink-2); margin-top: 2px; }
 .tile .delta svg { display: inline-block; width: 12px; height: 12px; vertical-align: -1px; margin-right: 3px; stroke-width: 2.2; }
 .tile .delta.good { color: var(--good-text); }
@@ -1217,8 +1220,9 @@ table.data tr:last-child td { border-bottom: 0; }
 .skeleton { background: var(--fill); border-radius: 6px; display: block; }
 .skeleton-page { padding-top: 8px; }
 /* the view went on screen before the page had drawn anything (W05): a calm spinner, never an empty view */
-.view-loading { display: grid; place-items: center; min-height: 50dvh; }
-.view-loading .spinner { width: 28px; height: 28px; }
+/* QA-18: one spinner from the start until the first page has drawn – the same place and size as the boot spinner */
+.view-loading { position: fixed; inset: var(--safe-top) 0 var(--safe-bottom); display: grid; place-items: center; pointer-events: none; }
+.view-loading .spinner, .auth > .spinner { width: 28px; height: 28px; }
 .shell-notice .callout .title { font-weight: 600; }
 .sk-titlebar { min-height: 52px; display: flex; align-items: center; }
 .sk-title { width: 46%; height: 30px; border-radius: 8px; }
@@ -1551,9 +1555,13 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; }
 .tx-form .form-row .form-value { display: flex; align-items: center; gap: 8px; min-width: 0; }
 /* value rows stay on one line and end in „…" (the picker shows the full name) */
 .tx-form .form-row .form-value > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* the category name takes a second line before it ends in „…" (W17) */
-.tx-form .form-row.as-button[data-tx-action="category"] .form-value > span {
-  white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow-wrap: break-word; text-align: right;
+/* D02: the labels take only their own width in the booking sheet, so „Online-Shopping" fits on one line */
+.tx-form .form-row > .label { min-width: 0; }
+/* the category name takes a second line before it ends in „…" (W17); the box shrinks to the text, so the
+   avatar stays right next to it (the two-line clamp sits on the inner span) */
+.tx-form .form-row.as-button[data-tx-action="category"] .form-value > span { flex: 0 1 auto; white-space: normal; text-wrap: balance; text-align: right; }
+.tx-form .form-row.as-button[data-tx-action="category"] .form-value > span > span {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; overflow-wrap: break-word;
 }
 .tx-form .tags-row { flex-wrap: wrap; padding-top: 6px; padding-bottom: 6px; }
 .tx-form .tags-row > label { align-self: center; }
@@ -1613,6 +1621,8 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; }
 .receipt-row .title.receipt-subject { font: var(--t-body); letter-spacing: var(--ls-body); white-space: normal; overflow-wrap: anywhere; }
 .tx-more { margin-top: 20px; }
 .tx-more + .tx-more { margin-top: 12px; }
+/* D19: „Aufteilen" and „Als Vertrag merken" in their own inset group under the fields */
+.tx-sheet .tx-actions { margin-top: 20px; }
 .item .title.tint { color: var(--tint); }
 .shared-glyph { display: inline-flex; flex: none; color: var(--ink-2); }
 .shared-glyph svg { width: 14px; height: 14px; }
@@ -1630,7 +1640,8 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; }
 .welcome .lead { font: var(--t-body); letter-spacing: var(--ls-body); color: var(--ink-2); margin: 16px 0 4px; }
 .welcome-points { display: flex; flex-direction: column; gap: 12px; margin: 12px 0 8px; padding: 0; list-style: none; }
 .welcome-points li { display: flex; align-items: flex-start; gap: 14px; }
-.welcome-points li > svg { width: 28px; height: 28px; color: var(--tint); flex: none; margin-top: 1px; }
+/* D22: the feature glyphs are calm (--ink-2): the only tint on the sheet is its button */
+.welcome-points li > svg { width: 28px; height: 28px; color: var(--ink-2); flex: none; margin-top: 1px; }
 .welcome-points .p-title { font: var(--t-headline); letter-spacing: var(--ls-headline); display: block; }
 .welcome-points .p-text { font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); display: block; }
 .welcome-swap { animation: fade-in var(--dur-base) var(--ease-standard) both; }
@@ -1756,6 +1767,17 @@ ul.gate-steps, .gate-steps { text-align: left; margin: 0 0 20px; }
 .btn.plain.cmd-help { align-self: flex-start; min-height: 44px; margin: 2px 0 0 -8px; font: var(--t-subhead); letter-spacing: var(--ls-subhead); }
 .item .cmd-block, .group .cmd-block { margin: 0; }
 .cmd-sheet-lead { margin: 0 4px 12px; font: var(--t-body); letter-spacing: var(--ls-body); color: var(--ink-2); }
+/* OWN-11: the command the sheet was opened for, large and selectable, „Kopieren" beside it (under it when narrow) */
+.cmd-big {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 0 0 16px; padding: 12px 12px 12px 16px;
+  border-radius: var(--r-md); background: var(--fill);
+}
+.cmd-big-text {
+  flex: 1 1 11rem; min-width: 0; color: var(--ink); font-family: var(--font-mono); font-size: 1.25rem; line-height: 1.35; letter-spacing: 0;
+  overflow-wrap: anywhere; user-select: all; -webkit-user-select: all;
+}
+.cmd-inline { font-family: var(--font-mono); font-size: 0.92em; white-space: nowrap; }
+@media (forced-colors: active) { .cmd-big { border: 1px solid CanvasText; } }
 .cmd-step { align-items: flex-start; min-height: 44px; }
 .cmd-step .title { font: var(--t-body); letter-spacing: var(--ls-body); white-space: normal; }
 .cmd-step-n {
@@ -1889,6 +1911,10 @@ ol.steps li { margin-bottom: 8px; }
   .toast-host { bottom: 24px; left: calc(50% + var(--sidebar-w) / 2); }
   .titlebar { padding-top: 0; }
 }
+
+/* SW-08: Face ID / password autofill starts this (empty) animation, so the login can send itself once */
+@keyframes ks-autofill { from { outline-color: transparent; } to { outline-color: transparent; } }
+.auth input:-webkit-autofill { animation: ks-autofill 1ms; }
 
 /* ---------------- forced colours (smoke-test level) ---------------- */
 @media (forced-colors: active) {

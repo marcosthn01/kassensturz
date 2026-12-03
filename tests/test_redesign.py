@@ -422,7 +422,7 @@ def test_auth_state_stays_minimal_and_onboarding_needs_a_login(api, tmp_path):
     assert not {"demo", "has_data", "intro_seen"} & set(state)
     onboarding = api.get("/api/onboarding").json()
     assert onboarding == {"intro_seen": False, "setup_dismissed": False, "salary_confirmed": False, "demo": False,
-                          "has_data": False, "test_instance": False}
+                          "has_data": False, "test_instance": False, "demo_allowed": True, "today": TODAY.isoformat()}
     api.post("/api/auth/logout", headers=H)
     assert api.get("/api/onboarding").status_code == 401
 
@@ -809,7 +809,8 @@ def test_goal_math_at_fixed_dates():
     assert open_goal["progress"] == 0.25
     # The deadline month counts: in its own month one month is left; afterwards still at least one.
     assert goals.compute(_goal(), date(2026, 12, 15))["months_left"] == 1
-    assert goals.compute(_goal(), date(2027, 2, 1))["months_left"] == 1
+    overdue = goals.compute(_goal(), date(2027, 2, 1))  # the deadline month has passed (QA-10)
+    assert (overdue["status"], overdue["months_left"], overdue["per_month_needed"]) == ("overdue", 0, None)
     assert goals.months_left(TODAY, date(2027, 6, 30)) == 8
     linked = goals.compute(_goal(account_id=4), today, {"balance": 90000, "name": "Tagesgeld"})
     assert linked["saved"] == 90000 and linked["account_name"] == "Tagesgeld"
@@ -968,10 +969,12 @@ def test_the_reserve_for_non_monthly_contracts(demo):
 
 def test_the_reserve_lowers_free_by_exactly_its_amount(demo):
     before = demo.get("/api/overview").json()["forecast"]
-    monthly = demo.get("/api/contracts").json()["reserve"]["monthly"]
+    # What is held back now for the contracts of the Rücklage (ST-05), also computed while the switch is off.
+    monthly = before["reserve_held"]
+    assert before["reserve"] == 0 and before["reserve_monthly"] == demo.get("/api/contracts").json()["reserve"]["monthly"]
     demo.patch("/api/settings", json={"reserve_in_free": True, "buffer_cents": 30000}, headers=H)
     after = demo.get("/api/overview").json()["forecast"]
-    assert after["reserve"] == monthly and after["reserve_in_free"] is True
+    assert after["reserve"] == monthly == after["reserve_held"] and after["reserve_in_free"] is True
     assert after["free"] == before["free"] - monthly - 30000
     # The "So rechne ich" table sums to "Noch frei".
     assert after["balance"] + after["pending"] + after["income_in"] - after["fixed_out"] - after["buffer"] - after["reserve"] == after["free"]
@@ -988,7 +991,9 @@ def test_the_forecast_hinweis_counts_the_reserve(db):
     assert build_forecast(db, TODAY)["status"] == "ok"
     db.set_setting("reserve_in_free", True)
     forecast = build_forecast(db, TODAY)
-    assert forecast["reserve"] == 50000 and forecast["status"] == "short" and forecast["shortfall"] == 20000
+    # 6.000 € due on 1 Sep 2027, ten periods after this one ends: 6.000 − 10 × 500 = 1.000 € held now (ST-05).
+    assert forecast["reserve"] == forecast["reserve_held"] == 100000
+    assert forecast["status"] == "short" and forecast["shortfall"] == 70000
     refresh_insights(db, TODAY)
     assert db.one("SELECT type, severity FROM insights WHERE type='forecast'") == {"type": "forecast", "severity": "alert"}
 
@@ -1374,7 +1379,8 @@ SHAPES = {
                 "connection_last_sync_at", "pending", "manual"},
     "booking": {"id", "account_id", "booking_date", "amount_cents", "currency", "counterparty", "merchant", "merchant_key",
                 "category_src", "is_transfer", "excluded", "status", "note", "tags", "tag_list", "contract_id", "source",
-                "sender_text", "account_name", "account_shared", "emails", "split", "part_amount_cents"} | CATEGORY_INFO,
+                "sender_text", "account_name", "account_shared", "emails", "split", "part_amount_cents",
+                "transfer_account_id", "transfer_account_name"} | CATEGORY_INFO,
     "booking_detail_extra": {"value_date", "counterparty_iban", "booking_text", "creditor_id", "mandate_ref", "merchant_override",
                              "transfer_peer_id", "transfer_account_id", "wallet", "contract", "peer", "similar", "similar_count",
                              "splits", "can_split"},
@@ -1383,18 +1389,20 @@ SHAPES = {
     "forecast": {"today", "period", "balance", "pending", "income_in", "fixed_out", "buffer", "reserve", "reserve_monthly",
                  "reserve_in_free", "free", "per_day", "pace", "spent_variable", "projected_end", "shortfall", "status",
                  "period_lowest", "lowest", "runway", "monthly_net", "curve", "upcoming", "has_salary", "accounts",
-                 "usual_rest", "salary_late"},
+                 "usual_rest", "salary_late", "reserve_held", "pace_excluded"},
     "forecast_period": {"start", "end", "mode", "label", "label_month", "salary_date", "days_total", "days_left", "days_elapsed"},
     "period": {"start", "end", "mode", "label_month", "label", "label_short", "salary_date", "days_total", "days_elapsed", "running"},
-    "summary": {"start", "end", "income", "expenses", "saved", "net", "fixed", "variable", "count", "savings_rate", "groups", "incomes"},
+    "summary": {"start", "end", "income", "expenses", "saved", "net", "fixed", "variable", "count", "savings_rate", "groups", "incomes",
+                "income_fixed", "income_variable"},
     "budget": {"category_id", "key", "name", "icon", "group_key", "amount", "rollover", "carry", "available", "spent", "left",
-               "projected", "per_day", "ratio", "state", "nested_in"},
+               "projected", "per_day", "ratio", "state", "nested_in", "refunded"},
     "contract": {"id", "name", "merchant_key", "account_id", "account_name", "account_shared", "direction", "interval",
                  "interval_label", "amount_cents", "monthly", "yearly", "variable", "first_date", "last_date", "next_date", "due_day",
                  "occurrences", "status", "is_salary", "user_salary", "user_state", "user_name", "user_category_id", "notice_kind",
                  "cancel_notice_days", "term_end", "effective_term_end", "cancel_by", "cancel_text", "provider_email",
                  "provider_address", "price_history", "price_increase", "price_notice", "reserve", "note", "manual",
-                 "cancelled_at", "created_at", "updated_at"} | CATEGORY_INFO,
+                 "cancelled_at", "created_at", "updated_at", "user_interval", "user_amount_cents", "interval_auto",
+                 "amount_auto"} | CATEGORY_INFO,
     "insight": {"id", "type", "kind", "severity", "title", "subject", "body", "date", "dismissed", "data", "url"},
     "goal": {"id", "name", "icon", "target", "saved", "saved_manual", "account_id", "account_name", "deadline", "deadline_month",
              "created_at", "progress", "months_left", "per_month_needed", "expected_now", "status", "archived", "sort"},
@@ -1407,7 +1415,7 @@ SHAPES = {
                  "salary_confirmed", "push_details", "idle_lock_minutes", "auto_unlock", "auto_unlock_text",
                  "auto_unlock_command", "data_dir"},
     "review": {"period", "offset", "income", "expenses", "saved", "net", "left", "savings_rate", "typical", "net_rank",
-               "groups_top", "contracts_new", "price_increases", "budgets"},
+               "groups_top", "contracts_new", "price_increases", "budgets", "income_moved"},
     "wealth": {"total", "groups", "history", "change_30", "change_since_start", "positions", "emergency", "capital_income_ytd",
                "capital_income_year", "saver_allowance"},
     "category_report": {"category", "period", "offset", "first_offset", "series", "current_total", "current_fixed",

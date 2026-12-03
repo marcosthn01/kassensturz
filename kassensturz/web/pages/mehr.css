@@ -7,7 +7,14 @@
 .ms-page h2.group-head { margin-bottom: 6px; }
 .ms-page .titlebar + .subtitle + .title-sentinel + .ms-block,
 .ms-page .title-sentinel + .ms-block { margin-top: 20px; }
-.ms-page .ms-footer { margin-top: 20px; text-align: center; }
+/* D18: every footer is left-aligned; only the version line at the end of Einstellungen is centred (iOS) */
+.ms-page .ms-footer { margin-top: 20px; }
+.ms-page .ms-footer.ms-version { text-align: center; }
+/* QA-03: a section that did not load */
+.ms-page .ms-error { margin-top: 20px; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.ms-page .ms-error-title { display: flex; align-items: flex-start; gap: 8px; margin: 0; font: var(--t-headline); letter-spacing: var(--ls-headline); }
+.ms-page .ms-error-title svg { flex: none; margin-top: 1px; color: var(--critical); }
+.ms-page .ms-error-text { margin: 0; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); }
 .ms-page .ms-footer-tight { margin-top: 8px; }
 .ms-page .ms-foot-more { margin-top: 8px; }
 .ms-page .group + .section-foot { margin-top: 6px; }
@@ -215,3 +222,7 @@
 .ms-push-again > span { min-width: 0; }
 /* Einstellungen › Konten: the footer reads like the Konten tab's, left-aligned (W21) */
 .ms-page .ms-footer-left { margin-top: 20px; text-align: left; }
+/* Mitteilungen › Immer an (D11): title, when it comes (one line) and a trailing „Immer an" in --ink-2 */
+.ms-always { align-items: center; }
+.ms-always .ms-sample-line { font: var(--t-footnote); letter-spacing: var(--ls-footnote); }
+.ms-always > .value.ms-always-on { font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); white-space: nowrap; }

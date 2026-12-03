@@ -13,11 +13,11 @@
 import { api, ApiError, qs } from "../lib/api.js";
 import { columnChart, meter, rankBar, tableView } from "../lib/charts.js";
 import {
-  avatar, busy, CHEVRON, disclosure, emptyState, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section, sheet, showError,
-  skeleton, tag, toast,
+  avatar, busy, CHEVRON, demoAllowed, disclosure, emptyState, fitAmounts, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section, segmented, sheet,
+  showError, skeleton, tag, toast,
 } from "../lib/dom.js";
 import { dateShortDE, eur, eurWhole, isoDate, MONTHS, pct, pctWords, periodLabel, timeHM, todayISO } from "../lib/format.js";
-import { accountMenu, accounts, budgetTotal, budgetWords, categories, openTransaction, txRow } from "../lib/shared.js";
+import { accountMenu, accounts, budgetSummaryRow, budgetTotal, budgetWords, categories, openTransaction, txRow } from "../lib/shared.js";
 
 export const css = "analyse";
 export const shell = 2;
@@ -110,12 +110,12 @@ export function groupVsTypical(g) {
   return plain;
 }
 
-/** Stat tile (§4.15): label, whole-euro value, delta {text, dir, good}. */
-export function tile(label, value, delta) {
+/** Stat tile (§4.15): label, whole-euro value, delta {text, dir, good}, an optional footnote („inkl. Gemeinschaftskonto"). */
+export function tile(label, value, delta, note = "") {
   // bad = amber (more than usual, less income); alert = red, only for a minus (design-spec §1.1.3)
   const tone = delta ? (delta.alert ? "alert" : delta.good === true ? "good" : delta.good === false ? "bad" : "") : "";
   const glyph = delta?.dir === "up" ? icon("arrow-up", { size: 12 }) : delta?.dir === "down" ? icon("arrow-down", { size: 12 }) : "";
-  return html`<div class="tile"><div class="label">${label}</div><div class="value">${value}</div>${delta?.text ? html`<div class="delta ${tone}">${glyph}${delta.text}</div>` : ""}</div>`;
+  return html`<div class="tile"><div class="label">${label}</div><div class="value">${value}</div>${delta?.text ? html`<div class="delta ${tone}">${glyph}${delta.text}</div>` : ""}${note ? html`<div class="delta tile-note">${note}</div>` : ""}</div>`;
 }
 
 /** Share of a whole in words for tables and tooltips: „83 %", „unter 1 %", „–". */
@@ -143,7 +143,7 @@ function offsetFrom(value) {
 }
 
 /** Account scope from the URL: "", "shared", "private" or the id of a visible account. */
-function validScope(value, accountList) {
+export function validScope(value, accountList) {
   const text = String(value ?? "");
   if (text === "shared" || text === "private") return accountList.some((a) => a.shared) ? text : "";
   if (idOk(text)) return accountList.some((a) => String(a.id) === text) ? text : "";
@@ -157,7 +157,7 @@ function scopeLabel(scope, accountList) {
   return "Alle Konten";
 }
 
-function scopeSentence(scope, accountList) {
+export function scopeSentence(scope, accountList) {
   if (scope === "shared") return "Nur Gemeinschaftskonto";
   if (scope === "private") return "Nur private Konten";
   if (scope) return `Nur ${accountList.find((a) => String(a.id) === scope)?.name || "ein Konto"}`;
@@ -298,16 +298,32 @@ function overviewHero(c) {
 }
 
 /**
- * „Bilanz" = rein minus raus (design-spec §1.4: „übrig" is only for budgets). In a scoped view (one
- * account or the joint account) the money paid in from the owner's other accounts (`transfers_in`,
- * api-contract §3.5) counts in, so the joint account does not look like a loss every month.
+ * „Bilanz" = rein minus raus (design-spec §1.4: „übrig" is only for budgets). In a scoped view (one account,
+ * the joint account, the private ones) the owner's own money between the scope and his other accounts counts
+ * (api-contract §3.5, ST-04): plus what came in from them (`transfers_in`), minus what went out to them
+ * (`transfers_out`) – so the joint account does not look like a loss, nor the private accounts like a gain.
  */
-function bilanzOf(r, scoped) {
+export function bilanzOf(r, scoped) {
   const income = isCents(r.income) ? r.income : 0;
   const expenses = isCents(r.expenses) ? r.expenses : 0;
   const paidIn = scoped && isCents(r.transfers_in) ? r.transfers_in : 0;
-  if (paidIn) return income + paidIn - expenses;
+  const paidOut = scoped && isCents(r.transfers_out) ? r.transfers_out : 0;
+  if (paidIn || paidOut) return income + paidIn - paidOut - expenses;
   return isCents(r.left) ? r.left : income - expenses;
+}
+
+/**
+ * The tile „Eigene Konten" of a scoped view (ST-04): the signed net of the owner's own money in and out, or
+ * null when nothing moved (no „Eingezahlt 0 €").
+ */
+export function ownAccountsTile(r, scoped) {
+  const paidIn = scoped && isCents(r.transfers_in) && r.transfers_in > 0 ? r.transfers_in : 0;
+  const paidOut = scoped && isCents(r.transfers_out) && r.transfers_out > 0 ? r.transfers_out : 0;
+  if (!paidIn && !paidOut) return null;
+  let text = "an deine anderen Konten";
+  if (paidIn && paidOut) text = `rein ${eurWhole(paidIn)} · raus ${eurWhole(paidOut)}`;
+  else if (paidIn) text = "von dir";
+  return { value: eurWhole(paidIn - paidOut, { sign: true }), text };
 }
 
 function overviewTiles(c) {
@@ -315,7 +331,7 @@ function overviewTiles(c) {
   const n = Number(r.history_periods) || 0;
   const income = isCents(r.income) ? r.income : 0;
   const scoped = Boolean(c.scope);
-  const paidIn = scoped && isCents(r.transfers_in) ? r.transfers_in : null;
+  const own = ownAccountsTile(r, scoped);
   const left = bilanzOf(r, scoped);
   const saved = isCents(r.saved) ? r.saved : 0;
   let leftDelta = null;
@@ -328,11 +344,11 @@ function overviewTiles(c) {
   if (r.running && income <= 0 && incomeDelta && isCents(r.avg_income) && r.avg_income > 0) {
     incomeDelta = { dir: "flat", good: null, text: `üblich: ${eurWhole(r.avg_income)} pro ${c.words.one}` };
   }
-  // With „Eingezahlt" (scoped view) the Bilanz takes the whole second row: three tiles in one row
+  // With „Eigene Konten" (scoped view) the Bilanz takes the whole second row: three tiles in one row
   // would cut „Eingenommen".
-  return html`<div class="tiles an-tiles ${paidIn !== null ? "an-tiles-scoped" : ""}">
+  return html`<div class="tiles an-tiles ${own ? "an-tiles-scoped" : ""}">
     ${tile("Eingenommen", eurWhole(income), incomeDelta)}
-    ${paidIn !== null ? tile("Eingezahlt", eurWhole(paidIn), { text: "von dir" }) : ""}
+    ${own ? tile("Eigene Konten", own.value, { text: own.text }) : ""}
     ${tile("Bilanz", eurWhole(left), leftDelta)}
   </div>`;
 }
@@ -405,8 +421,9 @@ function categoriesSection(c) {
     title: "Nach Kategorien",
     count: eurWhole(expenses),
     cls: "an-cats",
-    body: html`<div class="group an-ranked" role="group" aria-label="${answer}">${rows.slice(0, 6)}${rows.length > 6 ? disclosure({ title: `Alle ${groups.length} Kategorien`, body: rows.slice(6), id: "an-more", open: c.ui.allOpen }) : ""}</div>
-      ${table}`,
+    // D18: „Als Tabelle" inside the card, like every other chart.
+    body: html`<div class="group an-ranked" role="group" aria-label="${answer}">${rows.slice(0, 6)}${rows.length > 6 ? disclosure({ title: `Alle ${groups.length} Kategorien`, body: rows.slice(6), id: "an-more", open: c.ui.allOpen }) : ""}
+      <div class="an-cats-table">${table}</div></div>`,
   });
 }
 
@@ -460,22 +477,10 @@ function budgetsSection(c) {
       })]),
     });
   }
-  // The sum exactly as the server gives it (every booking once, nested budgets not again).
+  // The sum as the rows show it (every booking once, nested budgets not again, refunds never above the
+  // budget, D01); the one summary row of the Übersicht too (D08): „Alle 4 Budgets · zusammen noch … übrig".
   const total = budgetTotal(data);
-  const leftTotal = total.left;
-  // „in 4 Budgets" counts every budget the page lists (a nested one too); only the sum skips it.
-  const counted = n;
-  let state;
-  if (over.length) state = tag("critical", `${count(over.length)} überschritten`);
-  else if (warn.length) state = tag("warning", `${count(warn.length)} ${warn.length === 1 ? "wird" : "werden"} knapp`);
-  else state = tag("good", "im Plan");
-  const first = row({
-    lead: iconTile("target"),
-    title: leftTotal >= 0 ? `Noch ${eurWhole(leftTotal)} in ${plural(counted, "Budget", "Budgets")}` : `${eurWhole(-leftTotal)} über deinen Budgets`,
-    end: state,
-    href: "#/ausgaben/budgets",
-    cls: "an-budget-sum",
-  });
+  const first = budgetSummaryRow({ count: n, left: total.left, over: over.length, warn: warn.length, cls: "an-budget-sum" });
   const tick = period.days_total > 0 ? clamp01((Number(period.days_elapsed) || 0) / period.days_total) : null;
   const risk = [...over, ...warn].slice(0, 2);
   return section({
@@ -484,6 +489,17 @@ function budgetsSection(c) {
     body: group([first, ...risk.map((b) => budgetRiskRow(b, tick))]),
     foot: risk.length && tick !== null ? "Der Strich zeigt, wo du heute stehen dürftest." : "",
   });
+}
+
+/** „Letzte 12 Gehaltsmonate" (SW-05): rein and raus of a whole year, on its own page. */
+function yearRow(c) {
+  if (c.trend.length < 2) return "";
+  return group([row({
+    lead: iconTile("chart"),
+    title: `Letzte 12 ${c.words.many}`,
+    meta: "Was rein- und rausging, Monat für Monat.",
+    href: `#/ausgaben/jahr${qs({ accounts: c.scope })}`,
+  })], { cls: "an-year-row" });
 }
 
 function trendSection(c) {
@@ -604,7 +620,7 @@ export function merchantsFoot(items, r) {
 function overviewBody(c) {
   // Two columns from 1200 px (§2.7). The Verlauf moves to the wide left column there: its 12 periods
   // need 12 × 44 px, more than the 380 px right column has. On the phone the order stays §5.6.
-  const trend = trendSection(c);
+  const trend = html`${trendSection(c)}${yearRow(c)}`;
   return html`<div class="an-grid">
     <div class="an-main">${reviewRow(c)}${overviewHero(c)}${overviewTiles(c)}${categoriesSection(c)}${c.trendInMain ? trend : ""}</div>
     <div class="an-side">${budgetsSection(c)}${c.trendInMain ? "" : trend}${splitSection(c)}${incomesSection(c)}${merchantsSection(c)}</div>
@@ -707,13 +723,15 @@ async function renderOverview(view, route, app) {
   function showEmpty() {
     framed = false;
     const test = Boolean(app.state?.test_instance);
+    // OWN-01: the sample data only where the server allows it (never on the owner's Mac).
+    const demo = test && demoAllowed(app.state);
     mount(view, html`${pageHeader({ title: "Ausgaben", subtitle: { key: "ausgaben", explain: "Wofür dein Geld in diesem Monat draufgeht." } })}
       <div class="an-empty">${emptyState({
         icon: "chart",
         title: "Noch keine Ausgaben",
         text: test ? "Sobald Buchungen da sind, siehst du hier, wofür dein Geld draufgeht."
           : "Deine Bank verbindest du einmal am Mac – Kassensturz kann dort nur lesen. Danach siehst du hier, wofür dein Geld draufgeht.",
-        action: test ? { label: "Beispieldaten laden", action: "demo", primary: true } : { label: "Konto verbinden", href: "#/konten/verbinden", primary: true },
+        action: demo ? { label: "Beispieldaten laden", action: "demo", primary: true } : test ? "" : { label: "Konto verbinden", href: "#/konten/verbinden", primary: true },
       })}</div>`);
   }
 
@@ -731,7 +749,7 @@ async function renderOverview(view, route, app) {
     shown = { p: state.p, scope: state.scope };
     app.setQuery({ p: state.p || "", accounts: state.scope });
     const rows = list(trend).filter((t) => t && Number.isInteger(t.offset) && isCents(t.expenses) && MONTH_RE.test(t.label_month || ""))
-      .map((t) => ({ ...t, value: t.expenses, income: isCents(t.income) ? t.income : 0, left: isCents(t.left) ? t.left : (t.income || 0) - t.expenses }));
+      .map((t) => ({ ...t, value: t.expenses, income: isCents(t.income) ? t.income : 0, left: bilanzOf(t, Boolean(state.scope)) }));
     const c = {
       r, p: state.p, scope: state.scope, words: periodWords(r.mode), history: (Number(r.history_periods) || 0) >= 2,
       trend: rows, budgets, ui, trendInMain: layout.trendInMain,
@@ -746,6 +764,7 @@ async function renderOverview(view, route, app) {
     mount(content, overviewBody(c));
     content.classList.remove("is-stale");
     drawTrend(content, c);
+    fitAmounts(content);
   }
 
   function drawTrend(content, c) {
@@ -938,6 +957,9 @@ function categoryBudget(c) {
   return html`<div class="an-cat-budget"><a class="btn" href="#/ausgaben/budgets?edit=${Number(cat.id)}">${icon("target")}Budget festlegen</a></div>`;
 }
 
+/** The Verlauf's span (SW-05): 6 or 12 Gehaltsmonate, chosen by the owner, else what fits the window. */
+export const SPANS = [6, 12];
+
 function categoryTrend(c) {
   // Nothing in any period: an empty chart with „0 €" twice and „Ø 0 €" says nothing (see categoryBody).
   if (c.series.length < 2 || !c.series.some((s) => s.value !== 0)) return "";
@@ -947,11 +969,16 @@ function categoryTrend(c) {
     c.series.map((s) => [`${monthName(s.label_month)}${s.running ? " (läuft noch)" : ""}`, eur(s.value)]),
     [1],
   );
+  // „In 12 Gehaltsmonaten: 1.234 €" – the sum of the periods the chart shows (the running one so far).
+  const sum = c.series.reduce((total, s) => total + s.value, 0);
+  const n = c.series.length;
   return section({
     title: "Verlauf",
     body: html`<div class="card"><figure class="chart-card">
-      <figcaption><span class="chart-title">${c.cat.name} pro ${w.one}</span><span class="chart-sub">${count(c.series.length)} ${w.many} · tippe einen an</span></figcaption>
-      <div class="chart an-chart" data-an-cat-trend></div>
+      <figcaption><span class="chart-title">${c.cat.name} pro ${w.one}</span><span class="chart-sub">${count(n)} ${w.many} · tippe einen an</span></figcaption>
+      <div class="an-span">${segmented({ fit: true, name: "an-span", label: "Zeitraum des Verlaufs", value: c.span, options: SPANS.map((m) => ({ value: m, label: `${m} ${w.many}` })) })}</div>
+      <div class="chart-scroll ${c.span === 12 ? "wide" : ""}" data-chart-scroll><div class="chart an-chart" data-an-cat-trend></div></div>
+      <p class="an-span-sum">In ${count(n)} ${w.dat}: ${eurWhole(sum)}</p>
       ${table}
     </figure></div>`,
   });
@@ -1023,7 +1050,8 @@ async function renderCategory(view, route, app) {
   view.classList.add("an-page", "an-cat");
   mount(view, skeleton("hero"));
   const id = Number(route.params?.id);
-  const state = { p: offsetFrom(route.query?.p), scope: String(route.query?.accounts || "") };
+  const spanOf = (value) => (SPANS.includes(Number(value)) ? Number(value) : null);
+  const state = { p: offsetFrom(route.query?.p), scope: String(route.query?.accounts || ""), span: spanOf(route.query?.n) };
   const ui = { refocus: null, lastKey: 0 };
   let shown = null;
   let accountList = [];
@@ -1034,13 +1062,15 @@ async function renderCategory(view, route, app) {
   const back = () => ({ label: "Ausgaben", href: `#/ausgaben${qs({ p: state.p || "", accounts: state.scope })}` });
 
   let slots = chartLayout(view).slots;
+  /** The number of periods in the Verlauf: the owner's choice (6 or 12, SW-05), else what fits. */
+  const span = () => state.span || slots;
 
   async function fetchAll() {
     const [accountData, groups] = await Promise.all([accounts(), categories().catch(() => [])]);
     accountList = list(accountData).filter((a) => a && !a.hidden);
     if (!accountList.length) return { empty: true };
     state.scope = validScope(state.scope, accountList);
-    const n = slots;
+    const n = span();
     const end = state.p > -n ? 0 : state.p;
     const get = (offset, months) => api.get(`/api/analysis/category/${id}${qs({ by: "period", months, offset: offset || "", accounts: state.scope })}`);
     // The Verlauf keeps its window while you tap through it: the window ends at the running period
@@ -1097,11 +1127,11 @@ async function renderCategory(view, route, app) {
     if (!cat || !period) throw new ApiError("Diese Kategorie konnte nicht gelesen werden.", 0, {});
     state.p = offsetFrom(d.offset);
     limits = { first: Math.min(0, Number.isInteger(d.first_offset) ? d.first_offset : state.p) };
-    shown = { p: state.p, scope: state.scope };
-    app.setQuery({ p: state.p || "", accounts: state.scope });
+    shown = { p: state.p, scope: state.scope, span: state.span };
+    app.setQuery({ p: state.p || "", accounts: state.scope, n: state.span || "" });
     const all = series.filter((s) => s && Number.isInteger(s.offset) && isCents(s.total) && MONTH_RE.test(s.label_month || ""))
       .map((s) => ({ ...s, value: s.total }));
-    const rows = all.slice(-slots);
+    const rows = all.slice(-span());
     // „Üblich" (hero): the running period → the last 6 whole periods; a past one → the server's
     // average of the ≤ 6 periods before it (api-contract §3.5 `typical`, uncut for past periods).
     let usual = null;
@@ -1112,7 +1142,7 @@ async function renderCategory(view, route, app) {
       usual = d.typical;
     }
     const c = {
-      data: d, cat, period, words: periodWords(period.mode), income: cat.kind === "income", series: rows, scope: state.scope, p: state.p,
+      data: d, cat, period, words: periodWords(period.mode), income: cat.kind === "income", series: rows, scope: state.scope, p: state.p, span: span(),
       average: usual,
       // The Ø line is the same „üblich" as in the hero explain line (one number per screen).
       chartAverage: isCents(usual) && usual > 0 ? usual : completeAverage(rows),
@@ -1124,12 +1154,16 @@ async function renderCategory(view, route, app) {
     mount(content, categoryBody(c));
     content.classList.remove("is-stale");
     drawCategoryTrend(content, c);
+    fitAmounts(content);
   }
 
   function drawCategoryTrend(content, c) {
     const el = content.querySelector("[data-an-cat-trend]");
     if (!el) return;
     const rows = c.series;
+    // 12 periods on the phone: the chart scrolls inside its card (never the page), the newest at the right.
+    const scroller = content.querySelector("[data-chart-scroll]");
+    if (scroller) requestAnimationFrame(() => (scroller.scrollLeft = scroller.scrollWidth));
     const selected = rows.findIndex((s) => s.offset === c.p);
     columnChart(el, {
       data: rows.map((s) => ({
@@ -1199,6 +1233,13 @@ async function renderCategory(view, route, app) {
   on(view, "click", "[data-retry]", (_e, button) => busy(button, () => load({ first: true })));
   on(view, "click", "[data-tx]", (_e, button) => {
     if (idOk(button.dataset.tx)) openTransaction(Number(button.dataset.tx), { onChange: () => life.live() && load() });
+  });
+  // SW-05: 6 or 12 Gehaltsmonate in the Verlauf.
+  on(view, "change", "[data-seg=an-span]", (event) => {
+    const next = spanOf(event.detail?.value);
+    if (!next || next === span()) return;
+    state.span = next;
+    load();
   });
   const onKey = () => {
     ui.lastKey = performance.now();

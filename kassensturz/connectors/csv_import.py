@@ -469,7 +469,8 @@ GENERIC = {
     "debit": ("soll", "debit"),
     "credit": ("haben", "credit"),
     "counterparty": ("zahlungsempfaenger", "empfaenger", "auftraggeber/empfaenger", "auftraggeber", "name", "payee",
-                     "partner name", "gegenkonto name", "merchant", "beguenstigter/zahlungspflichtiger"),
+                     "partner name", "gegenkonto name", "merchant", "beguenstigter/zahlungspflichtiger",
+                     "beguenstigter/auftraggeber"),
     "purpose": ("verwendungszweck", "zweck", "payment reference", "description", "beschreibung", "memo", "notiz", "text"),
     "iban": ("iban", "kontonummer/iban", "account number", "partner iban"),
     "text": ("buchungstext", "umsatzart", "transaction type", "type", "art"),
@@ -666,16 +667,218 @@ def _other_bank(rows: list[list[str]], table: _Table, parsed: ParsedFile) -> Non
         parsed.label = f"{parsed.bank} (CSV)"
 
 
+# -- Finanzguru ---------------------------------------------------------------------------------------------------
+
+FINANZGURU_LABEL = "Finanzguru (CSV)"
+# Finanzguru's categories (folded; the sub-category is looked up first, then the main category) → our taxonomy key.
+# Unknown names give no hint: then Kassensturz's own guess applies, and the owner's rules always win (categorize).
+FINANZGURU_CATEGORIES = {
+    # Wohnen
+    "miete": "miete", "kaltmiete": "miete", "warmmiete": "miete", "nebenkosten": "nebenkosten", "hausgeld": "nebenkosten",
+    "strom": "strom_gas", "gas": "strom_gas", "strom & gas": "strom_gas", "energie": "strom_gas", "heizung": "strom_gas",
+    "internet": "internet_telefon", "internet & telefon": "internet_telefon", "telefon & internet": "internet_telefon",
+    "mobilfunk": "internet_telefon", "handy": "internet_telefon", "telefon": "internet_telefon",
+    "rundfunk": "rundfunk", "rundfunkbeitrag": "rundfunk", "gez": "rundfunk",
+    # Lebensmittel, Essen & Trinken
+    "lebensmittel": "supermarkt", "supermarkt": "supermarkt", "supermaerkte": "supermarkt", "drogerie": "drogerie",
+    "drogerien": "drogerie", "restaurant": "restaurant", "restaurants": "restaurant", "restaurants & cafes": "restaurant",
+    "essen gehen": "restaurant", "fast food": "restaurant", "cafe": "cafe", "cafes": "cafe", "baeckerei": "cafe",
+    "lieferdienst": "lieferdienst", "lieferdienste": "lieferdienst", "essen bestellen": "lieferdienst", "bar": "bar",
+    "bars": "bar", "bars & clubs": "bar", "ausgehen": "bar",
+    # Mobilität
+    "oepnv": "oepnv", "bus & bahn": "oepnv", "nahverkehr": "oepnv", "oeffentliche verkehrsmittel": "oepnv",
+    "fernverkehr": "fernverkehr", "bahn": "fernverkehr", "tanken": "tanken", "tankstelle": "tanken",
+    "kraftstoff": "tanken", "auto": "auto", "kfz": "auto", "parken": "auto", "werkstatt": "auto", "taxi": "sharing",
+    "carsharing": "sharing", "sharing": "sharing", "mietwagen": "sharing",
+    # Shopping
+    "kleidung": "kleidung", "bekleidung": "kleidung", "mode": "kleidung", "schuhe": "kleidung", "elektronik": "elektronik",
+    "technik": "elektronik", "online-shopping": "online", "online shopping": "online", "onlineshopping": "online",
+    "moebel": "einrichtung", "einrichtung": "einrichtung", "baumarkt": "einrichtung", "haushalt": "einrichtung",
+    # Freizeit
+    "streaming": "abos", "abos": "abos", "abonnements": "abos", "musik": "abos", "video": "abos", "sport": "sport",
+    "fitness": "sport", "fitnessstudio": "sport", "kino": "kultur", "kultur": "kultur", "events": "kultur",
+    "konzerte": "kultur", "hobby": "hobby", "hobbys": "hobby", "spiele": "hobby", "gaming": "hobby", "buecher": "medien",
+    "zeitungen": "medien", "zeitschriften": "medien", "medien": "medien",
+    # Reisen
+    "reisen": "urlaub", "urlaub": "urlaub", "hotel": "unterkunft", "hotels": "unterkunft", "unterkunft": "unterkunft",
+    "ferienwohnung": "unterkunft", "flug": "flug", "fluege": "flug",
+    # Gesundheit
+    "apotheke": "apotheke", "arzt": "arzt", "aerzte": "arzt", "zahnarzt": "arzt", "friseur": "pflege",
+    "koerperpflege": "pflege", "pflege": "pflege", "kosmetik": "pflege",
+    # Versicherungen
+    "krankenversicherung": "krankenversicherung", "haftpflicht": "sachversicherung",
+    "haftpflichtversicherung": "sachversicherung", "hausrat": "sachversicherung", "hausratversicherung": "sachversicherung",
+    "kfz-versicherung": "sachversicherung", "autoversicherung": "sachversicherung", "sachversicherung": "sachversicherung",
+    "lebensversicherung": "vorsorge", "berufsunfaehigkeit": "vorsorge", "altersvorsorge": "vorsorge",
+    "rentenversicherung": "vorsorge", "vorsorge": "vorsorge",
+    # Finanzen
+    "bankgebuehren": "bankgebuehren", "gebuehren": "bankgebuehren", "kontofuehrung": "bankgebuehren",
+    "kredit": "kredit", "kredite": "kredit", "darlehen": "kredit", "ratenkredit": "kredit", "leasing": "kredit",
+    "steuern": "steuern", "steuer": "steuern",
+    # Bildung, Familie, Geschenke, Bargeld
+    "bildung": "weiterbildung", "weiterbildung": "weiterbildung", "kurse": "weiterbildung", "studium": "weiterbildung",
+    "kinder": "kinder", "kinderbetreuung": "kinder", "kita": "kinder", "haustier": "haustier", "haustiere": "haustier",
+    "tierbedarf": "haustier", "geschenke": "geschenk", "geschenk": "geschenk", "spenden": "spende", "spende": "spende",
+    "bargeld": "abhebung", "bargeldabhebung": "abhebung", "geldautomat": "abhebung",
+    # Einnahmen
+    "gehalt": "gehalt", "lohn": "gehalt", "lohn & gehalt": "gehalt", "gehalt & lohn": "gehalt", "kindergeld": "staat",
+    "elterngeld": "staat", "rente": "staat", "staatliche leistungen": "staat", "arbeitslosengeld": "staat",
+    "zinsen": "kapitalertrag", "dividenden": "kapitalertrag", "zinsen & dividenden": "kapitalertrag",
+    "kapitalertraege": "kapitalertrag", "erstattung": "erstattung", "erstattungen": "erstattung",
+    "rueckerstattung": "erstattung", "rueckzahlung": "erstattung", "nebeneinkuenfte": "nebeneinkunft",
+    "nebenjob": "nebeneinkunft",
+    # Sparen & eigene Konten
+    "sparen": "sparen", "sparplan": "sparen", "geldanlage": "sparen", "investieren": "sparen", "wertpapiere": "sparen",
+    "depot": "sparen", "umbuchung": "umbuchung", "umbuchungen": "umbuchung", "eigene konten": "umbuchung",
+    "kreditkarte": "kreditkartenabrechnung", "kreditkartenabrechnung": "kreditkartenabrechnung",
+}
+# The bank from the first word(s) of „Name Referenzkonto“ (folded) → the name Kassensturz uses everywhere.
+FINANZGURU_BANKS = (
+    ("deutsche bank", "Deutsche Bank"), ("trade republic", "Trade Republic"), ("ing-diba", "ING"), ("ing", "ING"),
+    ("dkb", "DKB"), ("sparkasse", "Sparkasse"), ("comdirect", "comdirect"), ("n26", "N26"),
+    ("commerzbank", "Commerzbank"), ("postbank", "Postbank"), ("consorsbank", "Consorsbank"),
+    ("volksbank", "Volksbank"), ("raiffeisenbank", "Volksbank"), ("hypovereinsbank", "HypoVereinsbank"),
+    ("targobank", "Targobank"), ("santander", "Santander"), ("revolut", "Revolut"), ("c24", "C24"),
+    ("tomorrow", "Tomorrow"), ("1822direkt", "1822direkt"), ("norisbank", "norisbank"), ("bunq", "bunq"),
+)
+_FG_SAVINGS = re.compile(r"tagesgeld|extra-?konto|sparkonto|sparbuch|festgeld")
+_FG_CREDIT = re.compile(r"kreditkarte|\bvisa\b|mastercard|\bamex\b|american express")
+
+
+def _is_finanzguru(row: list[str]) -> bool:
+    folded = {fold(cell).rstrip(":") for cell in row}
+    payee = any(name in folded for name in ("beguenstigter/auftraggeber", "begunstigter/auftraggeber"))
+    return "referenzkonto" in folded and "analyse-hauptkategorie" in folded and payee
+
+
+def _finanzguru_hint(main: str, sub: str, transfer: bool) -> Optional[str]:
+    if transfer:
+        return "sparen" if fold(main) == "sparen" else "umbuchung"
+    return FINANZGURU_CATEGORIES.get(fold(sub)) or FINANZGURU_CATEGORIES.get(fold(main))
+
+
+def _finanzguru_bank(name: str) -> Optional[str]:
+    folded = fold(name)
+    for prefix, bank in FINANZGURU_BANKS:
+        if folded == prefix or folded.startswith(prefix + " ") or folded.startswith(prefix + "-"):
+            return bank
+    return None
+
+
+def _finanzguru(rows: list[list[str]], start: int) -> list[ParsedFile]:
+    """A Finanzguru export: one ParsedFile per Referenzkonto, in the order the accounts first appear."""
+    header = rows[start]
+    names = ("buchungstag", "referenzkonto", "name referenzkonto", "betrag", "kontostand", "waehrung",
+             "beguenstigter/auftraggeber", "iban beguenstigter/auftraggeber", "verwendungszweck", "e-ref",
+             "mandatsreferenz", "glaeubiger-id", "analyse-hauptkategorie", "analyse-unterkategorie", "analyse-umbuchung")
+    col = {name: _col(header, name) for name in names}
+    if col["beguenstigter/auftraggeber"] is None:  # spellings without the umlaut transliteration
+        col["beguenstigter/auftraggeber"] = _col(header, "begunstigter/auftraggeber")
+        col["iban beguenstigter/auftraggeber"] = _col(header, "iban begunstigter/auftraggeber")
+    if col["glaeubiger-id"] is None:
+        col["glaeubiger-id"] = _col(header, "glaubiger-id", "glaeubiger id")
+    parts: dict[str, ParsedFile] = {}
+    newest: dict[str, tuple[str, int]] = {}
+    unread = 0
+    for row in rows[start + 1:]:
+        if not any(row) or row == header:
+            continue
+        day = parse_date(_cell(row, col["buchungstag"]))
+        cents = parse_amount(_cell(row, col["betrag"]))
+        reference = normalize_iban(_cell(row, col["referenzkonto"]))
+        if not day or cents is None or not reference:
+            unread += 1
+            continue
+        part = parts.get(reference)
+        if part is None:
+            name = squash(_cell(row, col["name referenzkonto"]))[:80]
+            folded = fold(name)
+            kind = "savings" if _FG_SAVINGS.search(folded) else ("credit" if _FG_CREDIT.search(folded) else "giro")
+            iban = reference if re.fullmatch(r"[A-Z]{2}\d{2}[A-Z0-9]{10,30}", reference) else None
+            part = parts[reference] = ParsedFile("finanzguru", FINANZGURU_LABEL, account_type=kind, iban=iban,
+                                                 name=name or None, bank=_finanzguru_bank(name))
+            if iban is None:
+                part.card_last4 = _last4(reference)
+        transfer = fold(_cell(row, col["analyse-umbuchung"])) == "ja"
+        counter_iban = normalize_iban(_cell(row, col["iban beguenstigter/auftraggeber"]))
+        part.transactions.append({
+            "booking_date": day, "value_date": day, "amount_cents": cents,
+            "currency": (_cell(row, col["waehrung"]) or "EUR")[:3].upper(),
+            "counterparty": _cell(row, col["beguenstigter/auftraggeber"]),
+            "counterparty_iban": counter_iban if re.match(r"^[A-Z]{2}\d{2}", counter_iban) else None,
+            "purpose": _cell(row, col["verwendungszweck"]), "booking_text": "",
+            "e2e_ref": _cell(row, col["e-ref"]) or None, "mandate_ref": _cell(row, col["mandatsreferenz"]) or None,
+            "creditor_id": _cell(row, col["glaeubiger-id"]) or None,
+            "category_hint": _finanzguru_hint(_cell(row, col["analyse-hauptkategorie"]),
+                                              _cell(row, col["analyse-unterkategorie"]), transfer),
+            "status": "booked",
+        })
+        balance = parse_amount(_cell(row, col["kontostand"])) if _cell(row, col["kontostand"]) else None
+        # The newest row of the account that has a Kontostand (the first one of that day in the file's order).
+        if balance is not None and (reference not in newest or day > newest[reference][0]):
+            newest[reference] = (day, balance)
+    for reference, (day, balance) in newest.items():
+        parts[reference].balance_date, parts[reference].balance_cents = day, balance
+    out = list(parts.values())
+    if out and unread:
+        out[0].unread += unread
+    amounts = [abs(t["amount_cents"]) for part in out for t in part.transactions]
+    if any(a > MAX_AMOUNT_CENTS for a in amounts):
+        raise ValueError(NOT_AMOUNTS)
+    return out
+
+
 def parse_csv(data: bytes, filename: str = "") -> ParsedFile:
+    """One export of one account. A Finanzguru export with several accounts: use `parse_csv_parts`; here its first
+    account only (with a warning)."""
+    parts = parse_csv_parts(data, filename)
+    if len(parts) > 1:
+        parts[0].warnings.append("Diese Datei enthält mehrere Konten.")
+    return parts[0]
+
+
+def parse_csv_parts(data: bytes, filename: str = "") -> list[ParsedFile]:
+    """Every account of an export: one ParsedFile for the single-account formats, one per Referenzkonto for a
+    Finanzguru export (api-contract §3.15). Never empty."""
     try:
-        return _parse(data, filename)
+        return _parse_parts(data, filename)
     except csv.Error:
         raise ValueError(UNREADABLE) from None
 
 
-def _parse(data: bytes, filename: str) -> ParsedFile:
+def _finish(parsed: ParsedFile, lost: int) -> ParsedFile:
+    if parsed.card and not parsed.name:
+        parsed.name = "Kreditkarte"
+    if parsed.card and not parsed.card_last4:
+        parsed.card_last4 = _last4(parsed.card)
+    for tx in parsed.transactions:
+        tx["counterparty"] = squash(tx.get("counterparty"))
+        tx["purpose"] = squash(tx.get("purpose"))
+    lost += parsed.unread
+    if lost:
+        parsed.warnings.append(f"{lost} Zeilen konnten nicht gelesen werden." if lost > 1 else
+                               "1 Zeile konnte nicht gelesen werden.")
+    if not parsed.transactions and not parsed.warnings:
+        parsed.warnings.append("Die Datei enthält keine erkennbaren Buchungen.")
+    return parsed
+
+
+def _parse_parts(data: bytes, filename: str) -> list[ParsedFile]:
     text = decode(data)
     table = _Table(text)
+    rows = table.rows
+    start = next((index for index, row in enumerate(rows[:40]) if _is_finanzguru(row)), None)
+    if start is not None:
+        table.settle(start)
+        parts = _finanzguru(table.rows, start)
+        if not parts:
+            return [_finish(ParsedFile("finanzguru", FINANZGURU_LABEL), table.lost)]
+        return [_finish(part, table.lost if index == 0 else 0) for index, part in enumerate(parts)]
+    return [_parse(data, filename, table)]
+
+
+def _parse(data: bytes, filename: str, table: Optional[_Table] = None) -> ParsedFile:
+    table = table or _Table(decode(data))
     rows = table.rows
     if (start := _header_index(rows, "buchungsdatum", "zahlungsempf", "betrag")) is not None:
         parsed = ParsedFile("dkb_giro", "DKB Konto (CSV)", bank="DKB")
@@ -710,17 +913,4 @@ def _parse(data: bytes, filename: str) -> ParsedFile:
     else:
         parsed = ParsedFile("generic", f"CSV {filename}".strip())
         _other_bank(rows, table, parsed)
-    if parsed.card and not parsed.name:
-        parsed.name = "Kreditkarte"
-    if parsed.card and not parsed.card_last4:
-        parsed.card_last4 = _last4(parsed.card)
-    for tx in parsed.transactions:
-        tx["counterparty"] = squash(tx.get("counterparty"))
-        tx["purpose"] = squash(tx.get("purpose"))
-    lost = table.lost + parsed.unread
-    if lost:
-        parsed.warnings.append(f"{lost} Zeilen konnten nicht gelesen werden." if lost > 1 else
-                               "1 Zeile konnte nicht gelesen werden.")
-    if not parsed.transactions and not parsed.warnings:
-        parsed.warnings.append("Die Datei enthält keine erkennbaren Buchungen.")
-    return parsed
+    return _finish(parsed, table.lost)

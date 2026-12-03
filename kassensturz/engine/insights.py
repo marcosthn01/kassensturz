@@ -16,19 +16,18 @@ from __future__ import annotations
 
 import json
 import re
-import statistics
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 
 from ..db import Database, utcnow
 from . import recurring
-from .analysis import Classifier, first_booking, load_transactions, summarize
+from .analysis import Classifier, UnusualSpending, first_booking, load_transactions, summarize
 from .budgets import budget_status
 from .forecast import build_forecast, current_period, periods_before, salary_contract, salary_late
 from .goals import list_goals
 from .taxonomy import HABIT_CATEGORIES, Categories
-from .text import (add_months, alnum_key, format_day_de, format_eur, format_eur_whole, mask_ibans_in_text, month_name_de,
-                   subject_text, to_date)
+from .text import (account_label, add_months, alnum_key, format_day_de, format_eur, format_eur_whole, mask_ibans_in_text,
+                   month_name_de, subject_text, to_date)
 
 MONTHS_DE = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"]
 # Conditions that disappear as soon as they no longer hold.
@@ -164,7 +163,7 @@ def _low_balance(db: Database, today: date, add) -> None:
         first = since.get(key) if isinstance(since.get(key), str) else today.isoformat()
         kept[key] = first
         add(f"low_balance:{account['id']}:{first}", "low_balance", "warn", f"Kontostand unter {format_eur_whole(threshold)}",
-            f"Kontostand {format_eur(account['balance_cents'])}.", to_date(first), subject=account["name"],
+            f"Kontostand {format_eur(account['balance_cents'])}.", to_date(first), subject=account_label(account["name"]),
             account_id=account["id"], amount_cents=account["balance_cents"])
     if kept != since:
         db.set_setting("low_balance_since", kept)
@@ -375,28 +374,20 @@ def generate(db: Database, today: Optional[date] = None, now: Optional[datetime]
                 to_date(last["booking_date"]), subject=a["merchant"], transaction_ids=[t["id"] for t in cluster],
                 amount_cents=a["amount_cents"], **link)
 
-    # Unusually large spending: far above what this category usually costs.
-    history = load_transactions(db, today - timedelta(days=365), today - timedelta(days=15))
-    by_category: dict[int, list[int]] = {}
-    for t in history:
-        if t["amount_cents"] < 0 and classifier.kind(t) == "expense":
-            by_category.setdefault(t["category_id"], []).append(-t["amount_cents"])
+    # Unusually large spending: far above what this category usually costs (one rule with the pace, ST-10).
+    rule = UnusualSpending(db, today, classifier)
     unusual = []
-    everything = [v for values in by_category.values() for v in values]
     for t in recent:
         if t["amount_cents"] >= 0 or t["contract_id"] or classifier.kind(t) != "expense" or (today - to_date(t["booking_date"])).days > 14:
             continue
-        values = by_category.get(t["category_id"], [])
-        if len(values) >= 5:
-            typical = statistics.median(values)
-            if -t["amount_cents"] >= max(4 * typical, 10000):
-                unusual.append((t, typical))
-        elif everything and -t["amount_cents"] >= 25000:
-            # Hardly any history in this category: compare with spending overall.
-            unusual.append((t, statistics.median(everything)))
-    for t, typical in sorted(unusual, key=lambda x: x[0]["amount_cents"])[:3]:
+        found = rule.check(t)
+        if found is not None:
+            unusual.append((t, *found))
+    for t, typical, in_category in sorted(unusual, key=lambda x: x[0]["amount_cents"])[:3]:
+        # Say what was compared (ST-11): the category's usual bookings, or (hardly any history there) all spending.
+        compared = "sonst meist um" if in_category else "deine Ausgaben liegen sonst meist um"
         add(f"unusual:{t['id']}", "unusual", "info", "Größere Ausgabe",
-            f"{format_eur(-t['amount_cents'])} für {classifier.categories.name(t['category_id'])} – sonst meist um "
+            f"{format_eur(-t['amount_cents'])} für {classifier.categories.name(t['category_id'])} – {compared} "
             f"{format_eur_whole(int(typical))}.",
             to_date(t["booking_date"]), subject=t["merchant"], transaction_ids=[t["id"]], amount_cents=t["amount_cents"])
 
@@ -444,7 +435,7 @@ def generate(db: Database, today: Optional[date] = None, now: Optional[datetime]
     # Overdrawn accounts and the Kontowecker.
     for account in db.all("SELECT * FROM accounts WHERE hidden=0 AND type='giro' AND balance_cents<0"):
         add(f"overdrawn:{account['id']}", "overdrawn", "alert", "Konto im Minus",
-            f"Kontostand {format_eur(account['balance_cents'])}. Dispozinsen sind teuer.", today, subject=account["name"],
+            f"Kontostand {format_eur(account['balance_cents'])}. Dispozinsen sind teuer.", today, subject=account_label(account["name"]),
             account_id=account["id"], amount_cents=account["balance_cents"])
     _low_balance(db, today, add)
 

@@ -92,22 +92,30 @@ meldet verbotene Änderungen.
 ## Einrichten
 
 Die einzige echte Installation ist **Kassensturz auf deinem Mac, das iPhone über Tailscale**. Die Anleitung mit
-jedem Klick steht in **[docs/mac-einrichtung.md](docs/mac-einrichtung.md)**. Kurzfassung:
+jedem Klick steht in **[docs/mac-einrichtung.md](docs/mac-einrichtung.md)**. Erst alles am Mac, dann das iPhone –
+dann siehst du beim ersten Öffnen schon deine echten Zahlen. Kurzfassung:
 
-1. Am Mac FileVault einschalten. Tailscale auf Mac und iPhone installieren, beide mit demselben Konto. In der
-   Tailscale-Verwaltung HTTPS einschalten und, dringend empfohlen, Tailnet Lock. (Geht Tailnet Lock bei dir nicht,
-   fragt dich die Einrichtung einmal, ob es ohne weitergehen soll; Kassensturz merkt sich das, und die Selbstprüfung
-   zeigt es gelb an.)
+1. Am Mac FileVault einschalten. Tailscale auf Mac und iPhone installieren, beide mit demselben Konto (steht das
+   iPhone in der Tailscale-Verwaltung auf „Needs approval“: freigeben). In der Tailscale-Verwaltung HTTPS einschalten
+   und, dringend empfohlen, Tailnet Lock. (Geht Tailnet Lock bei dir nicht, fragt dich die Einrichtung einmal, ob es
+   ohne weitergehen soll; Kassensturz merkt sich das, und die Selbstprüfung zeigt es gelb an.)
 2. `install-mac.command` herunterladen und im Terminal starten. Es installiert Kassensturz nach
    `~/Kassensturz-Programm` und führt dich durch die Einrichtung (Geräte, Passwort, Hintergrunddienst).
 3. In einem neuen Terminal-Fenster `kassensturz check`: Am Ende soll „Alles in Ordnung.“ stehen. Eine Zeile mit
    „…“ wird gerade noch geprüft (direkt nach dem Start); dann ein paar Minuten später noch einmal.
-4. Auf dem iPhone die angezeigte Adresse in Safari öffnen und zum Home-Bildschirm hinzufügen.
-5. DKB verbinden: am Mac `kassensturz bank` (siehe unten).
+4. DKB vorbereiten, noch am Mac: `kassensturz bank` und die Application bei Enable Banking (siehe unten, Punkte 1–3).
+5. Erst jetzt das iPhone: die angezeigte Adresse in Safari öffnen, zum Home-Bildschirm hinzufügen, dort öffnen.
+   Bei „Willkommen bei Kassensturz“ „Konto verbinden“ tippen und den Lesezugriff bei der DKB erlauben.
+
+**Keine Version da?** Sagt das Installationsprogramm „Es gibt noch keine freigegebene Version“: Öffne
+https://github.com/marcosthn01/kassensturz/releases/new?tag=v1.0.0&target=main&title=Kassensturz%201.0.0, melde dich bei
+GitHub an und tippe „Publish release“. Dann das Installationsprogramm noch einmal starten.
 
 Voraussetzungen: macOS 12 oder neuer, FileVault an, Tailscale (die Standalone-Version von tailscale.com), ein iPhone.
 Kassensturz läuft im Hintergrund, auch nach einem Neustart, solange du am Mac angemeldet bist. Ist der Mac aus oder im
-Ruhezustand, ist Kassensturz nicht erreichbar.
+Ruhezustand, ist Kassensturz nicht erreichbar. **MacBook:** aufgeklappt und am Strom lassen; das Display darf
+ausgehen. Zugeklappt schläft er, dann erreichst du Kassensturz unterwegs nicht, und es gibt keinen Abruf und keine
+Sicherung.
 
 | Ordner | Inhalt |
 |---|---|
@@ -162,8 +170,10 @@ direkt aufs Girokonto, da fehlt nichts.
 
 ### CSV-Dateien (DKB-Visa, ältere Umsätze, andere Banken)
 
-Im Online-Banking beim Konto oder der Karte → Umsätze → Zeitraum wählen → als CSV herunterladen. In Kassensturz unter
-Einstellungen → Import & Export hochladen. Konto, Kontostand und doppelte Buchungen erkennt Kassensturz selbst.
+Am iPhone in Safari bei der Bank (beim Konto oder der Karte → Umsätze → Zeitraum wählen) als CSV herunterladen und in
+„Dateien“ sichern, dann in Kassensturz › Einstellungen › Import & Export wählen. Am Mac geladen? Per AirDrop ans
+iPhone. (Am Mac selbst öffnet sich Kassensturz nicht: Nur die freigegebenen Geräte kommen heran, normalerweise dein
+iPhone.) Konto, Kontostand und doppelte Buchungen erkennt Kassensturz selbst.
 Getestet mit den CSV-Dateien von DKB (auch den Formaten vor 2023), Trade Republic, ING, Sparkasse, comdirect, N26,
 Volksbank, Commerzbank, Postbank, Deutsche Bank und Consorsbank. Prüfe nach dem Import die Beträge.
 
@@ -226,7 +236,7 @@ Kassensturz immer verdeckt ab; beim Tippen erscheint nichts. `kassensturz --help
 | Befehl | Wofür |
 |---|---|
 | `kassensturz setup` | Einrichtung, auch erneut, wenn sich etwas geändert hat (`--tcp`: Anschluss 48484 statt Datei-Verbindung) |
-| `kassensturz check` | Selbstprüfung: was in Ordnung ist und was du tun musst |
+| `kassensturz check` | Selbstprüfung: was du tun musst, alles andere zusammengefasst (`kassensturz check --alle`: jede Prüfung einzeln) |
 | `kassensturz bank` | Enable Banking einrichten (`--weitere`, `--neuer-schluessel`) |
 | `kassensturz geraete` | freigegebene Geräte zeigen; `geraete hinzufuegen`, `geraete entfernen <name>` |
 | `kassensturz umstieg` | Umstiegs-Liste zeigen; `umstieg erledigt` hakt Punkte ab |
@@ -250,10 +260,12 @@ Dazu die Dateien zum Doppelklicken: `install-mac.command` (einrichten), `update-
 
 ## Updates
 
-`update-mac.command` öffnen (oder `kassensturz update`). Es holt die neueste Version über HTTPS von GitHub. Deine
-**installierte** Version prüft die neue, bevor irgendetwas davon läuft, und zeigt dir, was sich ändert. Erst wenn du
-genau `ja` tippst, wird sie installiert, Kassensturz neu gestartet und die Selbstprüfung gemacht. Die bisherige Version
-bleibt aufbewahrt; zurück geht es mit `kassensturz update --zurueck`. Ältere Versionen installiert es nie.
+Einmal im Monat `update-mac.command` öffnen (oder `kassensturz update`). Es holt die neueste Version über HTTPS von
+GitHub. Deine **installierte** Version prüft die neue, bevor irgendetwas davon läuft, und zeigt dir, was neu ist (aus
+der Datei `CHANGES.txt` der neuen Version) und was die Prüfung gefunden hat. Hast du das Update erwartet, tippst du
+genau `ja`: Dann wird es installiert, Kassensturz neu gestartet und die Selbstprüfung gemacht. Die bisherige Version
+bleibt aufbewahrt; zurück geht es mit `kassensturz update --zurueck`. Ältere Versionen installiert es nie. Hast du
+60 Tage nicht nachgeschaut, erinnert dich `kassensturz check` mit einem Tipp.
 
 Nie: fremde `.command`-Dateien öffnen, eine ZIP-Datei über den Programmordner entpacken oder eine alte
 Kassensturz-Version starten.

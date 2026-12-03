@@ -7,7 +7,7 @@ Terminal (``kassensturz notfall``). Each step runs on its own and reports its ow
    accounts. Needs the vault key: with a locked vault the result is ``not_revoked`` (unless no
    connection holds a consent, then ``no_session``). ``none`` when there is no bank connection.
 2. ``sessions`` and ``push``: every session and every push device.
-3. ``wallet``: a new Apple-Pay link token (only its hash is stored; the old link stops working).
+3. ``wallet``: the Apple-Pay link ends (its hash is deleted; the owner makes a new one when he needs it).
 4. ``vault`` and ``keychain``: the key is dropped from memory and the keychain item deleted.
 5. ``remote_lock``: ``settings.remote_lock = {since, by}``. Every request then gets 423, except
    ``/api/emergency/bank``.
@@ -24,9 +24,7 @@ the only data endpoint answered during the lock, or ``kassensturz notfall``). ``
 
 from __future__ import annotations
 
-import hashlib
 import logging
-import secrets
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -54,11 +52,24 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def rotate_wallet_token(db: Database) -> None:
-    """The Apple-Pay link stops working: a fresh token nobody has seen, stored only as its hash."""
+WALLET_REVOKED = "wallet_link_revoked_at"
+
+
+def end_wallet_link(db: Database) -> bool:
+    """The Apple-Pay link stops working (OWN-02): its hash is deleted — no new hidden link is made, so a fresh install
+    and a revoked link both have none (`GET /api/wallet` → `has_link: false`). When a link existed, the moment is kept
+    in `wallet_link_revoked_at` (UTC). Returns whether a link existed. Joins an outer transaction."""
     with db.transaction():
-        db.execute("DELETE FROM settings WHERE key='wallet_token'")
-        db.set_setting("wallet_token_hash", hashlib.sha256(secrets.token_urlsafe(24).encode("ascii")).hexdigest())
+        existed = bool(db.scalar("SELECT 1 FROM settings WHERE key IN ('wallet_token_hash', 'wallet_token') LIMIT 1"))
+        db.execute("DELETE FROM settings WHERE key IN ('wallet_token', 'wallet_token_hash')")
+        if existed:
+            db.set_setting(WALLET_REVOKED, _now())
+    return existed
+
+
+def rotate_wallet_token(db: Database) -> None:
+    """The Apple-Pay link stops working (Notfall-Sperre, „Überall abmelden“): see `end_wallet_link`."""
+    end_wallet_link(db)
 
 
 def logout_everywhere(db: Database, security: Security, *, rotate_wallet: bool = True) -> dict:

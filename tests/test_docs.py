@@ -76,6 +76,10 @@ README = ROOT / "README.md"
 APP_LABELS = [
     (GUIDE, "„Lesezugriff bei der Bank erlauben“", "Lesezugriff bei der Bank erlauben"),
     (GUIDE, "„Weiter zur DKB“", "Weiter zur ${bank}"),
+    (GUIDE, "„Willkommen bei Kassensturz“", "Willkommen bei Kassensturz"),
+    (GUIDE, "„Konto verbinden“", ">Konto verbinden<"),
+    (GUIDE, "(oder „Später“)", 'data-welcome="later">Später<'),
+    (GUIDE, "„DKB ist eingerichtet“", "${b.name} ist eingerichtet"),
     (GUIDE, "„Zur DKB“", "Zur ${bank}</a>"),
     (GUIDE, "„Lesezugriff erneuern“", "\"Lesezugriff erneuern\""),
     (GUIDE, "„Link erstellen“", "\"Link erstellen\""),
@@ -138,3 +142,48 @@ def test_owner_docs_name_existing_app_labels(doc, label, code):
 def test_owner_guide_names_existing_terminal_texts(text):
     assert f"„{text}“" in _folded(GUIDE), f"the guide no longer quotes {text!r}"
     assert text in _python_and_scripts(), f"the guide quotes {text!r}, but no Terminal command prints it"
+
+
+def test_terminal_app_and_guide_use_the_same_words():
+    """OWN-17: „Control Panel (Kontrollzentrum)“ once, then „Control Panel“; „Passwort generieren“; the guide's step
+    number instead of a docs/ path; step 9 and 13 of the guide as the app shows them."""
+    from types import SimpleNamespace
+
+    from kassensturz import cli_bank, cli_yahoo
+
+    guide_text = GUIDE.read_text(encoding="utf-8")
+    guide = _folded(GUIDE)
+    assert "### 18. Belege aus deinem Yahoo-Postfach" in guide_text
+    assert "in der Anleitung, Schritt 18" in cli_yahoo.HOW_TO and "docs/" not in cli_yahoo.HOW_TO
+    assert "„Passwort generieren“" in cli_yahoo.HOW_TO and "**Passwort generieren**" in guide
+    lines = []
+    cli_bank._Setup.instructions(SimpleNamespace(say=lines.append, redirect="https://x/api/eb/callback"), None)
+    text = "\n".join(lines)
+    assert text.count("Kontrollzentrum") == 1 and "Control Panel (Kontrollzentrum)" in text
+    source = (ROOT / "kassensturz" / "cli_bank.py").read_text(encoding="utf-8")
+    assert "Application-ID aus dem Control Panel" in source and "Enable-Banking-Kontrollzentrum" not in source
+    assert "**Control Panel** (Kontrollzentrum)" in guide and guide.count("Kontrollzentrum") == 1
+    assert "Passwort bestätigen, falls Kassensturz fragt" in guide
+    assert "✓ Du siehst „Willkommen bei Kassensturz“ – tippe „Konto verbinden“ (oder „Später“)." in guide
+
+
+def test_the_guide_puts_the_bank_at_the_mac_before_the_iphone():
+    """OWN-01: Teil 1–3 at the Mac (the DKB key and application included), then the iPhone; no sample data on the
+    real installation; the missing-release paragraph right at step 7 (lead decision 1)."""
+    text = GUIDE.read_text(encoding="utf-8")
+    order = [text.index(h) for h in ("## Teil 1:", "## Teil 2:", "## Teil 3: DKB vorbereiten (Mac", "### 9. Schlüssel",
+                                      "### 11. Application-ID", "## Teil 4: iPhone", "### 12. Kassensturz auf den Home",
+                                      "### 13. Freigabe", "## Teil 5:")]
+    assert order == sorted(order)
+    assert "Erst Teil 1–3 am Mac, dann das iPhone (Teil 4) – dann siehst du beim ersten Öffnen schon" in _folded(GUIDE)
+    assert "Beispieldaten" not in text
+    release = ("https://github.com/marcosthn01/kassensturz/releases/new?tag=v1.0.0&target=main&title=Kassensturz%201.0.0, "
+               "melde dich bei GitHub an und tippe „Publish release“")
+    step7 = _folded(GUIDE).split("### 7.")[1].split("### 8.")[0]
+    assert release in step7 and release in _folded(README)
+    assert "Needs approval" in _folded(GUIDE).split("### 4.")[1].split("### 5.")[0]
+    assert "Needs approval" in _folded(GUIDE).split("**Neues iPhone:**")[1]
+    lid = ("MacBook: aufgeklappt und am Strom lassen; das Display darf ausgehen. Zugeklappt schläft er, dann erreichst du "
+           "Kassensturz unterwegs nicht, und es gibt keinen Abruf und keine Sicherung.")
+    assert lid in _folded(GUIDE).replace("> ", "").replace("**", "") and lid in _folded(README).replace("**", "")
+    assert "Per AirDrop ans iPhone" in _folded(GUIDE) and "Per AirDrop ans iPhone" in _folded(README)

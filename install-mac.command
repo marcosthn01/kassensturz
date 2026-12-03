@@ -442,7 +442,7 @@ main() {
 
   REPO_URL="https://github.com/marcosthn01/kassensturz.git"
   TAGS_URL="https://api.github.com/repos/marcosthn01/kassensturz/tags?per_page=100"
-  NO_RELEASE="Es gibt noch keine freigegebene Version von Kassensturz. Wer das Projekt auf GitHub verwaltet, gibt sie einmal frei: github.com/marcosthn01/kassensturz/releases/new?tag=v1.0.0&target=main öffnen und „Publish release“ klicken. Danach diese Datei noch einmal öffnen."
+  NO_RELEASE="Es gibt noch keine freigegebene Version von Kassensturz. Öffne https://github.com/marcosthn01/kassensturz/releases/new?tag=v1.0.0&target=main&title=Kassensturz%201.0.0, melde dich bei GitHub an und tippe „Publish release“. Dann das Installationsprogramm noch einmal starten."
   UV_VERSION="0.11.32"
   UV_SHA256_ARM64="ed336d0ba49db8ef89b2b41fffa372ce63bd032f22a56f001c265891aec32829"
   UV_SHA256_X86_64="77f5ca26c0de20e992a3677a174fe1121ee25c36f9b1434a863f75bf077a05eb"

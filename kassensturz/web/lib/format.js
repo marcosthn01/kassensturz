@@ -16,6 +16,15 @@ const timeFormat = new Intl.DateTimeFormat("de-DE", { hour: "numeric", minute: "
 
 export const MONTHS = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"];
 export const MONTHS_SHORT = ["Jan", "Feb", "Mär", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dez"];
+// The short month as German writes it on its own (D16): the same table as the server's `label_short` of the
+// Verlauf (engine/text.py MONTHS_SHORT_DE). Fixed, because Intl's stand-alone form drops the dot („Jan").
+const MONTHS_ABBR = ["Jan.", "Feb.", "März", "Apr.", "Mai", "Juni", "Juli", "Aug.", "Sept.", "Okt.", "Nov.", "Dez."];
+
+/** „Jan.", „Juli", „Sept." for "2026-01" or "2026-01-15"; "" for anything else. */
+export function monthShortDE(value) {
+  const m = Number(String(value ?? "").slice(5, 7));
+  return /^\d{4}-\d{2}/.test(String(value ?? "")) && m >= 1 && m <= 12 ? MONTHS_ABBR[m - 1] : "";
+}
 export const WEEKDAYS = ["Sonntag", "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag"];
 // Fixed table: some ICU builds drop the dot ("Sa" instead of "Sa.").
 const WEEKDAYS_SHORT = ["So.", "Mo.", "Di.", "Mi.", "Do.", "Fr.", "Sa."];
@@ -24,29 +33,40 @@ const isNumber = (value) => typeof value === "number" && Number.isFinite(value);
 // Intl writes a hyphen-minus; the UI uses the real minus sign everywhere.
 const minus = (text) => text.replace("-", MINUS);
 
+// A negative zero (−0, or an amount that rounds to it) is written as plain „0" – never „−0,00 €" (QA-09).
+const plainZero = (value) => (Object.is(value, -0) ? 0 : value);
+const zeroText = (text) => text.replace(/^-(?=0(?:,0+)?\s?€$)/, "");
+
 /** 123456 -> "1.234,56 €" ; sign: true adds "+" for positive values. */
 export function eur(cents, { sign = false, round = false } = {}) {
   if (!isNumber(cents)) return "–";
-  const text = minus((round ? eurRound : eurFormat).format(cents / 100));
+  const text = minus(zeroText((round ? eurRound : eurFormat).format(plainZero(cents) / 100)));
   return sign && cents > 0 ? `+${text}` : text;
 }
 
 /** Whole euros for sentences, tiles, section headers: "1.991 €" (sign: "+1.991 €" for income). */
 export function eurWhole(cents, { sign = false } = {}) {
   if (!isNumber(cents)) return "–";
-  const text = minus(eurRound.format(Math.round(cents / 100)));
+  const text = minus(zeroText(eurRound.format(Math.round(cents / 100) || 0)));
   return sign && cents > 0 ? `+${text}` : text;
 }
 
-/** Axis ticks: "4.000 €", from 10.000 € on "28 Tsd. €". */
+/** One unit of an axis: „1,5 Mio. €", „28 Tsd. €" (one decimal below 100 of the unit, none above). */
+function axisUnit(value, size, word) {
+  const scaled = value / size;
+  const text = Math.abs(scaled) >= 100 ? numFormat.format(Math.round(scaled) || 0) : numFormat1.format(plainZero(Math.round(scaled * 10) / 10) || 0);
+  return minus(`${text}${NBSP}${word}${NBSP}€`);
+}
+
+/** Axis ticks: „0 €", „4.000 €", from 10.000 € on „28 Tsd. €", from 1 Mio. on „1,5 Mio. €", then „2 Mrd. €" (QA-05). */
 export function eurAxis(cents) {
   if (!isNumber(cents)) return "–";
   const value = cents / 100;
-  if (Math.abs(value) >= 10000) {
-    const thousands = Math.abs(value) >= 100000 ? numFormat.format(Math.round(value / 1000)) : numFormat1.format(value / 1000);
-    return minus(`${thousands}${NBSP}Tsd.${NBSP}€`);
-  }
-  return minus(eurRound.format(value));
+  const size = Math.abs(value);
+  if (size >= 1e9) return axisUnit(value, 1e9, "Mrd.");
+  if (size >= 1e6) return axisUnit(value, 1e6, "Mio.");
+  if (size >= 10000) return axisUnit(value, 1000, "Tsd.");
+  return minus(zeroText(eurRound.format(plainZero(value))));
 }
 
 /** Compact for axes and tight spots: 1.234 € / 12,3 Tsd. € (compat; new code uses eurAxis). */
@@ -83,15 +103,32 @@ export function isoDate(date) {
   return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())}`;
 }
 
-/** Today as "YYYY-MM-DD" (local time). */
-export function todayISO() {
-  return isoDate(new Date());
+// The Mac's day (GET /api/onboarding `today`, QA-19): „Heute", „Gestern" and „in 3 Tagen" follow the day on
+// the Mac, so the phone in another time zone never calls the Mac's today „Morgen". Kept with the phone's day
+// it was read on: when the phone's day moves on (midnight), the Mac's day moves on with it.
+let macDay = null;
+
+/** Set the Mac's today ("YYYY-MM-DD"); anything else goes back to the phone's own date. */
+export function setToday(iso) {
+  const text = typeof iso === "string" ? iso.trim() : "";
+  macDay = /^\d{4}-\d{2}-\d{2}$/.test(text) && isoDate(parseISO(text)) === text ? { mac: text, phone: isoDate(new Date()) } : null;
 }
 
+/** Today as "YYYY-MM-DD": the Mac's day when known (setToday), else the phone's local date. */
+export function todayISO() {
+  const phone = isoDate(new Date());
+  if (!macDay) return phone;
+  if (phone === macDay.phone) return macDay.mac;
+  const shift = Math.round((parseISO(phone) - parseISO(macDay.phone)) / 86400000);
+  const day = parseISO(macDay.mac);
+  day.setDate(day.getDate() + shift);
+  return isoDate(day);
+}
+
+const thisYear = () => Number(todayISO().slice(0, 4));
+
 function daysFromToday(iso) {
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  return Math.round((parseISO(iso) - today) / 86400000);
+  return Math.round((parseISO(iso) - parseISO(todayISO())) / 86400000);
 }
 
 function validDate(iso) {
@@ -109,7 +146,7 @@ export function dateDE(iso) {
 export function dateShort(iso) {
   if (!validDate(iso)) return "–";
   const d = parseISO(iso);
-  const sameYear = d.getFullYear() === new Date().getFullYear();
+  const sameYear = d.getFullYear() === thisYear();
   return `${d.getDate()}.${NBSP}${MONTHS_SHORT[d.getMonth()]}${sameYear ? "" : NBSP + d.getFullYear()}`;
 }
 
@@ -120,7 +157,7 @@ export function dateShort(iso) {
 export function dateShortDE(iso) {
   if (!validDate(iso)) return "–";
   const d = parseISO(iso);
-  return (d.getFullYear() === new Date().getFullYear() ? dayMonth : dayMonthYear).format(d).replace(/ /g, NBSP);
+  return (d.getFullYear() === thisYear() ? dayMonth : dayMonthYear).format(d).replace(/ /g, NBSP);
 }
 
 /** Within ±7 days relative ("heute", "morgen", "übermorgen", "in 3 Tagen", "gestern", "vor 3 Tagen"), else dateShortDE. */
@@ -167,7 +204,7 @@ export function dayLabel(iso) {
   if (diff === 0) return "Heute";
   if (diff === -1) return "Gestern";
   if (diff === 1) return "Morgen";
-  const year = d.getFullYear() === new Date().getFullYear() ? "" : ` ${d.getFullYear()}`;
+  const year = d.getFullYear() === thisYear() ? "" : ` ${d.getFullYear()}`;
   return `${WEEKDAYS[d.getDay()]}, ${d.getDate()}. ${MONTHS[d.getMonth()]}${year}`;
 }
 

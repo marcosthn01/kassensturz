@@ -40,6 +40,7 @@ from typing import Any, Callable, Optional
 from . import macos, tailnet
 from .config import PROJECT_DIR, Config
 from .db import Database
+from .logsetup import FILE_ONLY
 
 log = logging.getLogger("kassensturz.selfcheck")
 
@@ -98,6 +99,7 @@ SPECS = (
     Spec("backup", "Verschlüsselte Sicherungen", "warn", system=False),
     Spec("macos", "Mac-Einstellungen", "warn"),
     Spec("packages", "Programmversionen", "warn", system=False),
+    Spec("updates", "Updates", "warn"),  # only ever ok: a tip after 60 days without looking (reads setup.json)
     Spec("push", "Mitteilungen", "warn", system=False),
     Spec("mail", "Belege aus dem Yahoo-Postfach", "warn", system=False),  # reads only its status files
     Spec("emergency", "Notfall-Sperre", "red", system=False),
@@ -124,6 +126,9 @@ class Result:
     # package (api-contract §3.19, build-plan §1.2); technical detail goes to `details`, shown behind „Details“.
     command: Optional[str] = None
     details: str = ""
+    # A tip (status ok, nothing is wrong, not counted as „zum Ansehen“): the Terminal shows it with „i“, its `fix`
+    # and its `command` even when it folds the ✓ rows (no Time Machine, no update check for 60 days).
+    info: bool = False
 
     @property
     def spec(self) -> Spec:
@@ -157,10 +162,12 @@ COMMAND = re.compile(r"kassensturz [a-z0-9 -]+")
 
 
 def _r(check_id: str, status: str, detail: str, fix: str = "", command: Optional[str] = None, details: str = "", *,
-       neutral: bool = False, pending: bool = False) -> Result:
+       neutral: bool = False, pending: bool = False, info: bool = False) -> Result:
     assert status in STATUSES
     assert command is None or COMMAND.fullmatch(command), command
-    return Result(check_id, status, detail, fix, pending=pending, neutral=neutral, command=command, details=details)
+    assert not info or status == "ok", "a tip is never a warning"
+    return Result(check_id, status, detail, fix, pending=pending, neutral=neutral, command=command, details=details,
+                  info=info)
 
 
 # -- the environment the checks run in --------------------------------------------------------------
@@ -596,31 +603,42 @@ def check_connectors(env: Env) -> Result:
 def check_eb_consent(env: Env) -> Result:
     from .connectors.enablebanking import parse_time
 
-    rows = env.db.all("SELECT name, consent_until FROM connections WHERE type='enablebanking' ORDER BY id")
+    rows = env.db.all("SELECT name, config, consent_until FROM connections WHERE type='enablebanking' ORDER BY id")
     if not rows:
-        return _r("eb_consent", "ok", "Keine Bankverbindung eingerichtet.")
+        # Not applicable yet: nothing to do here before `kassensturz bank` (shown as „–“).
+        return _r("eb_consent", "ok", "Noch keine Bankverbindung eingerichtet.", neutral=True)
     now = env.now()
-    notes, worst = [], "ok"
+    notes, fixes, worst = [], [], "ok"
     for row in rows:
         until = parse_time(row["consent_until"])
         name = row["name"] or "Bank"
-        if until is None or until <= now:
-            notes.append(f"{name}: keine gültige Freigabe.")
-            worst = "warn"
+        try:
+            bank = str((json.loads(row["config"] or "{}") or {}).get("bank") or "DKB")
+        except (TypeError, ValueError, AttributeError):
+            bank = "DKB"
+        # The button the app shows (pages/verbindungen.js consentLabel): never granted → „Lesezugriff bei der Bank
+        # erlauben“; a consent with a date (expired or ending soon) → „Lesezugriff erneuern“.
+        if until is None:
+            notes.append(f"{name}: noch keine Freigabe.")
+            label = "Lesezugriff bei der Bank erlauben"
+        elif until <= now:
+            notes.append(f"{name}: Die Freigabe ist am {until.astimezone().strftime('%d.%m.%Y')} abgelaufen.")
+            label = "Lesezugriff erneuern"
         elif until - now <= timedelta(days=14):
-            notes.append(f"{name}: Freigabe läuft am {until.astimezone().strftime('%d.%m.%Y')} ab.")
-            worst = "warn"
+            notes.append(f"{name}: Die Freigabe läuft am {until.astimezone().strftime('%d.%m.%Y')} ab.")
+            label = "Lesezugriff erneuern"
         else:
             notes.append(f"{name}: Freigabe bis {until.astimezone().strftime('%d.%m.%Y')}.")
-    fix = ("Erneuere die Freigabe in der App unter Konten › Bankverbindungen › „Erneuern“ (geht in den letzten 14 Tagen)."
-           if worst == "warn" else "")
-    return _r("eb_consent", worst, " ".join(notes), fix)
+            continue
+        worst = "warn"
+        fixes.append(f"Am iPhone: Konten › Bankverbindungen › {name} › „{label}“, dann in der {bank}-App bestätigen.")
+    return _r("eb_consent", worst, " ".join(notes), " ".join(fixes))
 
 
 def check_eb_app(env: Env) -> Result:
     rows = env.db.all("SELECT id, name FROM connections WHERE type='enablebanking' ORDER BY id")
     if not rows:
-        return _r("eb_app", "ok", "Kein Bankzugang über Enable Banking eingerichtet.")
+        return _r("eb_app", "ok", "Noch kein Bankzugang über Enable Banking eingerichtet.", neutral=True)
     if env.sync is None or env.security is None or not env.security.unlocked:
         return _r("eb_app", "unknown", "Um den Bankzugang zu prüfen, muss Kassensturz einmal entsperrt sein.",
                   "Melde dich einmal in der App an; die Prüfung läuft dann von selbst.")
@@ -630,28 +648,48 @@ def check_eb_app(env: Env) -> Result:
         expected = eb_redirect_url(env.db, mac_mode=env.config.mode == "mac", port=env.config.port)
     except ValueError:
         expected = None
-    worst, notes = "ok", []
+    worst, notes, unreachable = "ok", [], False
     for row in rows:
         try:
             info = env.sync.application_info(row["id"])
-        except Exception:  # noqa: BLE001 - a network or key problem: cannot tell
-            log.warning("Application-Prüfung fehlgeschlagen", exc_info=True)
+        except Exception as exc:  # noqa: BLE001 - a network or key problem: cannot tell
+            # The details go to the log file only; the row below says it in plain words (never a traceback).
+            log.warning("Application-Prüfung fehlgeschlagen (%s)", type(exc).__name__, exc_info=True,
+                        extra={FILE_ONLY: True})
             worst = "unknown" if worst == "ok" else worst
-            notes.append(f"{row['name']}: Enable Banking ließ sich nicht fragen.")
+            if _unreachable(exc):
+                unreachable = True
+                notes.append(f"{row['name']}: Enable Banking war nicht erreichbar.")
+            else:
+                notes.append(f"{row['name']}: Enable Banking ließ sich nicht fragen.")
             continue
         verdict, text = judge_application(info, expected)
         notes.append(f"{row['name']}: {text}")
         if verdict == "fail" or (verdict == "unknown" and worst == "ok"):
             worst = verdict
+    if worst == "unknown" and unreachable:
+        return _r("eb_app", "unknown", EB_UNREACHABLE, "Prüf es später noch einmal.", CHECK_COMMAND, " ".join(notes))
     detail = {"ok": "Dein Bankzugang über Enable Banking kann nur Kontoinformationen lesen, keine Zahlungen.",
               "fail": "Dein Bankzugang über Enable Banking ist nicht so eingerichtet, wie Kassensturz es verlangt. "
                       "Kassensturz zeigt deshalb keine Daten.",
               "unknown": "Ob dein Bankzugang über Enable Banking nur lesen kann, ließ sich nicht prüfen."}[worst]
-    fix = {"fail": "Lege im Enable-Banking-Kontrollzentrum eine Application nur für Kontoinformationen an und hinterlege "
-                   "sie am Mac neu.",
-           "unknown": "Sieh im Enable-Banking-Kontrollzentrum nach, dass die Application keine Zahlungen kann."}.get(worst, "")
+    fix = {"fail": "Lege im Control Panel von Enable Banking eine Application nur für Kontoinformationen an und "
+                   "hinterlege sie am Mac neu.",
+           "unknown": "Sieh im Control Panel von Enable Banking nach, dass die Application keine Zahlungen kann."}.get(worst, "")
     return _r("eb_app", worst, detail, fix, "kassensturz bank --neuer-schluessel" if worst == "fail" else None,
               " ".join(notes))
+
+
+EB_UNREACHABLE = "Enable Banking war gerade nicht erreichbar. Hat dein Mac Internet?"
+
+
+def _unreachable(exc: BaseException) -> bool:
+    """A network problem (no internet, a timeout, the service down), not a problem of the key or the application."""
+    from .net import NetError
+
+    if isinstance(exc, NetError):
+        return exc.kind in ("network", "timeout")
+    return str(getattr(exc, "kind", "") or getattr(exc, "code", "")) in ("network", "timeout", "unreachable", "unavailable")
 
 
 def judge_application(info: Any, expected_redirect: Optional[str]) -> tuple[str, str]:
@@ -685,11 +723,19 @@ def check_vault(env: Env) -> Result:
 
     try:
         info = keychain_module.status(env.db, env.keychain, probe=env.terminal)
-        text = info.get("text") or ""
+        text, state = info.get("text") or "", info.get("state")
     except Exception:  # noqa: BLE001 - only an information line
-        text = ""
-    return _r("vault", "ok", "Der Schlüssel zum Tresor liegt nirgends offen auf dem Mac.",
-              details=(word + " Automatisch entsperren – " + text).strip() if text else word)
+        text, state = "", None
+    if state in ("on", "unknown"):
+        detail = "Der Tresor-Schlüssel liegt nur im Schlüsselbund deines Macs (für „automatisch weiter abrufen“)."
+    elif state == "missing":
+        return _r("vault", "ok", "Der Tresor-Schlüssel fehlt im Schlüsselbund deines Macs. Nach einem Neustart ruft "
+                                 "Kassensturz darum erst wieder ab, wenn du dich einmal angemeldet hast.",
+                  "Schalte „automatisch weiter abrufen“ am Mac noch einmal ein.", info.get("command") or None,
+                  word + " Automatisch entsperren – " + text, info=True)
+    else:
+        detail = "Der Tresor-Schlüssel liegt nirgends auf dem Mac; den Tresor öffnet nur dein Passwort."
+    return _r("vault", "ok", detail, details=(word + " Automatisch entsperren – " + text).strip() if text else word)
 
 
 def _repair(path: Path, mode: int, label: str, repaired: list, problems: list) -> None:
@@ -770,9 +816,14 @@ def _tm_encryption(env: Env) -> tuple:
     return macos.Probe(stored["state"], stored["detail"]), f" (geprüft am {german_date(stored['checked_at'])} im Terminal)"
 
 
+TM_TIP = "Richte Time Machine mit „Backup verschlüsseln“ ein (Systemeinstellungen → Allgemein → Time Machine)."
+
+
 def check_timemachine(env: Env) -> Result:
+    """Data folder excluded from Time Machine, its backups encrypted. No Time Machine at all is a tip (ok, not counted
+    as „zum Ansehen“): the encrypted Kassensturz backups then stay on this Mac only. Included or unencrypted: warn."""
     notes, worst = [], "ok"
-    included = False
+    included = tip = False
     excluded = env.tools.tm_is_excluded(env.config.data_dir)
     if excluded.state == "excluded":
         notes.append("Der Datenordner ist von Time Machine ausgenommen.")
@@ -789,7 +840,7 @@ def check_timemachine(env: Env) -> Result:
         notes.append(encryption.detail + seen_at)
     elif encryption.state == "none":
         notes.append("Time Machine ist nicht eingerichtet; die verschlüsselten Sicherungen liegen nur auf diesem Mac.")
-        worst = "warn"
+        tip = True
     elif encryption.state == "unencrypted":
         notes.append("Die Time-Machine-Sicherungen sind nicht verschlüsselt." + seen_at)
         worst = "warn"
@@ -797,12 +848,12 @@ def check_timemachine(env: Env) -> Result:
         notes.append("Ob die Time-Machine-Sicherungen verschlüsselt sind, ließ sich nicht prüfen.")
         worst = worst if worst == "warn" else "unknown"
     if worst == "ok":
-        return _r("timemachine", "ok", " ".join(notes))
+        return _r("timemachine", "ok", " ".join(notes), TM_TIP if tip else "", info=tip)
     if included:
         fix, command = "Führe die Einrichtung am Mac noch einmal aus; sie nimmt den Datenordner aus Time Machine aus.", \
             SETUP_COMMAND
     else:
-        fix, command = "Richte Time Machine mit „Backup verschlüsseln“ ein (Systemeinstellungen → Allgemein → Time Machine).", None
+        fix, command = TM_TIP, None
     return _r("timemachine", worst, " ".join(notes), fix, command, " ".join(
         p.detail for p in (excluded, encryption) if getattr(p, "detail", "")))
 
@@ -922,6 +973,34 @@ def _check_packages(path: Path) -> Result:
     return _r("packages", "ok", "Alle Programmteile haben die geprüfte Version.")
 
 
+UPDATE_NUDGE_DAYS = 60
+UPDATE_COMMAND = "kassensturz update"
+UPDATE_TIP = "Schau am Mac nach einer neuen Version, am besten einmal im Monat."
+
+
+def check_updates(env: Env) -> Result:
+    """A time-based nudge without any network access: when the last look for a new version (install, `kassensturz
+    update`, `update-pruefen`; stored in setup.json by the Terminal) is 60 days or more ago, a tip — never a warning.
+    The sandboxed server only reads setup.json."""
+    from .setup_mac import german_date, last_update_check
+
+    last = last_update_check(env.home)
+    try:
+        moment = datetime.fromisoformat(str(last).replace("Z", "+00:00")) if last else None
+    except ValueError:
+        moment = None
+    if moment is not None and moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    if moment is None:
+        return _r("updates", "ok", "Wann du zuletzt nach Updates geschaut hast, ist nicht vermerkt.", UPDATE_TIP,
+                  UPDATE_COMMAND, info=True)
+    days = (env.now() - moment).days
+    if days >= UPDATE_NUDGE_DAYS:
+        return _r("updates", "ok", f"Seit {days} Tagen nicht nach Updates geschaut.", UPDATE_TIP, UPDATE_COMMAND,
+                  info=True)
+    return _r("updates", "ok", f"Zuletzt nach Updates geschaut am {german_date(last)}.")
+
+
 def check_push(env: Env) -> Result:
     from . import net, push
 
@@ -954,7 +1033,7 @@ def check_emergency(env: Env) -> Result:
             return _r("emergency", "fail", "Bei der Notfall-Sperre ließ sich die Bankfreigabe nicht beenden: Die Bank "
                                            "erlaubt Kassensturz noch das Lesen deiner Konten.",
                       "Gib in der App bei der Notfall-Sperre dein Passwort ein oder tippe „Freigabe beenden“. Oder lösch "
-                      "die Application im Enable-Banking-Kontrollzentrum.")
+                      "die Application im Control Panel von Enable Banking.")
     return _r("emergency", "ok", "Keine offene Notfall-Sperre.")
 
 
@@ -971,6 +1050,10 @@ def check_migration(env: Env) -> Result:
         detail += f", {urgent} davon dringend." if urgent else "."
         return _r("migration", "fail", detail, "Erledige die Punkte und hak sie dann am Mac ab.",
                   "kassensturz umstieg erledigt")
+    if not security_migration.todos(env.db):
+        # A fresh installation never had a list: not applicable („–“), not „abgehakt“.
+        return _r("migration", "ok", "Keine Umstiegs-Liste (die gibt es nur nach einer älteren Kassensturz-Version).",
+                  neutral=True)
     return _r("migration", "ok", "Die Umstiegs-Liste ist abgehakt.")
 
 
@@ -1075,7 +1158,8 @@ CHECKS: dict[str, Callable[[Env], Result]] = {
     "tailnet_lock": check_tailnet_lock, "node_key": check_node_key, "local_users": check_local_users,
     "connectors": check_connectors, "eb_consent": check_eb_consent, "eb_app": check_eb_app, "vault": check_vault,
     "files": check_files, "timemachine": check_timemachine, "backup": check_backup, "macos": check_macos,
-    "packages": check_packages, "push": check_push, "mail": check_mail, "emergency": check_emergency,
+    "packages": check_packages, "updates": check_updates, "push": check_push, "mail": check_mail,
+    "emergency": check_emergency,
     "migration": check_migration,
     "old_copies": check_old_copies,
 }
@@ -1103,8 +1187,8 @@ def run(env: Env, ids: list[str], *, whois: bool = False) -> list[Result]:
                 result = check_devices(env, whois=whois)
             else:
                 result = CHECKS[check_id](env)
-        except Exception:  # noqa: BLE001 - fail closed, details in the log
-            log.exception("Selbstprüfung %s ist abgebrochen", check_id)
+        except Exception:  # noqa: BLE001 - fail closed, details in the log (the row says so; never in the Terminal)
+            log.exception("Selbstprüfung %s ist abgebrochen", check_id, extra={FILE_ONLY: True})
             result = _r(check_id, "unknown", "Diese Prüfung ist mit einem Fehler abgebrochen.",
                         "Prüf es am Mac noch einmal.", CHECK_COMMAND, "Einzelheiten stehen im Protokoll.")
         results.append(result)
@@ -1361,6 +1445,25 @@ class SelfCheckService:
 SYMBOLS = {"ok": "✓", "warn": "!", "fail": "✗", "unknown": "?"}
 PENDING_SYMBOL = "…"
 NEUTRAL_SYMBOL = "–"
+INFO_SYMBOL = "i"
+ALL_COMMAND = "kassensturz check --alle"
+NEUTRAL_LEAD = "Nicht eingerichtet oder nicht nötig:"
+
+
+def symbol_for(result: Result) -> str:
+    if result.pending:
+        return PENDING_SYMBOL
+    if result.status == "ok" and result.neutral:
+        return NEUTRAL_SYMBOL
+    if result.status == "ok" and result.info:
+        return INFO_SYMBOL
+    return SYMBOLS[result.status]
+
+
+def folded_line(count: int) -> str:
+    """The ✓ rows of a calm `kassensturz check`, folded into one line (as the app's Sicherheit page does)."""
+    noun = "Prüfung" if count == 1 else "Prüfungen"
+    return f" {SYMBOLS['ok']} {count} {noun} in Ordnung (alle zeigen: {ALL_COMMAND})"
 
 
 def exit_code(results: list[Result]) -> int:
@@ -1388,13 +1491,19 @@ def _end_lock_waiver(results: list[Result], home: Path) -> Optional[str]:
 
         return LOCK_WAIVER_ENDED if end_tailnet_lock_waiver(home) else None
     except Exception:  # noqa: BLE001 - setup.json not writable: the next `kassensturz setup` ends it
-        log.warning("Die Entscheidung „ohne Tailnet Lock“ ließ sich nicht löschen")
+        log.warning("Die Entscheidung „ohne Tailnet Lock“ ließ sich nicht löschen", exc_info=True,
+                    extra={FILE_ONLY: True})
         return LOCK_WAIVER_KEPT
 
 
 def terminal(config: Config, *, say: Callable[[str], Any] = print, tools: Optional[macos.Tools] = None,
-             home: Optional[Path] = None, db: Optional[Database] = None, me: Optional[str] = None) -> int:
-    """`kassensturz check`: 0 everything fine, 1 warnings, 2 something blocks Kassensturz."""
+             home: Optional[Path] = None, db: Optional[Database] = None, me: Optional[str] = None,
+             alle: bool = False) -> int:
+    """`kassensturz check`: 0 everything fine, 1 warnings, 2 something blocks Kassensturz.
+
+    Calm by default: every row that needs a look (✗ ? ! …) and every tip (i) on its own line, the not-applicable
+    notes (–) named in one line, the ✓ rows folded into „21 Prüfungen in Ordnung“. `kassensturz check --alle` lists
+    every row with its details. The exit code is the same either way."""
     if config.mode != "mac":
         say("Die Selbstprüfung gilt für die eingerichtete Installation am Mac. Hier läuft Kassensturz im Modus "
             f"„{config.mode}“; die Schutzmaßnahmen des Macs gelten nicht.")
@@ -1424,16 +1533,26 @@ def terminal(config: Config, *, say: Callable[[str], Any] = print, tools: Option
         if own:
             db.close()
     say("Kassensturz – Selbstprüfung")
+    folded, neutral = 0, []
     for result in results:
-        symbol = PENDING_SYMBOL if result.pending else NEUTRAL_SYMBOL if result.neutral else SYMBOLS[result.status]
-        say(f" {symbol} {result.title}: {result.detail}")
-        if result.status != "ok":
+        if not alle and result.status == "ok" and not result.pending and not result.info:
+            if result.neutral:
+                neutral.append(result.title)
+            else:
+                folded += 1
+            continue
+        say(f" {symbol_for(result)} {result.title}: {result.detail}")
+        if result.status != "ok" or result.info:
             if result.fix:
                 say(f"     → {result.fix}")
             if result.command:
                 say(f"     Befehl: {result.command}")
-        if result.details:
+        if result.details and (alle or result.status != "ok"):
             say(f"     Details: {result.details}")
+    if neutral:
+        say(f" {NEUTRAL_SYMBOL} {NEUTRAL_LEAD} " + ", ".join(neutral))
+    if folded:
+        say(folded_line(folded))
     lock_note = _end_lock_waiver(results, home or Path.home())
     if lock_note:
         say(lock_note)

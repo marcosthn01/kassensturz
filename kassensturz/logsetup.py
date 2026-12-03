@@ -3,6 +3,9 @@
 - ``data_dir/logs/kassensturz.log``, rotating 1 MB × 3, mode 0600, level WARNING, plus stderr (which
   launchd writes to ``logs/launchd.log``). The Terminal commands use the same redacting handlers
   (``setup_terminal``): their own ``logs/terminal.log`` and the plain message on the owner's Terminal.
+  The owner's Terminal never shows a traceback or a stack (``TerminalFormatter``: the message and, for an
+  exception, only its type); the full traceback stays in the log file. A record logged with
+  ``extra={FILE_ONLY: True}`` goes only to the file (for problems the command already says in its own words).
 - The redaction filter sits on **every handler**, not on the root logger: a filter on a logger is
   skipped for records that child loggers such as ``kassensturz.sync`` propagate up. uvicorn runs with
   ``log_config=None`` so its loggers propagate into these handlers; there is no access log.
@@ -32,6 +35,8 @@ BACKUPS = 3
 FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 REMOVED = "[entfernt]"
 _MARK = "_kassensturz_handler"
+# extra={FILE_ONLY: True}: the record goes to the log file only, never to the owner's Terminal.
+FILE_ONLY = "kassensturz_file_only"
 
 _PEM = re.compile(r"-----BEGIN [A-Z0-9 ]{1,64}-----[\s\S]*?(?:-----END [A-Z0-9 ]{1,64}-----|\Z)")
 _BEARER = re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]+")
@@ -124,6 +129,26 @@ class PrivateRotatingFileHandler(logging.handlers.RotatingFileHandler):
                 pass
 
 
+class TerminalFormatter(logging.Formatter):
+    """The owner's Terminal: the plain message, never a traceback or a stack (they stay in the log file). For an
+    exception only its type is added, e.g. „Abruf fehlgeschlagen (NetError)“."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        record.message = record.getMessage()
+        text = self.formatMessage(record)
+        exc_type = record.exc_info[0] if isinstance(record.exc_info, tuple) and record.exc_info else None
+        if exc_type is not None:
+            text += f" ({exc_type.__name__})"
+        return text
+
+
+class TerminalOnlyFilter(logging.Filter):
+    """Keeps records marked ``FILE_ONLY`` out of the owner's Terminal."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not getattr(record, FILE_ONLY, False)
+
+
 def _excepthook(exc_type, exc, tb) -> None:
     if issubclass(exc_type, KeyboardInterrupt):
         sys.__excepthook__(exc_type, exc, tb)
@@ -140,9 +165,11 @@ def _thread_excepthook(args: threading.ExceptHookArgs) -> None:
 
 
 def setup(data_dir: Optional[Path | str] = None, *, level: int = logging.WARNING,
-          stream: Optional[TextIO] = None, log_file: str = LOG_FILE, stream_format: str = FORMAT) -> list[logging.Handler]:
+          stream: Optional[TextIO] = None, log_file: str = LOG_FILE, stream_format: str = FORMAT,
+          terminal: bool = False) -> list[logging.Handler]:
     """Install the handlers (file when `data_dir` is given, and stderr). Idempotent: a second call
-    replaces the handlers of the first."""
+    replaces the handlers of the first. With ``terminal`` the stream is the owner's Terminal: no tracebacks
+    (``TerminalFormatter``) and no ``FILE_ONLY`` records there."""
     root = logging.getLogger()
     for handler in list(root.handlers):
         if getattr(handler, _MARK, False):
@@ -161,7 +188,9 @@ def setup(data_dir: Optional[Path | str] = None, *, level: int = logging.WARNING
         file_handler.setFormatter(logging.Formatter(FORMAT))
         handlers.append(file_handler)
     stream_handler = logging.StreamHandler(stream if stream is not None else sys.stderr)
-    stream_handler.setFormatter(logging.Formatter(stream_format))
+    stream_handler.setFormatter(TerminalFormatter(stream_format) if terminal else logging.Formatter(stream_format))
+    if terminal:
+        stream_handler.addFilter(TerminalOnlyFilter())
     handlers.append(stream_handler)
     for handler in handlers:
         handler.setLevel(level)
@@ -209,4 +238,4 @@ def setup_terminal(data_dir: Optional[Path | str] = None, *, stream: Optional[Te
     folder = Path(data_dir) if data_dir is not None and _own_folder(Path(data_dir)) else None
     if folder is not None and (folder / "logs").exists() and not _own_folder(folder / "logs"):
         folder = None
-    return setup(folder, stream=stream, log_file=TERMINAL_LOG_FILE, stream_format=TERMINAL_FORMAT)
+    return setup(folder, stream=stream, log_file=TERMINAL_LOG_FILE, stream_format=TERMINAL_FORMAT, terminal=True)

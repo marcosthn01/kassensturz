@@ -101,10 +101,34 @@
 .an-page .item + .item.an-all::before { left: 16px; }
 .an-page .an-wrap .meta { white-space: normal; }
 
+/* ---------------- 6 or 12 Gehaltsmonate, the year page (SW-05) ---------------- */
+.an-page .an-span { margin: 4px 0 8px; }
+/* a chart with 12 periods scrolls inside its card on the phone (never the page); 44 px per period */
+.an-page .chart-scroll { overflow-x: auto; overscroll-behavior-x: contain; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
+.an-page .chart-scroll::-webkit-scrollbar { display: none; }
+.an-page .chart-scroll.wide > .chart { min-width: calc(12 * 44px + 64px); }
+.an-page .an-span-sum { margin: 8px 0 0; font: var(--t-subhead); font-weight: 600; letter-spacing: var(--ls-subhead); color: var(--ink); font-variant-numeric: tabular-nums; }
+.an-page .an-year-row { margin-top: 12px; }
+.an-page .an-year-row .meta { white-space: normal; }
+.an-page .an-year-tiles { margin-top: 16px; }
+.an-page .an-year-card { margin-top: var(--section-gap); }
+.an-page .an-year-card .legend { margin: 4px 0 8px; }
+/* D18: „Als Tabelle" of „Nach Kategorien" inside its card */
+.an-page .an-ranked > .an-cats-table { position: relative; padding: 0 16px 8px; }
+.an-page .an-ranked > .an-cats-table::before { content: ""; position: absolute; top: 0; left: 16px; right: 0; border-top: 0.5px solid var(--separator); }
+.an-page .tile .tile-note { color: var(--ink-2); }
+
 /* ---------------- Rückblick (§5.8) ---------------- */
 .an-page .an-review-tiles { margin-top: 16px; }
 .an-page .an-review-tiles .tile { padding: 14px 12px; }
 .an-page .an-review-tiles .tile .delta { overflow-wrap: anywhere; hyphens: auto; -webkit-hyphens: auto; }
+/* QA-05: on the phone the three tiles stack 2 + 1 (Rein and Raus side by side, the last one across), so
+   „123.456 €" fits each one whole (never „…") and the savings rate keeps its note on one line */
+@media (max-width: 429.98px) {
+  .an-page .an-review-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .an-page .an-review-tiles > .tile:last-child { grid-column: 1 / -1; }
+}
+.an-page .an-review-foot { margin-top: 8px; }
 .an-page .an-review-all { margin-top: var(--section-gap); }
 
 /* ---------------- desktop (§2.7): two columns from 1200 px, one 680 px column below ---------------- */

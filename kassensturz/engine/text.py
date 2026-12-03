@@ -13,6 +13,16 @@ _WS = re.compile(r"\s+")
 _NON_ALNUM = re.compile(r"[^a-z0-9]+")
 
 
+# Bidi and direction marks (U+202A–U+202E, U+2066–U+2069, U+200E, U+200F, U+061C): the same pattern as
+# update_scan.BIDI (which must stay importable on its own). Built from code points so this file stays free of them.
+BIDI = re.compile("[" + "".join(map(chr, (*range(0x202A, 0x202F), *range(0x2066, 0x206A), 0x200E, 0x200F, 0x061C))) + "]")
+
+
+def strip_bidi(text: Optional[str]) -> str:
+    """Bank and third-party text without direction-changing characters (a name must read as it is stored)."""
+    return BIDI.sub("", text) if text else (text or "")
+
+
 def squash(text: Optional[str]) -> str:
     """Collapse all whitespace runs and trim."""
     return _WS.sub(" ", text or "").strip()
@@ -28,6 +38,13 @@ def fold(text: Optional[str]) -> str:
     text = unicodedata.normalize("NFKD", text)
     text = "".join(ch for ch in text if not unicodedata.combining(ch))
     return _WS.sub(" ", text.lower()).strip()
+
+
+def search_fold(text: Optional[str]) -> str:
+    """`fold` for the search (SW-07): the „…“ of a masked IBAN („DE…2051“) stays one character."""
+    if not text or text.isascii():
+        return fold(text)
+    return fold(text.replace("\u2026", "\ue000")).replace("\ue000", "\u2026")
 
 
 def alnum_key(text: Optional[str]) -> str:
@@ -132,23 +149,42 @@ def to_date(value: str) -> date:
     return date.fromisoformat(value[:10])
 
 
+MINUS = "−"  # the real minus sign, as web/lib/format.js writes amounts
+
+
 def format_eur(cents: Optional[int], *, sign: bool = False) -> str:
-    """German money format: 1.234,56 €."""
+    """German money format: 1.234,56 € (negative: −1.234,56 € with the real minus sign U+2212)."""
     if cents is None:
         return "–"
     negative = cents < 0
     whole, frac = divmod(abs(int(cents)), 100)
     grouped = f"{whole:,}".replace(",", ".")
-    prefix = "-" if negative else ("+" if sign and cents > 0 else "")
+    prefix = MINUS if negative else ("+" if sign and cents > 0 else "")
     return f"{prefix}{grouped},{frac:02d} €"
 
 
 def format_eur_whole(cents: Optional[int]) -> str:
-    """Whole euros for sentences and titles: 1.991 € (rounded half away from zero)."""
+    """Whole euros for sentences and titles: 1.991 € (rounded half away from zero; negative with U+2212)."""
     if cents is None:
         return "–"
     whole = (abs(int(cents)) + 50) // 100
-    return f"{'-' if cents < 0 and whole else ''}{whole:,} €".replace(",", ".")
+    return f"{MINUS if cents < 0 and whole else ''}{whole:,} €".replace(",", ".")
+
+
+_SEARCH_AMOUNT = re.compile(r"[-+]?(\d{1,3}(\.\d{3})+|\d+)([.,]\d{1,2})?")
+
+
+def search_amount(term: str) -> Optional[tuple[int, bool]]:
+    """An amount typed into the search: (cents, whole) or None. Accepts „1.234,56“, „−12,49“, „-12,49“, „12,49 €“,
+    „12.49“; `whole` is True for a plain whole number without sign or separators („2051“ may also be IBAN digits)."""
+    cleaned = re.sub(r"(?i)\s*(eur|€)\s*$", "", (term or "").strip()).replace(MINUS, "-").replace("–", "-")
+    cleaned = cleaned.replace(" ", "")
+    if not cleaned or not _SEARCH_AMOUNT.fullmatch(cleaned):
+        return None
+    cents = parse_amount(cleaned)
+    if cents is None:
+        return None
+    return cents, cleaned.isdigit()
 
 
 def format_date_de(value: str) -> str:
@@ -204,6 +240,22 @@ _IBAN_IN_TEXT = re.compile(r"(?i)\b([a-z]{2})\d{2}(?: ?[a-z0-9]{4}){2,7}(?: ?[a-
 def mask_ibans_in_text(text: Optional[str]) -> str:
     """Every IBAN-like run in a text masked like `mask_iban` ('DE…1234'); the rest unchanged."""
     return _IBAN_IN_TEXT.sub(lambda m: f"{m.group(1).upper()}…{m.group(0).replace(' ', '')[-4:].upper()}", text or "")
+
+
+ACCOUNT_NAME_MAX = 60
+
+
+def account_label(name: Optional[str], limit: int = ACCOUNT_NAME_MAX) -> str:
+    """An account name as it may be stored and shown (security-model §3.23): every IBAN masked, no direction
+    marks, one line, at most `limit` characters, a longer name cut at a word boundary with „…“."""
+    text = squash(strip_bidi(mask_ibans_in_text("".join(ch if ch.isprintable() else " " for ch in str(name or "")))))
+    if len(text) <= limit:
+        return text
+    cut = text[: limit - 1]
+    space = cut.rfind(" ")
+    if space >= limit // 3:
+        cut = cut[:space]
+    return cut.rstrip(" ,;:-–·/") + "…"
 
 
 def subject_text(text: Optional[str], limit: int = 40) -> str:

@@ -265,8 +265,9 @@ class ScanReport:
             "added": self.added, "removed": self.removed, "changed": self.changed,
         }, ensure_ascii=False, indent=2)
 
-    def summary(self) -> str:
-        """German summary for the owner."""
+    def summary(self, verdict: bool = True) -> str:
+        """German summary for the owner. ``verdict=False`` leaves out the clean-result sentence: the update screen says
+        its own verdict right before the question (setup_mac.run_update)."""
         lines = []
         title = "Prüfung der neuen Version"
         if self.new_version:
@@ -298,7 +299,7 @@ class ScanReport:
             if len(attention) > 60:
                 lines.append(f"  … und {len(attention) - 60} weitere.")
             lines.append("")
-        if not forbidden and not attention:
+        if not forbidden and not attention and verdict:
             lines += ["Die Prüfung hat nichts Auffälliges gefunden.", ""]
         if self.added or self.removed or self.changed:
             lines.append(

@@ -21,7 +21,7 @@ from typing import Any, Optional
 
 from ..db import Database
 from ..engine.matching import record_wallet_event
-from ..engine.text import parse_amount, squash
+from ..engine.text import parse_amount, squash, strip_bidi
 
 _AMOUNT_TEXT = re.compile(r"(-?\d{1,3}(?:[.\s]\d{3})*(?:[.,]\d{1,2})|-?\d+(?:[.,]\d{1,2})?)\s*(€|EUR|\$|USD|CHF|£)?", re.I)
 _MERCHANT_TEXT = re.compile(r"(?:\bbei\b|\bat\b|\ban\b|\bfür\b)\s+(.+?)(?:\s+(?:mit|with|bezahlt|paid|um)\b|[.,]|$)", re.I)
@@ -77,7 +77,9 @@ def parse_payload(payload: Any) -> Optional[dict]:
             day = parse_date(str(when_raw))
             if day:
                 when = datetime.fromisoformat(day + "T12:00:00")
-    return {"merchant": squash(str(merchant or "Apple Pay"))[:80], "amount_cents": abs(cents), "card": squash(str(card))[:60], "when": when}
+    # Third-party text without direction marks (QA-11).
+    return {"merchant": squash(strip_bidi(str(merchant or "Apple Pay")))[:80] or "Apple Pay", "amount_cents": abs(cents),
+            "card": squash(strip_bidi(str(card)))[:60], "when": when}
 
 
 def ingest(db: Database, payload: Any) -> Optional[dict]:

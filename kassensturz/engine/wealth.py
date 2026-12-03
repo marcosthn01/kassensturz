@@ -9,7 +9,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Optional
 
 from ..db import Database
-from .text import add_months, month_bounds
+from .text import account_label, add_months, month_bounds
 
 TYPE_LABELS = {
     "giro": "Girokonten",
@@ -46,6 +46,44 @@ def _balance_at(db: Database, account: dict, day: date) -> Optional[int]:
     return snapshot["balance_cents"] if snapshot else None
 
 
+def balance_history(db: Database, account: dict, today: date, days: int) -> list[dict]:
+    """One account's balance at the end of each day from `today − days` to today, oldest first (SW-06): the rule of
+    `_balance_at` (today's balance minus the booked bookings after each day; vorgemerkte ignored), in one query. Days
+    before the account's first booking are left out; an account without a balance has no points. Depots without
+    bookings use their snapshots."""
+    if account["balance_cents"] is None:
+        return []
+    start = today - timedelta(days=days)
+    has_bookings = db.scalar("SELECT 1 FROM transactions WHERE account_id=? AND status='booked' LIMIT 1", (account["id"],))
+    points: list[dict] = []
+    if has_bookings and account["type"] != "depot":
+        first = db.scalar("SELECT MIN(booking_date) FROM transactions WHERE account_id=?", (account["id"],))
+        sums = {row["booking_date"]: row["total"] for row in db.all(
+            "SELECT booking_date, SUM(amount_cents) AS total FROM transactions WHERE account_id=? AND status='booked' "
+            "AND booking_date>? GROUP BY booking_date", (account["id"], start.isoformat()))}
+        running = account["balance_cents"] - sum(total for day, total in sums.items() if day > today.isoformat())
+        day = today
+        while day >= start:
+            if first and day.isoformat() < first:
+                break
+            points.append({"date": day.isoformat(), "balance": running})
+            running -= sums.get(day.isoformat(), 0)
+            day -= timedelta(days=1)
+        return list(reversed(points))
+    snapshots = db.all("SELECT date, balance_cents FROM balance_snapshots WHERE account_id=? AND date<=? ORDER BY date",
+                       (account["id"], today.isoformat()))
+    index, value = 0, None
+    day = start
+    while day <= today:
+        while index < len(snapshots) and snapshots[index]["date"] <= day.isoformat():
+            value = snapshots[index]["balance_cents"]
+            index += 1
+        if value is not None:
+            points.append({"date": day.isoformat(), "balance": value})
+        day += timedelta(days=1)
+    return points
+
+
 def networth(db: Database, today: Optional[date] = None, months: int = 12) -> dict:
     today = today or date.today()
     accounts = db.all("SELECT * FROM accounts WHERE hidden=0 AND include_networth=1 ORDER BY sort, id")
@@ -80,6 +118,8 @@ def networth(db: Database, today: Optional[date] = None, months: int = 12) -> di
         """SELECT p.*, a.name AS account_name FROM positions p JOIN accounts a ON a.id = p.account_id
            WHERE a.hidden=0 ORDER BY p.value_cents DESC"""
     )
+    for position in positions:
+        position["account_name"] = account_label(position["account_name"])
     return {
         "total": total,
         "groups": sorted(groups.values(), key=lambda g: list(TYPE_LABELS).index(g["type"]) if g["type"] in TYPE_LABELS else 99),

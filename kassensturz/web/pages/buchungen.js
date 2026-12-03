@@ -111,8 +111,9 @@ function rangeLabel(start, end) {
   return "";
 }
 
+// From the Mac's today (QA-19), so „Letzte 90 Tage" ends on the same day as everything else.
 const shiftDays = (days) => {
-  const d = new Date();
+  const d = parseISO(todayISO());
   d.setHours(12, 0, 0, 0);
   d.setDate(d.getDate() + days);
   return isoDate(d);
@@ -137,6 +138,15 @@ function calendarMonth(offset) {
   return { start: isoDate(new Date(now.getFullYear(), now.getMonth() + offset, 1)), end: isoDate(new Date(now.getFullYear(), now.getMonth() + offset + 1, 0)) };
 }
 
+/** The page's own error card with „Erneut versuchen" (data-bk-retry). Only our own German texts reach the screen. */
+function errorCard(error) {
+  return html`<div class="card bk-error" role="alert">
+    <p class="bk-error-title">${icon("exclamation-circle", { size: 20 })}<span>Buchungen konnten nicht geladen werden</span></p>
+    <p class="bk-error-text">${error?.message || "Unerwarteter Fehler. Versuch es gleich noch einmal."}</p>
+    <button type="button" class="btn small" data-bk-retry>Erneut versuchen</button>
+  </div>`;
+}
+
 // ---------------------------------------------------------------------------- page
 
 export async function render(view, route, app) {
@@ -157,14 +167,28 @@ export async function render(view, route, app) {
     })
     : api.get(listPath(state, 0, PAGE));
 
-  const [accountList, groups, first, everything, contractInfo, merchantInfo] = await Promise.all([
-    loadAccounts(),
-    loadCategories(),
-    firstLoad.catch((error) => ({ error })),
-    filtered ? api.get("/api/transactions?limit=1").catch(() => null) : null,
-    state.contract ? api.get(`/api/contracts/${state.contract}`).catch(() => null) : null,
-    state.merchant ? api.get(`/api/transactions${qs({ merchant: state.merchant, limit: 1 })}`).catch(() => null) : null,
-  ]);
+  let accountList;
+  let groups;
+  let first;
+  let everything;
+  let contractInfo;
+  let merchantInfo;
+  try {
+    [accountList, groups, first, everything, contractInfo, merchantInfo] = await Promise.all([
+      loadAccounts(),
+      loadCategories(),
+      firstLoad.catch((error) => ({ error })),
+      filtered ? api.get("/api/transactions?limit=1").catch(() => null) : null,
+      state.contract ? api.get(`/api/contracts/${state.contract}`).catch(() => null) : null,
+      state.merchant ? api.get(`/api/transactions${qs({ merchant: state.merchant, limit: 1 })}`).catch(() => null) : null,
+    ]);
+  } catch (error) {
+    // QA-03: the accounts or categories did not load – the page keeps its own header and „Erneut versuchen".
+    if (error?.cancelled) return null;
+    mount(view, html`${pageHeader({ title: "Buchungen", subtitle: SUBTITLE_EXPLAIN })}${errorCard(error)}`);
+    const off = on(view, "click", "[data-bk-retry]", (_event, button) => busy(button, () => app.refresh()));
+    return () => off();
+  }
 
   const listOk = first && !first.error && Array.isArray(first.items);
   let items = listOk ? first.items.slice() : [];
@@ -354,7 +378,10 @@ export async function render(view, route, app) {
   function dayBlock(day, dayItems) {
     // The account only when several accounts are in one list without an account filter (W17).
     const showAccount = !state.account && new Set(items.map((t) => t.account_id ?? t.account_name)).size > 1;
-    return html`<section class="bk-day" data-day="${day}">${txListByDay(dayItems, { showAccount })}</section>`;
+    // D03: a day that is not drawn yet keeps about its real height (head 40 px + 63 px per row at the default
+    // text size, in rem so it grows with larger text), so the list never ends in a long empty band.
+    const height = ((40 + dayItems.length * 63) / 17).toFixed(2);
+    return html`<section class="bk-day" data-day="${day}" style="contain-intrinsic-size: auto ${height}rem">${txListByDay(dayItems, { showAccount })}</section>`;
   }
 
   function groupByDay(list) {
@@ -414,21 +441,19 @@ export async function render(view, route, app) {
       return emptyState({ icon: "clock", title: "Nichts vorgemerkt", text: "Vorgemerkte Zahlungen, z. B. mit Apple Pay, stehen hier, bis die Bank sie bucht.", action: { label: "Alle Buchungen zeigen", action: "bk-reset" } });
     }
     const shown = term.length > 40 ? `${term.slice(0, 39)}…` : term;
+    // D22: only a search is set – the button says what it does.
+    const onlySearch = Boolean(term) && !state.kind && !filterCount(state);
     return emptyState({
       icon: "search",
       title: term ? `Nichts gefunden für „${shown}“` : "Keine passenden Buchungen",
       text: "Du kannst nach Händler, Verwendungszweck, Notiz oder Betrag suchen, z. B. 15,99.",
-      action: { label: "Filter zurücksetzen", action: "bk-reset" },
+      action: { label: onlySearch ? "Suche löschen" : "Filter zurücksetzen", action: "bk-reset" },
     });
   }
 
   function renderError(error) {
     results.classList.remove("is-stale");
-    mount(results, html`<div class="card bk-error" role="alert">
-      <p class="bk-error-title">${icon("exclamation-circle", { size: 20 })}<span>Buchungen konnten nicht geladen werden</span></p>
-      <p class="bk-error-text">${error?.message || "Unerwarteter Fehler. Versuch es gleich noch einmal."}</p>
-      <button type="button" class="btn small" data-bk-retry>Erneut versuchen</button>
-    </div>`);
+    mount(results, errorCard(error));
     mount(status, "");
     mount(foot, "");
   }
@@ -525,7 +550,7 @@ export async function render(view, route, app) {
   }
 
   function presets(info) {
-    const year = new Date().getFullYear();
+    const year = Number(todayISO().slice(0, 4));
     return [
       { value: "all", label: "Alle", start: "", end: "" },
       { value: "cur", label: info.salary ? "Dieser Gehaltsmonat" : "Dieser Monat", ...info.cur },
@@ -945,11 +970,18 @@ function addBooking({ accountList, findCategory, preset, kind, onSaved }) {
     return;
   }
   const id = ++seq;
-  const initial = (ID.test(preset || "") && visible.find((a) => String(a.id) === preset))
-    || visible.find((a) => a.manual && a.type === "cash")
-    || visible.find((a) => a.type === "giro")
-    || visible[0];
-  const form = { direction: kind === "income" ? "in" : "out", accountId: initial.id, categoryId: null };
+  // SW-02: a hand entry goes to the cash account – never silently to an account the bank (or a CSV import)
+  // already reports. Preselected is only the account the list is filtered by, or a Bargeld-Konto made by hand.
+  const isCash = (a) => Boolean(a && a.manual && a.type === "cash" && !a.hidden);
+  const initial = (ID.test(preset || "") && visible.find((a) => String(a.id) === preset)) || visible.find(isCash) || null;
+  const form = { direction: kind === "income" ? "in" : "out", accountId: initial ? initial.id : null, categoryId: null };
+  const accountOf = (accountId) => visible.find((a) => a.id === accountId) || null;
+  // QA-14: the dates the server accepts, from the Mac's today − 10 years to today + 1 year.
+  const today = todayISO();
+  const shiftYears = (years) => {
+    const [y, m, d] = today.split("-").map(Number);
+    return isoDate(new Date(y + years, m - 1, d));
+  };
 
   const categoryValue = () => {
     const category = form.categoryId ? findCategory(form.categoryId) : null;
@@ -958,11 +990,17 @@ function addBooking({ accountList, findCategory, preset, kind, onSaved }) {
       : html`<span>Automatisch</span>${CHEVRON}`;
   };
   const accountValue = () => {
-    const account = visible.find((a) => a.id === form.accountId);
+    const account = accountOf(form.accountId);
     return html`<span>${account ? account.name : "Bitte wählen"}</span>${CHEVRON}`;
   };
+  const cashRow = () => (visible.some(isCash) ? "" : html`<div class="group bk-cash" data-bk-cash>
+      <div class="item">${iconTile("banknote")}<span class="body"><span class="title">Für Bargeld legst du am besten ein Bargeld-Konto an.</span></span>
+        <button type="button" class="btn small" data-bk-cash-new>Bargeld-Konto anlegen</button></div>
+    </div>`);
 
-  const s = sheet("Buchung von Hand eintragen", html`<form class="bk-add" data-bk-add novalidate>
+  // D14: a short title (the line under it says what it is for); D06: a create sheet says „Hinzufügen".
+  const s = sheet("Neue Buchung", html`<form class="bk-add" data-bk-add novalidate>
+      ${cashRow()}
       <p class="sheet-sub bk-add-lead">Für Bargeld und Ausgaben, die keine Bank meldet. Kassensturz überweist nichts.</p>
       ${segmented({ name: `bk-direction-${id}`, label: "Art der Buchung", value: form.direction, options: [{ value: "out", label: "Ausgabe" }, { value: "in", label: "Einnahme" }] })}
       <div class="bk-amount">${amountInput("amount", null, { label: "Betrag" })}</div>
@@ -971,14 +1009,15 @@ function addBooking({ accountList, findCategory, preset, kind, onSaved }) {
         <div class="form-row"><label for="bk-merchant-${id}">Händler</label><input id="bk-merchant-${id}" name="counterparty" maxlength="120" placeholder="z. B. Wochenmarkt" autocomplete="off" enterkeyhint="next"></div>
         <button type="button" class="form-row as-button" data-bk-pick="category"><span class="label">Kategorie</span><span class="form-value" data-bk-category>${categoryValue()}</span></button>
         <button type="button" class="form-row as-button" data-bk-pick="account"><span class="label">Konto</span><span class="form-value" data-bk-account>${accountValue()}</span></button>
-        ${dateField({ id: `bk-date-${id}`, name: "date", label: "Datum", value: todayISO(), required: true })}
+        ${dateField({ id: `bk-date-${id}`, name: "date", label: "Datum", value: today, required: true, min: shiftYears(-10), max: shiftYears(1) })}
         <div class="form-row"><label for="bk-note-${id}">Notiz</label><input id="bk-note-${id}" name="note" maxlength="500" placeholder="Optional" autocomplete="off" enterkeyhint="done"></div>
       </div>
+      <p class="section-foot bk-bank-note" data-bk-bank-note hidden>Zählt zusätzlich zu den Buchungen deiner Bank.</p>
     </form>`, {
     detent: "large",
     className: "bk-sheet",
     lead: { label: "Abbrechen" },
-    trail: { label: "Sichern", strong: true, action: () => save() },
+    trail: { label: "Hinzufügen", strong: true, action: () => save() },
   });
 
   const element = s.element;
@@ -994,9 +1033,14 @@ function addBooking({ accountList, findCategory, preset, kind, onSaved }) {
     const value = parseEuro(amount.value);
     return value && Math.abs(value) <= MAX_CENTS ? Math.abs(value) : null;
   };
-  const valid = () => Boolean(cents() && form.accountId && validISO(date.value));
+  const inRange = () => validISO(date.value) && (!date.min || date.value >= date.min) && (!date.max || date.value <= date.max);
+  const valid = () => Boolean(cents() && form.accountId && inRange());
   const refresh = () => {
     submitState(saveButton, { busy: saving, ready: valid() });
+    // SW-02: an account the bank already reports – say that this entry counts on top of the bank's bookings.
+    const account = accountOf(form.accountId);
+    const note = $("[data-bk-bank-note]", root);
+    if (note) note.hidden = !account || isCash(account) || account.type === "cash";
   };
   const showAmountError = (show) => {
     errorLine.hidden = !show;
@@ -1009,6 +1053,7 @@ function addBooking({ accountList, findCategory, preset, kind, onSaved }) {
     if (!errorLine.hidden && cents()) showAmountError(false);
     refresh();
   });
+  refresh(); // D06: dimmed from the start until amount, account and date are there
   date.addEventListener("change", refresh);
   amount.addEventListener("blur", () => showAmountError(Boolean(amount.value.trim()) && !cents()));
   root.addEventListener("keydown", (event) => {
@@ -1028,6 +1073,36 @@ function addBooking({ accountList, findCategory, preset, kind, onSaved }) {
     s.markDirty();
   });
 
+  /** „Bargeld-Konto anlegen" (SW-02): the usual manual account (POST /api/accounts, type cash), then chosen here. */
+  on(root, "click", "[data-bk-cash-new]", (_event, button) => busy(button, async () => {
+    let created;
+    try {
+      created = await api.post("/api/accounts", { name: "Bargeld", type: "cash" });
+    } catch (error) {
+      if (!error?.cancelled) showError(error);
+      return;
+    }
+    const newId = Number(created?.id);
+    let fresh = null;
+    try {
+      fresh = (await loadAccounts(true)).find((a) => a.id === newId) || null;
+    } catch {
+      /* shown with the name it was made with */
+    }
+    const account = fresh || { id: newId, name: "Bargeld", type: "cash", manual: true, hidden: 0 };
+    if (!Number.isSafeInteger(account.id) || account.id <= 0) return;
+    if (!visible.some((a) => a.id === account.id)) {
+      visible.push(account);
+      accountList.push(account);
+    }
+    form.accountId = account.id;
+    mount($("[data-bk-account]", root), accountValue());
+    $("[data-bk-cash]", root)?.remove();
+    toast("Bargeld-Konto angelegt.");
+    refresh();
+    $('[data-bk-pick="account"]', root)?.focus({ preventScroll: true });
+  }));
+
   on(root, "click", "[data-bk-pick]", async (_event, button) => {
     if (button.dataset.bkPick === "category") {
       const picked = await pickCategory({ current: form.categoryId, kind: form.direction === "in" ? "income" : "expense" });
@@ -1035,7 +1110,7 @@ function addBooking({ accountList, findCategory, preset, kind, onSaved }) {
       form.categoryId = picked;
       mount($("[data-bk-category]", root), categoryValue());
     } else {
-      const picked = await pickAccount({ title: "Konto wählen", current: form.accountId });
+      const picked = await pickAccount({ title: "Konto wählen", current: form.accountId, filter: (a) => visible.some((v) => v.id === a.id) });
       if (!picked) return;
       form.accountId = picked;
       mount($("[data-bk-account]", root), accountValue());
@@ -1051,7 +1126,8 @@ function addBooking({ accountList, findCategory, preset, kind, onSaved }) {
       // The first field that is not right gets the focus (W12).
       showAmountError(!cents());
       if (!cents()) amount.focus();
-      else if (!validISO(date.value)) date.focus();
+      else if (!form.accountId) $('[data-bk-pick="account"]', root)?.focus();
+      else if (!inRange()) date.focus();
       return;
     }
     saving = true;

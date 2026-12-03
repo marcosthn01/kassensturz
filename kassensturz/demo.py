@@ -95,11 +95,13 @@ class Builder:
 
         # --- fixed costs on the current account
         # --- the joint account: both pay in, rent and household costs go out
-        for day in self.monthly(28):
-            payday = next_business_day(_prev_business_day(date(day.year, day.month, 27)) + timedelta(days=1))
+        # Built from each month itself (ST-07): Max transfers on the business day after his payday, Lena pays on the
+        # 25th (a weekend moves it earlier). Never derived from a shifted 28th, which can fall into the next month.
+        for month in self._months():
+            payday = next_business_day(_prev_business_day(date(month.year, month.month, 27)) + timedelta(days=1))
             self.add("giro", payday, -1150.00, OWNER, "Haushalt Gemeinschaftskonto", counterparty_iban=IBAN_JOINT, booking_text="Dauerauftrag")
             self.add("joint", payday, 1150.00, OWNER, "Haushalt Gemeinschaftskonto", counterparty_iban=IBAN_GIRO, booking_text="Gutschrift")
-            self.add("joint", _prev_business_day(date(day.year, day.month, 25)), 1150.00, PARTNER, "Haushalt Lena",
+            self.add("joint", _prev_business_day(date(month.year, month.month, 25)), 1150.00, PARTNER, "Haushalt Lena",
                      counterparty_iban=IBAN_PARTNER, booking_text="Gutschrift")
         for day in self.monthly(1):
             self.add("joint", day, -1650.00, "Hausverwaltung Schmid GmbH", "Miete Wohnung 3. OG links inkl. NK",
@@ -241,7 +243,9 @@ class Builder:
             cut = date(month.year, month.month, 21)
             begin = add_months(cut, -1) + timedelta(days=1)
             total = -sum(t["amount_cents"] for t in self.books["visa"] if begin.isoformat() <= t["booking_date"] <= cut.isoformat() and t["amount_cents"] < 0)
-            refunds = sum(t["amount_cents"] for t in self.books["visa"] if begin.isoformat() <= t["booking_date"] <= cut.isoformat() and t["amount_cents"] > 0)
+            # Real refunds only: the previous statement's own settlement credit („Ausgleich“) is no refund (ST-06).
+            refunds = sum(t["amount_cents"] for t in self.books["visa"] if begin.isoformat() <= t["booking_date"] <= cut.isoformat()
+                          and t["amount_cents"] > 0 and t["counterparty"] != "Ausgleich")
             due = total - refunds
             settle = next_business_day(cut + timedelta(days=1))
             if due > 0 and settle <= today:
@@ -376,6 +380,14 @@ def load_demo(db: Database, today: Optional[date] = None) -> dict:
     db.set_setting("demo_goals", [goal_id])
 
     stats = refresh(db, today, full=True)
+    # The budgets begin with a whole Gehaltsmonat three periods back (ST-02): the carry and the Rückblick start there.
+    from .engine.forecast import period_list
+
+    periods = period_list(db, today, 3)
+    start = periods[-1].start.isoformat()
+    marks = ",".join("?" * len(demo_budgets))
+    db.execute(f"UPDATE budgets SET created_at=? WHERE category_id IN ({marks})", (start, *demo_budgets))
+    db.execute(f"UPDATE budget_amounts SET valid_from=? WHERE category_id IN ({marks})", (start, *demo_budgets))
     tighten_budgets(db, today)
     db.execute("UPDATE contracts SET user_name='Kfz-Versicherung' WHERE name LIKE 'Allianz%' AND interval='yearly'")
     o2 = db.one("SELECT id FROM contracts WHERE merchant_key='o2' LIMIT 1")
@@ -412,7 +424,12 @@ def tighten_budgets(db: Database, today: date) -> None:
         if item["key"] in TIGHT_BUDGETS and not item["rollover"]:
             amount = tight_amount(item["spent"], item["projected"])
             if amount is not None:
-                db.execute("UPDATE budgets SET amount_cents=? WHERE category_id=?", (amount, item["category_id"]))
+                # The fitted amount is the budget's amount since it began: budget and history stay in step, so every
+                # period shows the amount its history row holds (ST-02).
+                with db.transaction():
+                    db.execute("UPDATE budgets SET amount_cents=? WHERE category_id=?", (amount, item["category_id"]))
+                    db.execute("UPDATE budget_amounts SET amount_cents=? WHERE category_id=?",
+                               (amount, item["category_id"]))
 
 
 def _keep_real_data(db: Database) -> list[int]:
@@ -460,6 +477,12 @@ def _keep_real_data(db: Database) -> list[int]:
 
 
 def remove_demo(db: Database) -> None:
+    remove_demo_rows(db)
+    refresh(db, full=True)
+
+
+def remove_demo_rows(db: Database) -> None:
+    """The sample household's rows go (one transaction; joins an outer one). No refresh: the caller runs it."""
     with db.transaction():
         demo_budgets = db.get_setting("demo_budgets", []) or []
         for category_id in demo_budgets:
@@ -475,7 +498,6 @@ def remove_demo(db: Database) -> None:
         db.execute("DELETE FROM settings WHERE key IN ('demo_budgets', 'demo_goals', 'wallet_cards', 'low_balance_since')")
         if db.get_setting("owner_name") == OWNER:
             db.execute("DELETE FROM settings WHERE key='owner_name'")
-    refresh(db, full=True)
 
 
 def reset_test_instance(db: Database, today: Optional[date] = None) -> dict:

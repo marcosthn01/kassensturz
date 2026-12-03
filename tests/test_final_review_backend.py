@@ -61,7 +61,8 @@ def test_the_review_and_unusual_bodies(demo):
     review = next(i for i in items if i["type"] == "review")
     assert re.match(r"Rein [\d.]+ €, raus [\d.]+ €, gespart [\d.]+ €\.", review["body"])
     unusual = next(i for i in items if i["type"] == "unusual")
-    assert re.fullmatch(r"[\d.]+,\d{2} € für .+ – sonst meist um [\d.]+ €\.", unusual["body"])
+    # Compared within its category, or (hardly any bookings there) with all spending (ST-11).
+    assert re.fullmatch(r"[\d.]+,\d{2} € für .+ – (deine Ausgaben liegen )?sonst meist um [\d.]+ €\.", unusual["body"])
 
 
 def test_a_duplicate_opens_both_bookings_and_names_the_way_back(demo):

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Optional
 
-from .text import alnum_key, fold, squash
+from .text import alnum_key, fold, squash, strip_bidi
 
 
 @dataclass(frozen=True)
@@ -356,9 +356,9 @@ def payment_processor(counterparty: str) -> Optional[str]:
 
 @lru_cache(maxsize=20000)
 def normalize_merchant(counterparty: str, purpose: str = "") -> Merchant:
-    """Resolve a counterparty (and, for processors, the purpose) to a merchant."""
-    name = squash(counterparty)
-    purpose = squash(purpose)
+    """Resolve a counterparty (and, for processors, the purpose) to a merchant. No direction marks (QA-11)."""
+    name = squash(strip_bidi(counterparty))
+    purpose = squash(strip_bidi(purpose))
     folded = fold(name)
     via: Optional[str] = None
 

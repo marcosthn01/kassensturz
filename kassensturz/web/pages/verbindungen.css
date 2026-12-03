@@ -145,8 +145,11 @@
 .vb-field-error { margin-top: 10px; }
 
 /* ---------------- Apple Pay ---------------- */
-.vb-renew { margin-top: 16px; gap: 6px; }
-.vb-renew svg { width: 17px; height: 17px; }
+.vb-renew { margin-top: 12px; gap: 6px; }
+.vb-renew svg, .vb-create svg { width: 17px; height: 17px; }
+/* OWN-02: „Link erstellen" sits below the steps, where they lead to it */
+.vb-create { margin-top: 20px; gap: 6px; }
+.vb-revoked { margin: 12px 0 8px; }
 .vb-linkbox { margin-top: 16px; padding: 14px 16px; border-radius: var(--r-lg); background: var(--surface-sheet-row); box-shadow: var(--card-ring); }
 .vb-link {
   display: block; font-family: var(--font-mono); font-size: 0.88em; letter-spacing: 0; color: var(--ink);

@@ -16,7 +16,7 @@ from datetime import timedelta
 from typing import Iterable, Optional
 
 from ..db import Database, utcnow
-from .text import alnum_key, normalize_iban, squash, to_date
+from .text import account_label, alnum_key, normalize_iban, squash, strip_bidi, to_date
 
 FIELDS = (
     "booking_date", "value_date", "amount_cents", "currency", "counterparty", "counterparty_iban", "purpose",
@@ -41,7 +41,8 @@ _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
 def _text(value: object) -> str:
-    return _CONTROL.sub(" ", str(value)) if value is not None else ""
+    """Bank text as stored: no control characters and no direction marks (security-model §3.23, QA-11)."""
+    return strip_bidi(_CONTROL.sub(" ", str(value))) if value is not None else ""
 
 
 def _clean(tx: dict) -> dict:
@@ -270,7 +271,10 @@ def ensure_account(
     """Find or create the account a connector reports. Never renames what the user renamed.
 
     A real account is never matched to a sample account and the other way round (api-contract §3.15): a CSV
-    export must never land in the sample household, whose removal deletes its accounts."""
+    export must never land in the sample household, whose removal deletes its accounts. The name goes through
+    `account_label` (no full IBAN, at most 60 characters). On the Mac (`db.no_sample_data`), the first real
+    account removes sample data an older version left behind, in the same transaction (api-contract §3.13)."""
+    name = account_label(name) or "Konto"
     row = db.one(
         "SELECT id FROM accounts WHERE connection_id IS ? AND external_id=? AND demo=?",
         (connection_id, external_id, 1 if demo else 0),
@@ -282,14 +286,19 @@ def ensure_account(
             db.execute("UPDATE accounts SET shared=1, holders=CASE WHEN holders='' THEN ? ELSE holders END WHERE id=?", (holders, row["id"]))
         return row["id"]
     liquid = 1 if type in ("giro", "credit", "cash") else 0
-    sort = (db.scalar("SELECT MAX(sort) FROM accounts") or 0) + 1
-    return db.execute(
-        """INSERT INTO accounts(connection_id, external_id, name, institution, type, iban, currency,
-                                include_liquid, include_networth, shared, holders, demo, sort, created_at)
-           VALUES(?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)""",
-        (connection_id, external_id, name, institution, type, normalize_iban(iban) or None, currency, liquid,
-         1 if shared else 0, holders, 1 if demo else 0, sort, utcnow()),
-    ).lastrowid
+    with db.transaction():
+        if not demo and getattr(db, "no_sample_data", False) and db.scalar("SELECT 1 FROM accounts WHERE demo=1 LIMIT 1"):
+            from ..demo import remove_demo_rows
+
+            remove_demo_rows(db)
+        sort = (db.scalar("SELECT MAX(sort) FROM accounts") or 0) + 1
+        return db.execute(
+            """INSERT INTO accounts(connection_id, external_id, name, institution, type, iban, currency,
+                                    include_liquid, include_networth, shared, holders, demo, sort, created_at)
+               VALUES(?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)""",
+            (connection_id, external_id, name, strip_bidi(institution or ""), type, normalize_iban(iban) or None,
+             currency, liquid, 1 if shared else 0, holders, 1 if demo else 0, sort, utcnow()),
+        ).lastrowid
 
 
 def set_balance(db: Database, account_id: int, balance_cents: int, on_date: str) -> None:

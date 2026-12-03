@@ -8,7 +8,7 @@
 import { api, ApiError, qs } from "../lib/api.js";
 import { avatar, busy, emptyState, group, hero, html, mount, on, pageHeader, row, section, skeleton, tag } from "../lib/dom.js";
 import { dateShortDE, eur, eurWhole, pct, periodLabel } from "../lib/format.js";
-import { amountVsTypical, compareDelta, errorCard, idOk, isCents, list, MONTH_RE, monthName, tile, wholeNumber } from "./analyse.js";
+import { amountVsTypical, compareDelta, errorCard, idOk, isCents, list, MONTH_RE, monthName, periodWords, tile, wholeNumber } from "./analyse.js";
 import { accounts } from "../lib/shared.js";
 
 export const css = "analyse";
@@ -28,20 +28,23 @@ function reviewDelta(left, typical) {
   return { dir: "up", good: true, text: `${eurWhole(diff)} mehr als üblich` };
 }
 
+/**
+ * The one plain sentence under the hero (SW-19): when more was put aside than the Bilanz (saved > left ≥ 0),
+ * where the rest came from; otherwise „Rein minus raus."
+ */
+export function reviewExplain(left, saved) {
+  if (isCents(left) && isCents(saved) && saved > left && left >= 0) {
+    return `Du hast ${eurWhole(left)} mehr eingenommen als ausgegeben und ${eurWhole(saved)} zurückgelegt – ${eurWhole(saved - left)} davon kamen aus deinem Kontostand.`;
+  }
+  return "Rein minus raus.";
+}
+
 function heroBlock(d, name) {
   const income = isCents(d.income) ? d.income : 0;
   const expenses = isCents(d.expenses) ? d.expenses : 0;
   const left = isCents(d.left) ? d.left : income - expenses;
   const saved = isCents(d.saved) ? d.saved : 0;
-  let explain = "Rein minus raus.";
-  // „Davon" only when the savings fit into the Bilanz; otherwise say how they relate (the rest came
-  // from the balance), so „Gespart" larger than the Bilanz never looks like an error.
-  if (saved > 0 && saved <= left) explain += ` Davon hast du ${eurWhole(saved)} auf Rücklagen gelegt.`;
-  else if (saved > 0) {
-    explain += left > 0
-      ? ` Auf Rücklagen hast du ${eurWhole(saved)} gelegt – ${eurWhole(saved - left)} mehr als die Bilanz, der Rest kam von deinem Kontostand.`
-      : ` Auf Rücklagen hast du ${eurWhole(saved)} gelegt – das kam von deinem Kontostand.`;
-  }
+  const explain = reviewExplain(left, saved);
   return hero({
     label: `Bilanz im ${name}`,
     cents: left,
@@ -51,14 +54,42 @@ function heroBlock(d, name) {
   });
 }
 
-function tilesBlock(d) {
+function tilesBlock(d, { shared = false } = {}) {
   const t = d.typical && (Number(d.typical.periods) || 0) >= 2 ? d.typical : null;
   const rate = isCents(d.savings_rate) ? d.savings_rate : null;
+  // ST-22: the household's figures include the joint account; say so next to the savings rate.
+  const note = rate !== null && shared ? "inkl. Gemeinschaftskonto" : "";
   return html`<div class="tiles three an-review-tiles">
     ${tile("Rein", eurWhole(isCents(d.income) ? d.income : 0), t ? compareDelta(d.income, t.income, { higherIsGood: true }) : null)}
     ${tile("Raus", eurWhole(isCents(d.expenses) ? d.expenses : 0), t ? compareDelta(d.expenses, t.expenses) : null)}
-    ${tile("Gespart", eurWhole(isCents(d.saved) ? d.saved : 0), rate !== null ? { text: `${pct(Math.round(rate))} gespart` } : null)}
+    ${tile("Gespart", eurWhole(isCents(d.saved) ? d.saved : 0), rate !== null ? { text: `${pct(Math.round(rate))} gespart` } : null, note)}
   </div>`;
+}
+
+const COUNT_WORDS = ["keine", "eine", "zwei", "drei", "vier", "fünf", "sechs", "sieben", "acht", "neun", "zehn"];
+const andList = (items) => (items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} und ${items[items.length - 1]}`);
+
+/**
+ * A regular income that moved between Gehaltsmonate (ST-08, api-contract §3.5 `income_moved`): one footnote
+ * each under the tiles – „Lena: diesmal zwei Zahlungen (25. Sep. und 23. Okt.) – darum mehr als üblich." or
+ * „Lena: diesmal keine Zahlung in diesem Gehaltsmonat." The name is the owner's data (escaped by html``).
+ */
+export function incomeMovedLines(review) {
+  const one = periodWords(review?.period?.mode).one;
+  return list(review?.income_moved)
+    .filter((m) => m && typeof m.name === "string" && m.name.trim() && Number.isInteger(m.count) && m.count >= 0 && m.count !== 1)
+    .map((m) => {
+      if (m.count === 0) return `${m.name.trim()}: diesmal keine Zahlung in diesem ${one}.`;
+      const dates = list(m.dates).filter((x) => /^\d{4}-\d{2}-\d{2}$/.test(String(x))).map((x) => dateShortDE(x));
+      const word = COUNT_WORDS[m.count] || String(m.count);
+      return `${m.name.trim()}: diesmal ${word} Zahlungen${dates.length ? ` (${andList(dates)})` : ""} – darum mehr als üblich.`;
+    });
+}
+
+function movedBlock(d) {
+  const lines = incomeMovedLines(d);
+  if (!lines.length) return "";
+  return html`<div class="an-review-foot">${lines.map((line) => html`<p class="section-foot">${line}</p>`)}</div>`;
 }
 
 function groupsSection(d) {
@@ -92,7 +123,8 @@ function changesSection(d) {
     })),
     ...raised.map((c) => row({
       title: c.name || "Vertrag",
-      meta: `+${eur(Math.abs(c.per_month_diff))} im Monat${c.date ? ` · seit ${dateShortDE(c.date)}` : ""}`,
+      // D10: words, not a „+": „2,00 € teurer im Monat · seit 10. Nov."
+      meta: `${eur(Math.abs(c.per_month_diff))} teurer im Monat${c.date ? ` · seit ${dateShortDE(c.date)}` : ""}`,
       end: tag("warning", "teurer", "arrow-up-right"),
       href: `#/vertraege/${Number(c.id)}`,
       cls: "an-wrap",
@@ -137,9 +169,10 @@ export async function render(view, route, app) {
   }
   const fallbackName = monthName(month);
   let d;
+  let visible = [];
   try {
     // Without any account there is nothing to look back on (and no need to ask the server).
-    const visible = list(await accounts()).filter((a) => a && !a.hidden);
+    visible = list(await accounts()).filter((a) => a && !a.hidden);
     if (!visible.length) {
       mount(view, html`${pageHeader({ title: `Dein ${fallbackName}`, back: BACK })}${emptyBlock(`Für ${fallbackName} gibt es noch keine Daten.`)}`);
       return null;
@@ -180,7 +213,8 @@ export async function render(view, route, app) {
   mount(view, html`
     ${pageHeader({ title: `Dein ${name}`, subtitle, back: BACK })}
     ${heroBlock(d, name)}
-    ${tilesBlock(d)}
+    ${tilesBlock(d, { shared: visible.some((a) => a.shared) })}
+    ${movedBlock(d)}
     ${groupsSection(d)}
     ${changesSection(d)}
     ${budgetsSection(d)}

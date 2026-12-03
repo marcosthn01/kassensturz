@@ -237,7 +237,7 @@ def test_consent_is_completed_only_by_the_callback_with_a_fresh_single_use_state
     anonymous = TestClient(owner.app)  # Safari after the bank: no Kassensturz cookie
     assert anonymous.get("/api/eb/callback?state=falsch-falsch-falsch&code=abc").status_code == 400
     page = anonymous.get(f"/api/eb/callback?state={token}&code=abc")
-    assert page.status_code == 200 and "Freigabe erteilt" in page.text
+    assert page.status_code == 200 and "verbunden." in page.text and "<a href" not in page.text
     assert vault_state(owner, connection_id)["session_id"] == "sess-1"
     again = anonymous.get(f"/api/eb/callback?state={token}&code=abc")
     assert again.status_code == 400 and "schon benutzt" in again.text

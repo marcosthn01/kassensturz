@@ -193,3 +193,21 @@
 
 /* „Nicht auf einem Konto (selbst eingetragen)": the value wraps beside its title instead of ending in „…" (W20) */
 .item.kt-where-own > .value { white-space: normal; max-width: 60%; overflow-wrap: break-word; }
+
+/* „Gesparten Betrag eintragen" (SW-11): the amount keeps its „€" and both stay centred (the field is as wide
+   as its text, set by ziele.js, since Safari has no field-sizing); the focus ring is rounded like the sheet rows */
+.kt-sheet .kt-amount-unit { display: flex; align-items: center; justify-content: center; gap: 4px; }
+.kt-sheet .kt-amount-unit .amount-input { width: 5ch; min-width: 2ch; max-width: calc(100% - 3rem); padding: 0; text-align: right; }
+.kt-sheet .kt-amount-unit .kt-unit { flex: none; font: var(--t-title1); letter-spacing: var(--ls-title1); color: var(--ink-2); }
+.kt-sheet .kt-amount:has(.amount-input:focus-visible) { outline: 3px solid var(--focus); outline-offset: -3px; border-radius: var(--r-md); }
+.kt-saved-sheet .kt-live { min-height: 1.333em; margin: 8px 16px 0; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); }
+
+/* Konto (SW-06): the 90-day line and „Letzte Umsätze" sit right under the card; the settings below them */
+.kt-detail .kt-balance-chart { margin-top: 24px; }
+.kt-detail .kt-settings { margin-top: 32px; }
+.kt-detail .kt-settings > .section-head + .group-head { margin-top: 8px; }
+.kt-detail .kt-chart-card .chart-card figcaption { margin-bottom: 8px; }
+.kt-detail .kt-chart-card .table-toggle { margin-bottom: -8px; }
+/* QA-17: a long account name takes at most two lines on the card; the „Name" field below shows it whole */
+.wallet-card .wc-name { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
+:root.large-text .wallet-card .wc-name { -webkit-line-clamp: 4; line-clamp: 4; }

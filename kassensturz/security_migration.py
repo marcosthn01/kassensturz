@@ -15,11 +15,9 @@ The to-do list names only types, dates and mail hosts, never a secret value. It 
 from __future__ import annotations
 
 import getpass
-import hashlib
 import json
 import logging
 import re
-import secrets
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -303,14 +301,17 @@ def _old_install(setting: Any) -> bool:
 
 
 def _cleanup(db: Database, data_dir: Path, tempdir: Optional[Path | str]) -> None:
-    """Steps 6–9: old files, sessions and push devices, new VAPID key and wallet token, VACUUM."""
+    """Steps 6–9: old files, sessions and push devices, new VAPID key, the wallet link ended, VACUUM."""
     _delete_old_files(data_dir)
     with db.transaction():
         db.set_setting("sessions", {})
         db.set_setting("push_subscriptions", [])
-        db.execute("DELETE FROM settings WHERE key IN ('vapid', 'wallet_token', 'auto_unlock')")
-        # The Apple Pay link changes; only its hash is stored. The owner gets a new one with "Link erneuern".
-        db.set_setting("wallet_token_hash", hashlib.sha256(secrets.token_urlsafe(24).encode()).hexdigest())
+        db.execute("DELETE FROM settings WHERE key IN ('vapid', 'auto_unlock')")
+        # The Apple Pay link ends (OWN-02): no new hidden link; a fresh install has none. The owner makes one with
+        # „Link erstellen“ when he needs it.
+        from .emergency import end_wallet_link
+
+        end_wallet_link(db)
     db.vacuum()
     delete_stale_backups(Path(tempdir) if tempdir else Path(tempfile.gettempdir()))
 

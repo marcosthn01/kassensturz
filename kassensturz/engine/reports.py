@@ -27,7 +27,7 @@ from ..db import Database
 from . import recurring
 from .analysis import Classifier, first_booking, load_transactions, merge_parts, summarize
 from .budgets import budget_status
-from .forecast import Period, first_offset, period_for_month, period_list
+from .forecast import Period, comparable_periods, first_offset, period_for_month, period_list, salary_contract
 from .text import month_short_de, to_date
 
 HISTORY_PERIODS = 6
@@ -46,11 +46,9 @@ def _summary(db: Database, period: Period, today: date, classifier: Classifier, 
 
 
 def _history(db: Database, periods: list[Period], index: int) -> list[Period]:
-    """Up to six periods before periods[index] that lie completely inside the imported history."""
-    first = first_booking(db)
-    if first is None:
-        return []
-    return [p for p in periods[index + 1:index + 1 + HISTORY_PERIODS] if p.start >= first]
+    """Up to six periods before periods[index] that lie completely inside the imported history; in salary mode never
+    the calendar stub before the first salary (ST-09, forecast.comparable_periods)."""
+    return comparable_periods(db, periods, index, HISTORY_PERIODS)
 
 
 def _avg(values: list[int]) -> Optional[int]:
@@ -127,6 +125,19 @@ def transfers_in(db: Database, start: date, end: date, account_ids: list[int]) -
     return total
 
 
+def transfers_out(db: Database, start: date, end: date, account_ids: list[int]) -> int:
+    """The mirror of `transfers_in` (ST-04): money that went out of the scoped accounts to the owner's other accounts
+    outside the scope (or an unknown own account) — outgoing booked transfers, counted days only. Cents, ≥ 0.
+    Scoped Bilanz = income + transfers_in − transfers_out − expenses (api-contract §3.5)."""
+    scope = set(account_ids)
+    total = 0
+    for tx in load_transactions(db, start, end, account_ids, parts=False):
+        if tx["is_transfer"] and tx["amount_cents"] < 0 and tx["status"] == "booked" \
+                and tx["transfer_account_id"] not in scope:
+            total -= tx["amount_cents"]
+    return total
+
+
 def period_report(db: Database, period: Period, account_ids: Optional[list[int]], today: date,
                   periods: Optional[list[Period]] = None) -> dict:
     """Everything `analysis.month_report` returns, for one period, plus the period fields of §7.2."""
@@ -185,11 +196,17 @@ def period_report(db: Database, period: Period, account_ids: Optional[list[int]]
         "typical_spent": typical_spent,
         "typical_fixed": typical_fixed,
         "typical_variable": typical_variable,
-        "typical_income": _avg([s["income"] for s in cut_summaries]) if enough else None,
+        # Running period: the same fair rule as for spending (ST-14) — the income outside contracts to the same day,
+        # the contract income (salary) counted as usual up to a whole usual period.
+        "typical_income": ((_fair_typical(_avg([s["income_variable"] for s in cut_summaries]),
+                                          _avg([s["income_fixed"] for s in full_summaries]), summary["income_fixed"])
+                            if running else _avg([s["income"] for s in cut_summaries])) if enough else None),
         "history_periods": len(pairs),
         "merchants": _top_merchants(classifier, load_transactions(db, period.start, end, account_ids), 10),
         # The owner's own money moved into the scoped accounts (e.g. the monthly share into the joint account).
         "transfers_in": transfers_in(db, period.start, end, account_ids) if account_ids else None,
+        # … and the owner's money that went from them to his other accounts (ST-04).
+        "transfers_out": transfers_out(db, period.start, end, account_ids) if account_ids else None,
         # Compatibility with /api/analysis/month.
         "month": period.label_month,
         "history_months": len(pairs),
@@ -211,6 +228,11 @@ def period_trend(db: Database, today: date, count: int, end_offset: int, account
     out = []
     for period in reversed(selected):
         summary = _summary(db, period, today, classifier, account_ids)
+        scoped = {}
+        if account_ids:
+            end = _end_for(period, today)
+            scoped = {"transfers_in": transfers_in(db, period.start, end, account_ids),
+                      "transfers_out": transfers_out(db, period.start, end, account_ids)}
         out.append({
             "start": period.start.isoformat(),
             "end": period.end.isoformat(),
@@ -224,6 +246,7 @@ def period_trend(db: Database, today: date, count: int, end_offset: int, account
             "left": summary["income"] - summary["expenses"],
             "fixed": summary["fixed"],
             "running": period.running(today),
+            **scoped,
         })
     return out
 
@@ -349,13 +372,24 @@ def review_report(db: Database, month: str, today: date) -> Optional[dict]:
         for group in summary["groups"][:3]:
             typical_groups[group["key"]].append(totals.get(group["key"], 0))
 
-    contracts_new, price_increases = [], []
+    contracts_new, price_increases, income_moved = [], [], []
+    # The first imported booking of each account and overall: a contract that runs since before the import is not new.
+    first_of = {row["account_id"]: row["first"] for row in db.all(
+        "SELECT account_id, MIN(booking_date) AS first FROM transactions WHERE excluded=0 GROUP BY account_id")}
+    first_overall = first_booking(db)
+    salary = salary_contract(db)
     for row in db.all(f"SELECT * FROM contracts WHERE user_state<>'ignored' AND {recurring.SHOWN_CONTRACT_SQL} ORDER BY id"):
         c = recurring.effective(row)
         interval = recurring.BY_KEY.get(c["interval"])
-        if c["first_date"] and period.start.isoformat() <= c["first_date"] <= period.end.isoformat():
+        if c["first_date"] and period.start.isoformat() <= c["first_date"] <= period.end.isoformat() \
+                and _really_new(c, interval, first_of, first_overall):
             contracts_new.append({"id": c["id"], "name": c["name"], "amount": c["amount_cents"], "direction": c["direction"],
                                   "interval": c["interval"], "interval_label": interval.label if interval else c["interval"]})
+        if c["direction"] == "in" and c["interval"] == "monthly" and recurring.is_active(c) and not c["is_salary"] \
+                and not (salary and salary["id"] == c["id"]):
+            moved = _income_moved(db, c, period, end, today)
+            if moved:
+                income_moved.append(moved)
         if c["direction"] != "out":
             continue
         try:
@@ -394,7 +428,36 @@ def review_report(db: Database, month: str, today: date) -> Optional[dict]:
         "contracts_new": contracts_new,
         "price_increases": price_increases,
         "budgets": budgets,
+        # A regular income that landed in a neighbouring Gehaltsmonat (a note only; the periods stay cash-based, ST-08).
+        "income_moved": income_moved,
     }
+
+
+def _really_new(contract: dict, interval, first_of: dict, first_overall: Optional[date]) -> bool:
+    """ST-20: a detected contract is new only when its first booking lies at least one rhythm (≥ 28 days) after the
+    first imported booking of its account; a contract added by hand only after the first booking overall."""
+    first = to_date(contract["first_date"])
+    if contract.get("manual"):
+        return first_overall is not None and first > first_overall
+    since = first_of.get(contract["account_id"])
+    if since is None:
+        return False
+    gap = max(28, int(round(interval.days))) if interval else 28
+    return (first - to_date(since)).days >= gap
+
+
+def _income_moved(db: Database, contract: dict, period: Period, end: date, today: date) -> Optional[dict]:
+    """ST-08: a monthly income other than the salary with no booking or several in the period ({contract_id, name,
+    count, dates}); None when it came exactly once. In the running period only several count (it may still come)."""
+    dates = [row["booking_date"] for row in db.all(
+        "SELECT booking_date FROM transactions WHERE contract_id=? AND status='booked' AND excluded=0 "
+        "AND booking_date BETWEEN ? AND ? ORDER BY booking_date, id", (contract["id"], period.start.isoformat(), end.isoformat()))]
+    if len(dates) == 1 or (not dates and period.running(today)):
+        return None
+    if not dates and (not contract.get("first_date") or contract["first_date"] > period.end.isoformat()
+                      or (contract.get("last_date") or "") < period.start.isoformat()):
+        return None  # before the income began or after it stopped: nothing moved
+    return {"contract_id": contract["id"], "name": contract["name"], "count": len(dates), "dates": dates}
 
 
 __all__ = ["period_report", "period_trend", "category_period_report", "review_report"]

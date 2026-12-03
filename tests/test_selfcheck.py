@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import plistlib
+import shutil
 import stat
 import time
 from pathlib import Path
@@ -151,7 +152,7 @@ def test_garbled_output_is_unknown_never_ok(mac):
     mac.responses.update({prefix: garbage for prefix in perfect_mac()})
     results = selfcheck.run(mac.service().env(), selfcheck.ids_for("mac", terminal=False))
     for result in results:
-        if result.spec.system and result.id not in ("sandbox", "files"):  # these read files, not tool output
+        if result.spec.system and result.id not in ("sandbox", "files", "updates"):  # these read files, not tool output
             assert result.status != "ok", (result.id, result.detail)
     service = mac.service()
     service.run_full()
@@ -554,6 +555,12 @@ def test_kassensturz_check_in_the_terminal(mac, monkeypatch):
     code = selfcheck.terminal(mac.config, say=lines.append, tools=tools(mac.responses), home=mac.home, db=mac.db, me="max")
     text = "\n".join(lines)
     assert code == 1, text  # backups not set up yet: a warning
+    assert "✓ Sandbox" not in text and "Prüfungen in Ordnung (alle zeigen: kassensturz check --alle)" in text
+    assert "✗" not in text
+    lines.clear()
+    assert selfcheck.terminal(mac.config, say=lines.append, tools=tools(mac.responses), home=mac.home, db=mac.db,
+                              me="max", alle=True) == 1
+    text = "\n".join(lines)
     assert "✓ Sandbox" in text and "Alte Kassensturz-Kopien" in text and "✗" not in text
     # Each block case gives exit 2 in the Terminal as well.
     mac.responses[(macos.FDESETUP, "status")] = "FileVault is Off.\n"
@@ -891,3 +898,259 @@ def test_keychain_and_backup_texts_are_plain_german(tmp_path, monkeypatch):
             assert settings["auto_unlock_text"] == keychain.UNAVAILABLE and settings["auto_unlock_command"] is None
             assert c.patch("/api/settings", json={"auto_unlock_command": "x"}, headers=H).status_code == 400  # read-only
         db.close()
+
+
+# -- review round 3 (mac): a calm `kassensturz check`, plain rows, no tracebacks -----------------------------
+
+
+def _check(mac, **kwargs) -> tuple:
+    lines = []
+    code = selfcheck.terminal(mac.config, say=lines.append, tools=tools(mac.responses), home=mac.home, db=mac.db,
+                              me="max", **kwargs)
+    return code, lines
+
+
+def test_a_calm_check_folds_the_ok_rows_and_alle_lists_every_row(mac):
+    """OWN-16: the ✓ rows fold into „N Prüfungen in Ordnung“, not-applicable rows are named once after „–“,
+    `kassensturz check --alle` lists every row; the exit code is the same."""
+    terminal_setup(mac)
+    code, lines = _check(mac)
+    text = "\n".join(lines)
+    ok_rows = [line for line in lines if line.startswith(" ✓ ")]
+    assert len(ok_rows) == 1 and ok_rows[0].endswith("Prüfungen in Ordnung (alle zeigen: kassensturz check --alle)")
+    count = int(ok_rows[0].split()[1])
+    neutral = next(line for line in lines if line.startswith(" – "))
+    assert neutral.startswith(" – Nicht eingerichtet oder nicht nötig: ")
+    for title in ("Bankfreigabe", "Enable-Banking-Application", "Umstiegs-Liste", "Belege aus dem Yahoo-Postfach"):
+        assert title in neutral
+    assert "Details:" not in text.split("! Verschlüsselte Sicherungen")[0]  # nothing technical before the first hint
+    full_code, full = _check(mac, alle=True)
+    assert full_code == code == 1
+    rows = [line for line in full if line[:3] in (" ✓ ", " ! ", " ✗ ", " ? ", " – ", " i ", " … ")]
+    assert len(rows) == len(selfcheck.ids_for("mac", terminal=True))
+    assert sum(1 for line in rows if line.startswith(" ✓ ")) == count
+    assert " – Bankfreigabe: Noch keine Bankverbindung eingerichtet." in full
+    assert any(line.startswith(" – Umstiegs-Liste: Keine Umstiegs-Liste") for line in full)
+    assert any(line.startswith(" ✓ Sandbox") for line in full)
+
+
+def test_kassensturz_check_alle_is_a_command(monkeypatch):
+    from kassensturz.__main__ import build_parser, main
+
+    assert build_parser().parse_args(["check", "--alle"]).alle is True
+    assert build_parser().parse_args(["check"]).alle is False
+    seen = {}
+    monkeypatch.setenv("KASSENSTURZ_MODE", "mac")
+    monkeypatch.setattr(selfcheck, "terminal", lambda config, **kwargs: seen.update(kwargs) or 0)
+    assert main(["check", "--alle"]) == 0 and seen == {"alle": True}
+    assert main(["check"]) == 0 and seen == {"alle": False}
+
+
+def test_not_applicable_rows_are_neutral_and_a_done_list_is_ok(mac):
+    env = mac.service().env()
+    for check in (selfcheck.check_eb_consent, selfcheck.check_eb_app, selfcheck.check_migration):
+        result = check(env)
+        assert result.status == "ok" and result.neutral and result.as_dict()["neutral"] is True, result
+    assert selfcheck.check_migration(env).detail.startswith("Keine Umstiegs-Liste")
+    mac.db.set_setting("security_migration", {"completed": True, "todos": [
+        {"id": "pin", "text": "PIN ändern", "urgent": False, "done": True}]})
+    done = selfcheck.check_migration(env)
+    assert done.status == "ok" and not done.neutral and done.detail == "Die Umstiegs-Liste ist abgehakt."
+
+
+def test_the_vault_row_says_plainly_where_the_key_is(mac, monkeypatch):
+    from kassensturz import keychain
+
+    env = mac.service().env()
+    for state, start in (("on", "Der Tresor-Schlüssel liegt nur im Schlüsselbund deines Macs (für „automatisch weiter "
+                                "abrufen“)."),
+                         ("off", "Der Tresor-Schlüssel liegt nirgends auf dem Mac"),
+                         ("unavailable", "Der Tresor-Schlüssel liegt nirgends auf dem Mac")):
+        monkeypatch.setattr(keychain, "status", lambda *_a, _s=state, **_k: {"state": _s, "text": "x", "command": None})
+        result = selfcheck.check_vault(env)
+        assert result.status == "ok" and result.detail.startswith(start) and not result.info, (state, result.detail)
+    monkeypatch.setattr(keychain, "status", lambda *_a, **_k: {"state": "missing", "text": keychain.TEXT_BROKEN,
+                                                               "command": keychain.COMMAND_ON})
+    missing = selfcheck.check_vault(env)
+    assert missing.status == "ok" and missing.info and missing.command == keychain.COMMAND_ON
+    assert "fehlt im Schlüsselbund" in missing.detail
+
+
+def _connection(mac, until, name="DKB"):
+    mac.db.execute("DELETE FROM connections")
+    mac.db.execute("INSERT INTO connections(id, type, name, config, status, created_at, consent_until) "
+                   "VALUES(1, 'enablebanking', ?, '{\"bank\": \"DKB\"}', 'ok', '2026-01-01', ?)", (name, until))
+
+
+def test_the_consent_row_names_the_apps_own_buttons(mac):
+    """OWN-04: never granted → „Lesezugriff bei der Bank erlauben“; expired or ending within 14 days → „Lesezugriff
+    erneuern“ (the labels of pages/verbindungen.js); no 14-day remark; a valid consent needs nothing."""
+    web = (Path(__file__).resolve().parent.parent / "kassensturz" / "web" / "pages" / "verbindungen.js").read_text(
+        encoding="utf-8")
+    assert '? "Lesezugriff erneuern" : "Lesezugriff bei der Bank erlauben"' in web  # consentLabel: a date → erneuern
+    env = mac.service().env()
+    stamp = lambda days: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + days * 86400))  # noqa: E731
+    _connection(mac, None)
+    never = selfcheck.check_eb_consent(env)
+    assert never.status == "warn" and never.detail == "DKB: noch keine Freigabe."
+    assert never.fix == ("Am iPhone: Konten › Bankverbindungen › DKB › „Lesezugriff bei der Bank erlauben“, dann in der "
+                         "DKB-App bestätigen.")
+    _connection(mac, stamp(-3))
+    expired = selfcheck.check_eb_consent(env)
+    assert expired.status == "warn" and "abgelaufen" in expired.detail
+    assert expired.fix == "Am iPhone: Konten › Bankverbindungen › DKB › „Lesezugriff erneuern“, dann in der DKB-App bestätigen."
+    _connection(mac, stamp(5), name="DKB 2")
+    soon = selfcheck.check_eb_consent(env)
+    assert soon.status == "warn" and "läuft am" in soon.detail
+    assert soon.fix == ("Am iPhone: Konten › Bankverbindungen › DKB 2 › „Lesezugriff erneuern“, dann in der DKB-App "
+                        "bestätigen.")
+    _connection(mac, stamp(90))
+    valid = selfcheck.check_eb_consent(env)
+    assert valid.status == "ok" and valid.fix == "" and not valid.neutral
+    for result in (never, expired, soon, valid):
+        assert "14 Tage" not in result.fix and "„Erneuern“" not in result.fix
+        _assert_plain(result, "consent")
+
+
+@pytest.fixture
+def terminal_logging():
+    import logging
+    import sys
+    import threading
+
+    from kassensturz import logsetup
+
+    root = logging.getLogger()
+    saved = (root.handlers[:], root.level, sys.excepthook, threading.excepthook)
+    access = logging.getLogger("uvicorn.access")
+    access_state = (access.disabled, access.propagate)
+    yield logsetup
+    for handler in root.handlers[:]:
+        if getattr(handler, logsetup._MARK, False):
+            root.removeHandler(handler)
+            handler.close()
+    root.handlers[:] = saved[0]
+    root.setLevel(saved[1])
+    sys.excepthook, threading.excepthook = saved[2], saved[3]
+    access.disabled, access.propagate = access_state
+    logging.captureWarnings(False)
+
+
+def test_an_unreachable_enable_banking_prints_no_traceback(mac, monkeypatch, terminal_logging):
+    """OWN-03: `kassensturz check` (in-process, with the real Terminal logging) while Enable Banking cannot be reached:
+    no traceback in the Terminal, the ? row says what to do, and the log file still holds the details."""
+    import io
+
+    from kassensturz.net import NetError
+    from kassensturz.security import Security
+    from kassensturz.sync import SyncService
+
+    terminal_setup(mac)
+    _connection(mac, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 90 * 86400)))
+    monkeypatch.setattr(Security, "unlocked", property(lambda self: True))
+
+    def offline(self, _connection_id):
+        raise NetError("network")
+
+    monkeypatch.setattr(SyncService, "application_info", offline)
+    stream = io.StringIO()
+    handlers = terminal_logging.setup_terminal(mac.config.data_dir, stream=stream)
+    code, lines = _check(mac)
+    for handler in handlers:
+        handler.flush()
+    shown = stream.getvalue() + "\n".join(lines)
+    assert "Traceback" not in shown and "Application-Prüfung" not in stream.getvalue()
+    assert code == 1  # unknown does not block (eb_app)
+    assert " ? Enable-Banking-Application: Enable Banking war gerade nicht erreichbar. Hat dein Mac Internet?" in lines
+    at = lines.index(" ? Enable-Banking-Application: Enable Banking war gerade nicht erreichbar. Hat dein Mac Internet?")
+    assert lines[at + 1:at + 3] == ["     → Prüf es später noch einmal.", "     Befehl: kassensturz check"]
+    log_text = (mac.config.data_dir / "logs" / "terminal.log").read_text(encoding="utf-8")
+    assert "Application-Prüfung fehlgeschlagen (NetError)" in log_text and "Traceback" in log_text
+
+
+def test_the_terminal_never_shows_a_traceback_but_the_log_file_keeps_it(tmp_path, terminal_logging):
+    import io
+    import logging
+
+    data = tmp_path / "Kassensturz-Daten"
+    data.mkdir(mode=0o700)
+    stream = io.StringIO()
+    handlers = terminal_logging.setup_terminal(data, stream=stream)
+    log = logging.getLogger("kassensturz.test")
+    try:
+        raise ValueError("kaputt")
+    except ValueError:
+        log.exception("Etwas ist schiefgegangen")
+        log.warning("Nur im Protokoll", exc_info=True, extra={terminal_logging.FILE_ONLY: True})
+    for handler in handlers:
+        handler.flush()
+    assert stream.getvalue().strip() == "Etwas ist schiefgegangen (ValueError)"
+    text = (data / "logs" / "terminal.log").read_text(encoding="utf-8")
+    assert text.count("Traceback (most recent call last)") == 2 and "Nur im Protokoll" in text
+
+
+def test_no_time_machine_is_a_tip_not_a_warning(mac):
+    """OWN-14: no Time Machine at all → ok with the note and the tip (not counted as „zum Ansehen“ on the Sicherheit
+    page); included or unencrypted stay warn."""
+    mac.responses[(macos.TMUTIL, "destinationinfo")] = "No destinations configured\n"
+    service = mac.service()
+    service.run_full()
+    row = next(item for item in service.snapshot() if item["id"] == "timemachine")
+    assert row["status"] == "ok" and row["neutral"] is False
+    assert "Time Machine ist nicht eingerichtet; die verschlüsselten Sicherungen liegen nur auf diesem Mac." in row["detail"]
+    assert row["fix"] == selfcheck.TM_TIP
+    assert service.results["timemachine"].info
+    looks = [item for item in service.snapshot() if item["status"] in ("warn", "unknown")]
+    assert "timemachine" not in {item["id"] for item in looks}
+    shutil.rmtree(mac.config.data_dir / "run")
+    terminal_setup(mac)
+    mac.responses[(macos.TMUTIL, "destinationinfo")] = "No destinations configured\n"
+    _code, lines = _check(mac)
+    at = next(i for i, line in enumerate(lines) if line.startswith(" i Time Machine:"))
+    assert lines[at + 1] == f"     → {selfcheck.TM_TIP}"
+    # Included in Time Machine or unencrypted backups stay yellow.
+    mac.responses[(macos.TMUTIL, "isexcluded")] = "[Included]    /x\n"
+    assert selfcheck.check_timemachine(mac.service().env()).status == "warn"
+    mac.responses[(macos.TMUTIL, "isexcluded")] = perfect_mac()[(macos.TMUTIL, "isexcluded")]
+    mac.responses[(macos.TMUTIL, "destinationinfo")] = perfect_mac()[(macos.TMUTIL, "destinationinfo")]
+    mac.responses[(macos.DISKUTIL, "info")] = plistlib.dumps({"FileVault": False}).decode()
+    env = selfcheck.Env(config=mac.config, db=mac.db, tools=tools(mac.responses), home=mac.home, terminal=True)
+    assert selfcheck.check_timemachine(env).status == "warn"
+
+
+def _last_check(mac, iso):
+    from kassensturz import setup_mac
+
+    paths = setup_mac.Paths(mac.home)
+    state = setup_mac.load_state(paths)
+    state[setup_mac.LAST_UPDATE_CHECK] = iso
+    setup_mac.save_state(paths, state)
+
+
+def test_after_60_days_without_an_update_check_the_check_shows_a_tip(mac):
+    """OWN-13: a time-based nudge without network access; the sandboxed server only reads setup.json."""
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    _last_check(mac, (now - timedelta(days=61)).isoformat(timespec="seconds"))
+    service = mac.service()
+    service.run_full()
+    old = service.results["updates"]
+    assert old.status == "ok" and old.info and old.detail == "Seit 61 Tagen nicht nach Updates geschaut."
+    assert old.command == "kassensturz update" and "einmal im Monat" in old.fix
+    assert "updates" not in {i["id"] for i in service.snapshot() if i["status"] in ("warn", "unknown")}
+    shutil.rmtree(mac.config.data_dir / "run")
+    terminal_setup(mac)
+    _code, lines = _check(mac)
+    at = lines.index(" i Updates: Seit 61 Tagen nicht nach Updates geschaut.")
+    assert lines[at + 2] == "     Befehl: kassensturz update"
+    fresh = (now - timedelta(days=3)).isoformat(timespec="seconds")
+    _last_check(mac, fresh)
+    before = (mac.home / ".config" / "kassensturz" / "setup.json").read_bytes()
+    service.run_full()
+    assert service.results["updates"].status == "ok" and not service.results["updates"].info
+    assert service.results["updates"].detail.startswith("Zuletzt nach Updates geschaut am ")
+    assert (mac.home / ".config" / "kassensturz" / "setup.json").read_bytes() == before  # the server never writes
+    _code, lines = _check(mac)
+    assert not any(line.startswith(" i Updates") for line in lines)
+    _assert_plain(old, "updates")

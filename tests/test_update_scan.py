@@ -108,6 +108,9 @@ def test_clean_tree_without_installed_copy_passes(tmp_path):
     assert report.findings == []
     assert report.exit_code == 0
     assert "nichts Auffälliges" in report.summary()
+    # The update screen says its own verdict right before the question (setup_mac.UPDATE_VERDICT, OWN-12).
+    assert "nichts Auffälliges" not in report.summary(verdict=False)
+    assert report.summary(verdict=False).startswith("Prüfung der neuen Version")
 
 
 def test_identical_trees_pass(trees):

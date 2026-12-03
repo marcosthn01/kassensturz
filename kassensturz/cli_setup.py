@@ -96,9 +96,18 @@ def dispatch(args: argparse.Namespace, ctx: Optional[setup_mac.Context] = None) 
     if name == "update-pruefen":
         installed = getattr(args, "installiert", None)
         ui = ctx.ui if ctx is not None else setup_mac.TerminalUI()
-        default = setup_mac.Paths(Path.home()).program
+        paths = ctx.paths if ctx is not None else setup_mac.Paths(Path.home())
+        default = paths.program
         base = Path(installed) if installed else (default if default.is_dir() else None)
-        return setup_mac.scan_command(ui, Path(args.neu), base, as_json=bool(getattr(args, "json", False)))
+        code = setup_mac.scan_command(ui, Path(args.neu), base, as_json=bool(getattr(args, "json", False)))
+        if paths.state_file.is_file():  # an installed Mac: looking at a new version counts for the 60-day tip
+            state = setup_mac.load_state(paths)
+            setup_mac.note_update_check(state)
+            try:
+                setup_mac.save_state(paths, state)
+            except OSError:
+                pass
+        return code
     ctx = ctx or setup_mac.default_context()
     try:
         if name == "setup":

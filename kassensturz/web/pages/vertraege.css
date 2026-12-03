@@ -150,6 +150,12 @@
 
 /* the rhythm in the new-contract sheet: a native picker (the iOS wheel), right-aligned like the other values */
 .vt-add .form-row select.vt-select { text-align: right; text-align-last: right; color: var(--ink-2); }
+/* D22: the menu rows' 13 px chevron-down instead of the system triangle */
+.vt-add .vt-select-wrap { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
+.vt-add .vt-select-wrap select.vt-select { -webkit-appearance: none; appearance: none; background: none; flex: 1; min-width: 0; padding-right: 0; }
+.vt-add .vt-select-chev { flex: none; width: 13px; height: 13px; color: var(--glyph); pointer-events: none; }
+/* ST-05: what the reserve holds right now, under the monthly amount */
+.vt-reserve-held { margin: 4px 0 0; text-align: center; font: var(--t-subhead); font-weight: 600; letter-spacing: var(--ls-subhead); color: var(--ink); font-variant-numeric: tabular-nums; }
 
 /* Long names and larger text sizes: titles may take two lines (hyphenated) and the meta wraps
    instead of ending in „…"; the shared glyph stays right behind the last word. */
@@ -166,3 +172,19 @@
 /* large text (W13): contract titles may take four lines before „…" */
 :root.large-text .vt-page .vt-list-group .item .title, :root.large-text .vt-page .vt-now .item .title { -webkit-line-clamp: 4; line-clamp: 4; }
 :root.large-text .vt-add .form-row select.vt-select { text-align: left; text-align-last: left; }
+
+/* ---------------- review round 3 (web B) ---------------- */
+/* QA-17: the account name in the meta under the amount keeps to one line and ends in „…" */
+.vt-top .vt-meta { max-width: 100%; }  /* a centred flex item would otherwise grow to the nowrap name */
+.vt-meta .vt-meta-acct { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+/* SW-16: a value that opens a picker (Kategorie, Betrag, Rhythmus) wraps like the Konto row instead of ending
+   in „…"; the chevron stays in the middle of the lines */
+.vt-details .form-row.as-button .form-value > span { white-space: normal; overflow: visible; overflow-wrap: break-word; text-wrap: balance; text-align: right; }
+/* SW-04: Rhythmus is a menu row like the other menus (chevron-down in the glyph colour) */
+.vt-details .vt-menu-row .vt-menu-chev { flex: none; color: var(--glyph); }
+.vt-amount-sheet .vt-reset { display: flex; justify-content: center; margin-top: 12px; }
+.vt-amount-sheet .vt-reset .btn.plain { min-height: 44px; white-space: normal; }
+.vt-amount-sheet .vt-amount-unit { display: flex; align-items: center; justify-content: center; gap: 4px; }
+.vt-amount-sheet .vt-amount-unit .amount-input { width: 5ch; min-width: 2ch; max-width: calc(100% - 3rem); min-height: 64px; padding: 0; text-align: right; }
+.vt-amount-sheet .vt-unit { flex: none; font: var(--t-title1); letter-spacing: var(--ls-title1); color: var(--ink-2); }
+.vt-amount-sheet .vt-amount-in:has(.amount-input:focus-visible) { border-radius: var(--r-md); }

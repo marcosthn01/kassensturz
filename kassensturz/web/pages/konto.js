@@ -1,16 +1,21 @@
-// Konto `#/konten/:id` (design-spec §5.11.1): one account. The wallet card is the hero; below it
-// the depot positions, „Umsätze ansehen", what the account counts for, the Kontowecker (§7.6), the
-// connection or the manual balance, and name / hide / delete.
+// Konto `#/konten/:id` (design-spec §5.11.1): one account. Bookings and balance first, settings below
+// (lead decision 4, SW-06): the wallet card is the hero; below it „Vorgemerkt", the depot positions, a
+// 90-day balance line, „Letzte Umsätze" (5 rows and „Alle"), then „Einstellungen für dieses Konto": the
+// connection or the manual balance, what the account counts for, the Kontowecker (§7.6), name / hide
+// and delete. A depot reads „Depotwert" and offers no Alltagskonten or Gemeinschaftskonto switch (SW-17).
 //
-// Data: GET /api/accounts (find the id), GET /api/connections (the account's Bankverbindung) and,
-// for a depot, GET /api/wealth (positions). Writes: PATCH /api/accounts/{id} (flags, name, Kontowecker,
-// manual balance), DELETE /api/accounts/{id} (manual accounts; step-up when it has bookings, handled
-// by lib/api.js), POST /api/connections/{cid}/sync (read-only refresh, followed with followJob).
+// Data: GET /api/accounts (find the id), GET /api/connections (the account's Bankverbindung),
+// GET /api/accounts/{id}/history?days=90 (the line; left out when missing or shorter than 2 points),
+// GET /api/transactions?account={id}&limit=5 and, for a depot, GET /api/wealth (positions).
+// Writes: PATCH /api/accounts/{id} (flags, name, Kontowecker, manual balance), DELETE /api/accounts/{id}
+// (manual accounts; step-up when it has bookings, handled by lib/api.js), POST /api/connections/{cid}/sync
+// (read-only refresh, followed with followJob).
 // Nothing here moves money. The IBAN only ever arrives masked („DE…5678") and stays masked.
 
 import { api } from "../lib/api.js";
+import { lineChart, tableView } from "../lib/charts.js";
 import { followJob } from "../lib/jobs.js";
-import { attentionMeta } from "../lib/shared.js";
+import { attentionMeta, openTransaction, txRow } from "../lib/shared.js";
 import {
   $, actionSheet, amountInput, busy, chips, emptyState, group, groupHead, hold, html, icon, iconTile, monogram, mount, on, pageHeader, row,
   section, segmented, sheet, showError, skeleton, switchRow, tag, toast,
@@ -46,6 +51,9 @@ function ibanText(iban) {
 
 // ---------------------------------------------------------------------------- wallet card (the hero)
 
+/** What the balance of this account is called: „Depotwert" for a depot (SW-17), else „Kontostand". */
+const valueWord = (a) => (a.type === "depot" ? "Depotwert" : "Kontostand");
+
 function walletCard(a) {
   const state = accountState(a);
   const [euros, cents] = isCents(a.balance_cents) ? eurParts(a.balance_cents) : ["–", ""];
@@ -57,7 +65,7 @@ function walletCard(a) {
     <p class="wc-top">${icon(accountGlyph(a), { size: 17 })}<span class="wc-inst">${institution}</span>
       ${flag(a.shared) ? html`<span class="tag wc-tag">Gemeinsam</span>` : ""}</p>
     <p class="wc-name" id="kt-card-name">${a.name || "Konto"}</p>
-    <p class="wc-balance"><span class="sr-only">Kontostand ${eurSpoken(a.balance_cents) || "unbekannt"}</span><span aria-hidden="true">${euros}<span class="cents">${cents}</span></span></p>
+    <p class="wc-balance"><span class="sr-only">${valueWord(a)} ${eurSpoken(a.balance_cents) || "unbekannt"}</span><span aria-hidden="true">${euros}<span class="cents">${cents}</span></span></p>
     <p class="wc-bottom">${iban ? html`<span class="sr-only">IBAN endet auf ${iban.slice(-4)}</span><span class="mono wc-iban" aria-hidden="true">${iban}</span>` : ""}
       <span class="wc-state">${state.problem ? html`${icon("triangle", { size: 13, cls: "warn-glyph" })}<span>${state.problem}</span>` : state.text}</span></p>
   </section>`;
@@ -374,6 +382,117 @@ function connectionBlock(a, connection) {
     ])}`;
 }
 
+// ---------------------------------------------------------------------------- balance line (SW-06)
+
+const AXIS_DAY = new Intl.DateTimeFormat("de-DE", { day: "numeric", month: "short" });
+const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+/** The day points of GET /api/accounts/{id}/history, oldest first; [] for anything unusable. */
+function historyPoints(answer) {
+  const seen = new Set();
+  return list(answer?.points)
+    .filter((p) => p && ISO_DAY.test(String(p.date || "")) && isCents(p.balance) && !seen.has(p.date) && seen.add(p.date))
+    .sort((x, y) => x.date.localeCompare(y.date));
+}
+
+/** „heute", „2. Dez.", „2. Dez. 2025" for the table and the scrub text. */
+const pointDay = (iso) => (iso === todayISO() ? "heute" : dateShortDE(iso));
+
+/** The chart card, only with at least 2 points (the endpoint may be missing on an older server). */
+function chartCard(a, points) {
+  if (points.length < 2) return "";
+  const word = valueWord(a);
+  const since = new Date();
+  since.setDate(since.getDate() - 85);
+  const sub = points[0].date <= `${since.getFullYear()}-${String(since.getMonth() + 1).padStart(2, "0")}-${String(since.getDate()).padStart(2, "0")}`
+    ? "letzte 90 Tage" : `seit ${dateShortDE(points[0].date)}`;
+  return html`<div class="card kt-chart-card kt-balance-chart"><figure class="chart-card">
+    <figcaption><span class="chart-title">${word}</span><span class="chart-sub">${sub}</span></figcaption>
+    <div class="chart" data-kt-chart></div>
+    ${tableView(["Tag", word], points.map((p) => [pointDay(p.date), eur(p.balance)]), [1])}
+  </figure></div>`;
+}
+
+function drawChart(view, a, points) {
+  const host = view.querySelector("[data-kt-chart]");
+  if (!host || points.length < 2) return;
+  const first = points[0];
+  const last = points[points.length - 1];
+  const diff = last.balance - first.balance;
+  const from = pointDay(first.date);
+  const compare = diff === 0 ? `genauso viel wie am ${from}` : `${eurWhole(Math.abs(diff))} ${diff > 0 ? "mehr" : "weniger"} als am ${from}`;
+  lineChart(host, {
+    points: points.map((p) => ({ x: p.date, y: p.balance, title: pointDay(p.date) })),
+    height: 140,
+    axis: "right",
+    markers: [{ index: points.length - 1 }],
+    format: (v) => eur(v),
+    xLabel: (p) => (p.x === todayISO() ? "heute" : AXIS_DAY.format(new Date(`${p.x}T12:00:00`))),
+    ariaLabel: `${valueWord(a)} ${last.date === todayISO() ? "heute" : `am ${pointDay(last.date)}`} ${eurWhole(last.balance)}, ${compare}.`,
+  });
+}
+
+// ---------------------------------------------------------------------------- Letzte Umsätze (SW-06)
+
+function recentSection(a, id, answer) {
+  // Without the list (an error) the way to the bookings stays: one row, as before.
+  if (!answer) {
+    return html`<div class="kt-block">${group([row({ lead: iconTile("list"), title: "Umsätze ansehen", href: `#/buchungen?account=${id}`, kind: "setting" })])}</div>`;
+  }
+  const items = list(answer.items).filter((tx) => tx && idOk(tx.id) && isCents(tx.amount_cents)).slice(0, 5);
+  // A depot without bookings has its positions above: no empty section for it.
+  if (!items.length && a.type === "depot") return "";
+  if (!items.length) {
+    return section({
+      title: "Letzte Umsätze",
+      cls: "kt-recent",
+      body: group([html`<div class="item no-lead kt-quiet"><span class="body"><span class="meta wrap">Noch keine Umsätze auf diesem Konto.</span></span></div>`]),
+    });
+  }
+  return section({
+    title: "Letzte Umsätze",
+    link: { label: "Alle", href: `#/buchungen?account=${id}`, aria: "Alle Umsätze dieses Kontos" },
+    cls: "kt-recent",
+    body: html`<div class="group kt-recent-list">${items.map((tx) => txRow(tx, { showDate: true }))}</div>`,
+  });
+}
+
+// ---------------------------------------------------------------------------- settings (SW-06: below the data)
+
+function settingsSection(a, id, connection) {
+  const depot = a.type === "depot";
+  // A depot never counts for „Noch frei" and is nobody's joint account (SW-17): those switches are left out.
+  // One that was switched on anyway keeps its switch until it is off, so nothing gets stuck.
+  const liquidSwitch = !depot || flag(a.include_liquid);
+  const sharedSwitch = !depot || flag(a.shared);
+  const flagsFoot = depot && !liquidSwitch
+    ? "Ein Depot zählt zum Vermögen, nie zu „Noch frei“."
+    : "Alltagskonten zählen für „Noch frei“ und die Prognose.";
+  return html`<section class="section kt-settings" aria-labelledby="kt-settings-${id}">
+    <div class="section-head"><h2 id="kt-settings-${id}">Einstellungen für dieses Konto</h2></div>
+    ${connectionBlock(a, connection)}
+    ${groupHead("Zählt zu")}
+    ${group([
+      liquidSwitch ? switchRow({ name: "include_liquid", label: "Alltagskonten", checked: flag(a.include_liquid) }) : "",
+      switchRow({ name: "include_networth", label: "Vermögen", checked: flag(a.include_networth) }),
+    ], { cls: "kt-flags", footer: flagsFoot })}
+    ${sharedSwitch ? html`${groupHead("Art")}
+    ${group([
+      switchRow({ name: "shared", label: "Gemeinschaftskonto", checked: flag(a.shared) }),
+    ], { cls: "kt-flags", footer: "Ein Gemeinschaftskonto teilst du mit deiner Partnerin oder deinem Partner." })}` : ""}
+    ${watched(a) ? html`<div class="kt-block">${group([row({ lead: iconTile("bell"), title: "Kontowecker", value: alarmValue(a), action: "kt-alarm", kind: "setting" })])}</div>`
+      : html`<p class="section-foot kt-no-alarm">Den Kontowecker gibt es für deine Alltags-Girokonten.</p>`}
+    <div class="kt-block">
+      <div class="form-group kt-last">
+        <div class="form-row"><label for="kt-name-${id}">Name</label>
+          <input id="kt-name-${id}" name="name" type="text" maxlength="60" value="${a.name || ""}" autocomplete="off" enterkeyhint="done"></div>
+        ${switchRow({ name: "hidden", label: "Ausblenden", checked: flag(a.hidden) })}
+      </div>
+      <p class="section-foot">Ausgeblendete Konten zählen nirgends mit.</p>
+    </div>
+  </section>`;
+}
+
 // ---------------------------------------------------------------------------- render
 
 function notFound(view, back) {
@@ -396,6 +515,9 @@ export async function render(view, route, app) {
   }
   const settle = (promise) => promise.then((value) => ({ value }), (error) => ({ error }));
   const connPromise = settle(api.get("/api/connections"));
+  // The line and the last bookings load beside the account list; either may fail without breaking the page.
+  const historyPromise = settle(api.get(`/api/accounts/${id}/history?days=90`));
+  const recentPromise = settle(api.get(`/api/transactions?account=${id}&limit=5`));
   let accounts;
   try {
     accounts = await api.get("/api/accounts");
@@ -419,40 +541,27 @@ export async function render(view, route, app) {
       positions = null;
     }
   }
-  const connOut = await connPromise;
+  const [connOut, historyOut, recentOut] = await Promise.all([connPromise, historyPromise, recentPromise]);
+  if (connOut.error?.cancelled || historyOut.error?.cancelled || recentOut.error?.cancelled) return null;
   const connection = list(connOut.value).find((c) => c && idOk(c.id) && Number(c.id) === Number(a.connection_id)) || null;
   const manual = !a.connection_id && a.connection_type !== "demo";
   const pending = isCents(a.pending) && a.pending !== 0 ? a.pending : 0;
+  const points = historyOut.error ? [] : historyPoints(historyOut.value);
+  const recent = recentOut.error ? null : recentOut.value;
 
   mount(view, html`
     ${pageHeader({ title: a.name || "Konto", back })}
     ${walletCard(a)}
-    ${pending ? html`<div class="kt-block">${group([row({ lead: iconTile("clock"), title: "Vorgemerkt", amount: eur(pending, { sign: true }), kind: "setting" })],
-      { footer: "Buchungen, die die Bank schon angekündigt, aber noch nicht gebucht hat." })}</div>` : ""}
+    ${pending ? html`<div class="kt-block">${group([row({
+      lead: iconTile("clock"), title: "Vorgemerkt", amount: eur(pending, { sign: true }), href: `#/buchungen?account=${id}&kind=pending`, kind: "setting",
+    })], { footer: "Buchungen, die die Bank schon angekündigt, aber noch nicht gebucht hat." })}</div>` : ""}
     ${a.type === "depot" ? (positions === null ? errorCard("Die Positionen konnten nicht geladen werden.") : positionsSection(a, positions)) : ""}
-    <div class="kt-block">${group([row({ lead: iconTile("list"), title: "Umsätze ansehen", href: `#/buchungen?account=${id}`, kind: "setting" })])}</div>
-    ${groupHead("Zählt zu")}
-    ${group([
-      switchRow({ name: "include_liquid", label: "Alltagskonten", checked: flag(a.include_liquid) }),
-      switchRow({ name: "include_networth", label: "Vermögen", checked: flag(a.include_networth) }),
-    ], { cls: "kt-flags", footer: "Alltagskonten zählen für ‚Noch frei‘ und die Prognose." })}
-    ${groupHead("Art")}
-    ${group([
-      switchRow({ name: "shared", label: "Gemeinschaftskonto", checked: flag(a.shared) }),
-    ], { cls: "kt-flags", footer: "Ein Gemeinschaftskonto teilst du mit deiner Partnerin oder deinem Partner." })}
-    ${watched(a) ? html`<div class="kt-block">${group([row({ lead: iconTile("bell"), title: "Kontowecker", value: alarmValue(a), action: "kt-alarm", kind: "setting" })])}</div>`
-      : html`<p class="section-foot kt-no-alarm">Den Kontowecker gibt es für deine Alltags-Girokonten.</p>`}
-    ${connectionBlock(a, connection)}
-    <div class="kt-block">
-      <div class="form-group kt-last">
-        <div class="form-row"><label for="kt-name-${id}">Name</label>
-          <input id="kt-name-${id}" name="name" type="text" maxlength="60" value="${a.name || ""}" autocomplete="off" enterkeyhint="done"></div>
-        ${switchRow({ name: "hidden", label: "Ausblenden", checked: flag(a.hidden) })}
-      </div>
-      <p class="section-foot">Ausgeblendete Konten zählen nirgends mit.</p>
-    </div>
+    ${chartCard(a, points)}
+    ${recentSection(a, id, recent)}
+    ${settingsSection(a, id, connection)}
     ${manual ? html`<div class="kt-block">${group([row({ title: "Konto löschen", kind: "danger", action: "kt-delete", cls: "center" })])}</div>` : ""}
   `);
+  drawChart(view, a, points);
 
   // Switches: each one saves at once; the page then reads everything again (sums, Kontowecker row).
   on(view, "change", "input.switch", async (_e, input) => {
@@ -501,6 +610,9 @@ export async function render(view, route, app) {
     app.refresh();
   });
 
+  on(view, "click", "[data-tx]", (_e, button) => {
+    if (idOk(button.dataset.tx)) openTransaction(Number(button.dataset.tx), { onChange: () => app.refresh() });
+  });
   on(view, "click", "[data-action=kt-alarm]", () => openAlarmSheet(a, { onSaved: () => app.refresh() }));
   on(view, "click", "[data-action=kt-balance]", () => openBalanceSheet(a, { onSaved: () => app.refresh() }));
   on(view, "click", "[data-retry]", () => app.refresh());

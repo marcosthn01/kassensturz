@@ -44,8 +44,8 @@ INTRO = (
 HOW_TO = (
     "Du brauchst dafür ein App-Passwort von Yahoo, nicht dein normales Yahoo-Passwort. So bekommst du es: "
     "login.yahoo.com öffnen → Kontoinformationen → Kontosicherheit → „App-Passwort generieren“ (oder „App-Passwörter "
-    "verwalten“) → als Namen „Kassensturz“ eingeben → „Generieren“. Yahoo zeigt dir dann 16 Buchstaben. Die "
-    "Schritte stehen auch in docs/mac-einrichtung.md."
+    "verwalten“) → als Namen „Kassensturz“ eingeben → „Passwort generieren“. Yahoo zeigt dir dann 16 Buchstaben. Die "
+    "Schritte stehen auch in der Anleitung, Schritt 18."
 )
 WHERE = (
     "Das App-Passwort gibst du nur hier im Terminal ein. Es kommt in einen eigenen, geschützten Ordner auf deinem Mac, "

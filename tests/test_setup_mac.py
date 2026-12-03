@@ -1727,7 +1727,7 @@ def test_update_installs_a_newer_release_after_ja(released):
     sync = [o for c, o in zip(ctx.tools.runner.calls, ctx.tools.runner.call_options) if c[:2] == (os.fspath(released.paths.uv), "sync")]
     assert sync and sync[0]["cwd"] == released.paths.program and sync[0]["env"]["UV_PYTHON_PREFERENCE"] == "only-managed"
     sync_argv = next(c for c in ctx.tools.runner.calls if c[:2] == (os.fspath(released.paths.uv), "sync"))
-    assert sync_argv[1:] == setup_mac.UV_SYNC
+    assert sync_argv[1:] == (*setup_mac.UV_SYNC, "--quiet")  # no „Resolved … Installed …“ on the update screen
     assert not released.marker.exists()  # nothing of the new version was imported by the updater
     assert second != third
 
@@ -2659,3 +2659,139 @@ def test_the_context_uses_the_keychain_account(monkeypatch):
     monkeypatch.setattr(keychain, "current_user", lambda: "max-am-mac")
     monkeypatch.setenv("USER", "jemand-anders")
     assert setup_mac.default_context().user == "max-am-mac"
+
+
+# =================================================================================================
+# Review round 3 (mac): an update screen the owner can judge, the 60-day tip, a safe uninstall
+# =================================================================================================
+
+
+@needs_git
+def test_the_update_screen_shows_whats_new_and_a_plain_verdict(released):
+    """OWN-12: „Neu in vX.Y.Z“ from CHANGES.txt of the scanned version (data only: at most 15 lines of 120
+    characters, no escape sequences), the verdict as one question, the residual risk as one line, uv quiet."""
+    lines = ["v1.1.0", "- Neu: der Kontoverlauf.", "\x1b[2J\x1b[31mrot\x1b[0m ‮gefälscht", "- " + "x" * 300]
+    lines += [f"- Punkt {n}" for n in range(30)]
+    _release(released.source, "v1.1.0", {"CHANGES.txt": "\n" + "\n".join(lines) + "\n",
+                                         "kassensturz/engine/budgets.py": "X = 2\n"})
+    ui = ScriptedUI({"Tippe ja": "ja"})
+    ctx = released(ui)
+    assert setup_mac.run_update(ctx) == 0, ui.text
+    text = ui.text
+    start = ui.lines.index("Neu in v1.1.0:")
+    shown = ui.lines[start + 1:start + 16]
+    assert shown[:2] == ["  v1.1.0", "  - Neu: der Kontoverlauf."]
+    assert shown[2] == "  [2J[31mrot[0m gefälscht"  # printable text only: the escape and direction characters are gone
+    assert shown[3] == "  - " + "x" * 118 and all(len(line) <= 122 for line in shown)
+    assert shown[-1] == "  - Punkt 10" and ui.lines[start + 16] == ""  # 15 lines, nothing more
+    assert "\x1b" not in text and "‮" not in text and "Punkt 11" not in text
+    assert setup_mac.UPDATE_VERDICT in text and setup_mac.RESIDUAL_RISK in text
+    assert text.index(setup_mac.UPDATE_VERDICT) > start and "nichts Auffälliges" not in text
+    sync = next(c for c in ctx.tools.runner.calls if c[:2] == (os.fspath(released.paths.uv), "sync"))
+    assert sync[-1] == "--quiet"
+    assert setup_mac.load_state(released.paths)[setup_mac.LAST_UPDATE_CHECK]
+
+
+@needs_git
+def test_an_update_without_changes_file_and_with_findings_still_asks_plainly(released):
+    _release(released.source, "v1.1.0", {"macos/kassensturz.sb": "(version 1)\n(allow default)\n"})
+    ui = ScriptedUI({"Tippe ja": "nein"})
+    assert setup_mac.run_update(released(ui)) == 1
+    assert "Neu in" not in ui.text and setup_mac.UPDATE_VERDICT_LOOK in ui.text
+
+
+@needs_git
+def test_looking_for_updates_is_remembered_even_without_a_new_version(released):
+    ui = ScriptedUI({})
+    assert setup_mac.run_update(released(ui)) == 0
+    assert "Du hast schon die neueste Version." in ui.text
+    stamp = setup_mac.load_state(released.paths)[setup_mac.LAST_UPDATE_CHECK]
+    assert setup_mac.last_update_check(released.paths.home) == stamp
+
+
+def test_changes_preview_reads_only_a_small_plain_file(tmp_path):
+    tree = tmp_path / "neu"
+    tree.mkdir()
+    assert setup_mac.changes_preview(tree) == []
+    (tmp_path / "geheim.txt").write_text("nicht zeigen\n")
+    (tree / "CHANGES.txt").symlink_to(tmp_path / "geheim.txt")
+    assert setup_mac.changes_preview(tree) == []
+    (tree / "CHANGES.txt").unlink()
+    (tree / "CHANGES.txt").write_text("x\n" * (setup_mac.CHANGES_MAX_BYTES // 2 + 1))
+    assert setup_mac.changes_preview(tree) == []
+    (tree / "CHANGES.txt").write_text("\n\nv2.0.0\n\tTab\x07Glocke\n\n\n", encoding="utf-8")
+    assert setup_mac.changes_preview(tree) == ["v2.0.0", " TabGlocke"]
+
+
+def test_the_repository_has_a_changes_file_for_the_first_release():
+    lines = setup_mac.changes_preview(ROOT)
+    assert lines and lines[0] == "v1.0.0" and len(lines) <= setup_mac.CHANGES_LINES
+
+
+def test_install_and_update_pruefen_remember_the_look_for_updates(mac, tmp_path):
+    """OWN-13: install (a source given), `kassensturz update` (above) and `update-pruefen` store last_update_check in
+    setup.json; update-pruefen only on an installed Mac (setup.json exists)."""
+    ctx = mac(ui=ScriptedUI({}))
+    state: dict = {}
+    setup_mac.record_source(ctx, state, {"source": "git", "tag": "v1.0.0"})
+    assert state[setup_mac.LAST_UPDATE_CHECK]
+    state = {}
+    setup_mac.record_source(ctx, state, None)  # a later `kassensturz setup` looked at nothing new
+    assert setup_mac.LAST_UPDATE_CHECK not in state
+    parser = argparse.ArgumentParser()
+    cli_setup.register(parser.add_subparsers(dest="command"))
+    new = make_tree(tmp_path / "neu")
+    args = parser.parse_args(["update-pruefen", str(new), "--installiert", str(make_tree(tmp_path / "alt"))])
+    cli_setup.dispatch(args, ctx)
+    assert not mac.paths.state_file.exists()  # not installed: nothing is written
+    setup_mac.save_state(mac.paths, {"first_setup_done": "2026-01-01T10:00:00+00:00"})
+    assert setup_mac.last_update_check(mac.home) == "2026-01-01T10:00:00+00:00"  # an older install counts its setup
+    cli_setup.dispatch(args, ctx)
+    stamp = setup_mac.load_state(mac.paths)[setup_mac.LAST_UPDATE_CHECK]
+    assert stamp > "2026-01-01" and setup_mac.last_update_check(mac.home) == stamp
+
+
+def _zprofile_block_function() -> str:
+    text = _read("uninstall-mac.command")
+    start = text.index("remove_zprofile_block() {")
+    return text[start:text.index("\n}\n", start) + 3]
+
+
+def _remove_block(home: Path, created: str = "") -> subprocess.CompletedProcess:
+    script = "say() { printf '%s\\n' \"$*\"; }\nset -euo pipefail\n" + _zprofile_block_function() + \
+        f"remove_zprofile_block {created or '0'}\n"
+    return subprocess.run(["bash", "-c", script], env={"PATH": "/usr/bin:/bin", "HOME": str(home)},
+                          capture_output=True, text=True, timeout=30)
+
+
+@pytest.mark.parametrize("content", [
+    "export EDITOR=vim\n# >>> kassensturz >>>\nexport PATH=\"$HOME/.local/bin:$PATH\"\nalias ll='ls -l'\n",  # no end
+    "export EDITOR=vim\n# <<< kassensturz <<<\nalias ll='ls -l'\n# >>> kassensturz >>>\nexport X=1\n",  # end before start
+    "# >>> kassensturz >>>\nexport A=1\n# >>> kassensturz >>>\nexport B=1\n# <<< kassensturz <<<\nalias ll='ls -l'\n",
+])
+def test_uninstall_never_deletes_shell_settings_without_a_complete_block(tmp_path, content):
+    """RT3-04: without a complete block (start, then end) the uninstaller leaves ~/.zprofile as it is and says so."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".zprofile").write_text(content)
+    done = _remove_block(home, created="1")
+    assert done.returncode == 0, done.stderr
+    assert (home / ".zprofile").read_text() == content  # every line kept
+    assert "Entferne den Kassensturz-Block in ~/.zprofile selbst." in done.stdout
+
+
+def test_uninstall_removes_a_complete_block_only(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    block = f"{setup_mac.ZPROFILE_BEGIN}\nexport PATH=\"$HOME/.local/bin:$PATH\"\n{setup_mac.ZPROFILE_END}\n"
+    (home / ".zprofile").write_text("export EDITOR=vim\n" + block + "alias ll='ls -l'\n")
+    done = _remove_block(home)
+    assert done.returncode == 0 and done.stdout == ""
+    assert (home / ".zprofile").read_text() == "export EDITOR=vim\nalias ll='ls -l'\n"
+    # A file the setup created holds only the block: it goes away entirely; without markers nothing changes.
+    (home / ".zprofile").write_text(block)
+    assert _remove_block(home, created="1").returncode == 0 and not (home / ".zprofile").exists()
+    (home / ".zprofile").write_text("export EDITOR=vim\n")
+    assert _remove_block(home, created="1").stdout == ""
+    assert (home / ".zprofile").read_text() == "export EDITOR=vim\n"
+    assert _remove_block(tmp_path / "leer").returncode == 0  # no file at all

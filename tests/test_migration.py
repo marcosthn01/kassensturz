@@ -153,7 +153,8 @@ def test_old_credentials_are_listed_wiped_and_the_column_is_gone(old):
     # Sessions, push devices, VAPID key and the Apple Pay link are new; old files are gone.
     assert db.get_setting("sessions") == {} and db.get_setting("push_subscriptions") == []
     assert db.get_setting("vapid") is None and db.get_setting("wallet_token") is None and db.get_setting("auto_unlock") is None
-    assert len(db.get_setting("wallet_token_hash")) == 64
+    # The Apple Pay link ends (OWN-02): no hidden new link; the old one existed, so the moment is kept.
+    assert db.get_setting("wallet_token_hash") is None and db.get_setting("wallet_link_revoked_at")
     assert not (data_dir / ".netzwerk").exists() and not (data_dir / ".dkb-web").exists()
     assert not stale.exists() and fresh.exists() and other.exists()
 

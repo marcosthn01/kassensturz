@@ -32,7 +32,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
 from . import security_migration
-from .connectors.enablebanking import APP_ID, MESSAGES, EBClient, EBError
+from .connectors.enablebanking import APP_ID, EBClient, EBError
 from .db import Database, utcnow
 from .net import NetError
 from .security import AuthError, Security, VaultLocked
@@ -44,6 +44,8 @@ KEY_SIZE = 4096
 MAX_IMPORT_BYTES = 64 * 1024
 DEFAULT_BANK = "DKB"
 DEFAULT_COUNTRY = "DE"
+# The Terminal says „Control Panel“ like the guide and the website (enablebanking.MESSAGES["bad_app_id"] is the app's).
+BAD_APP_ID = "Die Application-ID sieht nicht richtig aus. Sie steht im Control Panel bei deiner Application."
 
 
 class Abort(Exception):
@@ -156,6 +158,8 @@ def run(config: Any, *, weitere: bool = False, neuer_schluessel: bool = False, d
     ask, ask_line = ask or getpass.getpass, ask_line or input
     own_db = db is None
     db = db or Database(config.db_path)
+    if getattr(config, "mode", None) == "mac":
+        db.no_sample_data = True  # the first real account removes sample data of an older version (OWN-01)
     try:
         return _Setup(config, db, ask, ask_line, say, client_factory).main(weitere, neuer_schluessel)
     except Abort as exc:
@@ -272,7 +276,8 @@ class _Setup:
 
     def instructions(self, certificate: Optional[Path]) -> None:
         self.say("")
-        self.say("So geht es weiter im Enable-Banking-Kontrollzentrum (enablebanking.com → Control Panel):")
+        # Same words as the guide and the website: „Control Panel (Kontrollzentrum)“ once, then „Control Panel“.
+        self.say("So geht es weiter auf enablebanking.com im Control Panel (Kontrollzentrum):")
         self.say("  1. Neue Application anlegen, Umgebung PRODUCTION (nie Sandbox), mit einem neutralen Namen.")
         if certificate is not None:
             self.say(f"  2. Das Zertifikat hochladen (nur der öffentliche Teil, harmlos): {certificate}")
@@ -286,13 +291,13 @@ class _Setup:
 
     def app_id_and_test(self, connection_ids: list[int]) -> int:
         for _attempt in range(3):
-            app_id = (self.ask_line("Application-ID aus dem Kontrollzentrum (Enter = später): ") or "").strip()
+            app_id = (self.ask_line("Application-ID aus dem Control Panel (Enter = später): ") or "").strip()
             if not app_id:
                 self.say("Später weitermachen mit: kassensturz bank")
                 return 0
             if APP_ID.fullmatch(app_id):
                 break
-            self.say(MESSAGES["bad_app_id"])
+            self.say(BAD_APP_ID)
         else:
             raise Abort("Abgebrochen. Später weitermachen mit: kassensturz bank")
         rows = {r["id"]: r for r in self.rows()}
@@ -320,8 +325,9 @@ class _Setup:
             row["config"]["checked_at"] = checked
             self.db.execute("UPDATE connections SET config=?, last_error=NULL WHERE id=?", (json.dumps(row["config"]), connection_id))
         self.say("Der Test-Abruf hat geklappt. Enable Banking ist eingerichtet.")
-        self.say("Nächster Schritt in Kassensturz auf dem iPhone: Konten → Bankverbindungen → DKB → „Lesezugriff bei der")
-        self.say("Bank erlauben“, dann in der DKB-App bestätigen. Dort steht nur ein Zugriff auf Kontoinformationen, nie ein Betrag.")
+        self.say("Nächster Schritt am iPhone (in der Anleitung ab Schritt 12): Kassensturz öffnen, dann Konten → Bankverbindungen")
+        self.say("→ DKB → „Lesezugriff bei der Bank erlauben“ und in der DKB-App bestätigen. Dort steht nur ein Zugriff auf")
+        self.say("Kontoinformationen, nie ein Betrag.")
         return 0
 
     def another(self, rows: list[dict]) -> int:
@@ -350,7 +356,7 @@ class _Setup:
                     self.client_factory(row["config"]["app_id"], secrets_["private_key"]).delete_session(state["session_id"])
                 except Exception:  # noqa: BLE001 - the old application may be gone already
                     self.say(f"Die alte Freigabe von „{row['name']}“ ließ sich nicht beenden. Lösch die alte Application "
-                             "im Enable-Banking-Kontrollzentrum, dann ist sie wertlos.")
+                             "im Control Panel von Enable Banking, dann ist sie wertlos.")
         pem, certificate = self.obtain_key()
         ids = []
         for row in rows:

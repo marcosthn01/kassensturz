@@ -10,11 +10,11 @@ import { api } from "../lib/api.js";
 import { meter } from "../lib/charts.js";
 import {
   $, actionSheet, amountInput, avatar, busy, CHEVRON, chips, emptyState, group, hero, html, icon, mount, on, pageHeader, raw, row, segmented,
-  sheet, showError, skeleton, switchRow, tag, toast,
+  sheet, showError, skeleton, submitState, switchRow, tag, toast,
 } from "../lib/dom.js";
 import { currentMonth, eurWhole, monthLabel, MONTHS, parseEuro, pct, shiftMonth } from "../lib/format.js";
 import { accounts as loadAccounts, pickAccount } from "../lib/shared.js";
-import { errorCard, euroField, idOk, isCents, list, render as renderKonten } from "./vermoegen.js";
+import { errorCard, euroField, formatEuroInput, idOk, isCents, list, render as renderKonten } from "./vermoegen.js";
 
 export const css = "vermoegen";
 export const shell = 2;
@@ -55,6 +55,23 @@ function pastDeadline(goal) {
   return Boolean(goal.deadline_month) && goal.deadline_month < currentMonth();
 }
 
+/**
+ * A goal whose deadline month is over and that is not reached (QA-10): the server says `status: "overdue"` and
+ * `per_month_needed: null`; an older answer is recognised by the month alone. Its row never shows a rate.
+ */
+export function goalOverdue(goal) {
+  if (!goal || goal.status === "done") return false;
+  if (goal.status === "overdue") return true;
+  const month = String(goal.deadline_month || goal.deadline || "").slice(0, 7);
+  return /^\d{4}-\d{2}$/.test(month) && month < currentMonth();
+}
+
+/** „Zieldatum vorbei – noch 1.000 €" (QA-10). */
+export function overdueText(goal) {
+  const saved = isCents(goal.saved) ? goal.saved : 0;
+  return `Zieldatum vorbei – noch ${eurWhole(Math.max(0, goal.target - saved))}`;
+}
+
 // ---------------------------------------------------------------------------- row on the Konten page
 
 /**
@@ -65,15 +82,19 @@ export function goalRow(goal) {
   const saved = isCents(goal.saved) ? goal.saved : 0;
   const done = goal.status === "done";
   const behind = goal.status === "behind";
+  const overdue = goalOverdue(goal);
   const meta = [];
   if (behind) meta.push(percentText(goal));
   meta.push(`${wholeNumber(saved)} von ${eurWhole(goal.target)}`);
-  if (!done && goal.deadline_month && isCents(goal.per_month_needed) && goal.per_month_needed > 0) {
+  if (overdue) {
+    meta.push(overdueText(goal));
+  } else if (!done && goal.deadline_month && isCents(goal.per_month_needed) && goal.per_month_needed > 0) {
     meta.push(`${eurWhole(goal.per_month_needed)} pro Monat bis ${monthLabel(goal.deadline_month)}`);
   } else if (!done && !goal.deadline_month) {
     meta.push(`noch ${eurWhole(Math.max(0, goal.target - saved))} bis zum Ziel`);
   }
-  const end = done ? tag("good", "Erreicht") : behind ? tag("warning", "hinkt hinterher") : html`<span class="kt-head-value">${percentText(goal)}</span>`;
+  // Status words in a tag are lowercase (D17), like „im Plan" and „wird knapp".
+  const end = done ? tag("good", "erreicht") : behind ? tag("warning", "hinkt hinterher") : html`<span class="kt-head-value">${percentText(goal)}</span>`;
   return html`<a class="item kt-goal" href="#/konten/ziel/${Number(goal.id)}">
     ${avatar("", goalIcon(goal.icon))}
     <span class="body">
@@ -156,7 +177,8 @@ export function openGoalSheet(goal, { onSaved, onClose } = {}) {
     className: `kt-sheet kt-goal-sheet ${editing ? "" : "kt-new-goal"}`,
     // One pattern for new and edit (design-spec §4.18): „Abbrechen" leading, the action trailing.
     lead: { label: "Abbrechen" },
-    trail: { label: editing ? "Sichern" : "Anlegen", strong: true, action: () => save() },
+    // D06: one create verb – „Hinzufügen" for a new goal, „Sichern" for an edit.
+    trail: { label: editing ? "Sichern" : "Hinzufügen", strong: true, action: () => save() },
     onClose: (value) => onClose?.(value),
   });
   const form = $("[data-kt-goal]", s.element);
@@ -211,8 +233,13 @@ export function openGoalSheet(goal, { onSaved, onClose } = {}) {
       : `Dafür müsstest du etwa ${eurWhole(Math.ceil(left / monthsLeft(monthValue())))} im Monat zurücklegen.`;
   };
 
+  // D06: dimmed while name or target is missing (still tappable: a tap marks what is missing).
+  const refreshButton = () => submitState(saveButton, { busy: saving, ready: Boolean(field("name").value.trim() && targetCents()) });
+  refreshButton();
+
   form.addEventListener("submit", (event) => event.preventDefault());
   form.addEventListener("input", (event) => {
+    refreshButton();
     const name = event.target?.name;
     if (name === "name" && event.target.value.trim()) showErr("name", false, event.target);
     if (name === "target" && targetCents()) showErr("target", false, event.target);
@@ -311,15 +338,29 @@ export function openGoalSheet(goal, { onSaved, onClose } = {}) {
 
 // ---------------------------------------------------------------------------- „Schon gespart" sheet
 
+/**
+ * „Gesparten Betrag eintragen" (SW-11): „Dazu" (default, an empty field: what was put aside now is added to
+ * the current amount) or „Neuer Stand" (the whole amount, prefilled). The field keeps its „€" like the goal
+ * and budget sheets; the sentence under it follows the choice.
+ */
 function openSavedSheet(goal, { onSaved }) {
   const uid = ++seq;
+  const current = isCents(goal.saved_manual) ? goal.saved_manual : isCents(goal.saved) ? goal.saved : 0;
+  const name = goal.name || "dieses Ziel";
+  const TEXTS = {
+    add: { label: "Betrag dazu", text: `Trag ein, was du für „${name}“ neu zurückgelegt hast. Es kommt zu den ${eurWhole(current)} dazu.`, error: "Bitte einen Betrag über 0 € eingeben, z. B. 100." },
+    set: { label: "Schon gespart", text: `Trag ein, was du für „${name}“ insgesamt schon zurückgelegt hast.`, error: "Bitte einen Betrag eingeben, z. B. 250." },
+  };
+  let mode = "add";
   const s = sheet("Gesparten Betrag eintragen", html`<form class="kt-amount-form" data-kt-saved novalidate>
-      <div class="kt-amount">${amountInput("saved", goal.saved_manual ?? goal.saved, { label: "Schon gespart" })}</div>
-      <p class="field-error kt-center" id="kt-saved-err-${uid}" data-err hidden>${icon("exclamation-circle", { size: 13 })}<span>Bitte einen Betrag eingeben, z. B. 250.</span></p>
-      <p class="section-foot kt-center">Trag ein, was du für „${goal.name || "dieses Ziel"}“ schon zurückgelegt hast.</p>
+      <div class="kt-seg">${segmented({ fit: true, name: `kt-saved-mode-${uid}`, label: "Wie eintragen", value: mode, options: [{ value: "add", label: "Dazu" }, { value: "set", label: "Neuer Stand" }] })}</div>
+      <div class="kt-amount kt-amount-unit">${amountInput("saved", null, { label: TEXTS.add.label, placeholder: "0,00" })}<span class="kt-unit" aria-hidden="true">€</span></div>
+      <p class="field-error kt-center" id="kt-saved-err-${uid}" data-err hidden>${icon("exclamation-circle", { size: 13 })}<span data-err-text>${TEXTS.add.error}</span></p>
+      <p class="section-foot kt-center" data-kt-saved-text>${TEXTS.add.text}</p>
+      <p class="kt-live kt-center" data-live aria-live="polite"></p>
     </form>`, {
     detent: "auto",
-    className: "kt-sheet",
+    className: "kt-sheet kt-saved-sheet",
     lead: { label: "Abbrechen" },
     trail: { label: "Sichern", strong: true, action: () => save() },
   });
@@ -328,21 +369,62 @@ function openSavedSheet(goal, { onSaved }) {
   input.setAttribute("aria-describedby", `kt-saved-err-${uid}`);
   euroField(input);
   const errLine = $("[data-err]", form);
+  const textLine = $("[data-kt-saved-text]", form);
+  const live = $("[data-live]", form);
   const saveButton = $("[data-sheet-trail]", s.element);
   let saving = false;
-  const cents = () => {
-    const text = input.value.trim();
-    if (!text) return 0;
-    const value = parseEuro(text);
-    return value !== null && value >= 0 && value <= MAX_CENTS ? value : null;
+  /** The field as wide as its text (Safari has no field-sizing), so the amount and its „€" stay centred. */
+  const fit = () => {
+    input.style.width = `${Math.max(2, (input.value || input.placeholder || "").length) + 0.5}ch`;
   };
+  /** The typed amount: „Dazu" needs more than 0, „Neuer Stand" may be 0 (empty = 0). */
+  const entered = () => {
+    const text = input.value.trim();
+    if (!text) return mode === "set" ? 0 : null;
+    const value = parseEuro(text);
+    if (value === null || value < 0 || value > MAX_CENTS) return null;
+    return mode === "add" && value === 0 ? null : value;
+  };
+  const result = () => {
+    const value = entered();
+    if (value === null) return null;
+    const total = mode === "add" ? current + value : value;
+    return total <= MAX_CENTS ? total : null;
+  };
+  const showErr = (show) => {
+    errLine.hidden = !show;
+    if (show) input.setAttribute("aria-invalid", "true");
+    else input.removeAttribute("aria-invalid");
+  };
+  /** „Danach: 1.340 €" while „Dazu" has a usable amount. */
+  const paintLive = () => {
+    const total = result();
+    live.textContent = mode === "add" && total !== null ? `Danach: ${eurWhole(total)}` : "";
+  };
+  const setMode = (next) => {
+    mode = next === "set" ? "set" : "add";
+    const t = TEXTS[mode];
+    input.setAttribute("aria-label", t.label);
+    textLine.textContent = t.text;
+    $("[data-err-text]", errLine).textContent = t.error;
+    if (mode === "set") formatEuroInput(input, current);
+    else input.value = "";
+    showErr(false);
+    fit();
+    paintLive();
+  };
+  fit();
   form.addEventListener("submit", (event) => event.preventDefault());
-  input.addEventListener("input", () => {
-    if (cents() !== null) {
-      errLine.hidden = true;
-      input.removeAttribute("aria-invalid");
-    }
+  $(`[data-seg="kt-saved-mode-${uid}"]`, form).addEventListener("change", (event) => {
+    setMode(event.detail?.value);
+    s.markDirty();
   });
+  input.addEventListener("input", () => {
+    if (entered() !== null) showErr(false);
+    fit();
+    paintLive();
+  });
+  input.addEventListener("blur", () => fit());
   input.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
       event.preventDefault();
@@ -351,10 +433,9 @@ function openSavedSheet(goal, { onSaved }) {
   });
   async function save() {
     if (saving) return;
-    const value = cents();
+    const value = result();
     if (value === null) {
-      errLine.hidden = false;
-      input.setAttribute("aria-invalid", "true");
+      showErr(true);
       input.focus();
       return;
     }
@@ -383,7 +464,7 @@ function heroFor(goal) {
   let explain;
   if (goal.archived) explain = "Dieses Ziel ist archiviert. Mit „Zurückholen“ erscheint es wieder unter Konten.";
   else if (goal.status === "done") explain = "Geschafft. Du kannst das Ziel archivieren oder ein neues anlegen.";
-  else if (goal.deadline_month && pastDeadline(goal)) explain = `Noch ${eurWhole(left)}. Das Zieldatum ist vorbei – unter „Bearbeiten“ kannst du es verschieben.`;
+  else if (goal.deadline_month && (pastDeadline(goal) || goalOverdue(goal))) explain = `Noch ${eurWhole(left)}. Das Zieldatum ist vorbei – unter „Bearbeiten“ kannst du es verschieben.`;
   else if (goal.deadline_month && isCents(goal.per_month_needed)) explain = `Noch ${eurWhole(left)} – etwa ${eurWhole(goal.per_month_needed)} pro Monat bis ${monthLabel(goal.deadline_month)}.`;
   else explain = `Noch ${eurWhole(left)} bis zum Ziel.`;
   return hero({
@@ -420,12 +501,14 @@ function placeMeter(view, goal) {
 function factsGroup(goal) {
   const where = goal.account_id && idOk(goal.account_id) && goal.account_name
     ? row({ title: "Wo liegt das Geld", value: goal.account_name, href: `#/konten/${Number(goal.account_id)}`, kind: "setting" })
-    : row({ title: "Wo liegt das Geld", value: "Nicht auf einem Konto (selbst eingetragen)", kind: "setting", cls: "kt-where-own" });
+    : row({ title: "Wo liegt das Geld", value: "Selbst eingetragen", kind: "setting", cls: "kt-where-own" });
+  const own = !(goal.account_id && idOk(goal.account_id) && goal.account_name);
+  // D19: a short value; what it means stands in the footer.
   return group([
     where,
     row({ title: "Bis wann", value: goal.deadline_month ? monthLabel(goal.deadline_month) : "Ohne Datum", kind: "setting" }),
     row({ title: "Ziel", value: eurWhole(goal.target), kind: "setting" }),
-  ], { cls: "kt-facts" });
+  ], { cls: "kt-facts", footer: own ? "Das Geld liegt auf keinem Konto in Kassensturz. Was du schon zurückgelegt hast, trägst du selbst ein." : undefined });
 }
 
 function actionsBlock(goal) {
@@ -470,7 +553,7 @@ async function renderDetail(view, route, app) {
     ${pageHeader({ title: goal.name || "Sparziel", back })}
     <div class="kt-goal-top" aria-hidden="true">${avatar("", goalIcon(goal.icon), { size: 56 })}
       <p class="kt-goal-name">${goal.name || "Sparziel"}</p>
-      ${goal.archived ? tag("neutral", "Archiviert", "check") : ""}</div>
+      ${goal.archived ? tag("neutral", "archiviert", "check") : ""}</div>
     <div class="kt-goal-hero">${heroFor(goal)}</div>
     ${factsGroup(goal)}
     ${actionsBlock(goal)}`);

@@ -79,10 +79,17 @@ ZPROFILE_BEGIN = "# >>> kassensturz >>>"
 ZPROFILE_END = "# <<< kassensturz <<<"
 CANARY_TEXT = "Kassensturz-Testdatei. Kassensturz darf sie in seiner Sandbox nicht lesen können. Bitte nicht löschen.\n"
 STATE_VERSION = 1
-RESIDUAL_RISK = (
-    "Wer dein GitHub-Konto übernimmt, könnte ein schädliches Update vorbereiten. Aktiv wird es erst, wenn du "
-    "am Mac ja tippst, und die Prüfung meldet verbotene Änderungen."
-)
+# The update screen (build-plan §1.1: the residual risk is said honestly, as one short line, not a warning block).
+UPDATE_VERDICT = "Die Prüfung hat nichts Verbotenes gefunden. Hast du dieses Update erwartet? Dann tippe ja."
+UPDATE_VERDICT_LOOK = ("Die Prüfung hat nichts Verbotenes gefunden; sieh dir die Stellen oben genau an. Hast du dieses "
+                       "Update erwartet? Dann tippe ja.")
+RESIDUAL_RISK = ("Kam es unerwartet, tippe nein: Ein Update kann auch vorbereiten, wer dein GitHub-Konto übernommen "
+                 "hat. Aktiv wird es nur mit deinem ja.")
+CHANGES_NAME = "CHANGES.txt"
+CHANGES_LINES = 15
+CHANGES_WIDTH = 120
+CHANGES_MAX_BYTES = 16 * 1024
+LAST_UPDATE_CHECK = "last_update_check"
 MAC_WARNING = (
     "Achtung: Am Mac können Browser-Erweiterungen mitlesen, was Kassensturz anzeigt. Wenn du den Mac freigibst, "
     "öffne Kassensturz nur als Safari-Web-App (Safari → Ablage → „Zum Dock hinzufügen“), nicht in einem normalen Browserfenster."
@@ -293,6 +300,51 @@ def tailnet_lock_waiver(home: Optional[Path] = None) -> Optional[dict]:
     if isinstance(since, str) and since:
         return {"since": since, "reason": str(lock.get("reason") or "")}
     return None
+
+
+def note_update_check(state: dict) -> None:
+    """Remember that the owner just looked for a new version (install, `kassensturz update`, `update-pruefen`). The
+    self-check's `updates` row reads it (setup.json, read-only for the sandboxed server)."""
+    state[LAST_UPDATE_CHECK] = now_iso()
+
+
+def last_update_check(home: Optional[Path] = None) -> Optional[str]:
+    """For the self-check: when the owner last looked for a new version (ISO), or None. An installation from before
+    this field counts its last update or its first setup."""
+    state = load_state(Paths(home or Path.home()))
+    for key in (LAST_UPDATE_CHECK, "updated_at_version", "first_setup_done"):
+        value = state.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def changes_preview(root: Path) -> list:
+    """„Neu in vX.Y.Z“: the first lines of CHANGES.txt in the scanned (not yet trusted) version, as plain data. Never
+    executed or interpreted; a link, a special file or anything larger than 16 KB is ignored; every character that
+    is not printable (escape sequences, control and direction characters) is dropped; at most 15 lines of at most
+    120 characters."""
+    path = Path(root) / CHANGES_NAME
+    try:
+        info = os.lstat(path)
+        if not S_ISREG(info.st_mode) or info.st_size > CHANGES_MAX_BYTES:
+            return []
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as handle:
+            raw = handle.read(CHANGES_MAX_BYTES)
+    except OSError:
+        return []
+    lines = []
+    for line in raw.decode("utf-8", "replace").splitlines():
+        clean = "".join(ch for ch in line.replace("\t", " ") if ch.isprintable()).rstrip()
+        if not clean and not lines:
+            continue  # leading blank lines
+        lines.append(clean[:CHANGES_WIDTH])
+        if len(lines) >= CHANGES_LINES:
+            break
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines
 
 
 def end_tailnet_lock_waiver(home: Optional[Path] = None) -> bool:
@@ -1689,6 +1741,7 @@ def record_source(ctx: Context, state: dict, source: Optional[dict]) -> None:
     paths = ctx.paths
     if source:
         state.pop("program_changed", None)  # install-mac.command has just installed this folder afresh
+        note_update_check(state)  # it has just fetched the newest released version
         state["source"] = source.get("source", state.get("source"))
         for key in ("tag", "commit", "sha256"):
             if source.get(key):
@@ -1868,12 +1921,14 @@ def _finish(ctx: Context, status: macos.TailnetStatus, *, healthy: bool, check: 
         else:
             ui.say("Kassensturz ist eingerichtet. Was noch zu tun ist, steht oben in der Selbstprüfung bei ✗ "
                    "(nach dem Pfeil →).")
-    ui.say(f"Kassensturz auf dem iPhone: in Safari https://{status.host} öffnen → Teilen → „Zum Home-Bildschirm“.")
+    # The guide's order (docs/mac-einrichtung.md): the bank at the Mac first, then the iPhone shows real numbers at once.
+    ui.say("In einem neuen Terminal-Fenster (⌘ + N): kassensturz bank (Bankzugang), kassensturz geraete (Geräte), "
+           "kassensturz check (Prüfen).")
+    ui.say(f"Danach am iPhone: in Safari https://{status.host} öffnen → Teilen → „Zum Home-Bildschirm“. Ist die Bank "
+           "vorher eingerichtet, siehst du dort gleich deine echten Zahlen.")
     if reached is None:
         ui.say("Ob das iPhone Kassensturz über Tailscale erreicht, ließ sich vom Mac aus nicht prüfen. Lädt die Seite "
                "am iPhone nicht: kassensturz setup --tcp")
-    ui.say("In einem neuen Terminal-Fenster (⌘ + N): kassensturz bank (Bankzugang), kassensturz geraete (Geräte), "
-           "kassensturz check (Prüfen).")
     return code
 
 
@@ -2433,7 +2488,9 @@ def swap_back(paths: Paths) -> None:
 
 def uv_sync(ctx: Context) -> bool:
     paths = ctx.paths
-    result = ctx.tools.run([os.fspath(paths.uv), *UV_SYNC], cwd=paths.program, timeout=1800, interactive=True, env=UV_ENV)
+    # --quiet: no „Resolved … Installed …“ lines on the update screen; uv still prints its errors.
+    result = ctx.tools.run([os.fspath(paths.uv), *UV_SYNC, "--quiet"], cwd=paths.program, timeout=1800,
+                           interactive=True, env=UV_ENV)
     return result.ok
 
 
@@ -2467,6 +2524,8 @@ def run_update(ctx: Context, *, version: Optional[str] = None) -> int:
         else:
             commits = fetch_archive_tags(ctx, workdir)
             tags = list(commits)
+        note_update_check(state)  # looked at GitHub: the self-check's 60-day tip starts again
+        save_state(paths, state)
         if version is not None:
             if version not in tags:
                 raise UpdateError(f"Die Version {version} gibt es nicht.")
@@ -2489,12 +2548,19 @@ def run_update(ctx: Context, *, version: Optional[str] = None) -> int:
         report = update_scan.scan(stage, paths.program, target, current)
         update_scan.add_installed_guard_rails(report, paths.program, stage)
         ui.say("")
-        ui.say(report.summary())
+        ui.say(report.summary(verdict=False))
         if report.refused:
             shutil.rmtree(stage, ignore_errors=True)
             ui.say("Das Update ist abgelehnt. Deine installierte Version bleibt unverändert.")
             ui.say("Wenn du dieses Update nicht selbst veranlasst hast: prüfe dein GitHub-Konto.")
             return 2
+        notes = changes_preview(stage)
+        if notes:
+            ui.say(f"Neu in {target}:")
+            for line in notes:
+                ui.say(f"  {line}")
+            ui.say("")
+        ui.say(UPDATE_VERDICT_LOOK if report.needs_attention else UPDATE_VERDICT)
         ui.say(RESIDUAL_RISK)
         if not ui.typed(f"Tippe ja, um {target} zu installieren (alles andere bricht ab): ", "ja"):
             shutil.rmtree(stage, ignore_errors=True)
@@ -2689,7 +2755,7 @@ def run_uninstall(ctx: Context) -> int:
         ui.say("uv und sein Zwischenspeicher sind entfernt." if remove_uv(paths) else
                "uv ließ sich nicht ganz entfernen. Lege ~/.local/share/uv und ~/.cache/uv von Hand in den Papierkorb.")
     ui.say("Fertig. In login.tailscale.com kannst du den Mac und das iPhone entfernen, wenn du sie nicht mehr brauchst. "
-           "Die Enable-Banking-Application löschst du im Enable-Banking-Kontrollzentrum.")
+           "Die Enable-Banking-Application löschst du im Control Panel von Enable Banking.")
     return 0
 
 

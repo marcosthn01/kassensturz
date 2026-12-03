@@ -176,6 +176,10 @@ TERMINAL_TEXTS = [
     "Neues Gerät in deinem Tailscale",
     "Belege aus dem Yahoo-Postfach",
     "Seit über 2 Stunden kein Abruf",
+    # Review round 3: the page for an unpinned device and the plain row when Enable Banking cannot be reached.
+    "Dieses Gerät ist für Kassensturz nicht freigegeben.",
+    "Enable Banking war gerade nicht erreichbar",
+    "Der Test-Abruf hat geklappt. Enable Banking ist eingerichtet.",
 ]
 
 
@@ -189,7 +193,8 @@ def test_the_check_symbols_the_guide_explains_are_the_real_ones():
     from kassensturz import selfcheck
 
     guide = _text(GUIDE)
-    for symbol in [*selfcheck.SYMBOLS.values(), selfcheck.PENDING_SYMBOL, selfcheck.NEUTRAL_SYMBOL]:
+    for symbol in [*selfcheck.SYMBOLS.values(), selfcheck.PENDING_SYMBOL, selfcheck.NEUTRAL_SYMBOL,
+                   f"`{selfcheck.INFO_SYMBOL}`"]:
         assert symbol in guide, f"the guide does not explain the symbol {symbol}"
 
 

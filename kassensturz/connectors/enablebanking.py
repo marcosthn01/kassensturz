@@ -32,6 +32,7 @@ from typing import Any, Optional
 from urllib.parse import urlsplit
 
 from .. import net
+from ..engine.text import strip_bidi
 from ..net import NetError
 from ..jobs import NeedsUser
 from .base import Connector
@@ -178,8 +179,12 @@ class EBClient:
         if not net.eb_route_allowed(method, path):
             # Before any network I/O: only the read-only calls exist.
             raise EBError("blocked")
-        response = self.http.request(method, net.EB_BASE + path, params=params, json=body, headers=self._headers(),
-                                     timeout=net.DEFAULT_TIMEOUT)
+        try:
+            response = self.http.request(method, net.EB_BASE + path, params=params, json=body, headers=self._headers(),
+                                         timeout=net.DEFAULT_TIMEOUT)
+        except NetError as exc:
+            # Name the service that did not answer (OWN-09), never „der Server“ (it sounds like the Mac).
+            raise net.service_error(exc) from exc
         status = response.status_code
         if status >= 400:
             self._fail(status, path, response)
@@ -583,6 +588,7 @@ class EnableBankingConnector(Connector):
             holders += " (Gemeinschaftskonto)"
         product = (_str(account.get("product")) or _str(account.get("details"))
                    or {"giro": "Girokonto", "savings": "Tagesgeld", "credit": "Kreditkarte"}.get(kind, "Konto"))
+        product = strip_bidi(str(product))  # third-party text: no direction marks in a name (QA-11)
         label = f"{bank} {product}".strip() if bank.lower() not in str(product).lower() else str(product)
         if iban:
             label += f" ··{iban[-4:]}"

@@ -16,8 +16,8 @@
 import { api, ApiError } from "../lib/api.js";
 import { meter, meterPair } from "../lib/charts.js";
 import {
-  $, actionSheet, amountInput, avatar, busy, emptyState, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section, sheet,
-  showError, skeleton, submitState, switchRow, tag, toast,
+  $, actionSheet, amountInput, avatar, busy, demoAllowed, emptyState, fitAmounts, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section,
+  sheet, showError, skeleton, submitState, switchRow, tag, toast,
 } from "../lib/dom.js";
 import { eur, eurWhole, parseEuro, pct, periodLabel } from "../lib/format.js";
 import { budgetTotal, budgetWords, categories, pickCategory } from "../lib/shared.js";
@@ -141,7 +141,7 @@ function heroBlock(items, total, period) {
       moneyText: pct(Math.round(money * 100)),
       timeText: day ? `Tag ${count(day)} von ${count(period.total)}` : "",
     })}</div>
-    <p class="hero-explain bu-explain">Ist ‚Geld‘ kürzer als ‚Zeit‘, gibst du langsamer aus, als die Zeit vergeht.</p>
+    <p class="hero-explain bu-explain">Ist „Geld“ kürzer als „Zeit“, gibst du langsamer aus, als die Zeit vergeht.</p>
   </div>`;
 }
 
@@ -156,10 +156,10 @@ function budgetRow(b, tick, items = [], w = words(null)) {
   // Each part stays on one line („31,11 € pro Tag"); the lines may only break at the dots.
   const meta = words0.meta.split(" · ");
   if (b.per_day > 0) meta.push(`${eur(b.per_day)} pro Tag`);
-  // The carried rest in plain words: what came from the last period, or what was overspent there.
-  // (only the amount is kept together: the sentence may break, a whole line must never end in „…")
-  if (b.rollover && b.carry > 0) meta.push(`${keep(`inkl. ${eurWhole(b.carry)}`)} aus dem letzten ${w.one}`);
-  else if (b.rollover && b.carry < 0) meta.push(`${keep(`abzgl. ${eurWhole(-b.carry)}`)} Überziehung aus dem letzten ${w.one}`);
+  // The carried rest in plain words (ST-21): the carry adds up over all earlier periods, so it says „aus den
+  // Vormonaten". (only the amount is kept together: the sentence may break, a line must never end in „…")
+  if (b.rollover && b.carry > 0) meta.push(`${keep(`inkl. ${eurWhole(b.carry)}`)} aus den Vormonaten`);
+  else if (b.rollover && b.carry < 0) meta.push(`${keep(`abzgl. ${eurWhole(-b.carry)}`)} Überziehung aus den Vormonaten`);
   // A sub-category budget inside a main-category budget: its spending already counts there (the hero
   // adds it once). Say so, so the sum above never looks wrong.
   const main = b.nested_in !== null ? items.find((x) => x.id === b.nested_in) : null;
@@ -318,7 +318,7 @@ export async function render(view, route, app) {
 
   function content() {
     const { items, total, suggestions, period, w } = state;
-    if (noData()) return noDataBlock(Boolean(app.state?.test_instance));
+    if (noData()) return noDataBlock(Boolean(app.state?.test_instance) && demoAllowed(app.state));
     return html`${items.length ? html`${heroBlock(items, total, period)}${budgetsSection(items, period, w)}` : emptyBlock()}
       ${suggestionsSection(suggestions, w)}`;
   }
@@ -339,6 +339,7 @@ export async function render(view, route, app) {
     if (!box) return frame();
     mount(box, content());
     box.classList.remove("is-stale");
+    fitAmounts(box);
     return undefined;
   }
 
@@ -517,6 +518,12 @@ export async function render(view, route, app) {
     input.setAttribute("aria-describedby", errorId);
     let saving = false;
     let touched = start !== null;
+    // D07: the field is as wide as its value (Safari has no field-sizing), so value and „€" sit in the middle.
+    const sizeInput = () => {
+      input.style.width = `${Math.max(2, input.value.length) + 0.3}ch`;
+    };
+    sizeInput();
+    input.addEventListener("input", sizeInput);
 
     const cents = () => {
       const value = parseEuro(input.value);
@@ -557,6 +564,7 @@ export async function render(view, route, app) {
       if (!existing && !touched && !input.value && average > 0) {
         // Same look as amountInput() („1.830,00").
         input.value = (Math.ceil(average / 1000) * 10).toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        sizeInput();
         refreshButton();
       }
     };

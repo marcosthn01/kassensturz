@@ -13,7 +13,7 @@ from typing import Optional
 from ..db import Database, utcnow
 from .merchants import Merchant, normalize_merchant
 from .taxonomy import FALLBACK_EXPENSE, FALLBACK_INCOME, Categories
-from .text import alnum_key, fold, mask_ibans_in_text, squash
+from .text import alnum_key, fold, mask_ibans_in_text, squash, strip_bidi
 
 # Keyword lists run on the folded "counterparty purpose booking-text". First match wins.
 _INCOME_FIRST = [
@@ -164,7 +164,7 @@ def normalize_and_categorize(db: Database, *, only_new: bool = False) -> int:
         else:
             merchant = normalize_merchant(tx["counterparty"] or "", tx["purpose"] or "")
         # A merchant name is shown in many places: an IBAN in a text it came from never appears there in full.
-        merchant = Merchant(mask_ibans_in_text(merchant.name), merchant.key, merchant.category, merchant.via)
+        merchant = Merchant(strip_bidi(mask_ibans_in_text(merchant.name)), merchant.key, merchant.category, merchant.via)
         tx["merchant_key"] = merchant.key
         category_id, src = tx["category_id"], tx["category_src"]
         if src not in ("user", "transfer"):
@@ -197,18 +197,50 @@ def learn_from_correction(db: Database, tx: dict, category_id: int) -> int:
 
     Returns the number of other transactions of the merchant that were re-categorised.
     """
+    return learn_with_undo(db, tx, category_id)["changed"]
+
+
+def learn_with_undo(db: Database, tx: dict, category_id: int) -> dict:
+    """`learn_from_correction`, and what it changed, for „Rückgängig“ (SW-09): {changed, category_id, rule_id (the
+    rule created, None when nothing was learned), replaced (the rule rows it replaced), bookings [(id, old category,
+    old source)] of the re-categorised bookings}."""
     key = tx.get("merchant_key")
+    out: dict = {"changed": 0, "category_id": category_id, "rule_id": None, "replaced": [], "bookings": []}
     if not key or key == "unbekannt":
-        return 0
+        return out
     with db.transaction():
+        out["replaced"] = db.all("SELECT * FROM rules WHERE field='merchant' AND pattern=? AND amount_sign=0", (key,))
         db.execute("DELETE FROM rules WHERE field='merchant' AND pattern=? AND amount_sign=0", (key,))
-        db.execute(
+        out["rule_id"] = db.execute(
             "INSERT INTO rules(field, op, pattern, category_id, amount_sign, source, created_at) VALUES('merchant', 'equals', ?, ?, 0, 'user', ?)",
             (key, category_id, utcnow()),
-        )
-        cursor = db.execute(
-            """UPDATE transactions SET category_id=?, category_src='rule', updated_at=?
-               WHERE merchant_key=? AND id<>? AND (category_src IS NULL OR category_src IN ('auto', 'rule'))""",
-            (category_id, utcnow(), key, tx["id"]),
-        )
-    return cursor.rowcount
+        ).lastrowid
+        rows = db.all("""SELECT id, category_id, category_src FROM transactions
+                         WHERE merchant_key=? AND id<>? AND (category_src IS NULL OR category_src IN ('auto', 'rule'))""",
+                      (key, tx["id"]))
+        out["bookings"] = [(row["id"], row["category_id"], row["category_src"]) for row in rows]
+        db.executemany("UPDATE transactions SET category_id=?, category_src='rule', updated_at=? WHERE id=?",
+                       [(category_id, utcnow(), row["id"]) for row in rows])
+    out["changed"] = len(rows)
+    return out
+
+
+def undo_learning(db: Database, record: dict) -> int:
+    """Take back one `learn_with_undo` (SW-09): every listed booking gets its old category and source again, but only
+    where it still has the learned category from the rule (a booking the owner changed in between is left alone); the
+    created rule goes (if it still exists) and the rule it replaced comes back. Returns the bookings restored."""
+    restored = 0
+    with db.transaction():
+        for tx_id, category_id, source in record["bookings"]:
+            restored += db.execute(
+                "UPDATE transactions SET category_id=?, category_src=?, updated_at=? WHERE id=? AND category_id IS ? "
+                "AND category_src='rule'", (category_id, source, utcnow(), tx_id, record["category_id"])).rowcount
+        if record.get("rule_id") is not None:
+            db.execute("DELETE FROM rules WHERE id=?", (record["rule_id"],))
+        for rule in record.get("replaced") or []:
+            columns = [key for key in rule if key != "id"]
+            exists = db.scalar("SELECT 1 FROM rules WHERE id=?", (rule["id"],))
+            names = columns if exists else ["id", *columns]
+            db.execute(f"INSERT OR REPLACE INTO rules({', '.join(names)}) VALUES({', '.join('?' for _ in names)})",
+                       [rule[key] for key in names])
+    return restored

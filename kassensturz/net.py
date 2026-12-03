@@ -70,14 +70,26 @@ class NetError(Exception):
 
     MESSAGES = {
         "blocked": "Kassensturz hat eine Verbindung zu einem nicht erlaubten Ziel verhindert.",
-        "tls": "Die sichere Verbindung zum Server ist fehlgeschlagen (Zertifikat).",
-        "timeout": "Der Server hat nicht rechtzeitig geantwortet. Später erneut versuchen.",
-        "network": "Der Server ist gerade nicht erreichbar. Besteht eine Internetverbindung?",
+        "tls": "Die sichere Verbindung zum Dienst ist fehlgeschlagen (Zertifikat).",
+        "timeout": "Der Dienst hat nicht rechtzeitig geantwortet. Später erneut versuchen.",
+        "network": "Der Dienst ist gerade nicht erreichbar. Besteht eine Internetverbindung?",
     }
 
-    def __init__(self, kind: str):
+    def __init__(self, kind: str, text: Optional[str] = None):
         self.kind = kind if kind in self.MESSAGES else "network"
-        super().__init__(self.MESSAGES[self.kind])
+        super().__init__(text or self.MESSAGES[self.kind])
+
+
+# An Enable Banking call that got no answer (OWN-09): say which service, never anything that sounds like the Mac.
+EB_UNREACHABLE = ("Enable Banking (der Dienst für deinen Bankzugang) antwortet gerade nicht. Hat dein Mac Internet? "
+                  "Versuch es in ein paar Minuten noch einmal.")
+
+
+def service_error(exc: NetError) -> NetError:
+    """The Enable Banking wording for a network or timeout failure of one of its calls; other kinds stay as they are."""
+    if exc.kind in ("network", "timeout") and str(exc) != EB_UNREACHABLE:
+        return NetError(exc.kind, EB_UNREACHABLE)
+    return exc
 
 
 class BlockedRequest(NetError):

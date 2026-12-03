@@ -14,7 +14,7 @@
 
 import { api, confirmPassword } from "../lib/api.js";
 import {
-  actionSheet, amountInput, busy, copyText, emptyState, group, hold, html, icon, iconTile, menu, monogram, mount, on, pageHeader, row,
+  actionSheet, amountInput, busy, copyText, emptyState, GLYPH, group, hold, html, icon, iconTile, menu, monogram, mount, on, pageHeader, row,
   searchField, sheet, showError, skeleton, switchRow, tag, toast,
 } from "../lib/dom.js";
 import { ACCOUNT_TYPES, agoShort, centsToInput, dateShortDE, eur, isoDate, parseEuro, relDay } from "../lib/format.js";
@@ -275,7 +275,7 @@ function listBody(ctx) {
     ${groupHead("Weitere Wege")}
     ${group([
       row({ lead: iconTile("upload"), title: "CSV-Datei importieren", meta: "Kreditkarte, Trade Republic & Co.", href: "#/einstellungen/import" }),
-      row({ lead: iconTile("wallet"), title: "Apple Pay", meta: "Kartenzahlungen sofort sehen", href: "#/einstellungen/applepay" }),
+      row({ lead: iconTile(GLYPH.applePay), title: "Apple Pay", meta: "Kartenzahlungen sofort sehen", href: "#/einstellungen/applepay" }),
     ])}
     ${groupHead("E-Mail-Belege")}
     ${mailBlock(ctx.mail, { test: ctx.test })}
@@ -804,8 +804,10 @@ function assistantList(banks, ctx) {
     <div data-ways>${groupHead("Weitere Wege")}
     ${group([
       row({ lead: iconTile("mail"), title: "E‑Mail-Belege", meta: "Kaufbelege aus deinem Yahoo-Postfach", action: "step-mail" }),
-      row({ lead: iconTile("wallet"), title: "Apple Pay", meta: "Kartenzahlungen sofort sehen", href: "#/einstellungen/applepay" }),
+      row({ lead: iconTile(GLYPH.applePay), title: "Apple Pay", meta: "Kartenzahlungen sofort sehen", href: "#/einstellungen/applepay" }),
       row({ lead: iconTile("upload"), title: "CSV-Datei", meta: "Umsätze aus dem Online-Banking", href: "#/einstellungen/import" }),
+      // SW-01: the way over from Finanzguru – its CSV export, one account per Referenzkonto
+      row({ lead: iconTile("file"), title: "Aus Finanzguru umziehen", meta: "Deine Buchungen aus der Finanzguru-App", action: "step-finanzguru" }),
       row({ lead: iconTile("banknote"), title: "Bargeld", meta: "ein Konto, das du selbst führst", action: "step-cash" }),
     ])}</div>
     <p class="vb-foot">${icon("lock", { size: 13 })}<span>Kassensturz kann nur lesen – nie Geld bewegen.</span></p>`;
@@ -855,7 +857,8 @@ function assistantBank(b, ctx) {
         ${commandBlock(setupCmd, { lead: `Eine weitere ${b.name}-Verbindung richtest du einmal am Mac ein. Aus Sicherheitsgründen geht das nur dort.`, cls: "vb-cmd" })}`
       : html`${groupHead("Einmal am Mac einrichten")}
         ${steps([
-          html`Am Mac einmal einrichten. Aus Sicherheitsgründen geht das nur dort.${commandBlock(setupCmd, { lead: "", cls: "vb-step-cmd" })}`,
+          // D22: the heading already says „Einmal am Mac einrichten" – the step only says what to do.
+          html`Diesen Befehl im Terminal eingeben. Aus Sicherheitsgründen geht das nur dort.${commandBlock(setupCmd, { lead: "", cls: "vb-step-cmd" })}`,
           html`Kassensturz richtet dort einen Lesezugang bei der ${b.name} ein (über den Dienst Enable Banking). Nach deinem Bank-Passwort fragt es nie.`,
           html`Danach hier: Konten › Bankverbindungen › ${b.name} › „Lesezugriff bei der Bank erlauben“.`,
         ])}
@@ -965,7 +968,28 @@ function openAssistant(ctx, { bankKey = null } = {}) {
     top();
   }
 
+  /**
+   * „Aus Finanzguru umziehen" (SW-01): export in the Finanzguru app as a CSV file, keep it in „Dateien", then
+   * the existing CSV import with „Automatisch erkennen". No menu path of Finanzguru is named (it may change).
+   */
+  function showFinanzguru() {
+    setLead(true);
+    s.setDetent?.("large");
+    s.setTitle("Aus Finanzguru umziehen");
+    mount(step, html`<div class="vb-sheet-hero">${heroGlyph("file")}<p class="vb-sheet-lead">Deine Buchungen aus Finanzguru kommen mit – jedes Konto für sich.</p></div>
+      ${groupHead("So geht’s")}
+      ${steps([
+        html`Exportiere in der <strong>Finanzguru</strong>-App deine Buchungen als <strong>CSV-Datei</strong>.`,
+        html`Sichere die Datei in <strong>Dateien</strong>, zum Beispiel unter „Auf meinem iPhone“.`,
+        html`Tippe unten auf „Datei wählen“, dann auf „CSV-Datei wählen“ und wähle die Datei aus. Das Zielkonto bleibt auf „Automatisch erkennen“.`,
+      ])}
+      <p class="section-foot">Jedes Konto aus Finanzguru landet in seinem eigenen Konto. Buchungen, die deine DKB-Verbindung schon hat, überspringt Kassensturz.</p>
+      <a class="btn primary block vb-import vb-finanzguru" href="#/einstellungen/import">${icon("upload", { size: 17 })}Datei wählen</a>`);
+    top();
+  }
+
   on(s.element, "click", "[data-retry]", () => showList());
+  on(s.element, "click", "[data-action=step-finanzguru]", () => showFinanzguru());
   on(s.element, "click", "[data-bank]", (_e, button) => {
     if (!button.disabled) showBank(button.dataset.bank);
   });
@@ -1012,7 +1036,8 @@ function openCashSheet(ctx, assistant) {
     </form>
     <div class="vb-amount"><p class="vb-amount-label" id="vb-cash-label">Kontostand</p>${amountInput("balance", null, { label: "Kontostand" })}</div>
     <p class="field-error vb-field-error" data-error hidden></p>
-    <p class="section-foot">Ein Konto, das du selbst führst – zum Beispiel dein Portemonnaie. Den Stand änderst du später im Konto.</p>`, {
+    <p class="section-foot">Ein Konto, das du selbst führst – zum Beispiel dein Portemonnaie. Den Stand änderst du später im Konto.</p>
+    <p class="section-foot">Mit einem Bargeld-Konto zählen Abhebungen nicht mehr als Ausgabe – sie füllen dein Bargeld auf. Trag deine Bargeld-Ausgaben hier ein.</p>`, {
     detent: "auto",
     lead: { label: "Abbrechen", action: (sheetApi) => sheetApi.close() },
     trail: { label: "Sichern", strong: true, action: () => save() },
@@ -1096,14 +1121,22 @@ function applePayBody(w, accounts, test) {
     return html`${notice({ tone: "warn", glyph: "info", body: html`<p class="vb-notice-text">In der Testversion gibt es keinen Apple-Pay-Link. Echte Kartenzahlungen kommen nur in Kassensturz auf deinem Mac an.</p>`, cls: "vb-test" })}
       ${eventsBlock(events)}`;
   }
+  // OWN-02: a fresh install has no link (`has_link` false): „Noch kein Link erstellt" and the primary „Link
+  // erstellen" below the steps, where the owner arrives at it. A revoked link (Notfall-Sperre, „Überall
+  // abmelden", `revoked_at`) says so first. With a link, „Link erneuern" is the tinted secondary button inside
+  // „Dein Link", with the confirm sheet.
+  const revoked = !hasLink && typeof w.revoked_at === "string" && w.revoked_at.trim() !== "";
+  const linkFoot = `Den Link siehst du nur einmal, direkt nach „${label}“. Über den Link kommen nur neue Zahlungen in Kassensturz. Er kann nichts lesen und nichts bezahlen.`;
   return html`
+    ${revoked ? notice({ tone: "warn", glyph: "triangle", body: html`<p class="vb-notice-text">Dein Link wurde gesperrt – erstelle einen neuen.</p>`, cls: "vb-revoked" }) : ""}
     ${groupHead("Dein Link")}
     ${group([row({
       lead: iconTile("link"), title: "Link für den Kurzbefehl",
       meta: hasLink ? "Eingerichtet" : "Noch kein Link erstellt",
       cls: "vb-link-row",
-    })], { footer: `Den Link siehst du nur einmal, direkt nach „${label}“. Über den Link kommen nur neue Zahlungen in Kassensturz. Er kann nichts lesen und nichts bezahlen.` })}
-    <button type="button" class="btn ${hasLink ? "" : "primary"} block vb-renew" data-action="renew">${icon("refresh", { size: 17 })}${label}</button>
+    })])}
+    ${hasLink ? html`<button type="button" class="btn block vb-renew" data-action="renew">${icon("refresh", { size: 17 })}${label}</button>` : ""}
+    <p class="section-foot">${linkFoot}</p>
 
     ${groupHead("So richtest du es ein")}
     <p class="vb-lead vb-steps-lead">Die fett gedruckten Wörter findest du genau so in der App Kurzbefehle.</p>
@@ -1114,6 +1147,7 @@ function applePayBody(w, accounts, test) {
       html`Lege drei Textfelder an – die Namen genau so abtippen: <code>amount</code>, <code>merchant</code>, <code>card</code>. Als Wert jeweils über „Kurzbefehleingabe“: Betrag, Händler und Karte oder Ausweis.`,
     ])}
     <p class="section-foot">Das klappt nur, wenn dein iPhone Kassensturz erreicht – so wie beim Öffnen dieser App. Nur kontaktlose Apple-Pay-Zahlungen lösen den Kurzbefehl aus.</p>
+    ${hasLink ? "" : html`<button type="button" class="btn primary block vb-create" data-action="renew">${icon("plus", { size: 17 })}${label}</button>`}
 
     ${groupHead("Karten")}
     ${group([
@@ -1221,9 +1255,10 @@ async function renderApplePay(view, route, app) {
         return;
       }
       const path = typeof result?.path === "string" && HOOK_PATH.test(result.path) ? result.path : null;
+      const word = wallet.has_link === true ? "Link erneuern" : "Link erstellen";
       await reload();
       if (!path) {
-        showError(new Error("Der neue Link kam unvollständig an. Tippe noch einmal auf „Link erneuern“."));
+        showError(new Error(`Der neue Link kam unvollständig an. Tippe noch einmal auf „${word}“.`));
         return;
       }
       showLinkOnce(`${location.origin}${path}`, str(result.detail, "Den Link zeigt Kassensturz nur einmal. Kopiere ihn jetzt in den Kurzbefehl; ein alter Link funktioniert nicht mehr."));

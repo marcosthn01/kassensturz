@@ -15,9 +15,9 @@
 //   Überall abmelden, Notfall-Sperre) use the helpers of lib/api.js, which wipe the device.
 
 import { emergencyStepItems, setTheme, THEME_LABELS, themeValue } from "../app.js";
-import { api, emergencyLock, endSession, logout, logoutEverywhere, qs } from "../lib/api.js";
+import { api, ApiError, emergencyLock, endSession, logout, logoutEverywhere, qs } from "../lib/api.js";
 import {
-  $, actionSheet, avatar, busy, CHEVRON, chips, copyText, disclosure, emptyState, group, hold, html, icon, iconTile, menu, mount, on,
+  $, actionSheet, avatar, busy, CHEVRON, chips, copyText, disclosure, emptyState, GLYPH, group, hold, html, icon, iconTile, menu, mount, on,
   pageHeader, raw, row, segmented, sheet, showError, skeleton, statusDot, submitState, switchRow, tag, toast,
 } from "../lib/dom.js";
 import { ACCOUNT_TYPES, agoShort, centsToInput, dateShortDE, eur, isoDate, maskIban, parseEuro, timeHM } from "../lib/format.js";
@@ -61,8 +61,28 @@ export async function render(view, route, app) {
   }
   mount(view, skeleton("list"));
   on(view, "click", "[data-ms-copy]", (_event, button) => copyText(button.dataset.msCopy || ""));
-  return page(view, route, app);
+  try {
+    return await page(view, route, app);
+  } catch (error) {
+    // QA-03: a section whose data did not load keeps its own header (‹ Einstellungen, or „Fertig" on the
+    // root) and offers „Erneut versuchen" – never the shell's bare card without a way back.
+    if (error?.cancelled || !view.isConnected) return null;
+    console.warn(error);
+    const reason = error instanceof ApiError && error.message ? error.message : "Bitte versuch es gleich noch einmal.";
+    const title = SECTION_TITLES[key] || "Einstellungen";
+    mount(view, html`${key ? header(route, title, "") : pageHeader({ title, modal: true })}
+      <div class="card ms-error" role="alert"><p class="ms-error-title">${icon("exclamation-circle", { size: 20 })}<span>Diese Einstellungen konnten nicht geladen werden.</span></p>
+        <p class="ms-error-text">${reason}</p>
+        <button type="button" class="btn small" data-retry>${icon("refresh", { size: 16 })}Erneut versuchen</button></div>`);
+    on(view, "click", "[data-retry]", (_event, button) => busy(button, () => app.refresh()));
+    return null;
+  }
 }
+
+const SECTION_TITLES = {
+  "": "Einstellungen", konten: "Konten", kategorien: "Kategorien & Regeln", import: "Import & Export", berechnung: "Berechnung",
+  angaben: "Angaben", sicherheit: "Sicherheit", hilfe: "So funktioniert Kassensturz",
+};
 
 // ---------------------------------------------------------------------------- shared pieces
 
@@ -173,7 +193,8 @@ async function renderRoot(view, route, app) {
     } else bankValue = connections.length ? `${count(connections.length)} aktiv` : "Noch keine";
   }
   const accountValue = Array.isArray(accounts) ? count(accounts.filter((a) => !flag(a?.hidden)).length) : "";
-  const walletValue = wallet && typeof wallet === "object" ? (wallet.has_link === true ? "An" : "Aus") : "";
+  // OWN-02: without a link (a fresh install, or after it was revoked) Apple Pay is „Nicht eingerichtet".
+  const walletValue = wallet && typeof wallet === "object" ? (wallet.has_link === true ? "An" : "Nicht eingerichtet") : "";
   const types = settings && settings.push_types && typeof settings.push_types === "object" ? Object.values(settings.push_types) : [];
   const pushValue = !settings ? "" : push === "on" ? `An · ${count(types.filter((v) => v === true).length)} von ${count(types.length)}` : "Aus";
   const owner = settings ? text(settings.owner_name) : "";
@@ -182,7 +203,7 @@ async function renderRoot(view, route, app) {
   let securityTag = "";
   if (security) {
     const s = checkSummary(security);
-    if (!s.readable) securityTag = tag("warning", "Unklar");
+    if (!s.readable) securityTag = tag("warning", "unklar");
     else if (s.fails.length) securityTag = tag("critical", plural(s.fails.length, "Problem", "Probleme"));
     else if (s.looks.length) securityTag = tag("warning", `${count(s.looks.length)} zum Ansehen`);
     else securityValue = "In Ordnung";
@@ -191,9 +212,9 @@ async function renderRoot(view, route, app) {
   mount(view, html`
     ${pageHeader({ title: "Einstellungen", modal: true, subtitle: "Was Kassensturz mitzählt, wann es sich meldet und wie es deine Daten schützt." })}
     ${block("Konten & Daten", [
-      row({ lead: iconTile("link"), title: "Bankverbindungen", value: bankValue, end: bankTag || undefined, href: "#/konten/verbindungen", kind: "setting" }),
+      row({ lead: iconTile(GLYPH.connections), title: "Bankverbindungen", value: bankValue, end: bankTag || undefined, href: "#/konten/verbindungen", kind: "setting" }),
       row({ lead: iconTile("bank"), title: "Konten", value: accountValue, href: "#/einstellungen/konten", kind: "setting" }),
-      row({ lead: iconTile("wallet"), title: "Apple Pay", value: walletValue, href: "#/einstellungen/applepay", kind: "setting" }),
+      row({ lead: iconTile(GLYPH.applePay), title: "Apple Pay", value: walletValue, href: "#/einstellungen/applepay", kind: "setting" }),
       row({ lead: iconTile("upload"), title: "Import & Export", href: "#/einstellungen/import", kind: "setting" }),
     ])}
     ${block("Auswertung", [
@@ -215,7 +236,7 @@ async function renderRoot(view, route, app) {
       state.demo ? row({ title: "Beispieldaten entfernen", action: "ms-demo-remove", kind: "danger", cls: "center" }) : "",
       row({ title: "Abmelden", action: "ms-logout", kind: "danger", cls: "center" }),
     ])}</div>
-    ${foot(`${versionName(settings)} · Deine Daten liegen nur ${state.test_instance || security?.mode === "test-instance" ? "in dieser Testversion" : "auf deinem Mac"}. Die App lädt nichts von fremden Servern.`, "ms-footer")}`);
+    ${foot(`${versionName(settings)} · Deine Daten liegen nur ${state.test_instance || security?.mode === "test-instance" ? "in dieser Testversion" : "auf deinem Mac"}. Die App lädt nichts von fremden Servern.`, "ms-footer ms-version")}`);
 
   // „Darstellung  Automatisch ⌄": one menu row like the sidebar's (W21).
   on(view, "click", "[data-action=ms-theme]", async (_event, button) => {
@@ -276,8 +297,11 @@ async function renderKonten(view, route, app) {
     meta: [typeLabel(a.type), flag(a.shared) ? "Gemeinsam" : "", flag(a.hidden) ? "ausgeblendet" : ""].filter(Boolean).join(" · "),
     href: `#/konten/${Number(a.id)}`,
     kind: "setting",
+    // A long bank name takes at most two lines (QA-17); the account page shows it whole.
+    cls: "acct-row",
   });
-  const addButton = html`<div class="ms-actions"><button type="button" class="btn" data-action="ms-new-account">${icon("plus")}Konto von Hand anlegen</button></div>`;
+  // D18: a full-width secondary button like every other one
+  const addButton = html`<div class="ms-actions"><button type="button" class="btn block" data-action="ms-new-account">${icon("plus")}Konto von Hand anlegen</button></div>`;
 
   const visible = accounts.length - hidden.length;
   mount(view, html`
@@ -285,7 +309,7 @@ async function renderKonten(view, route, app) {
       ? `${plural(visible, "Konto", "Konten")}${hidden.length ? ` · ${count(hidden.length)} ausgeblendet` : ""}. Tippe ein Konto an, um es einzustellen.`
       : "Alle deine Konten – auch ausgeblendete und von Hand angelegte.")}
     ${accounts.length ? html`
-      ${everyday.length ? block("Alltagskonten", everyday.map(accountRow), { footer: "Alltagskonten sind die Konten, von denen du im Alltag bezahlst. Sie zählen für ‚Noch frei‘." }) : ""}
+      ${everyday.length ? block("Alltagskonten", everyday.map(accountRow), { footer: "Alltagskonten sind die Konten, von denen du im Alltag bezahlst. Sie zählen für „Noch frei“." }) : ""}
       ${reserves.length ? block("Rücklagen & Depots", reserves.map(accountRow), { footer: "Rücklagen und Depots zählen nur zum Vermögen." }) : ""}
       ${hidden.length ? block("Ausgeblendet", hidden.map(accountRow), { footer: "Ausgeblendete Konten zählen nirgends mit. Ihre Buchungen bleiben gespeichert." }) : ""}
       ${addButton}
@@ -854,6 +878,25 @@ async function renderImport(view, route, app) {
         } catch {
           /* the notice works without the name */
         }
+        // A file with several accounts (a Finanzguru export, SW-01): `accounts` has one entry per account. The
+        // title then names how many accounts got bookings, and each account gets its own line.
+        const parts = list(result?.accounts).filter((p) => p && ID.test(String(p.id)));
+        if (parts.length > 1) {
+          const into = parts.filter((p) => Number(p.inserted) > 0).length || parts.length;
+          const partLines = parts.map((p) => {
+            const name = text(p.name) || text(accounts.find((a) => a.id === Number(p.id))?.name) || "Konto";
+            const n = Number(p.inserted) || 0;
+            const old = Number(p.skipped) || 0;
+            return `${name} · ${count(n)} neu${old ? ` · ${count(old)} schon da` : ""}`;
+          });
+          const ids = parts.map((p) => Number(p.id)).slice(0, 20).join(",");
+          const title = inserted
+            ? `${plural(inserted, "neue Buchung", "neue Buchungen")} in ${plural(into, "Konto", "Konten")} übernommen`
+            : "Keine neuen Buchungen – alles war schon da";
+          const many = html`<a class="btn small ms-result-link" href="#/buchungen?account=${ids}">Buchungen ansehen</a>`;
+          mount(slot, notice(file, warnings.length ? "warn" : "good", title, [...partLines, ...warnings], many));
+          continue;
+        }
         const lines = [accountName ? `Konto: ${accountName}` : "", skipped ? `${plural(skipped, "Buchung", "Buchungen")} war${skipped === 1 ? "" : "en"} schon da.` : "", ...warnings].filter(Boolean);
         const link = ID.test(String(result?.account_id ?? "")) ? html`<a class="btn small ms-result-link" href="#/buchungen?account=${Number(result.account_id)}">Buchungen ansehen</a>` : "";
         mount(slot, notice(file, warnings.length ? "warn" : "good", inserted ? `${plural(inserted, "neue Buchung", "neue Buchungen")} übernommen` : "Keine neuen Buchungen – alles war schon da", lines, link));
@@ -897,7 +940,7 @@ async function renderBerechnung(view, route, app) {
   const monthsText = (n) => (n === 0 ? "Kein Ziel" : `${count(n)} ${n === 1 ? "Monat" : "Monate"}`);
 
   // The header is mounted once (the shell watches its sentinel for the compact bar); changes repaint the content.
-  mount(view, html`${header(route, "Berechnung", "Wie Kassensturz ‚Noch frei‘ rechnet: Zeitraum, Puffer und Rücklagen.")}<div data-ms-content></div>`);
+  mount(view, html`${header(route, "Berechnung", "Wie Kassensturz „Noch frei“ rechnet: Zeitraum, Puffer und Rücklagen.")}<div data-ms-content></div>`);
   const content = $("[data-ms-content]", view);
   const paint = (focus) => {
     const mode = modeOf(state.period);
@@ -906,15 +949,15 @@ async function renderBerechnung(view, route, app) {
     mount(content, html`
       <div class="ms-block">${head("Zeitraum")}
         <div class="group" role="radiogroup" aria-label="Zeitraum">
-          ${radio("salary", "Bis zum nächsten Gehalt")}${radio("calendar", "Kalendermonat")}${radio("day", "Fester Stichtag")}
+          ${radio("salary", "Gehaltsmonat (bis zum nächsten Gehalt)")}${radio("calendar", "Kalendermonat")}${radio("day", "Fester Stichtag")}
           ${mode === "day" ? menuRow({ title: "Stichtag", value: `${dayOf(state.period)}. des Monats`, action: "ms-day" }) : ""}
         </div>
-        ${foot("Bestimmt, bis wann ‚Noch frei‘ rechnet und was ein Gehaltsmonat ist. Ohne erkanntes Gehalt rechnet Kassensturz im Kalendermonat.")}
+        ${foot("Bestimmt, bis wann „Noch frei“ rechnet und was ein Gehaltsmonat ist. Ohne erkanntes Gehalt rechnet Kassensturz im Kalendermonat.")}
       </div>
       ${block("Noch frei", [row({ title: "Puffer", value: state.buffer ? eur(state.buffer) : "Kein Puffer", action: "ms-buffer", kind: "setting" })],
-        { footer: "Betrag, unter den deine Alltagskonten nie fallen sollen. Er wird von ‚Noch frei‘ abgezogen." })}
-      ${block("", [switchRow({ name: "reserve_in_free", label: "Rücklage für Jahresverträge abziehen", checked: state.reserve })],
-        { footer: "Zieht die monatliche Rücklage für deine Jahresverträge (siehe Verträge) von ‚Noch frei‘ ab." })}
+        { footer: "Betrag, unter den deine Alltagskonten nie fallen sollen. Er wird von „Noch frei“ abgezogen." })}
+      ${block("", [switchRow({ name: "reserve_in_free", label: "Rücklage von „Noch frei“ abziehen", checked: state.reserve })],
+        { footer: "Zieht die monatliche Rücklage für deine Jahresverträge (siehe Verträge) von „Noch frei“ ab." })}
       ${block("Vermögen", [menuRow({ title: "Notgroschen-Ziel", value: monthsText(state.months), action: "ms-months" })],
         { footer: "So viele Monatsausgaben sollen als Rücklage bereitliegen. Üblich sind 3 bis 6." })}
       <div class="ms-block">${head("Sparer-Pauschbetrag")}
@@ -993,7 +1036,7 @@ function bufferSheet(current, onSave) {
   const s = sheet("Puffer", html`<form class="ms-form" data-ms-buffer novalidate>
       <div class="ms-amount"><input class="amount-input" name="amount" inputmode="decimal" autocomplete="off" enterkeyhint="done" placeholder="0,00 €" aria-label="Puffer" value="${current ? centsToInput(current) : ""}"></div>
       <p class="field-error ms-center" id="ms-buffer-err-${uid}" data-ms-err hidden>${icon("exclamation-circle", { size: 13 })}<span>Bitte einen Betrag wie 200 oder 150,50 eingeben.</span></p>
-      <p class="section-foot">Betrag, unter den deine Alltagskonten nie fallen sollen. Er wird von ‚Noch frei‘ abgezogen. Leer oder 0 heißt: kein Puffer.</p>
+      <p class="section-foot">Betrag, unter den deine Alltagskonten nie fallen sollen. Er wird von „Noch frei“ abgezogen. Leer oder 0 heißt: kein Puffer.</p>
     </form>`, {
     detent: "auto",
     lead: { label: "Abbrechen" },
@@ -1118,7 +1161,7 @@ function checkRow(c) {
   const word = neutral ? "Nichts zu tun" : { ok: "In Ordnung", warn: "Zum Ansehen", fail: "Problem", unknown: "Unklar" }[state];
   const detailsId = `ms-details-${++seq}`;
   // „So geht das am Mac" and „Details" share one line: the page stays short (W02).
-  const links = [command ? macHelpButton() : "", details ? html`<button type="button" class="btn plain ms-details-btn" data-ms-details aria-expanded="false" aria-controls="${detailsId}" aria-label="Details zu ${c.title}">Details</button>` : ""];
+  const links = [command ? macHelpButton(command) : "", details ? html`<button type="button" class="btn plain ms-details-btn" data-ms-details aria-expanded="false" aria-controls="${detailsId}" aria-label="Details zu ${c.title}">Details</button>` : ""];
   return html`<div class="item ms-check" role="listitem">${checkDot(state, neutral)}<span class="body">
       <span class="title">${c.title}<span class="sr-only">: ${word}</span></span>
       ${detail ? html`<span class="meta wrap ms-detail">${detail}</span>` : ""}
@@ -1396,14 +1439,16 @@ const TERMS = [
   ["Noch frei", "Was du bis zum nächsten Gehalt noch ausgeben kannst, nachdem Miete, Abos und Sparraten bis dahin abgezogen sind."],
   ["Bilanz", "Was in einem Gehaltsmonat reinkam minus was rausging. Gespartes zählt nicht als Ausgabe."],
   ["Gehaltsmonat", "Die Zeit von einem Gehaltseingang bis zum Tag vor dem nächsten, zum Beispiel 27. Nov. – 23. Dez."],
-  ["Alltagskonten", "Die Konten, von denen du im Alltag bezahlst. Sie zählen für ‚Noch frei‘."],
-  ["Rücklagen", "Tagesgeld und anderes Erspartes. Es zählt zum Vermögen, aber nicht zu ‚Noch frei‘."],
+  ["Alltagskonten", "Die Konten, von denen du im Alltag bezahlst. Sie zählen für „Noch frei“."],
+  ["Rücklagen", "Tagesgeld und anderes Erspartes. Es zählt zum Vermögen, aber nicht zu „Noch frei“."],
   ["Feste Kosten", "Alles, was regelmäßig abgebucht wird: Miete, Versicherungen, Abos."],
   ["Flexible Ausgaben", "Alles außerhalb deiner Verträge, zum Beispiel Einkäufe und Essen."],
-  ["Puffer", "Betrag, unter den deine Alltagskonten nie fallen sollen. Er wird von ‚Noch frei‘ abgezogen."],
+  ["Puffer", "Betrag, unter den deine Alltagskonten nie fallen sollen. Er wird von „Noch frei“ abgezogen."],
   ["Rücklage für Jahresverträge", "Was du jeden Monat für Verträge beiseitelegst, die nur ein paar Mal im Jahr abgebucht werden."],
   ["Zwischen deinen Konten", "Geld, das von einem deiner Konten auf ein anderes geht. Es zählt weder als Einnahme noch als Ausgabe."],
-  ["Gemeinschaftskonto", "Ein Konto, das du mit deiner Partnerin oder deinem Partner teilst. Es trägt das Zeichen ‚Gemeinsam‘."],
+  // SW-02: the rule the server follows once a Bargeld-Konto exists
+  ["Bargeld-Konto", "Ein Konto, das du selbst führst. Mit einem Bargeld-Konto zählen Abhebungen nicht mehr als Ausgabe – sie füllen dein Bargeld auf. Trag deine Bargeld-Ausgaben mit dem Plus unter Buchungen ein."],
+  ["Gemeinschaftskonto", "Ein Konto, das du mit deiner Partnerin oder deinem Partner teilst. Es trägt das Zeichen „Gemeinsam“."],
   ["üblich", "Der Schnitt der letzten 6 Gehaltsmonate. Im laufenden Gehaltsmonat zählen flexible Ausgaben bis zum gleichen Tag und Verträge nach ganzen Gehaltsmonaten."],
   ["vorgemerkt", "Eine Buchung, die die Bank schon kennt, aber noch nicht abgeschlossen hat."],
   ["nicht mitgezählt", "Eine Buchung, die du aus allen Summen genommen hast – sie bleibt sichtbar, aber grau."],

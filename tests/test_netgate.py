@@ -361,3 +361,59 @@ def test_end_to_end_over_the_real_unix_socket(tmp_path, monkeypatch):
         server.should_exit = True
         thread.join(timeout=10)
         db.close()
+
+
+# -- OWN-07: an unpinned device of the owner gets a word, not a blank page -----------------------------------
+
+SAFARI = {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"}
+
+
+def _explained(response) -> bool:
+    body = response.content.decode("utf-8")
+    return (response.status_code == 403 and response.headers["content-type"].startswith("text/html")
+            and "Dieses Gerät ist für Kassensturz nicht freigegeben." in body
+            and "Öffne Kassensturz auf deinem iPhone." in body
+            and "Ein weiteres Gerät erlaubst du am Mac:<br><code>kassensturz geraete hinzufuegen</code>" in body)
+
+
+def test_an_unpinned_device_of_the_owner_gets_a_fixed_german_page(mac):
+    # Another device of the owner (his identity), and Safari on the Mac itself (its own address, no identity).
+    for kwargs in ({"address": "100.101.102.200"}, {"address": "100.64.0.1", "login": None}):
+        with gate_client(mac, headers=SAFARI, **kwargs) as c:
+            for path in ("/", "/sw.js", "/#/start", "/irgendwas"):
+                response = c.get(path)
+                assert _explained(response), (kwargs, path)
+                body = response.content.decode("utf-8").lower()
+                assert "<script" not in body and "src=" not in body and "href=" not in body and "http" not in body
+                # The same security headers as every answer; never cached.
+                assert response.headers["x-frame-options"] == "DENY"
+                assert "script-src 'self'" in response.headers["content-security-policy"]
+                assert response.headers["cache-control"] == "no-store"
+            # API requests, other methods and clients that do not ask for a page keep the empty 403.
+            assert refused(c.get("/api/auth/state"))
+            assert refused(c.get("/api/health"))
+            assert refused(c.post("/", headers=H))
+            assert refused(c.get("/", headers={"Accept": "*/*"}))
+            head = c.head("/")
+            assert head.status_code == 403 and head.content == b""
+
+
+def test_strangers_keep_the_empty_refusal_even_with_a_browser(mac):
+    for kwargs in ({"address": "100.101.102.200", "login": "fremd@example.com"},  # another user's device
+                   {"address": "100.101.102.200", "login": None},  # no identity, not the Mac
+                   {"headers": {**SAFARI, "Tailscale-Funnel-Request": "?1"}},  # Funnel
+                   {"client": ("192.168.1.20", 50000)}):  # not through tailscale serve
+        headers = kwargs.pop("headers", SAFARI)
+        with gate_client(mac, headers=headers, **kwargs) as c:
+            assert refused(c.get("/")), kwargs
+    # A pinned device still gets the app.
+    with gate_client(mac, headers=SAFARI) as c:
+        assert c.get("/").status_code == 200
+
+
+def test_the_page_names_a_real_command():
+    from kassensturz.__main__ import build_parser
+
+    args = build_parser().parse_args(["geraete", "hinzufuegen"])
+    assert args.aktion == "hinzufuegen"
+    assert b"kassensturz geraete hinzufuegen" in netgate.UNPINNED_PAGE

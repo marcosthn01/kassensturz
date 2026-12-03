@@ -55,10 +55,15 @@ const KINDS = [
   ]],
 ];
 const KIND_SET = new Set(KINDS.flatMap(([, rows]) => rows.map(([kind]) => kind)));
-// The security kinds: always on, because they protect (security-model §3.11). Shown, never switchable (W21).
+// The security kinds: always on, because they protect (security-model §3.11). Shown, never switchable (W21);
+// each says in one line when it comes (D11), like the switchable kinds above them.
 const ALWAYS_ON = [
-  "Bankfreigabe läuft ab", "Unbekannte Lastschrift", "Mini-Überweisung mit Text", "Viele Fehlversuche bei der Anmeldung",
-  "Sicherheitsprüfung braucht dich", "Neues Gerät für Mitteilungen",
+  ["Bankfreigabe läuft ab", "Bevor dein Lesezugang bei der Bank endet."],
+  ["Unbekannte Lastschrift", "Jemand bucht zum ersten Mal per Lastschrift bei dir ab."],
+  ["Mini-Überweisung mit Text", "Jemand schickt dir Cent-Beträge mit einer Nachricht."],
+  ["Viele Fehlversuche bei der Anmeldung", "Jemand hat oft ein falsches Passwort eingegeben."],
+  ["Sicherheitsprüfung braucht dich", "Die Selbstprüfung auf deinem Mac hat etwas gefunden."],
+  ["Neues Gerät für Mitteilungen", "Ein weiteres Gerät bekommt ab jetzt Mitteilungen."],
 ];
 const HOSTS = [[/(^|\.)push\.apple\.com$/, "Apple"], [/(^|\.)googleapis\.com$/, "Google"], [/(^|\.)mozilla\.com$/, "Mozilla"], [/(^|\.)windows\.com$/, "Microsoft"]];
 const hostName = (host) => HOSTS.find(([re]) => re.test(text(host)))?.[1] || "";
@@ -86,13 +91,14 @@ export async function render(view, route, app) {
     <div class="ms-kinds" data-ms-kinds>
       <p class="section-foot ms-kinds-note" data-ms-kinds-note hidden>Gilt, sobald Mitteilungen auf diesem Gerät an sind.</p>
       ${KINDS.map(([title, rows], index) => block(title, rows.map(([kind, label, sample]) => kindRow(kind, label, sample, state.types[kind] === true)),
-        index === KINDS.length - 1 ? { footer: "Gilt für alle Geräte mit Mitteilungen." } : {}))}
-      ${block("Immer an", ALWAYS_ON.map((label) => html`<div class="item no-lead ms-always"><span class="body"><span class="title">${label}</span></span></div>`),
+        index === KINDS.length - 1 ? { footer: "Gilt für alle Geräte, auf denen Mitteilungen an sind." } : {}))}
+      ${block("Immer an", ALWAYS_ON.map(([label, sample]) => html`<div class="item no-lead ms-always"><span class="body"><span class="title">${label}</span><span class="meta wrap ms-sample-line">${sample}</span></span>
+        <span class="value ms-always-on">Immer an</span></div>`),
         { footer: "Diese Mitteilungen schützen dich. Deshalb lassen sie sich nicht ausschalten.", cls: "ms-always-block" })}
     </div>
     <div data-ms-alarm></div>
     <div data-ms-privacy></div>
-    ${foot("Höchstens 3 Mitteilungen auf einmal. Alle Hinweise siehst du auch in der Übersicht.", "ms-footer")}`);
+    ${foot("Höchstens 3 Mitteilungen auf einmal. Alle Hinweise siehst du auch in der Übersicht.", "ms-footer-left")}`);
 
   const deviceSlot = $("[data-ms-device]", view);
   const kindsBox = $("[data-ms-kinds]", view);
@@ -130,7 +136,8 @@ export async function render(view, route, app) {
   };
 
   const paintAlarm = () => mount(alarmSlot, block("Kontowecker", [
-    row({ lead: iconTile("bell"), title: "Warnen unter", value: state.lowBalance ? eurWhole(state.lowBalance) : "Aus", action: "ms-alarm", kind: "setting" }),
+    // No icon tile: no other row on this page has one (D11).
+    row({ title: "Warnen unter", value: state.lowBalance ? eurWhole(state.lowBalance) : "Aus", action: "ms-alarm", kind: "setting" }),
   ], { footer: "Gilt für alle Alltagskonten. Einzelne Konten stellst du im Konto ein." }));
 
   const paintPrivacy = () => {
@@ -141,7 +148,7 @@ export async function render(view, route, app) {
       return row({
         title: text(d.label) || "Gerät",
         meta,
-        end: d.confirmed === true ? tag("good", "Bestätigt") : tag("neutral", "Unbestätigt", "clock"),
+        end: d.confirmed === true ? tag("good", "bestätigt") : tag("neutral", "unbestätigt", "clock"),
         action: "ms-device",
         data: { id: d.id },
         cls: "ms-device",

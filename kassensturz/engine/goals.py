@@ -13,7 +13,7 @@ from datetime import date
 from typing import Any, Optional
 
 from ..db import Database
-from .text import days_in_month, parse_amount, to_date
+from .text import account_label, days_in_month, parse_amount, to_date
 
 ICONS = ("plane", "house", "car", "gift", "heart", "target")
 MAX_NAME = 60
@@ -58,7 +58,7 @@ def compute(goal: dict, today: date, account: Optional[dict] = None) -> dict:
         "saved": saved,
         "saved_manual": int(goal.get("saved_cents") or 0),
         "account_id": goal.get("account_id") if linked else None,
-        "account_name": account.get("name") if linked else None,
+        "account_name": account_label(account.get("name")) if linked else None,
         "deadline": deadline.isoformat() if deadline else None,
         "deadline_month": deadline.strftime("%Y-%m") if deadline else None,
         "created_at": goal["created_at"],
@@ -79,6 +79,9 @@ def compute(goal: dict, today: date, account: Optional[dict] = None) -> dict:
         out.update(months_left=left, per_month_needed=int(math.ceil(max(0, target - saved) / left)), expected_now=expected)
     if saved >= target:
         out["status"] = "done"
+    elif deadline and (deadline.year, deadline.month) < (today.year, today.month):
+        # The deadline month has passed and the goal is not reached (QA-10): no rate any more, „Frist vorbei“.
+        out.update(status="overdue", months_left=0, per_month_needed=None)
     elif deadline:
         out["status"] = "on_track" if saved >= ON_TRACK_RATIO * out["expected_now"] else "behind"
     return out

@@ -7,6 +7,7 @@ category and lower its spending, as they should.
 
 from __future__ import annotations
 
+import statistics
 from collections import defaultdict
 from datetime import date, timedelta
 from typing import Optional
@@ -19,10 +20,35 @@ TX_COLUMNS = """t.id, t.account_id, t.booking_date, t.amount_cents, t.merchant, 
                 t.is_transfer, t.transfer_account_id, t.contract_id, t.status, t.purpose, t.counterparty"""
 
 
+def cash_accounts(accounts: dict[int, dict]) -> dict[int, dict]:
+    """The owner's cash book per demo flag (SW-02): the oldest visible cash account made by hand, `{0: real, 1: sample}`
+    (missing when there is none). From the day it was created, a cash withdrawal on another account is money moved
+    between own accounts, not spending: the cash purchases entered on the cash account count instead."""
+    out: dict[int, dict] = {}
+    for account in sorted(accounts.values(), key=lambda a: (str(a["created_at"] or ""), a["id"])):
+        if account["type"] == "cash" and account["connection_id"] is None and not account["hidden"]:
+            out.setdefault(int(bool(account["demo"])), account)
+    return out
+
+
+def cash_book_for(cash: dict[int, dict], accounts: dict[int, dict], tx: dict) -> Optional[dict]:
+    """The cash account that takes over a withdrawal (category „Bargeldabhebung“, money out) on another account, booked on or
+    after the cash account's first day; None when the withdrawal stays a Bargeld expense."""
+    account = accounts.get(tx["account_id"])
+    if account is None or tx["amount_cents"] >= 0:
+        return None
+    book = cash.get(int(bool(account["demo"])))
+    if book is None or book["id"] == account["id"]:
+        return None
+    return book if str(tx["booking_date"]) >= str(book["created_at"] or "")[:10] else None
+
+
 class Classifier:
     def __init__(self, db: Database):
         self.categories = Categories.load(db)
         self.accounts = {a["id"]: a for a in db.all("SELECT * FROM accounts")}
+        self.cash = cash_accounts(self.accounts)
+        self._withdrawal = self.categories.id("abhebung") if "abhebung" in self.categories.by_key else None
 
     def kind(self, tx: dict) -> Optional[str]:
         account = self.accounts.get(tx["account_id"])
@@ -36,6 +62,8 @@ class Classifier:
             if liquid and not peer["include_liquid"]:
                 return "saving"
             return None if (not liquid and peer["include_liquid"]) else "transfer"
+        if self.cash and tx["category_id"] == self._withdrawal and cash_book_for(self.cash, self.accounts, tx):
+            return "transfer"  # into the owner's cash book (SW-02): the purchases on the cash account count instead
         key = self.categories.key(tx["category_id"])
         if key == "sparen":
             return "saving" if liquid else None
@@ -102,7 +130,7 @@ def summarize(db: Database, start: date, end: date, classifier: Optional[Classif
               account_ids: Optional[list[int]] = None) -> dict:
     classifier = classifier or Classifier(db)
     cats = classifier.categories
-    income = expenses = saved = fixed = 0
+    income = expenses = saved = fixed = income_fixed = 0
     groups: dict[int, dict] = {}
     incomes: dict[int, int] = defaultdict(int)
     count = 0
@@ -113,6 +141,8 @@ def summarize(db: Database, start: date, end: date, classifier: Optional[Classif
         if kind == "income":
             income += amount
             incomes[tx["category_id"]] += amount
+            if tx["contract_id"]:
+                income_fixed += amount  # salary and other regular income (the fair „üblich“ rule, ST-14)
         elif kind == "saving":
             saved -= amount
         elif kind == "expense":
@@ -168,6 +198,8 @@ def summarize(db: Database, start: date, end: date, classifier: Optional[Classif
         "start": start.isoformat(),
         "end": end.isoformat(),
         "income": income,
+        "income_fixed": income_fixed,
+        "income_variable": income - income_fixed,
         "expenses": expenses,
         "saved": saved,
         "net": income - expenses - saved,
@@ -284,19 +316,64 @@ def category_report(db: Database, category_id: int, end_month: str, months: int 
     }
 
 
-def variable_daily_spending(db: Database, today: date, days: int = 90) -> int:
-    """Average daily spending outside contracts on everyday accounts (cents per day)."""
+# „Größere Ausgabe“ (one rule for the Hinweis and the usual daily spending, ST-10): per category the spending of the
+# last 365 days (up to 15 days ago). With at least 5 bookings in the category, a booking of at least 4 × their median
+# and at least 100 € is unusual; with fewer, a booking of at least 250 € compared with the median of all spending.
+UNUSUAL_FACTOR = 4
+UNUSUAL_MIN_CENTS = 10000
+UNUSUAL_MIN_VALUES = 5
+UNUSUAL_FALLBACK_CENTS = 25000
+
+
+class UnusualSpending:
+    """The medians behind „Größere Ausgabe“ (engine.insights) and the pace's one-off purchases (`variable_daily_spending`)."""
+
+    def __init__(self, db: Database, today: date, classifier: Optional["Classifier"] = None):
+        classifier = classifier or Classifier(db)
+        self.by_category: dict[Optional[int], list[int]] = {}
+        for tx in load_transactions(db, today - timedelta(days=365), today - timedelta(days=15)):
+            if tx["amount_cents"] < 0 and classifier.kind(tx) == "expense":
+                self.by_category.setdefault(tx["category_id"], []).append(-tx["amount_cents"])
+        self.everything = [value for values in self.by_category.values() for value in values]
+        self._overall = statistics.median(self.everything) if self.everything else None
+
+    def check(self, tx: dict) -> Optional[tuple[float, bool]]:
+        """(typical, compared within the category) when the expense `tx` is unusually large, else None."""
+        spend = -tx["amount_cents"]
+        values = self.by_category.get(tx["category_id"], [])
+        if len(values) >= UNUSUAL_MIN_VALUES:
+            typical = statistics.median(values)
+            return (typical, True) if spend >= max(UNUSUAL_FACTOR * typical, UNUSUAL_MIN_CENTS) else None
+        if self._overall is not None and spend >= UNUSUAL_FALLBACK_CENTS:
+            return self._overall, False  # hardly any history in this category: compared with all spending
+        return None
+
+
+def daily_spending(db: Database, today: date, days: int = 90) -> dict:
+    """The usual daily spending outside contracts on everyday accounts (`pace`, cents per day) of the last `days` days,
+    without one-off big purchases (the „Größere Ausgabe“ rule): {pace, excluded_amount, excluded_count}."""
     classifier = Classifier(db)
     begin = first_booking(db)
     if begin is None:
-        return 0
+        return {"pace": 0, "excluded_amount": 0, "excluded_count": 0}
     start = max(today - timedelta(days=days), begin)
     span = max(14, (today - start).days)
-    total = 0
+    unusual = UnusualSpending(db, today, classifier)
+    total = excluded = 0
+    excluded_ids: set[int] = set()
     for tx in load_transactions(db, start, today - timedelta(days=1)):
         account = classifier.accounts.get(tx["account_id"])
         if not account or not account["include_liquid"] or tx["contract_id"]:
             continue
         if classifier.kind(tx) == "expense":
+            if tx["amount_cents"] < 0 and unusual.check(tx) is not None:
+                excluded -= tx["amount_cents"]
+                excluded_ids.add(tx["id"])
+                continue
             total -= tx["amount_cents"]
-    return max(0, int(total / span))
+    return {"pace": max(0, int(total / span)), "excluded_amount": excluded, "excluded_count": len(excluded_ids)}
+
+
+def variable_daily_spending(db: Database, today: date, days: int = 90) -> int:
+    """Average daily spending outside contracts on everyday accounts (cents per day), one-off purchases left out."""
+    return daily_spending(db, today, days)["pace"]
