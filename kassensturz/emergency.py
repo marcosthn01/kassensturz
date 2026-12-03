@@ -44,7 +44,7 @@ BANK_TEXTS = {
     "no_session": "Es bestand keine Bankfreigabe.",
     "none": "Es gibt keine Bankverbindung.",
     "not_revoked": ("Die Bankfreigabe konnte nicht beendet werden. Gib dein Passwort ein, dann beendet Kassensturz sie, "
-                    "oder lösch die Application im Enable-Banking-Kontrollzentrum."),
+                    "oder lösch die Application im Control Panel von Enable Banking."),
 }
 
 
@@ -226,7 +226,8 @@ def summary_lines(record: dict) -> list[str]:
         "Bankfreigabe: " + BANK_TEXTS.get(steps.get("bank", ""), "unbekannt"),
         "Anmeldungen: " + ("alle beendet." if steps.get("sessions") == "ended" else "nicht beendet!"),
         "Mitteilungen: " + ("alle Geräte entfernt." if steps.get("push") == "removed" else "nicht entfernt!"),
-        "Apple-Pay-Link: " + ("erneuert, der alte funktioniert nicht mehr." if steps.get("wallet") == "rotated" else "nicht erneuert!"),
+        "Apple-Pay-Link: " + ("beendet, der alte funktioniert nicht mehr. Einen neuen erstellst du in der App unter Apple Pay."
+                              if steps.get("wallet") == "rotated" else "nicht beendet!"),
         "Tresor: gesperrt.",
         "Schlüsselbund: " + {"deleted": "Eintrag gelöscht.", "absent": "kein Eintrag vorhanden.",
                              "unavailable": "auf diesem Computer nicht vorhanden."}.get(steps.get("keychain", ""),

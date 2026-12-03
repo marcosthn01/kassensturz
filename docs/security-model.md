@@ -112,12 +112,12 @@ Nichts ist zu 100 % sicher. Das hier kann trotz allem passieren:
 | Was ist passiert? | Sofort | Danach |
 |---|---|---|
 | iPhone verloren oder gestohlen | Auf einem beliebigen Gerät `login.tailscale.com` öffnen → das iPhone entfernen. Ab da kommt es nicht mehr an den Mac. „Wo ist?" → als verloren markieren. | Am Mac: `kassensturz notfall`, dann `kassensturz geraete entfernen <name>`. Neues iPhone: in Tailscale anmelden, `kassensturz geraete hinzufuegen`. |
-| Mac gestohlen | „Wo ist?" → sperren oder löschen. In Tailscale den Mac entfernen. Im Enable-Banking-Kontrollzentrum die Application löschen. Damit ist der Schlüssel wertlos. | Daten sind durch FileVault geschützt, wenn der Mac aus oder gesperrt war. |
-| Verdacht auf Schadsoftware am Mac | In der App „Notfall-Sperre". Im Enable-Banking-Kontrollzentrum die Application löschen. Bei Yahoo das App-Passwort „Kassensturz“ löschen (falls eingerichtet). | Mac prüfen oder neu aufsetzen. Kassensturz-Passwort und Mac-Passwort ändern. Neue Application anlegen; für die Yahoo-Belege ein neues App-Passwort mit `kassensturz yahoo einrichten`. |
+| Mac gestohlen | „Wo ist?" → sperren oder löschen. In Tailscale den Mac entfernen. Im Control Panel von Enable Banking die Application löschen. Damit ist der Schlüssel wertlos. | Daten sind durch FileVault geschützt, wenn der Mac aus oder gesperrt war. |
+| Verdacht auf Schadsoftware am Mac | In der App „Notfall-Sperre". Im Control Panel von Enable Banking die Application löschen. Bei Yahoo das App-Passwort „Kassensturz“ löschen (falls eingerichtet). | Mac prüfen oder neu aufsetzen. Kassensturz-Passwort und Mac-Passwort ändern. Neue Application anlegen; für die Yahoo-Belege ein neues App-Passwort mit `kassensturz yahoo einrichten`. |
 | In der DKB-App steht ein Betrag oder Empfänger, oder eine Anfrage kam, ohne dass du etwas ausgelöst hast | **Ablehnen.** In Kassensturz „Notfall-Sperre". | DKB informieren. Am Mac `kassensturz check`. |
 | „Kassensturz" fragt nach PIN, TAN oder Code | **Nichts eingeben.** Notfall-Sperre. | Am Mac `kassensturz check`; Mac prüfen. |
 | Hinweis „Neue Lastschrift von einem unbekannten Gläubiger" | Prüfen, ob du sie kennst. | Falls nicht: bei der DKB zurückholen (8 Wochen, ohne Mandat 13 Monate) und melden. |
-| Notfall-Sperre meldet „Bankfreigabe nicht beendet" | Passwort eingeben, wenn die App danach fragt, oder im Enable-Banking-Kontrollzentrum die Application löschen. | — |
+| Notfall-Sperre meldet „Bankfreigabe nicht beendet" | Passwort eingeben, wenn die App danach fragt, oder im Control Panel von Enable Banking die Application löschen. | — |
 
 ---
 

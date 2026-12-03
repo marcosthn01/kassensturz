@@ -302,7 +302,7 @@ def test_ending_the_consent(owner, fake_eb):
     other = add_eb(owner, {"session_id": "sess-9", "accounts": [{"uid": "acc-9"}], "valid_until": in_days(100)})
     response = owner.post(f"/api/connections/{other}/revoke", headers=H)
     assert response.status_code == 502 and response.json()["result"] == "not_revoked"
-    assert "Kontrollzentrum" in response.json()["detail"]
+    assert "im Control Panel von Enable Banking" in response.json()["detail"]
     assert vault_state(owner, other)["session_id"] == "sess-9"
 
     deleted = owner.delete(f"/api/connections/{connection_id}", headers=H).json()

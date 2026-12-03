@@ -1127,7 +1127,12 @@ const TEST_OFF_EMERGENCY = "In der Testversion ausgeschaltet. In deinem Kassenst
 const TEST_OFF_EVERYWHERE = "In der Testversion ausgeschaltet. In deinem Kassensturz am Mac meldet das sofort alle Geräte ab.";
 const MAC_ONLY = "Aus Sicherheitsgründen geht das nur am Mac.";
 
-function checkDot(state, neutral = false) {
+/** OWN-14 (api-contract §3.19 `tip`): an ok row with a hint – nothing broken, but its fix is worth showing. */
+const isTip = (c) => checkState(c) === "ok" && c.tip === true && text(c.fix).trim() !== "";
+
+function checkDot(state, neutral = false, tip = false) {
+  // A tip: „i" (like the Terminal) instead of ✓.
+  if (state === "ok" && tip) return html`<span class="status-dot ms-dot-tip" aria-hidden="true">i</span>`;
   // A note with nothing to do (api-contract §3.19 `neutral`, only with status ok): „–" instead of ✓.
   if (state === "ok" && neutral) return html`<span class="status-dot ms-dot-neutral" aria-hidden="true">–</span>`;
   if (state === "ok") return statusDot("good");
@@ -1146,10 +1151,13 @@ const FIX_WITH_COMMAND = /\s*(?:Am Mac(?: im Terminal)?|Im Terminal|Terminal)[^:
  */
 function checkRow(c) {
   const state = checkState(c);
+  const tip = isTip(c);
+  // A tip shows its fix and command like a warning; a plain ✓ shows neither.
+  const shows = state !== "ok" || tip;
   const detail = text(c.detail);
-  let fix = state === "ok" ? "" : text(c.fix);
-  let command = state === "ok" ? null : macCommand(c.command);
-  if (state !== "ok" && c.command === undefined) {
+  let fix = shows ? text(c.fix) : "";
+  let command = shows ? macCommand(c.command) : null;
+  if (shows && c.command === undefined) {
     const inline = FIX_WITH_COMMAND.exec(fix);
     if (inline) {
       command = macCommand(inline[1]);
@@ -1157,15 +1165,15 @@ function checkRow(c) {
     }
   }
   const details = text(c.details).trim();
-  const neutral = state === "ok" && c.neutral === true;
-  const word = neutral ? "Nichts zu tun" : { ok: "In Ordnung", warn: "Zum Ansehen", fail: "Problem", unknown: "Unklar" }[state];
+  const neutral = state === "ok" && c.neutral === true && !tip;
+  const word = tip ? "Tipp" : neutral ? "Nichts zu tun" : { ok: "In Ordnung", warn: "Zum Ansehen", fail: "Problem", unknown: "Unklar" }[state];
   const detailsId = `ms-details-${++seq}`;
   // „So geht das am Mac" and „Details" share one line: the page stays short (W02).
   const links = [command ? macHelpButton(command) : "", details ? html`<button type="button" class="btn plain ms-details-btn" data-ms-details aria-expanded="false" aria-controls="${detailsId}" aria-label="Details zu ${c.title}">Details</button>` : ""];
-  return html`<div class="item ms-check" role="listitem">${checkDot(state, neutral)}<span class="body">
+  return html`<div class="item ms-check ${tip ? "ms-tip" : ""}" role="listitem">${checkDot(state, neutral, tip)}<span class="body">
       <span class="title">${c.title}<span class="sr-only">: ${word}</span></span>
       ${detail ? html`<span class="meta wrap ms-detail">${detail}</span>` : ""}
-      ${fix ? html`<span class="ms-fix"><span class="ms-fix-label">Lösung:</span> ${fix}</span>` : ""}
+      ${fix ? html`<span class="ms-fix"><span class="ms-fix-label">${tip ? "Tipp:" : "Lösung:"}</span> ${fix}</span>` : ""}
       ${command ? commandBlock(command, { lead: "", help: false, cls: "ms-check-cmd" }) : ""}
       ${command || details ? html`<span class="ms-check-links">${links}</span>` : ""}
       ${details ? html`<span class="ms-details-text" id="${detailsId}" hidden>${details}</span>` : ""}
@@ -1219,7 +1227,7 @@ function emergencyBlock(emergency, test) {
     rows.push(disclosure({ title: "Letzte Notfall-Sperre", meta, body: items.length ? items : html`<div class="item no-lead"><span class="body"><span class="meta">Keine Einzelheiten gespeichert.</span></span></div>`, id: "ms-emergency-steps" }));
     if (last.bank_pending === true && !last.bank_finished_at) {
       warning = html`<div class="callout warn ms-callout">${icon("triangle")}<div><div class="title">Bankfreigabe konnte nicht beendet werden</div>
-        <div class="text">Beende sie unter Bankverbindungen mit „Freigabe beenden“ oder lösche die Application im Enable-Banking-Kontrollzentrum.</div>
+        <div class="text">Beende sie unter Bankverbindungen mit „Freigabe beenden“ oder lösche die Application im Control Panel von Enable Banking.</div>
         <a class="btn small ms-callout-link" href="#/konten/verbindungen">Zu den Bankverbindungen</a></div></div>`;
     }
   }
@@ -1317,8 +1325,9 @@ async function renderSicherheit(view, route, app) {
     ${s.oks.length ? html`<div class="ms-block">${s.fails.length || s.looks.length ? "" : head("Selbstprüfung")}<div class="group ms-oks">${disclosure({
       title: s.fails.length || s.looks.length ? "Alles andere ist in Ordnung" : "Alle Prüfungen",
       lead: statusDot("good"),
-      meta: plural(s.oks.length, "Prüfung", "Prüfungen"),
-      body: html`<div role="list">${s.oks.map(checkRow)}</div>`,
+      // OWN-14: tips stay among the ok rows (never „zum Ansehen"), first in the list and named in the meta.
+      meta: [plural(s.oks.length, "Prüfung", "Prüfungen"), s.oks.some(isTip) ? plural(s.oks.filter(isTip).length, "Tipp", "Tipps") : ""].filter(Boolean).join(" · "),
+      body: html`<div role="list">${[...s.oks.filter(isTip), ...s.oks.filter((c) => !isTip(c))].map(checkRow)}</div>`,
       id: "ms-oks",
     })}</div></div>` : ""}
     ${foot("Kassensturz prüft das alle 10 Minuten.", "ms-footer-tight")}
@@ -1418,7 +1427,7 @@ async function renderSicherheit(view, route, app) {
 function everywhereSheet() {
   const s = sheet("Auf allen Geräten abmelden", html`<div class="ms-form">
       <p class="ms-sheet-text">Alle Geräte, auch dieses, werden abgemeldet und müssen sich mit dem Passwort neu anmelden. Alle Geräte für Mitteilungen werden entfernt. Deine Daten bleiben erhalten.</p>
-      <div class="group">${switchRow({ name: "rotate", label: "Apple-Pay-Link erneuern", help: "Der alte Link im Kurzbefehl funktioniert dann nicht mehr. Den neuen holst du dir unter Apple Pay.", checked: true })}</div>
+      <div class="group">${switchRow({ name: "rotate", label: "Apple-Pay-Link beenden", help: "Der alte Link im Kurzbefehl funktioniert dann nicht mehr. Einen neuen erstellst du unter Apple Pay mit „Link erstellen“.", checked: true })}</div>
     </div>`, {
     detent: "auto",
     foot: html`<button type="button" class="btn danger filled block" data-ms-everywhere-go>Überall abmelden</button>`,

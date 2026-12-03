@@ -1319,7 +1319,7 @@ export const EMERGENCY_STEPS = freezeSteps({
   bank: { revoked: ["Bankfreigabe beendet", true], no_session: ["Es bestand keine Bankfreigabe", true], none: null, not_revoked: ["Bankfreigabe konnte nicht beendet werden", false] },
   sessions: { ended: ["Alle Anmeldungen beendet", true], failed: ["Anmeldungen ließen sich nicht beenden", false] },
   push: { removed: ["Alle Geräte für Mitteilungen entfernt", true], failed: ["Geräte für Mitteilungen ließen sich nicht entfernen", false] },
-  wallet: { rotated: ["Apple-Pay-Link erneuert (der alte funktioniert nicht mehr)", true], failed: ["Apple-Pay-Link ließ sich nicht erneuern", false] },
+  wallet: { rotated: ["Apple-Pay-Link beendet (der alte funktioniert nicht mehr)", true], failed: ["Apple-Pay-Link ließ sich nicht beenden", false] },
   vault: { locked: ["Tresor gesperrt", true] },
   keychain: { deleted: ["Schlüssel aus dem Schlüsselbund gelöscht", true], absent: ["Kein Schlüssel im Schlüsselbund", true], unavailable: null, failed: ["Schlüssel ließ sich nicht löschen", false] },
   remote_lock: { set: ["Kassensturz auf allen Geräten gesperrt", true], failed: ["Die Sperre ließ sich nicht setzen", false] },
@@ -1349,7 +1349,7 @@ function emergencySteps(result) {
 
 function bankForm() {
   return html`<div class="gate-bank">
-    <p class="gate-bank-text">Gib dein Passwort ein, dann beendet Kassensturz die Bankfreigabe jetzt. Oder lösche die Application im Enable-Banking-Kontrollzentrum.</p>
+    <p class="gate-bank-text">Gib dein Passwort ein, dann beendet Kassensturz die Bankfreigabe jetzt. Oder lösche die Application im Control Panel von Enable Banking.</p>
     <form data-bank method="post" action="/" novalidate>
       ${usernameField()}
       <div class="form-group">${passwordRow({ id: "bank-pw" })}</div>

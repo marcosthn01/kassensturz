@@ -1477,10 +1477,22 @@ export async function copyText(text, { message = "Kopiert.", error = COPY_FAILED
  * A one-line row meta („Internet & Mobilfunk · DKB") never ends in a segment that collapsed to „…": when
  * less than about three letters of its last „ · " segment would show, that segment is dropped. Runs over
  * the rows in `root` that are laid out (a content-visibility group that is skipped is checked later).
+ * A meta marked data-fit="whole" (a row between own accounts, SW-12: „Eigene Konten · DKB") loses its trailing
+ * segments whole, last first, until it fits; when even its first segment does not fit, it takes a second line.
+ * So such a meta never ends in „…".
  */
 export function fitMetas(root) {
   if (!root || typeof document.createRange !== "function") return;
-  const metas = [...root.querySelectorAll(".item .meta")].filter((m) => m.textContent.includes(" · "));
+  const laidOut = (m) => m.isConnected && m.checkVisibility?.({ contentVisibilityAuto: true }) !== false;
+  const over = (m) => m.scrollWidth > m.clientWidth + 1 && getComputedStyle(m).whiteSpace === "nowrap";
+  const whole = [...root.querySelectorAll('.item .meta[data-fit="whole"]')].filter(laidOut);
+  for (let pass = 0; pass < 3; pass += 1) {
+    const nodes = whole.filter(over).map(lastSegmentNode).filter(Boolean);
+    if (!nodes.length) break;
+    for (const node of nodes) node.nodeValue = node.nodeValue.slice(0, node.nodeValue.lastIndexOf(" · "));
+  }
+  for (const meta of whole.filter(over)) meta.classList.add("wrap");
+  const metas = [...root.querySelectorAll(".item .meta")].filter((m) => m.dataset.fit !== "whole" && m.textContent.includes(" · "));
   for (let pass = 0; pass < 3; pass += 1) {
     const cut = [];
     for (const meta of metas) {

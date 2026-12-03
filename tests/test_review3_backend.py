@@ -303,6 +303,65 @@ def test_without_a_cash_account_withdrawals_stay_bargeld(plain, monkeypatch):
     book(db, giro(db), "2026-11-25", -6000, "DKB AG", "Bargeldauszahlung Geldautomat")
     plain.post("/api/refresh", headers=H)
     assert plain.get("/api/analysis/period").json()["expenses"] == 6000
+    item = plain.get("/api/transactions?kind=expense").json()["items"][0]
+    assert item["cash_book"] is False and item["transfer_account_name"] is None
+
+
+def test_a_withdrawal_into_the_cash_book_is_listed_between_own_accounts(plain, monkeypatch):
+    """SW-02 round 2 (api-contract §2.4, §2.7, §3.4): the withdrawal the cash book took over is under kind=transfer
+    with `cash_book` and the cash account as the other side, not under kind=expense and not in `sum`; one from before
+    the cash account stays an expense."""
+    freeze(monkeypatch, date(2026, 11, 30))
+    db = ks_db(plain)
+    account = giro(db, name="DKB")
+    book(db, account, "2026-11-10", -5000, "DKB AG", "Bargeldauszahlung Geldautomat")  # before the cash account
+    cash = plain.post("/api/accounts", json={"name": "Bargeld", "type": "cash"}, headers=H).json()["id"]
+    db.execute("UPDATE accounts SET created_at='2026-11-20T09:00:00Z' WHERE id=?", (cash,))
+    book(db, account, "2026-11-25", -6000, "DKB AG", "Bargeldauszahlung Geldautomat")
+    book(db, account, "2026-11-26", -1500, "Bäckerei Schmidt", "Kartenzahlung")
+    plain.post("/api/refresh", headers=H)
+    ids = {row["amount_cents"]: row["id"] for row in db.all("SELECT id, amount_cents FROM transactions")}
+    month = "start=2026-11-01&end=2026-11-30"
+
+    transfers = plain.get(f"/api/transactions?kind=transfer&{month}").json()
+    moved = next(i for i in transfers["items"] if i["id"] == ids[-6000])
+    assert moved["cash_book"] is True and moved["is_transfer"] == 0 and moved["category_kind"] == "expense"
+    assert moved["transfer_account_id"] == cash and moved["transfer_account_name"] == "Bargeld"
+    assert ids[-5000] not in {i["id"] for i in transfers["items"]}
+    assert transfers["sum"] == 0  # not counted as spending in the list either
+
+    expenses = plain.get(f"/api/transactions?kind=expense&{month}").json()
+    listed = {i["id"]: i for i in expenses["items"]}
+    assert ids[-6000] not in listed
+    assert listed[ids[-5000]]["cash_book"] is False and listed[ids[-5000]]["transfer_account_name"] is None
+    assert expenses["sum"] == -6500 == -plain.get("/api/analysis/period").json()["expenses"]
+
+    everything = plain.get(f"/api/transactions?{month}").json()
+    assert {i["id"]: i["cash_book"] for i in everything["items"]} == {ids[-5000]: False, ids[-6000]: True,
+                                                                       ids[-1500]: False}
+    assert everything["sum"] == -6500  # the list sum leaves the cash-book withdrawal out
+    assert plain.get(f"/api/transactions?account={cash}&{month}").json()["sum"] == 0
+
+    detail = plain.get(f"/api/transactions/{ids[-6000]}").json()
+    assert detail["cash_book"] is True and detail["transfer_account_id"] == cash
+    assert detail["transfer_account_name"] == "Bargeld"
+    before = plain.get(f"/api/transactions/{ids[-5000]}").json()
+    assert before["cash_book"] is False and before["transfer_account_id"] is None and before["transfer_account_name"] is None
+    # A hidden cash account takes nothing over.
+    db.execute("UPDATE accounts SET hidden=1 WHERE id=?", (cash,))
+    assert plain.get(f"/api/transactions/{ids[-6000]}").json()["cash_book"] is False
+    assert ids[-6000] in {i["id"] for i in plain.get(f"/api/transactions?kind=expense&{month}").json()["items"]}
+
+
+def test_the_terminal_says_the_wallet_link_was_ended():
+    """OWN-02 round 2: Notfall-Sperre and „Überall abmelden“ end the Apple-Pay link; no new one exists."""
+    from kassensturz.emergency import summary_lines
+
+    ended = summary_lines({"steps": {"wallet": "rotated"}})
+    assert "Apple-Pay-Link: beendet, der alte funktioniert nicht mehr. Einen neuen erstellst du in der App unter " \
+           "Apple Pay." in ended
+    assert "Apple-Pay-Link: nicht beendet!" in summary_lines({"steps": {"wallet": "failed"}})
+    assert not any("erneuert" in line for line in ended + summary_lines({"steps": {}}))
 
 
 # -- SW-03 cancellation letter ---------------------------------------------------------------------------------

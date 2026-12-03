@@ -1380,7 +1380,7 @@ SHAPES = {
     "booking": {"id", "account_id", "booking_date", "amount_cents", "currency", "counterparty", "merchant", "merchant_key",
                 "category_src", "is_transfer", "excluded", "status", "note", "tags", "tag_list", "contract_id", "source",
                 "sender_text", "account_name", "account_shared", "emails", "split", "part_amount_cents",
-                "transfer_account_id", "transfer_account_name"} | CATEGORY_INFO,
+                "transfer_account_id", "transfer_account_name", "cash_book"} | CATEGORY_INFO,
     "booking_detail_extra": {"value_date", "counterparty_iban", "booking_text", "creditor_id", "mandate_ref", "merchant_override",
                              "transfer_peer_id", "transfer_account_id", "wallet", "contract", "peer", "similar", "similar_count",
                              "splits", "can_split"},

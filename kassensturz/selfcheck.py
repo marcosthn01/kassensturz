@@ -155,7 +155,9 @@ class Result:
     def as_dict(self) -> dict:
         return {"id": self.id, "status": self.status, "title": self.title, "detail": self.detail, "fix": self.fix,
                 "command": self.command, "details": self.details, "effect": self.effect,
-                "neutral": bool(self.neutral and self.status == "ok")}
+                "neutral": bool(self.neutral and self.status == "ok"),
+                # A tip (OWN-14, api-contract §3.19): nothing broken, but a fix worth showing with its command.
+                "tip": bool(self.info and self.status == "ok" and self.fix)}
 
 
 COMMAND = re.compile(r"kassensturz [a-z0-9 -]+")
@@ -1210,7 +1212,8 @@ def _report_result(env: Env, check_id: str) -> Optional[Result]:
                 else None
             return Result(check_id, item["status"], str(item.get("detail") or "")[:400], str(item.get("fix") or "")[:200],
                           neutral=item.get("neutral") is True and item["status"] == "ok", command=command,
-                          details=str(item.get("details") or "")[:600])
+                          details=str(item.get("details") or "")[:600],
+                          info=item.get("tip") is True and item["status"] == "ok")
     return None
 
 

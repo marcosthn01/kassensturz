@@ -54,7 +54,7 @@ SESSION_ERRORS = ("SESSION", "CONSENT", "ACCESS")
 
 MESSAGES = {
     "missing_credentials": "Für diese Verbindung fehlt der Enable-Banking-Schlüssel. Am Mac im Terminal: kassensturz bank",
-    "bad_app_id": "Die Application-ID sieht nicht richtig aus. Sie steht im Enable-Banking-Kontrollzentrum bei deiner Application.",
+    "bad_app_id": "Die Application-ID sieht nicht richtig aus. Sie steht im Control Panel von Enable Banking bei deiner Application.",
     "bad_key": "Der gespeicherte Enable-Banking-Schlüssel ist unbrauchbar. Am Mac: kassensturz bank --neuer-schluessel",
     "blocked": "Diese Anfrage an Enable Banking ist in Kassensturz nicht erlaubt.",
     "rate_limit": "Die Bank lässt gerade keine weiteren Abrufe zu (Tageslimit). Später erneut versuchen.",

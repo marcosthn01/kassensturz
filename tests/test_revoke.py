@@ -120,7 +120,7 @@ def test_the_bank_step_reports_when_enable_banking_cannot_be_reached(owner, fake
     assert r.json()["steps"]["bank"] == "not_revoked" and r.json()["steps"]["sessions"] == "ended"
     retry = TestClient(owner.app).post("/api/emergency/bank", json={"password": PASSWORD}, headers=H)
     assert retry.status_code == 502 and retry.json()["bank"] == "not_revoked"
-    assert "Kontrollzentrum" in retry.json()["detail"]
+    assert "im Control Panel von Enable Banking" in retry.json()["detail"]
     assert emergency.bank_pending(ks.db)
 
 

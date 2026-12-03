@@ -404,7 +404,8 @@ def test_red_results_show_and_push_weekly_but_never_block(mac):
         status = c.get("/api/security/status").json()
         assert status["red"] == 1 and status["mode"] == "mac"
         assert set(status) == {"mode", "checks", "red", "warnings", "devices", "devices_note"}
-        assert all(set(item) == {"id", "status", "title", "detail", "fix", "command", "details", "effect", "neutral"}
+        assert all(set(item) == {"id", "status", "title", "detail", "fix", "command", "details", "effect", "neutral",
+                                 "tip"}
                    for item in status["checks"])
         assert [item["id"] for item in status["checks"]] == [s.id for s in selfcheck.SPECS if not s.terminal_only]
 
@@ -1154,3 +1155,34 @@ def test_after_60_days_without_an_update_check_the_check_shows_a_tip(mac):
     _code, lines = _check(mac)
     assert not any(line.startswith(" i Updates") for line in lines)
     _assert_plain(old, "updates")
+
+
+def test_the_api_tells_a_tip_from_a_plain_ok(mac):
+    """OWN-14 (api-contract §3.19): `tip` true for an ok row with a hint (no update check for 61 days, no Time Machine
+    at all), false for a plain ✓ and a neutral note; counts and status stay as they are."""
+    from datetime import datetime, timedelta, timezone
+
+    _last_check(mac, (datetime.now(timezone.utc) - timedelta(days=61)).isoformat(timespec="seconds"))
+    mac.responses[(macos.TMUTIL, "destinationinfo")] = "No destinations configured\n"
+    service = mac.service()
+    service.run_full()
+    rows = {item["id"]: item for item in service.snapshot()}
+    assert all(isinstance(item["tip"], bool) for item in rows.values())
+    for check_id in ("updates", "timemachine"):
+        row = rows[check_id]
+        assert row["status"] == "ok" and row["tip"] is True and row["neutral"] is False and row["fix"], row
+    assert rows["updates"]["command"] == "kassensturz update"
+    assert rows["filevault"]["status"] == "ok" and rows["filevault"]["tip"] is False and rows["filevault"]["fix"] == ""
+    assert rows["mail"]["neutral"] is True and rows["mail"]["tip"] is False
+    assert {i for i, item in rows.items() if item["tip"]} <= {"updates", "timemachine", "vault"}
+    assert "updates" not in {i for i, item in rows.items() if item["status"] in ("warn", "unknown")}
+    # Only an ok row with a fix is a tip; a warning never is.
+    assert selfcheck.Result("updates", "ok", "x", "", info=True).as_dict()["tip"] is False
+    assert selfcheck.Result("timemachine", "warn", "x", "y", info=True).as_dict()["tip"] is False
+    # The report file carries it, and the Terminal reads it back as a tip.
+    report = json.loads((mac.config.data_dir / "run" / "selfcheck.json").read_text())
+    assert next(r for r in report["results"] if r["id"] == "updates")["tip"] is True
+    env = selfcheck.Env(config=mac.config, db=mac.db, tools=tools(mac.responses), home=mac.home, terminal=True,
+                        server_pid=os.getpid(), report=selfcheck.read_report(mac.config.data_dir))
+    assert selfcheck._report_result(env, "updates").info is True
+    assert selfcheck._report_result(env, "filevault").info is False

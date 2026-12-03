@@ -170,5 +170,5 @@ def test_long_secrets_go_but_words_and_code_stay():
     out = redact(f"token {token} key {key} id {hexed}")
     assert token not in out and key not in out and hexed not in out and out.count("[entfernt]") == 3
     readable = ('File "/x/site-packages/starlette/middleware/base.py", line 3, in complete_authorization\n'
-                "RequestValidationError: Kontoinformationsdienst Enable-Banking-Kontrollzentrum (Code 44)")
+                "RequestValidationError: Kontoinformationsdienst im Control Panel von Enable Banking (Code 44)")
     assert redact(readable) == readable

@@ -270,8 +270,9 @@ built-in name „Sparen & Umbuchungen" or „Umbuchungen" is renamed at start, a
 | `sender_text` | string | **Third-party text** (the purpose / Verwendungszweck). Show it only under the label „Text des Absenders". |
 | `account_name` | string | |
 | `account_shared` | 0\|1 | |
-| `transfer_account_id` | int\|null | „Zwischen deinen Konten“: the other account of the transfer; `null` when `is_transfer` is 0 or the other side is unknown (SW-12) |
+| `transfer_account_id` | int\|null | „Zwischen deinen Konten“: the other account of the transfer; `null` when `is_transfer` is 0 or the other side is unknown (SW-12). For a `cash_book` booking: the cash account |
 | `transfer_account_name` | string\|null | That account's name (masked like every account name, §2.2); `null` in the same cases. Show „an {name}“ (money out) / „von {name}“ (money in) |
+| `cash_book` | bool | A withdrawal the owner's cash account took over (§2.7, SW-02): `is_transfer` stays 0 and the category stays „Bargeldabhebung“ (kind expense), but it counts like „Zwischen deinen Konten“: it is listed under `kind=transfer`, not under `kind=expense`, and is left out of `sum`. `transfer_account_id`/`transfer_account_name` name the cash account. Show it like a transfer: „Auf {transfer_account_name}“, the amount muted without „+“, left out of day sums. `false` for every other booking |
 | `emails` | int | Number of linked receipts |
 | `split` | bool | The owner split this booking across categories („aufgeteilt", §3.4). Show the split glyph and „aufgeteilt" in the meta line. The booking's own category info below is then only its former category; the parts count instead |
 | `part_amount_cents` | int\|null | Only where a list is about one category: in `GET /api/transactions?category=` and the category report's `bookings`. For a split booking the sum of its parts in that category (incl. sub-categories), signed like `amount_cents`; show it as the row amount („Teil von {amount_cents}"). `null` for a booking that is not split, and everywhere else |
@@ -360,8 +361,11 @@ other account booked **on or after the day that cash account was created** is mo
 on the cash account count instead. Each such withdrawal (booked, not excluded) is credited **once** to the cash
 account's balance by the next evaluation (`transactions.cash_credited`, migration 10); deleting or excluding it later
 does not take that back (the owner corrects the cash balance by hand). Withdrawals from before the cash account
-existed stay Bargeld expenses. Without a cash account nothing changes. No new fields: the page explains the rule in the
-Bargeld setup and the + sheet.
+existed stay Bargeld expenses. Without a cash account nothing changes. The page explains the rule in the Bargeld setup
+and the + sheet. In the booking lists and the detail such a withdrawal carries `cash_book: true` with
+`transfer_account_id`/`transfer_account_name` of the cash account (§2.4); `GET /api/transactions?kind=transfer` lists
+it, `kind=expense` does not, and it is not in the list's `sum` (§3.4). A withdrawal from before the cash account's
+first day has `cash_book: false` and stays under `kind=expense`.
 
 ### 2.8 Budget status
 
@@ -652,7 +656,7 @@ devices stay as they are. Blocked mode answers 503/423 like any other path (§1.
 
 #### `POST /api/logout-everywhere`
 „Überall abmelden" (no step-up). Body `{rotate_wallet?: bool}` (default `true`: the Apple-Pay link stops working;
-the checkbox „Apple-Pay-Link erneuern", default on). → `{ok: true, wallet: "rotated"|"kept"}`. `rotated` means the
+the switch „Apple-Pay-Link beenden", default on). → `{ok: true, wallet: "rotated"|"kept"}`. `rotated` means the
 link was **ended** (OWN-02): no new hidden link is made, `GET /api/wallet` then has `has_link: false` and `revoked_at`
 set; the owner makes a new one with „Link erstellen“ when he needs it. Ends **every** session
 and removes **every** push device; deletes the cookie; `Clear-Site-Data`. 400 for another key or a non-boolean.
@@ -683,7 +687,7 @@ Every step reports its own result:
 
 | Step | Values | Show |
 |---|---|---|
-| `bank` | `revoked` · `no_session` · `none` · `not_revoked` | „Bankfreigabe beendet" · „Es bestand keine Bankfreigabe" · (nothing) · **„Bankfreigabe konnte nicht beendet werden"** with the two ways to finish: password form (`POST /api/emergency/bank`) or „Application im Enable-Banking-Kontrollzentrum löschen" |
+| `bank` | `revoked` · `no_session` · `none` · `not_revoked` | „Bankfreigabe beendet" · „Es bestand keine Bankfreigabe" · (nothing) · **„Bankfreigabe konnte nicht beendet werden"** with the two ways to finish: password form (`POST /api/emergency/bank`) or „Application im Control Panel von Enable Banking löschen" |
 | `sessions` | `ended` · `failed` | „Alle Anmeldungen beendet" |
 | `push` | `removed` · `failed` | „Alle Geräte für Mitteilungen entfernt" |
 | `wallet` | `rotated` · `failed` | „Apple-Pay-Link beendet (der alte funktioniert nicht mehr)" — `rotated` = the link was ended, no new one exists until the owner makes one (OWN-02) |
@@ -810,15 +814,15 @@ Query (all optional):
 | `account` | Comma-separated account ids, or `shared` (Gemeinschaftskonten) / `private` |
 | `category` | Category id; a main category includes its sub-categories |
 | `start`, `end` | Date range (booking date) |
-| `kind` | `income`, `expense`, `transfer`, `pending`, `excluded`, `uncategorized`. The same rule as the reports (ST-15): `expense` = not „Zwischen deinen Konten“ and a category of kind expense (refunds in expense categories included, so `sum` is −Ausgaben; a Kreditkartenabrechnung counts as expense, as in the reports); `income` = not a transfer and a category of kind income; `transfer` = „Zwischen deinen Konten“ or a category of kind neutral (Sparen & eigene Konten, e.g. a Sparplan) |
+| `kind` | `income`, `expense`, `transfer`, `pending`, `excluded`, `uncategorized`. The same rule as the reports (ST-15): `expense` = not „Zwischen deinen Konten“ and a category of kind expense (refunds in expense categories included, so `sum` is −Ausgaben; a Kreditkartenabrechnung counts as expense, as in the reports; a withdrawal the cash book took over, `cash_book`, §2.7, does not); `income` = not a transfer and a category of kind income; `transfer` = „Zwischen deinen Konten“, a category of kind neutral (Sparen & eigene Konten, e.g. a Sparplan) or a withdrawal the cash book took over (`cash_book: true`) |
 | `contract` | Contract id |
 | `merchant` | `merchant_key` (with `start`/`end` this lists e.g. both bookings of „Doppelt abgebucht?") |
 | `tag` | **Stichwort**: exact, case-insensitive match against one comma-separated element, trimmed. `tag=hochzeit` finds „Urlaub Kreta, Hochzeit"; `tag=Urlaub` does not find „Urlaub Kreta". |
 | `limit` | 1–500, default 100 |
 | `offset` | Paging |
 
-→ `{items: Booking[], total: int, sum: int}`. `sum` covers all matches, without excluded bookings and transfers.
-With `category`: a split booking is listed when one of its parts lies in that category (or a sub-category), not by
+→ `{items: Booking[], total: int, sum: int}`. `sum` covers all matches, without excluded bookings, transfers and
+withdrawals the cash book took over (`cash_book`, §2.7). With `category`: a split booking is listed when one of its parts lies in that category (or a sub-category), not by
 its former category; its row carries `part_amount_cents`, and `sum` adds the part amounts, not the whole booking.
 
 #### `GET /api/transactions/{id}`
@@ -1590,7 +1594,7 @@ Called by the iPhone Shortcut through Tailscale, not by the web app. No session,
 Einstellungen › Sicherheit (security-model §4.7). Login required. No state change.
 → `{mode: "mac"|"dev"|"test-instance", checks: Check[], red: int, warnings: int, devices: Device[], devices_note: string|null}`
 where Check is `{id, status: "ok"|"warn"|"fail"|"unknown", title, detail, fix, command, details, effect:
-"block"|"red"|"warn", neutral: bool}`. Every text is written for the owner, who is not technical:
+"block"|"red"|"warn", neutral: bool, tip: bool}`. Every text is written for the owner, who is not technical:
 
 | Field | Content |
 |---|---|
@@ -1601,7 +1605,11 @@ where Check is `{id, status: "ok"|"warn"|"fail"|"unknown", title, detail, fix, c
 
 `neutral: true` only with `status` `ok`: a note with nothing to do, e.g. the Yahoo
 receipts that are not set up („Nicht eingerichtet (freiwillig) …") or do not exist outside the Mac — show a neutral
-symbol (–) instead of ✓. `red` counts `fail` results with effect `red`; `warnings` counts `warn` and `unknown`.
+symbol (–) instead of ✓. `tip: true` only with `status` `ok` and a `fix`: a hint with nothing broken (OWN-14), e.g.
+`updates` after 60 days without looking for a new version, `timemachine` without any Time Machine, `vault` when the key
+is missing in the keychain — show an info symbol (i) and „Tipp“ instead of ✓, with its `fix` and `command` like a
+warning; it stays out of `warnings` and the „zum Ansehen“ count. Every other row has `tip: false`.
+`red` counts `fail` results with effect `red`; `warnings` counts `warn` and `unknown`.
 `kassensturz check` in the Terminal prints the same `detail`, `fix`, `command` and `details`, each on its own line.
 
 `devices` are the devices that may open Kassensturz (security-model §3.5), **read-only**: they change only in the Mac's
@@ -1651,8 +1659,8 @@ auf deinem Mac."; no `command`). **On the test instance** the `backup` row is `o
 | `emergency` | Notfall-Sperre | red |
 | `migration` | Umstiegs-Liste | red; a fresh install without a list: `ok` with `neutral: true` |
 
-Show a symbol per status (ok ✓, warn !, fail ✗, unknown ?; `neutral` –), `title`, `detail` and, unless `ok`, `fix`
-and `command`; `details` only behind „Details".
+Show a symbol per status (ok ✓, warn !, fail ✗, unknown ?; `neutral` –; `tip` i), `title`, `detail` and, unless `ok`
+without `tip`, `fix` and `command`; `details` only behind „Details".
 There is no button to dismiss or change anything here; every fix happens on the Mac. A blocking failure never reaches
 this page (the server is in blocked mode, §1.4).
 

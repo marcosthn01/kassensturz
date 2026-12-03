@@ -113,7 +113,7 @@ overspent budget; „mehr/weniger als üblich" is never red (warning or `--ink-2
 | Sum of outgoing contracts | „Feste Kosten" | Fixkosten |
 | Spending outside contracts | „Flexible Ausgaben" | variable Ausgaben |
 | Category (both levels) | „Kategorie"; „Unterkategorie" only inside the picker | Bereich |
-| Transfer between own accounts | „Zwischen deinen Konten" | Umbuchung (only in one settings footer explaining it) |
+| Transfer between own accounts | „Zwischen deinen Konten"; the short form „Eigene Konten" in a booking row's meta (SW-12) | Umbuchung (only in one settings footer explaining it) |
 | Insights | „Hinweise" | Insights, Alarme |
 | Average | „üblich" in sentences; „Ø" only in table headers and the chart reference line | Durchschnitt |
 | Savings rate | „35 % gespart" | Sparquote |
@@ -355,7 +355,7 @@ Nothing is dropped and nothing is maintained twice.
 | Depot & Vermögen | Konten hero + 12-month line | Depot strip → Konto detail with positions | – |
 | Kapitalerträge vs. Sparer-Pauschbetrag (new) | Konten › Rücklagen › one meter row | – | Berechnung › Sparer-Pauschbetrag |
 | Gemeinschaftskonto | shared glyph on rows; badge „Gemeinsam" on strips | Ausgaben › „Alle Konten ⌄" › „Nur Gemeinschaftskonto" | Angaben › Partner/in; Konto switch |
-| Zwischen deinen Konten (transfers) | Buchungen meta „Zwischen deinen Konten" | Booking sheet › switch | explained in Konten footer |
+| Zwischen deinen Konten (transfers) | Buchungen meta „Eigene Konten" (⇄) | Booking sheet › switch | explained in Konten footer |
 | Onboarding / Erklärungen | Welcome sheet (once), demo pill, Einrichten checklist, adaptive subtitles, explain lines | „Wie rechnet …?" sheets, group footers | „So funktioniert Kassensturz" (replay) |
 
 **Deliberately not built:**
@@ -2257,14 +2257,17 @@ y  59 ┌───────────────────────�
 **List.**
 - Day groups. `.group-head`:
   - left: „Heute, Di. 1. Dez." / „Gestern, Mo. 30. Nov." / „Fr. 27. Nov."
-  - right: the day sum (excluding transfers and not-counted bookings)
+  - right: the day sum (excluding transfers, withdrawals the cash book took over and not-counted bookings)
   - `position: sticky; top: calc(var(--safe-top) + var(--navbar-h) + 52px); background: var(--bg);`
 - Then a `.group` of `txRow(tx)`:
   - Lead: avatar(group).
   - Title: merchant, else counterparty, else „Unbekannt". A shared glyph follows the title when `account_shared`.
   - Meta prefix by state:
     - pending: clock glyph + „vorgemerkt · "
-    - transfer: ⇄ glyph + „Zwischen deinen Konten"
+    - transfer, and a withdrawal the cash book took over (`cash_book`, SW-02): ⇄ glyph + „Eigene Konten" (the short
+      form, SW-12: it leaves room for the bank word, „Eigene Konten · DKB"); the title „Auf {other account}" /
+      „Von {other account}" („Auf Bargeld"); the booking sheet of a cash-book withdrawal says under the hero „Ist in dein
+      Bargeld-Konto gewandert – zählt nicht als Ausgabe."
     - excluded: „nicht mitgezählt · "
   - Meta: then category · account name.
   - End: the amount, signed. Income `.pos`; transfers and excluded `.muted`.
@@ -3221,7 +3224,10 @@ test copy „… nur in dieser Testversion." (W45).
      „Betriebsart" check says it already), then the groups „Muss behoben werden" and „Zum Ansehen", then the
      disclosure „Alles andere ist in Ordnung" / „Alle Prüfungen". Each check row: `detail` (plain German), „Lösung:"
      `fix` (one sentence, no commands or file names), the `command` in the Mac command block, and one line with
-     „So geht das am Mac" and „Details" (the technical `details`, hidden until tapped). Footer „Kassensturz prüft das
+     „So geht das am Mac" and „Details" (the technical `details`, hidden until tapped). A tip (contract `tip`, OWN-14:
+     ok, nothing broken, e.g. no update check for 60 days, no Time Machine) has the blue „i" dot instead of ✓, „Tipp:"
+     instead of „Lösung:" before its `fix` and its `command` block; it stays among the ok rows (first in the list, the
+     disclosure meta adds „· 1 Tipp") and never counts as „zum Ansehen". Footer „Kassensturz prüft das
      alle 10 Minuten." The Einstellungen badge counts every finding as before (contract `warnings`).
   2. **„Notfall-Sperre"** directly after the self-check: danger row „Notfall-Sperre auslösen" (action sheet first),
      the last Notfall-Sperre as a disclosure, footer „Handy verloren oder eine Anfrage in deiner Bank-App, die nicht von

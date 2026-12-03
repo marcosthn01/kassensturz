@@ -169,6 +169,8 @@
 .ms-dot-unknown { background: var(--fill-2); color: var(--ink); font: var(--t-caption); font-weight: 700; letter-spacing: 0; }
 /* „Nichts zu tun" (api-contract §3.19 neutral): a calm dash, neither ✓ nor a warning. */
 .ms-dot-neutral { background: var(--fill-2); color: var(--ink-2); font: var(--t-footnote); font-weight: 700; letter-spacing: 0; }
+/* „Tipp" (api-contract §3.19 tip, OWN-14): nothing broken, a hint worth reading – „i" like the Terminal, not ✓. */
+.ms-dot-tip { background: var(--tint-fill); color: var(--glyph-on-status); font: var(--t-caption); font-weight: 700; letter-spacing: 0; }
 .ms-device .title { font: var(--t-body); letter-spacing: var(--ls-body); }
 .ms-oks .disclosure .title { font: var(--t-body); letter-spacing: var(--ls-body); white-space: normal; overflow-wrap: break-word; }
 .ms-oks .disclosure > .status-dot { margin: 0 4px; }

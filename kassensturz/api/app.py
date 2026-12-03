@@ -140,8 +140,8 @@ CALLBACK_REFUSED = {
 CALLBACK_REFUSED_DEFAULT = "Die Bank hat die Freigabe nicht erteilt. Es wurde nichts verändert."
 CALLBACK_BACK_TO_APP = "Wechsle zurück zur Kassensturz-App auf deinem Home-Bildschirm – dort geht es von selbst weiter."
 REVOKE_LOCKED = ("Zum Beenden der Freigabe braucht Kassensturz dein Passwort. Melde dich an, oder lösch die Application "
-                 "im Enable-Banking-Kontrollzentrum.")
-REVOKE_FAILED = " Du kannst die Freigabe auch beenden, indem du die Application im Enable-Banking-Kontrollzentrum löschst."
+                 "im Control Panel von Enable Banking.")
+REVOKE_FAILED = " Du kannst die Freigabe auch beenden, indem du die Application im Control Panel von Enable Banking löschst."
 ONLY_NAME_AND_AUTO_SYNC = ("Hier lassen sich nur der Name und „Automatisch abrufen“ ändern. Den Bankzugang richtest du "
                            "am Mac ein.")
 NO_PERIOD = "Kein Zeitraum mit Daten."
@@ -1061,9 +1061,38 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         default = global_low_balance()
         return [account_payload(row, pending.get(row["id"], 0) or 0, default) for row in rows]
 
-    def tx_payload(row: dict, cats: Categories, accounts: Optional[dict] = None) -> dict:
+    def cash_book_scope(cats: Categories) -> Optional[dict]:
+        """SW-02 (api-contract §2.7): what decides whether the owner's cash book took over a withdrawal — the cash
+        account per demo flag, every account and the category „Bargeldabhebung“; None when nothing can be taken over."""
+        withdrawal = cats.by_key.get("abhebung")
+        if withdrawal is None:
+            return None
+        accounts = {a["id"]: a for a in db.all("SELECT * FROM accounts")}
+        cash = analysis.cash_accounts(accounts)
+        return {"withdrawal": withdrawal["id"], "cash": cash, "accounts": accounts} if cash else None
+
+    def cash_book_sql(scope: Optional[dict]) -> tuple[str, list]:
+        """The same rule as SQL over a booking `t` (analysis.cash_book_for): a withdrawal (money out, no transfer) on
+        another account of the same demo flag, booked on or after the cash account's first day. "0" without one."""
+        if scope is None:
+            return "0", []
+        parts, params = [], []
+        for flag, book in scope["cash"].items():
+            parts.append("(t.is_transfer=0 AND t.category_id=? AND t.amount_cents<0 AND t.account_id<>? "
+                         "AND t.booking_date>=? AND t.account_id IN (SELECT id FROM accounts WHERE demo=?))")
+            params += [scope["withdrawal"], book["id"], str(book["created_at"] or "")[:10], flag]
+        return "(" + " OR ".join(parts) + ")", params
+
+    def cash_book_of(row: dict, scope: Optional[dict]) -> Optional[dict]:
+        """The cash account that took over this booking (SW-02), or None."""
+        if scope is None or row.get("is_transfer") or row.get("category_id") != scope["withdrawal"]:
+            return None
+        return analysis.cash_book_for(scope["cash"], scope["accounts"], row)
+
+    def tx_payload(row: dict, cats: Categories, accounts: Optional[dict] = None, cash: Optional[dict] = None) -> dict:
         """A booking in a list. The purpose text is third-party text: it is `sender_text` ("Text des Absenders").
-        Every IBAN inside a free text is masked (security-model §3.23): an IBAN never leaves the server in full."""
+        Every IBAN inside a free text is masked (security-model §3.23): an IBAN never leaves the server in full.
+        `cash` is the cash_book_scope() of the request (SW-02)."""
         out = {key: row.get(key) for key in TX_LIST_FIELDS}
         for key in TEXT_FIELDS:
             if isinstance(out.get(key), str):
@@ -1090,6 +1119,12 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             peer_name = ((accounts or {}).get(peer_id) or {}).get("name") if peer_id else None
         out["transfer_account_id"] = peer_id if peer_id and peer_name is not None else None
         out["transfer_account_name"] = account_label(peer_name) if out["transfer_account_id"] else None
+        # A withdrawal the cash book took over counts like „Zwischen deinen Konten“: into the cash account (SW-02).
+        book = cash_book_of(row, cash)
+        out["cash_book"] = book is not None
+        if book is not None:
+            out["transfer_account_id"] = book["id"]
+            out["transfer_account_name"] = account_label(book["name"])
         out["emails"] = int(row.get("emails") or 0)
         out.update(category_info(cats, row.get("category_id")))
         return out
@@ -1354,6 +1389,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
                           kind: str = "", contract: Optional[int] = None, merchant: str = "", tag: str = "",
                           limit: int = 100, offset: int = 0):
         cats = Categories.load(db)
+        cash = cash_book_scope(cats)
+        cash_sql, cash_params = cash_book_sql(cash)
         where, params = ["1=1"], []
         ids = account_ids(account)
         if ids:
@@ -1387,7 +1424,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             params.append(tag.strip()[:100])
         if kind in ("income", "expense", "transfer"):
             # The rule of the reports (ST-15, engine.analysis.Classifier): by category kind, not by sign.
-            clause, extra = kind_filter(kind, cats)
+            clause, extra = kind_filter(kind, cats, cash_sql, cash_params)
             where.append(clause)
             params.extend(extra)
         elif kind == "pending":
@@ -1414,9 +1451,10 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
                 where.append(f"({text})")
                 params.extend(text_params)
         sql_where = " AND ".join(where)
-        total = db.one(f"SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN t.excluded=0 AND t.is_transfer=0 "
+        # `sum` leaves out excluded bookings, transfers and withdrawals the cash book took over (SW-02).
+        total = db.one(f"SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN t.excluded=0 AND t.is_transfer=0 AND NOT {cash_sql} "
                        f"THEN COALESCE({part_select}, t.amount_cents) END), 0) AS s FROM transactions t WHERE {sql_where}",
-                       (*part_params, *params))
+                       (*cash_params, *part_params, *params))
         rows = db.all(
             f"""SELECT t.id, t.account_id, t.booking_date, t.amount_cents, t.currency, t.counterparty, t.purpose, t.merchant,
                        t.merchant_key, t.category_id, t.category_src, t.is_transfer, t.excluded, t.status, t.note, t.tags,
@@ -1429,18 +1467,21 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
                 WHERE {sql_where} ORDER BY t.booking_date DESC, t.id DESC LIMIT ? OFFSET ?""",
             (*part_params, *params, max(1, min(limit, 500)), max(0, offset)),
         )
-        return {"items": [tx_payload(row, cats) for row in rows], "total": total["n"], "sum": total["s"]}
+        return {"items": [tx_payload(row, cats, cash=cash) for row in rows], "total": total["n"], "sum": total["s"]}
 
-    def kind_filter(kind: str, cats: Categories) -> tuple[str, list]:
+    def kind_filter(kind: str, cats: Categories, cash_sql: str = "0", cash_params: Optional[list] = None
+                    ) -> tuple[str, list]:
         """GET /api/transactions?kind= by the reports' rule (ST-15): expense = not a transfer and a category of kind
         expense (refunds there included, a Kreditkartenabrechnung too, a withdrawal into the cash book not, SW-02);
-        income = not a transfer and kind income; transfer = a transfer or kind neutral. Hidden accounts count nowhere."""
+        income = not a transfer and kind income; transfer = a transfer, kind neutral or a withdrawal the cash book took
+        over (`cash_sql`, from cash_book_sql). Hidden accounts count nowhere."""
         card = cats.by_key.get("kreditkartenabrechnung")
         card_id = card["id"] if card else -1
         ids = {k: [r["id"] for r in cats.rows if r["kind"] == k] for k in ("expense", "income", "neutral")}
         if kind == "transfer":
             neutral = [i for i in ids["neutral"] if i != card_id] or [-1]
-            return f"(t.is_transfer=1 OR t.category_id IN ({','.join('?' * len(neutral))}))", neutral
+            return (f"(t.is_transfer=1 OR t.category_id IN ({','.join('?' * len(neutral))}) OR {cash_sql})",
+                    [*neutral, *(cash_params or [])])
         visible = "t.account_id IN (SELECT id FROM accounts WHERE hidden=0)"
         if kind == "income":
             income = ids["income"] or [-1]
@@ -1448,17 +1489,8 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         expense = ids["expense"] + [card_id]
         clause = (f"(t.is_transfer=0 AND {visible} AND (t.category_id IS NULL OR t.category_id NOT IN "
                   f"(SELECT id FROM categories) OR t.category_id IN ({','.join('?' * len(expense))})))")
-        extra: list = list(expense)
-        accounts = {a["id"]: a for a in db.all("SELECT * FROM accounts")}
-        withdrawal = cats.by_key.get("abhebung")
-        for flag, book in analysis.cash_accounts(accounts).items():
-            if withdrawal is None:
-                break
-            # Withdrawals the cash book took over are no spending (SW-02).
-            clause += (" AND NOT (t.category_id=? AND t.amount_cents<0 AND t.account_id<>? AND t.booking_date>=? "
-                       "AND t.account_id IN (SELECT id FROM accounts WHERE demo=?))")
-            extra += [withdrawal["id"], book["id"], str(book["created_at"] or "")[:10], flag]
-        return clause, extra
+        # Withdrawals the cash book took over are no spending (SW-02).
+        return f"({clause} AND NOT {cash_sql})", [*expense, *(cash_params or [])]
 
     def search_text(term: str, cats: Categories) -> tuple[str, list]:
         """The text part of the search (SW-07): merchant, counterparty, purpose, note and Stichwörter, and the booking's
@@ -1490,7 +1522,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
                      "WHERE t.id=?", (tx_id,))
         if row is None:
             raise HTTPException(404, "Buchung nicht gefunden.")
-        tx = tx_payload(row, cats)
+        tx = tx_payload(row, cats, cash=cash_book_scope(cats))
         tx.update({
             "value_date": row["value_date"],
             "counterparty_iban": mask_iban(row["counterparty_iban"]),
@@ -1499,10 +1531,11 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
             "mandate_ref": row["mandate_ref"],
             "merchant_override": mask_ibans_in_text(row["merchant_override"]) if row["merchant_override"] else None,
             "transfer_peer_id": row["transfer_peer_id"],
-            "transfer_account_id": row["transfer_account_id"],
         })
-        if not row["is_transfer"] or row["transfer_account_name"] is None:
-            tx["transfer_account_name"] = None
+        if not tx["cash_book"]:  # a cash-book withdrawal keeps the cash account from tx_payload (SW-02)
+            tx["transfer_account_id"] = row["transfer_account_id"]
+            if not row["is_transfer"] or row["transfer_account_name"] is None:
+                tx["transfer_account_name"] = None
         tx["splits"] = split_payload(tx_id, cats)
         tx["split"] = bool(tx["splits"])
         tx["part_amount_cents"] = None
@@ -1821,6 +1854,7 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
         if category_id not in cats.by_id:
             raise HTTPException(404, "Kategorie nicht gefunden.")
         names = {a["id"]: a for a in db.all("SELECT id, name, shared FROM accounts")}
+        cash = cash_book_scope(cats)
         if by == "period":
             if offset > 0 or offset < -36:
                 raise HTTPException(404, NO_PERIOD)
@@ -1829,14 +1863,14 @@ def create_app(config: Config, *, db: Optional[Database] = None, scheduler: bool
                                                         account_ids(accounts))
             except LookupError:
                 raise HTTPException(404, NO_PERIOD) from None
-            report["bookings"] = [tx_payload(row, cats, names) for row in report["bookings"]]
+            report["bookings"] = [tx_payload(row, cats, names, cash) for row in report["bookings"]]
             return report
         if by not in ("", "month"):
             raise HTTPException(400, "Unbekannte Einteilung.")
         if end and not MONTH.fullmatch(end):
             raise HTTPException(400, "Bitte den Monat als JJJJ-MM angeben.")
         report = analysis.category_report(db, category_id, end or date.today().strftime("%Y-%m"), max(1, min(months, 36)), account_ids(accounts))
-        report["bookings"] = [tx_payload(row, cats, names) for row in report["bookings"]]
+        report["bookings"] = [tx_payload(row, cats, names, cash) for row in report["bookings"]]
         return report
 
     @app.get("/api/review")

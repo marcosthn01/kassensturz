@@ -132,12 +132,15 @@ export function txRow(tx, { showDate = false, showAccount = false } = {}) {
   const name = txTitle(tx);
   const split = tx.split === true || tx.split === 1;
   const part = Number.isSafeInteger(tx.part_amount_cents) ? tx.part_amount_cents : null;
+  const own = ownMove(tx);
   const rest = [];
   if (showDate && tx.booking_date) rest.push(dateShortDE(tx.booking_date));
   let lead = "";
-  if (tx.is_transfer) {
+  if (own) {
     lead = icon("arrows-left-right", { size: 13 });
-    rest.push("Zwischen deinen Konten");
+    // SW-12: the short words fit next to the amount at 390 px, so the bank word still shows („Eigene Konten · DKB");
+    // the filter chip and the booking sheet keep „Zwischen deinen Konten".
+    rest.push("Eigene Konten");
   } else if (split) {
     lead = icon("split", { size: 13 });
     rest.push("aufgeteilt");
@@ -147,8 +150,8 @@ export function txRow(tx, { showDate = false, showAccount = false } = {}) {
   }
   if (tx.account_shared) rest.push("Gemeinsam");
   else if (showAccount && bankWord(tx.account_name)) rest.push(bankWord(tx.account_name));
-  const prefix = tx.is_transfer ? "" : pending ? "vorgemerkt · " : planned ? "geplant · " : tx.excluded ? "nicht mitgezählt · " : "";
-  const muted = Boolean(tx.is_transfer || tx.excluded);
+  const prefix = own ? "" : pending ? "vorgemerkt · " : planned ? "geplant · " : tx.excluded ? "nicht mitgezählt · " : "";
+  const muted = Boolean(own || tx.excluded);
   const shown = part !== null ? part : tx.amount_cents;
   const tone = muted ? "muted" : shown > 0 ? "pos" : "";
   const receipts = typeof tx.emails === "number" ? tx.emails : Array.isArray(tx.emails) ? tx.emails.length : 0;
@@ -156,19 +159,29 @@ export function txRow(tx, { showDate = false, showAccount = false } = {}) {
     ${avatar(tx.group_key, split ? "split" : tx.icon)}
     <span class="body">
       <span class="title">${name}</span>
-      <span class="meta">${lead}<span>${prefix}${rest.join(" · ")}</span></span>
+      <span class="meta" ${own ? raw('data-fit="whole"') : ""}>${lead}<span>${prefix}${rest.join(" · ")}</span></span>
     </span>
     <span class="end"><span class="amount ${tone}">${eur(shown, { sign: !muted })}</span>${part !== null ? html`<span class="meta">Teil von ${eur(Math.abs(tx.amount_cents))}</span>` : ""}${receipts > 0 ? RECEIPT_GLYPH() : ""}</span>
   </button>`;
 }
 
 /**
+ * Money that only moved between the owner's own accounts: a transfer (`is_transfer`), or a withdrawal the cash
+ * book took over (api-contract §2.4 `cash_book`, SW-02; it keeps `is_transfer` 0 and its Bargeld category). Such a
+ * booking reads like a transfer: muted amount without „+", „Auf …" as its title, left out of the day sums.
+ */
+export function ownMove(tx) {
+  return Boolean(tx?.is_transfer) || tx?.cash_book === true;
+}
+
+/**
  * The title of a booking: the merchant, else the counterparty, else „Unbekannt". A transfer between the
  * owner's accounts whose other account is known (api-contract §3.4 `transfer_account_name`, SW-12) names it
- * with the direction: „Auf DKB Tagesgeld" (money out) / „Von DKB Girokonto" (money in).
+ * with the direction: „Auf DKB Tagesgeld" (money out) / „Von DKB Girokonto" (money in); a withdrawal that went
+ * into the cash book reads „Auf Bargeld" (SW-02).
  */
 export function txTitle(tx) {
-  const peer = tx?.is_transfer && typeof tx.transfer_account_name === "string" ? tx.transfer_account_name.trim() : "";
+  const peer = ownMove(tx) && typeof tx.transfer_account_name === "string" ? tx.transfer_account_name.trim() : "";
   if (peer) return `${Number(tx.amount_cents) < 0 ? "Auf" : "Von"} ${peer}`;
   return tx?.merchant || tx?.counterparty || "Unbekannt";
 }
@@ -184,7 +197,7 @@ export function txListByDay(items, { showAccount = false } = {}) {
     days.get(tx.booking_date).push(tx);
   }
   return html`${[...days.entries()].map(([day, txs]) => {
-    const sum = txs.filter((t) => !t.is_transfer && !t.excluded).reduce((s, t) => s + t.amount_cents, 0);
+    const sum = txs.filter((t) => !ownMove(t) && !t.excluded).reduce((s, t) => s + t.amount_cents, 0);
     return html`<div class="group-head day-head" role="heading" aria-level="2"><span>${dayHead(day)}</span><span>${sum ? eur(sum, { sign: true }) : ""}</span></div>
       <div class="group list">${txs.map((tx) => txRow(tx, { showAccount }))}</div>`;
   })}`;
@@ -464,7 +477,7 @@ export async function openTransaction(id, { onChange } = {}) {
     // „Aufteilen" only where the server allows it (`can_split`: not between own accounts, not vorgemerkt).
     const canSplit = tx.can_split === true && !tx.is_transfer && !pending;
     // „Als Vertrag merken": an outgoing, counted booking that is not between own accounts and has no contract yet.
-    const canContract = !tx.contract && tx.amount_cents < 0 && !tx.is_transfer && !tx.excluded && !pending;
+    const canContract = !tx.contract && tx.amount_cents < 0 && !ownMove(tx) && !tx.excluded && !pending;
     const switches = html`<div class="group tx-switches">
       ${switchRow({ name: "transfer", label: "Zwischen deinen Konten", help: "Zählt weder als Einnahme noch als Ausgabe.", checked: Boolean(tx.is_transfer) })}
       ${switchRow({ name: "excluded", label: "Nicht mitzählen", help: "Zählt nicht zu Ausgaben, Budgets und Prognose – z. B. eine Auslage, die du zurückbekommst.", checked: Boolean(tx.excluded) })}
@@ -494,6 +507,7 @@ export async function openTransaction(id, { onChange } = {}) {
         ${amountHero(tx.amount_cents, income)}
         <p class="meta">${dayHead(tx.booking_date)}${tx.account_name ? ` · ${tx.account_name}` : ""}</p>
         ${states.length ? html`<div class="tag-row">${states}</div>` : ""}
+        ${tx.cash_book === true && !tx.is_transfer ? html`<p class="sheet-note tx-cash-note">Ist in dein Bargeld-Konto gewandert – zählt nicht als Ausgabe.</p>` : ""}
       </div>
       <div class="form-group tx-form">
         ${categoryRow}

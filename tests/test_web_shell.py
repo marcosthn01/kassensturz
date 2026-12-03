@@ -38,6 +38,7 @@ SHARED_TEST = ROOT / "tests" / "web" / "browser_shared.cjs"
 ROUND_TEST = ROOT / "tests" / "web" / "browser_round.cjs"
 ROUND3_B_TEST = ROOT / "tests" / "web" / "browser_round3_b.cjs"
 ROUND3_A_TEST = ROOT / "tests" / "web" / "browser_round3a.cjs"
+ROUND3_C_TEST = ROOT / "tests" / "web" / "browser_round3_c.cjs"
 TEXT_SUFFIXES = {".js", ".mjs", ".css", ".html", ".webmanifest", ".json", ".svg"}
 
 
@@ -685,3 +686,42 @@ def test_the_shell_checks_round3():
     for name in ("autofill_unlocks_without_a_tap", "autofill_waits_after_a_failure", "idle_wipe_resets_the_title",
                  "offline_names_the_macbook_lid", "blocked_tailnet_lock_wording"):
         assert f'check("{name}"' in shell, name
+
+
+# -- review round 3, second fix round (F-2) --------------------------------------------------------------------
+
+
+def test_review_round3_fix2_in_chromium(live_server):
+    """Review round 3, second fix round: a withdrawal the cash book took over reads „Auf Bargeld“ like a transfer and
+    sits under „Zwischen deinen Konten“ (SW-02), transfer metas never end in „…“ at 390 px and keep the bank word
+    (SW-12), tips on Einstellungen › Sicherheit (OWN-14) and the ended Apple-Pay link (OWN-02)."""
+    report = _run_browser(ROUND3_C_TEST, live_server, timeout=300)
+    failed = {name: value for name, value in report["checks"].items() if value is not True}
+    assert report["errors"] == []
+    assert failed == {}
+    assert report["csp"] == []
+    expected = {
+        "cash_book_row_reads_auf_bargeld", "cash_book_under_zwischen_deinen_konten", "cash_book_sheet_note",
+        "cash_book_left_out_of_day_sum", "cash_book_without_field_unchanged", "transfer_meta_fits_390",
+        "transfer_meta_names_the_bank", "tip_row_shows_info_tipp_fix_command", "tip_count_unchanged",
+        "tip_without_field_keeps_the_row", "everywhere_switch_ends_the_link", "emergency_says_the_link_ended",
+    }
+    assert expected <= set(report["checks"]), expected - set(report["checks"])
+
+
+def test_one_name_for_the_enable_banking_admin_page():
+    """OWN-17: the app says „Control Panel von Enable Banking“, like the server texts, the guide and the Terminal."""
+    found = [f"{path.relative_to(ROOT)}:{n}" for path in _web_sources()
+             for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1) if "Kontrollzentrum" in line]
+    assert found == []
+    for name in ("app.js", "pages/mehr.js", "pages/verbindungen.js"):
+        assert "Control Panel von Enable Banking" in (WEB / name).read_text(encoding="utf-8"), name
+
+
+def test_the_app_says_the_wallet_link_ends():
+    """OWN-02: the Notfall-Sperre result and „Überall abmelden“ say the Apple-Pay link ends; no new one is made."""
+    shell = (WEB / "app.js").read_text(encoding="utf-8")
+    settings = (WEB / "pages" / "mehr.js").read_text(encoding="utf-8")
+    assert '["Apple-Pay-Link beendet (der alte funktioniert nicht mehr)", true]' in shell
+    assert '["Apple-Pay-Link ließ sich nicht beenden", false]' in shell
+    assert 'label: "Apple-Pay-Link beenden"' in settings and "Apple-Pay-Link erneuer" not in shell + settings

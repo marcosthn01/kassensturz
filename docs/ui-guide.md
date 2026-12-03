@@ -211,7 +211,7 @@ import { api, qs, ApiError, onApi, confirmPassword, logout, logoutEverywhere, en
 | `onApi("wipe", fn)` → unsubscribe | only for module-level caches outside `render()`: clear them in `fn` |
 | `confirmPassword({text})` → Promise<boolean> | opens the shared „Mit Passwort bestätigen" sheet (POST `/api/auth/confirm`, Face ID autofill). Rarely needed: see step-up below |
 | `logout()` | „Abmelden": ends the session, wipes the device, reloads. If the Mac is unreachable: wipes the device and shows the lock screen with an explanation (the cookie can only be removed by the server) |
-| `logoutEverywhere({rotateWallet = true})` | „Überall abmelden" (checkbox „Apple-Pay-Link erneuern", default on). Wipes this device and reloads |
+| `logoutEverywhere({rotateWallet = true})` | „Überall abmelden" (switch „Apple-Pay-Link beenden", default on: the link ends, a new one is made with „Link erstellen"). Wipes this device and reloads |
 | `endSession(id)` | „Abmelden" in the session list (id: 16 hex). For this browser's own session (`current: true`) the device is wiped and reloads; otherwise resolves `{ok, current: false}` |
 | `emergencyLock()` | Notfall-Sperre (no step-up; ask with `actionSheet` first). On success the device is wiped and the shell shows the full-screen result with every step and, when the bank step failed, the password form for `POST /api/emergency/bank`. The promise never settles |
 

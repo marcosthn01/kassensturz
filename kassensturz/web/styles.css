@@ -1550,6 +1550,8 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; }
 .sheet-amount .cents { font-size: 0.5em; font-weight: 600; letter-spacing: 0; color: var(--ink-2); }
 .sheet-hero .meta { font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); margin: 0; }
 .sheet-hero .tag-row { margin-top: 8px; }
+/* SW-02: a withdrawal the cash book took over says where the money went, under the hero */
+.sheet-hero .sheet-note { font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--ink-2); margin: 8px 0 0; max-width: 34ch; text-wrap: pretty; }
 
 /* ---------------- booking sheet pieces ---------------- */
 .tx-form .form-row .form-value { display: flex; align-items: center; gap: 8px; min-width: 0; }

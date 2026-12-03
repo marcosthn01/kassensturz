@@ -619,7 +619,7 @@ async function removeConnection(c, ctx, manageSheet) {
   manageSheet?.close();
   invalidateCaches();
   if (result?.bank === "not_revoked") {
-    toast("Verbindung entfernt. Die Freigabe bei der Bank ließ sich nicht beenden – lösch die Application im Enable-Banking-Kontrollzentrum.", { error: true, timeout: 10000 });
+    toast("Verbindung entfernt. Die Freigabe bei der Bank ließ sich nicht beenden – lösch die Application im Control Panel von Enable Banking.", { error: true, timeout: 10000 });
   } else {
     toast(choice === "delete" ? "Verbindung und Buchungen entfernt." : "Verbindung entfernt.");
   }
