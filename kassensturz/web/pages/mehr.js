@@ -919,6 +919,8 @@ function csvGuideSheet() {
       ${steps(["Im Browser bei banking.dkb.de anmelden.", "Das Konto öffnen und zu „Umsätze“ wechseln.", "Den Zeitraum wählen, zum Beispiel die letzten 12 Monate.", "„Exportieren“ antippen und „CSV“ wählen.", "Für die Kreditkarte genauso, direkt bei der Karte."])}
       ${head("Trade Republic")}
       ${steps(["In der App: Profil → Kontoauszüge → Transaktionsexport.", "„CSV“ wählen.", "Die Datei sichern, zum Beispiel in „Dateien“, und hier wählen."])}
+      ${head("Finanzguru")}
+      ${steps(["In der Finanzguru-App deine Buchungen als CSV-Datei exportieren.", "Die Datei sichern, zum Beispiel in „Dateien“.", "Hier importieren und „Automatisch erkennen“ lassen – jedes Konto landet in seinem eigenen Konto."])}
       ${head("Andere Banken")}
       <p class="section-foot ms-guide-text">Getestet mit den CSV-Dateien von DKB, Trade Republic, ING, Sparkasse, comdirect, N26, Volksbank, Commerzbank, Postbank, Deutsche Bank und Consorsbank. Im Online-Banking steht der Export meist unter „Umsätze“. Prüfe nach dem Import die Beträge.</p>
     </div>`, { detent: "large" });
@@ -1169,7 +1171,7 @@ function checkRow(c) {
   const word = tip ? "Tipp" : neutral ? "Nichts zu tun" : { ok: "In Ordnung", warn: "Zum Ansehen", fail: "Problem", unknown: "Unklar" }[state];
   const detailsId = `ms-details-${++seq}`;
   // „So geht das am Mac" and „Details" share one line: the page stays short (W02).
-  const links = [command ? macHelpButton(command) : "", details ? html`<button type="button" class="btn plain ms-details-btn" data-ms-details aria-expanded="false" aria-controls="${detailsId}" aria-label="Details zu ${c.title}">Details</button>` : ""];
+  const links = [command ? macHelpButton(command) : "", details ? html`<button type="button" class="btn plain ms-details-btn" data-ms-details aria-expanded="false" aria-controls="${detailsId}" aria-label="Details zu ${c.title}">Details${icon("chevron-down", { size: 12, stroke: 2.4, cls: "ms-details-chev" })}</button>` : ""];
   return html`<div class="item ms-check ${tip ? "ms-tip" : ""}" role="listitem">${checkDot(state, neutral, tip)}<span class="body">
       <span class="title">${c.title}<span class="sr-only">: ${word}</span></span>
       ${detail ? html`<span class="meta wrap ms-detail">${detail}</span>` : ""}
@@ -1447,6 +1449,7 @@ function everywhereSheet() {
 const TERMS = [
   ["Noch frei", "Was du bis zum nächsten Gehalt noch ausgeben kannst, nachdem Miete, Abos und Sparraten bis dahin abgezogen sind."],
   ["Bilanz", "Was in einem Gehaltsmonat reinkam minus was rausging. Gespartes zählt nicht als Ausgabe."],
+  ["Rein und raus", "Was in einem Gehaltsmonat auf deine Konten kam und was rausging. Geld zwischen deinen eigenen Konten zählt nicht."],
   ["Gehaltsmonat", "Die Zeit von einem Gehaltseingang bis zum Tag vor dem nächsten, zum Beispiel 27. Nov. – 23. Dez."],
   ["Alltagskonten", "Die Konten, von denen du im Alltag bezahlst. Sie zählen für „Noch frei“."],
   ["Rücklagen", "Tagesgeld und anderes Erspartes. Es zählt zum Vermögen, aber nicht zu „Noch frei“."],
@@ -1456,7 +1459,7 @@ const TERMS = [
   ["Rücklage für Jahresverträge", "Was du jeden Monat für Verträge beiseitelegst, die nur ein paar Mal im Jahr abgebucht werden."],
   ["Zwischen deinen Konten", "Geld, das von einem deiner Konten auf ein anderes geht. Es zählt weder als Einnahme noch als Ausgabe."],
   // SW-02: the rule the server follows once a Bargeld-Konto exists
-  ["Bargeld-Konto", "Ein Konto, das du selbst führst. Mit einem Bargeld-Konto zählen Abhebungen nicht mehr als Ausgabe – sie füllen dein Bargeld auf. Trag deine Bargeld-Ausgaben mit dem Plus unter Buchungen ein."],
+  ["Bargeld-Konto", "Ein Konto, das du selbst führst. Mit einem Bargeld-Konto zählen Abhebungen nicht mehr als Ausgabe – sie füllen dein Bargeld auf, sobald deine Bank sie bucht. Zähl darum Geld aus einer Abhebung, die noch nicht unter Buchungen steht, beim Anlegen nicht mit. Trag deine Bargeld-Ausgaben mit dem Plus unter Buchungen ein."],
   ["Gemeinschaftskonto", "Ein Konto, das du mit deiner Partnerin oder deinem Partner teilst. Es trägt das Zeichen „Gemeinsam“."],
   ["üblich", "Der Schnitt der letzten 6 Gehaltsmonate. Im laufenden Gehaltsmonat zählen flexible Ausgaben bis zum gleichen Tag und Verträge nach ganzen Gehaltsmonaten."],
   ["vorgemerkt", "Eine Buchung, die die Bank schon kennt, aber noch nicht abgeschlossen hat."],

@@ -13,7 +13,7 @@
 import { api, ApiError, qs } from "../lib/api.js";
 import { columnChart, meter, rankBar, tableView } from "../lib/charts.js";
 import {
-  avatar, busy, CHEVRON, demoAllowed, disclosure, emptyState, fitAmounts, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section, segmented, sheet,
+  avatar, busy, CHEVRON, demoAllowed, disclosure, emptyState, errorCard, fitAmounts, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section, segmented, sheet,
   showError, skeleton, tag, toast,
 } from "../lib/dom.js";
 import { dateShortDE, eur, eurWhole, isoDate, MONTHS, pct, pctWords, periodLabel, timeHM, todayISO } from "../lib/format.js";
@@ -123,16 +123,6 @@ export function shareText(part, whole) {
   if (!isCents(part) || !isCents(whole) || whole <= 0 || part <= 0) return "–";
   const value = (part / whole) * 100;
   return value < 1 ? "unter 1 %" : pct(Math.round(value));
-}
-
-/** Error card with „Erneut versuchen" (data-retry). Only our own German texts reach the screen. */
-export function errorCard(title, error) {
-  const text = error instanceof ApiError && error.message ? error.message : "Bitte versuch es gleich noch einmal.";
-  return html`<div class="card an-error" role="alert">
-    <p class="an-error-title">${title}</p>
-    <p class="an-error-text">${text}</p>
-    <button type="button" class="btn small" data-retry>${icon("refresh", { size: 16 })}Erneut versuchen</button>
-  </div>`;
 }
 
 /** Offset from the URL: an integer ≤ 0 (the server answers 404 beyond the data). */
@@ -336,18 +326,19 @@ function overviewTiles(c) {
   const saved = isCents(r.saved) ? r.saved : 0;
   let leftDelta = null;
   if (left < 0) leftDelta = { dir: "up", good: false, alert: true, text: "mehr ausgegeben als eingenommen" };
-  // „davon" only when the savings fit into the Bilanz; otherwise they came from the balance.
-  else if (saved > 0) leftDelta = { text: saved <= left ? `davon ${eurWhole(saved)} gespart` : `${eurWhole(saved)} auf Rücklagen` };
-  else leftDelta = { text: "Eingenommen minus ausgegeben" };
+  // „davon" only when the savings fit into the Bilanz; otherwise they came from the balance. A scoped Bilanz has
+  // the savings transfer already subtracted (inside transfers_out): never „davon" there (RN4-02).
+  else if (saved > 0) leftDelta = { text: !scoped && saved <= left ? `davon ${eurWhole(saved)} gespart` : `${eurWhole(saved)} auf Rücklagen` };
+  else leftDelta = { text: "Rein minus raus" };
   let incomeDelta = n >= 2 ? compareDelta(income, r.typical_income, { higherIsGood: true }) : null;
   // Running period, nothing in yet (e.g. the partner pays on the 25th): name the usual whole amount.
   if (r.running && income <= 0 && incomeDelta && isCents(r.avg_income) && r.avg_income > 0) {
     incomeDelta = { dir: "flat", good: null, text: `üblich: ${eurWhole(r.avg_income)} pro ${c.words.one}` };
   }
-  // With „Eigene Konten" (scoped view) the Bilanz takes the whole second row: three tiles in one row
-  // would cut „Eingenommen".
+  // Rein / Raus is the one word pair for the totals (FR4-03, design-spec W04 „Rein minus raus."). With
+  // „Eigene Konten" (scoped view) the Bilanz takes the whole second row: three tiles in one row would cut a value.
   return html`<div class="tiles an-tiles ${own ? "an-tiles-scoped" : ""}">
-    ${tile("Eingenommen", eurWhole(income), incomeDelta)}
+    ${tile("Rein", eurWhole(income), incomeDelta)}
     ${own ? tile("Eigene Konten", own.value, { text: own.text }) : ""}
     ${tile("Bilanz", eurWhole(left), leftDelta)}
   </div>`;
@@ -491,13 +482,13 @@ function budgetsSection(c) {
   });
 }
 
-/** „Letzte 12 Gehaltsmonate" (SW-05): rein and raus of a whole year, on its own page. */
+/** „Rein und raus" (SW-05, FR4-03): rein and raus of a whole year, on its own page of the same name. */
 function yearRow(c) {
   if (c.trend.length < 2) return "";
   return group([row({
     lead: iconTile("chart"),
-    title: `Letzte 12 ${c.words.many}`,
-    meta: "Was rein- und rausging, Monat für Monat.",
+    title: "Rein und raus",
+    meta: `Die letzten 12 ${c.words.many}`,
     href: `#/ausgaben/jahr${qs({ accounts: c.scope })}`,
   })], { cls: "an-year-row" });
 }
@@ -1097,10 +1088,11 @@ async function renderCategory(view, route, app) {
     framed = true;
   }
 
-  function showMessage({ title, text, iconName = "chart" }) {
+  /** FR4-11: „Kategorie nicht gefunden" (`missing`) like Konto and Sparziel – the back bar only, the empty state at one height. */
+  function showMessage({ title, text, iconName = "chart", missing = false }) {
     framed = false;
     mount(view, html`${pageHeader({ title: "Kategorie", back: back() })}
-      <div class="an-empty">${emptyState({ icon: iconName, title, text, action: { label: "Zu den Ausgaben", href: "#/ausgaben" } })}</div>`);
+      <div class="an-empty ${missing ? "not-found" : ""}">${emptyState({ icon: iconName, title, text, action: { label: "Zu den Ausgaben", href: "#/ausgaben" } })}</div>`);
   }
 
   /** No accounts at all (§6.5): the same empty state as the Ausgaben page, with its one action. */
@@ -1210,7 +1202,7 @@ async function renderCategory(view, route, app) {
       if (error instanceof ApiError && error.status === 404) {
         const known = list(await categories().catch(() => [])).some((g) => g && (g.id === id || list(g.children).some((ch) => ch && ch.id === id)));
         if (my !== token || !life.live()) return;
-        if (!known) return showMessage({ title: "Kategorie nicht gefunden", text: "Diese Kategorie gibt es nicht mehr.", iconName: "tag" });
+        if (!known) return showMessage({ title: "Kategorie nicht gefunden", text: "Diese Kategorie gibt es nicht mehr.", iconName: "tag", missing: true });
         if (state.p !== 0) {
           state.p = 0;
           return load({ first });
@@ -1265,7 +1257,7 @@ async function renderCategory(view, route, app) {
   });
 
   if (!Number.isInteger(id) || id <= 0) {
-    showMessage({ title: "Kategorie nicht gefunden", text: "Diese Kategorie gibt es nicht mehr.", iconName: "tag" });
+    showMessage({ title: "Kategorie nicht gefunden", text: "Diese Kategorie gibt es nicht mehr.", iconName: "tag", missing: true });
     return life.cleanup;
   }
   await load({ first: true });

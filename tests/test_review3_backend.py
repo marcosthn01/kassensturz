@@ -1046,7 +1046,8 @@ def test_the_demo_contracts_stay_the_same(monkeypatch):
 
 
 def test_manual_bookings_need_a_sensible_date(api):
-    account = api.post("/api/accounts", json={"name": "Bargeld", "type": "cash"}, headers=H).json()["id"]
+    # Not a cash book: a cash book takes nothing from before its first day (RN4-03, tests/test_review4_backend.py).
+    account = api.post("/api/accounts", json={"name": "Haushaltskasse", "type": "other"}, headers=H).json()["id"]
     text = "Bitte ein Datum zwischen 1. Jan. 2016 und 30. Nov. 2027 wählen."
     for day in ("1900-01-01", "9999-12-31", "2015-12-31", "2027-12-01"):
         answer = api.post("/api/transactions", json={"account_id": account, "amount": "5,00", "date": day}, headers=H)

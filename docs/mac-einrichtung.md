@@ -397,8 +397,10 @@ Prüfung einzeln zeigt `kassensturz check --alle`). Danach kannst du Schritt 7 e
 - **Tailscale** meldet sich am Mac nach einiger Zeit ab (Key expiry). Kassensturz warnt 14 Tage vorher; dann in der
   Tailscale-App am Mac neu anmelden.
 - **Updates, einmal im Monat:** Finder → ⌘ + ⇧ + G → `~/Kassensturz-Programm` → `update-mac.command` öffnen (oder im
-  Terminal `kassensturz update`). Es zeigt dir, was neu ist und was die Prüfung gefunden hat; installiert wird nur,
-  wenn du `ja` tippst. Zurück geht es mit `kassensturz update --zurueck`. Hast du 60 Tage nicht nachgeschaut, erinnert
+  Terminal `kassensturz update`). Es zeigt dir zuerst den Text des Update-Autors aus `CHANGES.txt` – eingerahmt unter
+  „Text des Update-Autors zu vX.Y.Z (nicht geprüft):“, jede Zeile hinter „│“; das ist fremder Text, kein Ergebnis –,
+  danach was die Prüfung gefunden hat und als letzte Zeilen ihr Urteil und die Frage. Installiert wird nur, wenn du
+  `ja` tippst. Zurück geht es mit `kassensturz update --zurueck`. Hast du 60 Tage nicht nachgeschaut, erinnert
   dich `kassensturz check` mit einem Tipp (`i`).
 - **Notfall** (iPhone weg, DKB-App zeigt einen Betrag, „Kassensturz“ fragt nach PIN oder TAN): Tabelle im
   [Sicherheitsmodell, Abschnitt 1.5](security-model.md). Am Mac: `kassensturz notfall`.

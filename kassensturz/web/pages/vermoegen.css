@@ -23,6 +23,9 @@
 
 /* ---------------- Wallet strips (§4.20) ---------------- */
 .kt-page .kt-bucket-head:first-child { margin-top: 24px; }
+/* PH-02: at 200 % text the sum goes under its title instead of pushing the page sideways */
+.kt-page .kt-bucket-head { flex-wrap: wrap; row-gap: 2px; }
+.kt-page .kt-bucket-head > :first-child { min-width: 0; overflow-wrap: break-word; hyphens: auto; -webkit-hyphens: auto; }
 .kt-page .wallet { padding: 0; }
 .kt-page .ws-sub-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .kt-page .ws-sub .warn-glyph { color: var(--warning); }
@@ -66,9 +69,6 @@
 
 /* ---------------- states ---------------- */
 .kt-page .kt-empty .empty, .kt-detail .kt-empty .empty { padding-top: 48px; }
-.kt-page .kt-error, .kt-detail .kt-error { margin-top: 20px; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
-.kt-error-title { margin: 0; font: var(--t-headline); letter-spacing: var(--ls-headline); color: var(--ink); }
-.kt-error-text { margin: 0 0 6px; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); }
 
 /* ---------------- detail pages: the card (or the goal's avatar) is the header ---------------- */
 /* The large title stays for screen readers and the compact bar; the card shows the name. */
@@ -105,7 +105,8 @@
 .wallet-card .wc-state svg { width: 13px; height: 13px; flex: none; }
 .wallet-card .warn-glyph { color: var(--warning); }
 @media (min-width: 700px) {
-  .wallet-card { max-width: 440px; margin-left: auto; margin-right: auto; }
+  /* FR4-21: the card keeps its width and starts at the column's left edge, like everything under it */
+  .wallet-card { max-width: 440px; margin-left: 0; margin-right: 0; }
 }
 
 /* ---------------- Konto page rows ---------------- */
@@ -202,7 +203,7 @@
 .kt-sheet .kt-amount:has(.amount-input:focus-visible) { outline: 3px solid var(--focus); outline-offset: -3px; border-radius: var(--r-md); }
 .kt-saved-sheet .kt-live { min-height: 1.333em; margin: 8px 16px 0; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); }
 
-/* Konto (SW-06): the 90-day line and „Letzte Umsätze" sit right under the card; the settings below them */
+/* Konto (SW-06): the 90-day line and „Letzte Buchungen" sit right under the card; the settings below them */
 .kt-detail .kt-balance-chart { margin-top: 24px; }
 .kt-detail .kt-settings { margin-top: 32px; }
 .kt-detail .kt-settings > .section-head + .group-head { margin-top: 8px; }

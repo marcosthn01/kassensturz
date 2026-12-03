@@ -19,7 +19,7 @@
 
 import { api, ApiError } from "../lib/api.js";
 import {
-  $, actionSheet, amountInput, avatar, busy, CHEVRON, chips, copyText, dateField, dateTile, disclosure, emptyState, GLYPH, group, groupHead, hero,
+  $, actionSheet, amountInput, avatar, busy, CHEVRON, chips, copyText, dateField, dateTile, disclosure, emptyState, errorCard, GLYPH, group, groupHead, hero,
   hold, html, icon, iconTile, menu, mount, on, pageHeader, row, section, segmented, sheet, showError, skeleton, submitState, switchRow, tag,
   toast,
 } from "../lib/dom.js";
@@ -184,11 +184,6 @@ function rowTag(c) {
   if (recentIncrease(c)) return tag("warning", "teurer", GLYPH.priceUp);
   if (isOverdue(c)) return tag("neutral", "nicht abgebucht", "pause");
   return "";
-}
-
-function errorState(textLine, error) {
-  const reason = error instanceof ApiError && typeof error.message === "string" ? error.message : "";
-  return emptyState({ icon: "exclamation-circle", title: textLine, text: reason || "Bitte versuch es gleich noch einmal.", action: { label: "Erneut versuchen", action: "vt-retry" } });
 }
 
 /** Mark a contract as cancelled (or back), with „Rückgängig". */
@@ -370,8 +365,8 @@ async function renderList(view, route, app) {
     data = await api.get("/api/contracts");
   } catch (error) {
     if (error?.cancelled) return null;
-    mount(view, html`${pageHeader({ title: "Verträge", subtitle: SUBTITLE_EXPLAIN })}${errorState("Die Verträge konnten nicht geladen werden.", error)}`);
-    const off = on(view, "click", "[data-action=vt-retry]", () => app.refresh());
+    mount(view, html`${pageHeader({ title: "Verträge", subtitle: SUBTITLE_EXPLAIN })}${errorCard("Die Verträge konnten nicht geladen werden.", error)}`);
+    const off = on(view, "click", "[data-retry]", () => app.refresh());
     return off;
   }
   data = data && typeof data === "object" ? data : {};
@@ -1098,10 +1093,31 @@ const intervalLabel = (key) => INTERVALS.find(([value]) => value === key)?.[1] |
 const intervalEditable = (c) => Boolean(intervalLabel(c.interval_auto));
 const amountEditable = (c) => isCents(c.amount_auto) && c.amount_auto !== 0;
 
+/** Days per payment of each rhythm of the menu (FR4-17). */
+const INTERVAL_DAYS = { weekly: 7, biweekly: 14, monthly: 30, bimonthly: 61, quarterly: 91, fourmonthly: 122, halfyearly: 182, yearly: 365 };
+
+/**
+ * FR4-17: a rhythm the owner chose that does not fit the last 3 payments (median gap more than 35 % away from the
+ * rhythm's days) gets one line under the row. Fewer than 3 payments, or the detected rhythm: nothing.
+ */
+export function rhythmMismatch(c) {
+  const key = intervalLabel(c?.user_interval) ? c.user_interval : null;
+  if (!key) return "";
+  const dates = list(c.bookings).map((b) => b?.booking_date).filter((d) => validISO(d)).sort().reverse().slice(0, 3);
+  if (dates.length < 3) return "";
+  const gaps = [Date.parse(dates[0]) - Date.parse(dates[1]), Date.parse(dates[1]) - Date.parse(dates[2])].map((ms) => ms / 86_400_000).sort((a, b) => a - b);
+  const median = (gaps[0] + gaps[1]) / 2;
+  const expected = INTERVAL_DAYS[key];
+  if (!(median > 0) || Math.abs(median - expected) <= 0.35 * expected) return "";
+  return `Deine letzten Zahlungen kamen etwa alle ${Math.round(median)} Tage – „Noch frei“ rechnet jetzt ${intervalLabel(key)}.`;
+}
+
 function detailRhythmRow(c) {
   if (!intervalEditable(c)) return html`<div class="form-row"><span class="label">Rhythmus</span><span class="form-value">${c.interval_label}</span></div>`;
+  const mismatch = rhythmMismatch(c);
   return html`<button type="button" class="form-row as-button vt-menu-row" data-action="vt-interval" aria-haspopup="menu" aria-expanded="false">
-    <span class="label">Rhythmus</span><span class="form-value"><span>${c.interval_label}</span>${icon("chevron-down", { size: 13, stroke: 2.4, cls: "vt-menu-chev" })}</span></button>`;
+    <span class="label">Rhythmus</span><span class="form-value"><span>${c.interval_label}</span>${icon("chevron-down", { size: 13, stroke: 2.4, cls: "vt-menu-chev" })}</span></button>
+    ${mismatch ? html`<div class="form-row vt-rhythm-note" data-vt-rhythm-note><span class="meta wrap">${mismatch}</span></div>` : ""}`;
 }
 
 function detailAmountRow(c) {
@@ -1143,7 +1159,7 @@ function openAmountSheet(c, { onSaved }) {
   const s = sheet("Betrag", html`<form class="vt-amount-form" data-vt-amount-form novalidate>
       <div class="vt-amount-in vt-amount-unit">${amountInput("amount", Math.abs(c.amount_cents), { label: "Betrag pro Zahlung", placeholder: "0,00" })}<span class="vt-unit" aria-hidden="true">€</span></div>
       <p class="field-error vt-amount-error" id="vt-amount-err-${uid}" data-err hidden>${icon("exclamation-circle", { size: 13 })}<span>Bitte einen Betrag über 0 € eingeben, z. B. 12,99.</span></p>
-      <p class="section-foot">Mit diesem Betrag pro Zahlung rechnet Kassensturz ab jetzt: in den festen Kosten, der Prognose und der Rücklage. An deinen Buchungen ändert sich nichts.</p>
+      <p class="section-foot vt-amount-foot">Mit diesem Betrag pro Zahlung rechnet Kassensturz ab jetzt: in den festen Kosten, der Prognose und der Rücklage. An deinen Buchungen ändert sich nichts.</p>
       ${corrected ? html`<div class="vt-reset"><button type="button" class="btn plain" data-vt-amount-auto>Automatisch erkannt (${eur(auto)})</button></div>` : ""}
     </form>`, {
     detent: "auto",
@@ -1237,9 +1253,10 @@ async function renderDetail(view, route, app) {
   const back = route.parent || BACK;
   const id = String(route.params?.id ?? route.parts?.[1] ?? "");
   mount(view, skeleton("hero"));
-  const notFound = () => html`${pageHeader({ title: "Vertrag", back })}${emptyState({
+  // FR4-11: like Konto and Sparziel – the back bar only (the title stays for screen readers), the empty state at one height
+  const notFound = () => html`${pageHeader({ title: "Vertrag", back })}<div class="not-found">${emptyState({
     icon: "doc", title: "Vertrag nicht gefunden", text: "Vielleicht wurde er gelöscht oder neu erkannt.", action: { label: "Zu den Verträgen", href: "#/vertraege" },
-  })}`;
+  })}</div>`;
   if (!ID.test(id)) {
     mount(view, notFound());
     return null;
@@ -1254,8 +1271,8 @@ async function renderDetail(view, route, app) {
       mount(view, notFound());
       return null;
     }
-    mount(view, html`${pageHeader({ title: "Vertrag", back })}${errorState("Dieser Vertrag konnte nicht geladen werden.", error)}`);
-    return on(view, "click", "[data-action=vt-retry]", () => app.refresh());
+    mount(view, html`${pageHeader({ title: "Vertrag", back })}${errorCard("Dieser Vertrag konnte nicht geladen werden.", error)}`);
+    return on(view, "click", "[data-retry]", () => app.refresh());
   }
   if (!c) {
     mount(view, notFound());
@@ -1410,7 +1427,7 @@ async function renderDetail(view, route, app) {
 
   const details = $("[data-vt-details]", view);
   const emailError = $("[data-vt-email-error]", view);
-  const saveField = async (key, value) => {
+  const saveField = async (key, value, { undo = null } = {}) => {
     try {
       await api.patch(`/api/contracts/${c.id}`, { [key]: value });
     } catch (error) {
@@ -1419,7 +1436,19 @@ async function renderDetail(view, route, app) {
     }
     invalidateCaches();
     await reload();
-    toast("Gespeichert.");
+    // FR4-17: a change that redraws the whole page (Rhythmus) can be taken back, like „Als gekündigt markieren"
+    toast("Gespeichert.", undo ? {
+      action: {
+        label: "Rückgängig",
+        onClick: async () => {
+          try {
+            await undo();
+          } catch (error) {
+            if (!error?.cancelled) showError(error);
+          }
+        },
+      },
+    } : undefined);
     return true;
   };
   const setName = (name) => {
@@ -1492,7 +1521,13 @@ async function renderDetail(view, route, app) {
       if (picked === undefined || disposed) return;
       const next = picked === "auto" ? null : intervalLabel(picked) ? picked : undefined;
       if (next === undefined || next === own) return;
-      if (await saveField("user_interval", next) && !disposed) refreshPage();
+      const page = location.hash.split("?")[0];
+      const undo = async () => {
+        await api.patch(`/api/contracts/${c.id}`, { user_interval: own });
+        invalidateCaches();
+        if (location.hash.split("?")[0] === page) app.refresh();
+      };
+      if (await saveField("user_interval", next, { undo }) && !disposed) refreshPage();
     }),
     on(view, "click", "[data-action=vt-amount]", () => {
       if (amountEditable(c)) openAmountSheet(c, { onSaved: refreshPage });

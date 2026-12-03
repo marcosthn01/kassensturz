@@ -45,9 +45,6 @@
 
 /* ---------------- states ---------------- */
 .bu-page .bu-empty .empty { padding-top: 40px; padding-bottom: 24px; }
-.bu-page .bu-error { margin-top: 20px; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
-.bu-page .bu-error-title { margin: 0; font: var(--t-headline); letter-spacing: var(--ls-headline); color: var(--ink); }
-.bu-page .bu-error-text { margin: 0 0 6px; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); }
 
 /* ---------------- sheets: „Budget für …" and the edit sheet ---------------- */
 .bu-sheet .bu-sub { margin-top: 24px; }

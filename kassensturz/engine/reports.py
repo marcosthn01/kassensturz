@@ -81,8 +81,8 @@ def _top_merchants(classifier: Classifier, txs: list[dict], limit: Optional[int]
     cats = classifier.categories
     merchants: dict[str, dict] = {}
     for tx in txs:
-        if classifier.kind(tx) != "expense":
-            continue
+        if classifier.kind(tx) != "expense" or cats.key(tx["category_id"]) == "abhebung":
+            continue  # cash from a machine is no merchant (FR4-08)
         name = tx["merchant"] or "Unbekannt"
         key = tx["merchant_key"] or name
         entry = merchants.setdefault(key, {"name": name, "key": tx["merchant_key"], "total": 0, "count": 0,

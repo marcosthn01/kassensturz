@@ -18,7 +18,7 @@
 .vt-controls { margin-top: var(--section-gap); scroll-margin-top: calc(var(--safe-top) + var(--navbar-h) + 8px); }
 .vt-controls .segmented { margin: 0; }
 /* three labels with counts: less side padding so „Ausgaben 14" fits at 390 px */
-.vt-controls .segmented button { padding: 0 4px; }
+.vt-controls .segmented button { padding: 4px; }
 .vt-count { font-weight: 400; color: var(--ink-2); font-variant-numeric: tabular-nums; }
 /* on the white thumb of the chosen segment the count takes the label's ink (W14) */
 .segmented [aria-selected="true"] .vt-count, .segmented [aria-checked="true"] .vt-count { color: var(--ink); }
@@ -61,6 +61,8 @@
 .vt-price-title svg { flex: none; margin-top: 2px; color: var(--warning-text); }
 .vt-price-text { margin: 6px 0 0; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink); }
 .vt-price-text + .vt-price-text { color: var(--ink-2); }
+/* PH-02: long German words break with a hyphen at 200 % text instead of widening the page */
+.vt-price-text { hyphens: auto; -webkit-hyphens: auto; overflow-wrap: break-word; }
 /* the plain „Wegen der Preiserhöhung kündigen" (W14): text button, the page has one Kündigungsschreiben button */
 .btn.plain.vt-price-btn { margin: 6px 0 -6px -8px; min-height: 44px; max-width: calc(100% + 8px); white-space: normal; text-align: left; }
 .vt-price-next { margin-top: 14px; }
@@ -182,6 +184,12 @@
 .vt-details .form-row.as-button .form-value > span { white-space: normal; overflow: visible; overflow-wrap: break-word; text-wrap: balance; text-align: right; }
 /* SW-04: Rhythmus is a menu row like the other menus (chevron-down in the glyph colour) */
 .vt-details .vt-menu-row .vt-menu-chev { flex: none; color: var(--glyph); }
+/* FR4-17: the line under „Rhythmus" when the chosen rhythm does not fit the last payments: part of that row */
+.vt-details .form-row.vt-rhythm-note { min-height: 0; padding-top: 0; padding-bottom: 10px; margin-top: -6px; }
+.vt-details .form-row + .form-row.vt-rhythm-note::before { content: none; }
+.vt-details .vt-rhythm-note .meta { font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--ink-2); }
+/* FR4-15: under a centred amount the footnote is centred too, like the goal's „Gespartes eintragen" */
+.vt-amount-sheet .vt-amount-foot { text-align: center; }
 .vt-amount-sheet .vt-reset { display: flex; justify-content: center; margin-top: 12px; }
 .vt-amount-sheet .vt-reset .btn.plain { min-height: 44px; white-space: normal; }
 .vt-amount-sheet .vt-amount-unit { display: flex; align-items: center; justify-content: center; gap: 4px; }

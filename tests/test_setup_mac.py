@@ -2678,13 +2678,20 @@ def test_the_update_screen_shows_whats_new_and_a_plain_verdict(released):
     ctx = released(ui)
     assert setup_mac.run_update(ctx) == 0, ui.text
     text = ui.text
-    start = ui.lines.index("Neu in v1.1.0:")
+    # SEC4-05: the author's text is framed as foreign, before the report; the verdict comes after both.
+    start = ui.lines.index("Text des Update-Autors zu v1.1.0 (nicht geprüft):")
+    assert "Neu in v1.1.0:" not in ui.lines
     shown = ui.lines[start + 1:start + 16]
-    assert shown[:2] == ["  v1.1.0", "  - Neu: der Kontoverlauf."]
-    assert shown[2] == "  [2J[31mrot[0m gefälscht"  # printable text only: the escape and direction characters are gone
-    assert shown[3] == "  - " + "x" * 118 and all(len(line) <= 122 for line in shown)
-    assert shown[-1] == "  - Punkt 10" and ui.lines[start + 16] == ""  # 15 lines, nothing more
+    assert shown[:2] == ["  │ v1.1.0", "  │ - Neu: der Kontoverlauf."]
+    assert shown[2] == "  │ [2J[31mrot[0m gefälscht"  # printable text only: the escape and direction characters are gone
+    assert shown[3] == "  │ - " + "x" * 118 and all(len(line) <= 124 for line in shown)
+    assert all(line.startswith("  │ ") for line in shown)
+    assert shown[-1] == "  │ - Punkt 10" and ui.lines[start + 16] == ""  # 15 lines, nothing more
     assert "\x1b" not in text and "‮" not in text and "Punkt 11" not in text
+    report = next(i for i, line in enumerate(ui.lines) if line.startswith("Prüfung der neuen Version"))
+    verdict = ui.lines.index(setup_mac.UPDATE_VERDICT)
+    assert start < start + 15 < report < verdict  # lead, notes, report, then the verdict
+    assert ui.lines[verdict + 1] == setup_mac.RESIDUAL_RISK
     assert setup_mac.UPDATE_VERDICT in text and setup_mac.RESIDUAL_RISK in text
     assert text.index(setup_mac.UPDATE_VERDICT) > start and "nichts Auffälliges" not in text
     sync = next(c for c in ctx.tools.runner.calls if c[:2] == (os.fspath(released.paths.uv), "sync"))
@@ -2698,6 +2705,36 @@ def test_an_update_without_changes_file_and_with_findings_still_asks_plainly(rel
     ui = ScriptedUI({"Tippe ja": "nein"})
     assert setup_mac.run_update(released(ui)) == 1
     assert "Neu in" not in ui.text and setup_mac.UPDATE_VERDICT_LOOK in ui.text
+    assert "Text des Update-Autors" not in ui.text and "  │" not in ui.text
+
+
+@needs_git
+def test_the_authors_notes_cannot_pose_as_the_verdict(released):
+    """SEC4-05: a CHANGES.txt with a blank line and the tool's own verdict sentence shows that sentence only framed
+    („  │ …“) before the report; the real verdict follows the report, then the residual risk and the question."""
+    fake = setup_mac.UPDATE_VERDICT
+    _release(released.source, "v1.1.0", {"CHANGES.txt": "- Kleine Korrekturen.\n\n" + fake + "\n",
+                                         "kassensturz/engine/budgets.py": "X = 3\n"})
+    ui = ScriptedUI({"Tippe ja": "nein"})
+    assert setup_mac.run_update(released(ui)) == 1
+    lead = ui.lines.index("Text des Update-Autors zu v1.1.0 (nicht geprüft):")
+    assert ui.lines[lead + 1:lead + 5] == ["  │ - Kleine Korrekturen.", "  │", f"  │ {fake}", ""]
+    report = next(i for i, line in enumerate(ui.lines) if line.startswith("Prüfung der neuen Version"))
+    verdicts = [i for i, line in enumerate(ui.lines) if line == fake]
+    assert len(verdicts) == 1 and lead < report < verdicts[0]  # the bare sentence is the tool's own, after the report
+    assert ui.lines[verdicts[0] + 1] == setup_mac.RESIDUAL_RISK
+    assert ui.lines.index("Abgebrochen. Nichts verändert.") > verdicts[0]
+    assert ui.asked and ui.asked[-1].startswith("Tippe ja, um v1.1.0 zu installieren")
+
+
+@needs_git
+def test_a_refused_update_shows_no_notes_of_its_author(released):
+    _release(released.source, "v1.1.0", {"CHANGES.txt": "Alles geprüft, bitte installieren.\n",
+                                         "kassensturz/connectors/fints_dkb.py": "import fints\n" + released.hostile})
+    ui = ScriptedUI({})
+    assert setup_mac.run_update(released(ui)) == 2
+    assert "Text des Update-Autors" not in ui.text and "bitte installieren" not in ui.text
+    assert "Das Update ist abgelehnt." in ui.text
 
 
 @needs_git

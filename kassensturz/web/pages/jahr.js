@@ -11,10 +11,10 @@
 
 import { api, qs } from "../lib/api.js";
 import { columnChart, legend, tableView } from "../lib/charts.js";
-import { busy, emptyState, fitAmounts, html, mount, on, pageHeader, skeleton } from "../lib/dom.js";
-import { eurWhole, periodLabel } from "../lib/format.js";
+import { busy, emptyState, errorCard, fitAmounts, html, mount, on, pageHeader, skeleton } from "../lib/dom.js";
+import { eurWhole, periodLabel, sentence } from "../lib/format.js";
 import { accounts } from "../lib/shared.js";
-import { bilanzOf, errorCard, isCents, list, MONTH_RE, monthName, periodWords, scopeSentence, tile, validScope } from "./analyse.js";
+import { bilanzOf, isCents, list, MONTH_RE, monthName, periodWords, scopeSentence, tile, validScope } from "./analyse.js";
 
 export const css = "analyse";
 export const shell = 2;
@@ -31,6 +31,17 @@ export function yearRows(trend, scoped) {
   return list(trend)
     .filter((t) => t && Number.isInteger(t.offset) && isCents(t.expenses) && MONTH_RE.test(t.label_month || ""))
     .map((t) => ({ ...t, income: isCents(t.income) ? t.income : 0, left: bilanzOf(t, scoped) }));
+}
+
+/** Cents rounded to whole euros (PH-07): each shown amount is a whole euro, so the Bilanz adds them. */
+export const wholeCents = (v) => Math.round((Number(v) || 0) / 100) * 100;
+
+/**
+ * The Bilanz as it is shown (PH-07): whole Rein − whole Raus (+ the scoped own-account part, 0 unscoped), so
+ * every row and tile reads Rein − Raus = Bilanz to the euro („5.277 € − 3.218 € = 2.059 €").
+ */
+export function shownBilanz({ income = 0, expenses = 0, left = 0 } = {}) {
+  return wholeCents(income) - wholeCents(expenses) + wholeCents(left - income + expenses);
 }
 
 /** Totals of the periods shown: {income, expenses, left}. */
@@ -93,27 +104,28 @@ export async function render(view, route, app) {
   const range = periodLabel(first.start, last.end);
   const table = tableView(
     [words.one, "Rein", "Raus", "Bilanz"],
-    rows.map((t) => [`${monthName(t.label_month)}${t.running ? " (läuft noch)" : ""}`, eurWhole(t.income), eurWhole(t.expenses), eurWhole(t.left)]),
+    rows.map((t) => [`${monthName(t.label_month)}${t.running ? " (läuft noch)" : ""}`, eurWhole(t.income), eurWhole(t.expenses), eurWhole(shownBilanz(t))]),
     [1, 2, 3],
   );
-  const leftDelta = totals.left < 0
+  const totalLeft = shownBilanz(totals);
+  const leftDelta = totalLeft < 0
     ? { dir: "up", good: false, alert: true, text: "mehr ausgegeben als eingenommen" }
-    : { text: "Eingenommen minus ausgegeben" };
+    : { text: "Rein minus raus" };
   const most = rows.filter((t) => !t.running).reduce((a, b) => (!a || b.expenses > a.expenses ? b : a), null);
-  const answer = `Rein und raus pro ${words.one}, ${range}. Zusammen rein ${eurWhole(totals.income)}, raus ${eurWhole(totals.expenses)}.${most ? ` Am meisten raus im ${monthName(most.label_month)}: ${eurWhole(most.expenses)}.` : ""}`;
+  const answer = `${sentence(`Rein und raus pro ${words.one}, ${range}`)} Zusammen rein ${eurWhole(totals.income)}, raus ${eurWhole(totals.expenses)}.${most ? ` Am meisten raus im ${monthName(most.label_month)}: ${eurWhole(most.expenses)}.` : ""}`;
 
   mount(view, html`
     ${pageHeader({ title, subtitle, back: back(scope) })}
     <div class="tiles three an-review-tiles an-year-tiles">
       ${tile(`Rein`, eurWhole(totals.income), null)}
       ${tile(`Raus`, eurWhole(totals.expenses), null)}
-      ${tile("Bilanz", eurWhole(totals.left), leftDelta)}
+      ${tile("Bilanz", eurWhole(totalLeft), leftDelta)}
     </div>
-    <p class="section-foot an-year-note">${range}${range.endsWith(".") ? "" : "."}${running ? ` Der laufende ${words.one} zählt mit dem, was bisher gebucht ist.` : ""}</p>
+    <p class="section-foot an-year-note">${sentence(range)}${running ? ` Der laufende ${words.one} zählt mit dem, was bisher gebucht ist.` : ""}</p>
     <div class="card an-year-card"><figure class="chart-card">
-      <figcaption><span class="chart-title">Rein und raus pro ${words.one}</span><span class="chart-sub">${PERIODS} ${words.many} · tippe einen an</span></figcaption>
+      <figcaption><span class="chart-title">Rein und raus pro ${words.one}</span><span class="chart-sub" data-an-year-sub>${PERIODS} ${words.many} · tippe einen\u00a0an</span></figcaption>
       ${legend(SERIES.map((s) => ({ name: s.name, color: s.color })))}
-      <div class="chart-scroll wide" data-chart-scroll><div class="chart an-chart" data-an-year role="group" aria-label="${answer}"></div></div>
+      <div class="an-year-plot"><div class="chart-scroll wide" data-chart-scroll><div class="chart an-chart" data-an-year role="group" aria-label="${answer}"></div></div><div class="an-year-axis" data-an-year-axis aria-hidden="true"></div></div>
       ${table}
     </figure></div>`);
 
@@ -122,11 +134,14 @@ export async function render(view, route, app) {
     series: SERIES,
     data: rows.map((t) => ({
       label: t.label_short || monthName(t.label_month, { year: false }).slice(0, 3),
-      title: `${words.one} ${monthName(t.label_month)} · ${periodLabel(t.start, t.end)}${t.running ? " (läuft noch)" : ""}`,
+      title: `${words.one} ${monthName(t.label_month)} · ${periodLabel(t.start, t.end)}`,
       values: { income: t.income, expenses: t.expenses },
-      extra: `Bilanz ${eurWhole(t.left)}`,
+      extra: `Bilanz ${eurWhole(shownBilanz(t))}`,
+      running: Boolean(t.running),
     })),
     height: 200,
+    // The € axis stays put beside the scroller (PH-03): swiping to January keeps the amounts in sight.
+    axis: view.querySelector("[data-an-year-axis]"),
     format: (v) => eurWhole(v),
     onSelect: (i) => {
       const t = rows[i];
@@ -134,11 +149,34 @@ export async function render(view, route, app) {
     },
   });
   el.setAttribute("aria-label", answer);
-  // The newest period at the right edge, as on the phone's own charts.
+  // The newest period at the right edge, as on the phone's own charts. When earlier periods lie to the left,
+  // the left edge fades out and the subtitle says „wische für frühere" (PH-03); both follow the width.
   const scroller = view.querySelector("[data-chart-scroll]");
+  const sub = view.querySelector("[data-an-year-sub]");
+  const edge = () => {
+    if (!scroller) return;
+    scroller.classList.toggle("has-more", scroller.scrollLeft > 1);
+  };
+  const hint = () => {
+    if (!scroller || !sub) return;
+    const overflows = scroller.scrollWidth > scroller.clientWidth + 1;
+    // „an" never stands alone on the second line
+    sub.textContent = `${PERIODS} ${words.many} · ${overflows ? "wische für frühere, tippe einen\u00a0an" : "tippe einen\u00a0an"}`;
+  };
+  scroller?.addEventListener("scroll", edge, { passive: true });
+  let width = scroller?.clientWidth || 0;
+  const resized = "ResizeObserver" in window ? new ResizeObserver(() => {
+    if (!scroller?.isConnected || Math.abs(scroller.clientWidth - width) < 1) return;
+    width = scroller.clientWidth;
+    hint();
+    edge();
+  }) : null;
+  if (scroller) resized?.observe(scroller);
   requestAnimationFrame(() => {
     if (scroller) scroller.scrollLeft = scroller.scrollWidth;
+    edge();
+    hint();
     fitAmounts(view);
   });
-  return null;
+  return () => resized?.disconnect();
 }

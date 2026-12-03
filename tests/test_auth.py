@@ -304,7 +304,8 @@ def test_auth_state_is_minimal(owner):
 def test_step_up_for_sensitive_actions(owner, clock, fake_eb):
     ks = owner.app.state.ks
     connection = add_eb(owner)
-    account = owner.post("/api/accounts", json={"name": "Bar", "type": "cash", "balance": "10"}, headers=A).json()["id"]
+    # Not a cash book: its bookings may be older than the account (RN4-03 applies only to the cash book).
+    account = owner.post("/api/accounts", json={"name": "Bar", "type": "other", "balance": "10"}, headers=A).json()["id"]
     owner.post("/api/transactions", json={"account_id": account, "amount": "-5", "date": "2026-11-20",
                                           "merchant": "Bäcker"}, headers=A)
     empty = owner.post("/api/accounts", json={"name": "Leer", "type": "cash"}, headers=A).json()["id"]

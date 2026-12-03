@@ -140,7 +140,7 @@ async function closeSheet(page) {
         pending: view.querySelector("a.item[href*='kind=pending']")?.getAttribute("href") || "",
         settingsHead: settings?.querySelector("h2")?.textContent,
         inSettings: ["include_liquid", "include_networth", "shared", "hidden", "name"].every((n) => settings?.querySelector(`[name=${n}]`)),
-        oldRow: [...view.querySelectorAll(".item .title")].some((t) => t.textContent.trim() === "Umsätze ansehen"),
+        oldRow: [...view.querySelectorAll(".item .title")].some((t) => /^(Umsätze|Buchungen) ansehen$/.test(t.textContent.trim())),
       };
     }));
     check("konto_data_before_settings", konto.order.join(",") === "wallet-card,kt-balance-chart,kt-recent,kt-settings"

@@ -420,10 +420,28 @@ async function loadTagSuggestions() {
  * Booking sheet (§5.5.2): medium detent, title „Buchung", trail „Fertig". Category and switches
  * save at once, note and tags on blur and on „Fertig". onChange() runs after every save.
  */
+/**
+ * FR4-09: a plain cash withdrawal (category „abhebung", money out, not taken over by the cash book) while the owner
+ * has no visible Bargeld-Konto – the sheet says once that it counts as spending and what a cash account would do.
+ * A withdrawal from before a cash account existed says nothing. Older servers without `cash_book`: nothing.
+ */
+async function withdrawalHint(tx) {
+  if (!tx || tx.cash_book !== false || tx.is_transfer || !(tx.amount_cents < 0) || tx.category_id == null) return false;
+  try {
+    const [cats, list] = await Promise.all([categories(), accounts()]);
+    const key = (cats || []).flatMap((g) => [g, ...(g.children || [])]).find((c) => c.id === tx.category_id)?.key;
+    return key === "abhebung" && !(list || []).some((a) => a.type === "cash" && !a.hidden);
+  } catch {
+    return false;
+  }
+}
+
 export async function openTransaction(id, { onChange } = {}) {
   let tx;
+  let cashHint = false;
   try {
     tx = await api.get(`/api/transactions/${id}`);
+    cashHint = await withdrawalHint(tx);
   } catch (error) {
     return showError(error);
   }
@@ -451,6 +469,7 @@ export async function openTransaction(id, { onChange } = {}) {
 
   const reload = async () => {
     tx = await api.get(`/api/transactions/${id}`);
+    cashHint = await withdrawalHint(tx);
   };
 
   const view = () => {
@@ -508,6 +527,7 @@ export async function openTransaction(id, { onChange } = {}) {
         <p class="meta">${dayHead(tx.booking_date)}${tx.account_name ? ` · ${tx.account_name}` : ""}</p>
         ${states.length ? html`<div class="tag-row">${states}</div>` : ""}
         ${tx.cash_book === true && !tx.is_transfer ? html`<p class="sheet-note tx-cash-note">Ist in dein Bargeld-Konto gewandert – zählt nicht als Ausgabe.</p>` : ""}
+        ${cashHint ? html`<p class="sheet-note tx-cash-hint">Zählt als Ausgabe. Mit einem Bargeld-Konto füllt eine Abhebung dein Bargeld auf – anlegen unter Konten › Verbinden.</p>` : ""}
       </div>
       <div class="form-group tx-form">
         ${categoryRow}

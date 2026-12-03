@@ -289,8 +289,14 @@ def test_the_merchant_ranking_lists_every_merchant_of_the_period(demo):
     assert set(items[0]) == {"name", "key", "total", "count", "group_key", "icon"}
     # Every merchant, refunds included: the totals add up to the period's spending exactly.
     previous = period_list(db, TODAY)[1]
-    everything = reports._top_merchants(Classifier(db), load_transactions(db, previous.start, previous.end), 10_000)
-    assert sum(m["total"] for m in everything) == period["expenses"]
+    classifier = Classifier(db)
+    booked = load_transactions(db, previous.start, previous.end)
+    everything = reports._top_merchants(classifier, booked, 10_000)
+    # Cash withdrawals are spending but no merchant (FR4-08): the merchants plus the withdrawals are the spending.
+    withdrawn = sum(-t["amount_cents"] for t in booked
+                    if classifier.kind(t) == "expense" and classifier.categories.key(t["category_id"]) == "abhebung")
+    assert withdrawn > 0 and all(m["key"] != "geldautomat" for m in everything)
+    assert sum(m["total"] for m in everything) + withdrawn == period["expenses"]
     assert [m["key"] for m in period["merchants"]] == [m["key"] for m in items[:len(period["merchants"])]]
     month = demo.get(f"/api/analysis/merchants?month={period['label_month']}").json()
     assert month["items"] == items

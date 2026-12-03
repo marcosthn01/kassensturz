@@ -39,6 +39,7 @@ ROUND_TEST = ROOT / "tests" / "web" / "browser_round.cjs"
 ROUND3_B_TEST = ROOT / "tests" / "web" / "browser_round3_b.cjs"
 ROUND3_A_TEST = ROOT / "tests" / "web" / "browser_round3a.cjs"
 ROUND3_C_TEST = ROOT / "tests" / "web" / "browser_round3_c.cjs"
+ROUND4_B_TEST = ROOT / "tests" / "web" / "browser_round4_b.cjs"
 TEXT_SUFFIXES = {".js", ".mjs", ".css", ".html", ".webmanifest", ".json", ".svg"}
 
 
@@ -160,6 +161,7 @@ PINNED_SINKS = {
     "kassensturz/web/lib/charts.js": {
         "88033c5d0880": (1, "line chart: aria-hidden svg built from numbers and esc(), caption parts through esc()"),
         "60313bc6f977": (2, "column chart and ranked bars: svg built from numbers and esc()"),
+        "c141e8992312": (1, "year chart's € axis beside the scroller (PH-03): svg from numbers and textEl() (esc())"),
         "a2b686b63331": (1, "legend key colour through safeColor()"),
         "5af1fafb133d": (1, "segmented bar colour through safeColor()"),
         "a79c764ae905": (1, "meter aria-valuetext through esc()"),
@@ -544,7 +546,7 @@ def test_review_round_in_chromium(live_server):
         "push_denied_names_the_iphone_settings",
         # round 2: W11 names only where a role allows one, W20 depot gain wrap, W13b large text, W04b CSV lead
         "no_name_on_plain_elements", "contract_amount_spoken_by_text", "contract_variable_amount_spoken_as_etwa",
-        "skeleton_is_a_status_with_text", "depot_gain_dot_ends_the_first_line", "large_text_button_flush_without_lead",
+        "skeleton_is_a_status_with_text", "depot_gain_breaks_only_between_groups", "large_text_button_flush_without_lead",
         "large_text_command_on_its_own_line", "csv_lead_names_the_bank_as_the_source",
         # round 3: NEW-03 no „teurer" on income, W04b the CSV lead without the bank's name and the inflected step,
         # NEW-02 a stacked value lines up with its title behind a 29 px icon tile
@@ -669,7 +671,8 @@ def test_review_round3_web_a_in_chromium(live_server):
         "amounts_never_cut_at_375", "budgets_hero_equals_the_rows", "budgets_same_total_on_the_uebersicht", "budget_carry_from_earlier_months",
         "budget_amount_centred_and_round", "section_titles_align_with_the_cards", "konten_rows_one_style", "bars_blur_stronger",
         "categories_table_inside_the_card", "budget_summary_one_row", "year_row_on_ausgaben", "scoped_view_own_accounts_tile",
-        "year_overview_twelve_pairs", "category_twelve_periods", "transfer_legs_read_differently", "booking_sheet_category_on_one_line",
+        "year_overview_twelve_pairs", "year_axis_beside_the_scroller", "year_running_period_lighter", "year_table_adds_up",
+        "category_twelve_periods", "transfer_legs_read_differently", "booking_sheet_category_on_one_line",
         "booking_sheet_actions_own_group", "failed_switch_goes_back", "failed_note_keeps_the_sheet", "note_saved_when_the_mac_is_back",
         "learn_all_one_message_with_undo", "learn_undo_restores_the_others", "buchungen_height_close_to_drawn", "search_alone_says_suche_loeschen",
         "add_sheet_title_and_verb", "add_sheet_no_bank_account_preselected", "add_sheet_date_limits", "add_sheet_cash_account_made_and_chosen",
@@ -725,3 +728,158 @@ def test_the_app_says_the_wallet_link_ends():
     assert '["Apple-Pay-Link beendet (der alte funktioniert nicht mehr)", true]' in shell
     assert '["Apple-Pay-Link ließ sich nicht beenden", false]' in shell
     assert 'label: "Apple-Pay-Link beenden"' in settings and "Apple-Pay-Link erneuer" not in shell + settings
+
+
+# -- review round 4, web part A ---------------------------------------------------------------------------------
+
+
+def _css_rule_media(css: str, selector: str) -> list[str]:
+    """The @media conditions around each rule whose selector list starts with `selector` (\"\" = top level)."""
+    found = []
+    depth_media: list[str] = []
+    for line in css.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("@media"):
+            depth_media.append(stripped)
+        if stripped.startswith(selector):
+            found.append(" ".join(m for m in depth_media))
+        if stripped == "}" and depth_media and not line.startswith("  "):
+            depth_media.pop()
+    return found
+
+
+def test_one_error_card_for_every_page():
+    """FR4-10: one errorCard(title, error) in lib/dom.js; no page keeps its own copy, its own retry selector or its CSS."""
+    dom = (WEB / "lib" / "dom.js").read_text(encoding="utf-8")
+    assert "export function errorCard(title, error)" in dom
+    assert 'class="card load-error" role="alert"' in dom and "data-retry>" in dom and "Bitte versuch es gleich noch einmal." in dom
+    sources = {rel(p): p.read_text(encoding="utf-8") for p in web_files(".js", ".css")}
+    for name, text in sources.items():
+        if name.endswith("lib/dom.js"):
+            continue
+        for gone in ("function errorCard", "function errorNotice", "function errorState", "data-bk-retry", "bu-retry", "vt-retry",
+                     ".an-error", ".kt-error", ".bk-error", ".st-error", ".bu-page .bu-error"):
+            assert gone not in text, (name, gone)
+    for page in ("start", "prognose", "hinweise", "analyse", "jahr", "rueckblick", "vermoegen", "konto", "ziele", "buchungen", "budgets", "vertraege"):
+        text = sources[f"kassensturz/web/pages/{page}.js"]
+        assert re.search(r'import \{[^}]*\berrorCard\b[^}]*\} from "\.\./lib/dom\.js";', text), page
+    assert 'errorCard("Die Buchungen konnten nicht geladen werden.", error)' in sources["kassensturz/web/pages/buchungen.js"]
+    assert ".load-error-title svg" in sources["kassensturz/web/styles.css"]
+
+
+def test_segment_labels_never_clip_the_hit_area():
+    """PH-01/PH-12: the label is a span that ends in „…"; the button never clips, so ::after gives 44 px; the track grows."""
+    dom = (WEB / "lib" / "dom.js").read_text(encoding="utf-8")
+    assert dom.count('<span class="seg-label">${o.label}</span>') == 2
+    css = (WEB / "styles.css").read_text(encoding="utf-8")
+    block = css[css.index(".segmented {"):css.index(".seg-thumb {")]
+    assert "min-height: 36px" in block and "height: 36px" not in block.replace("min-height: 36px", "")
+    button = block[block.index(".segmented button {"):]
+    button = button[:button.index("}")]
+    assert "overflow: visible" in button and "text-overflow" not in button and "min-height: 32px" in button
+    assert ".segmented .seg-label { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }" in css
+    assert ".segmented button::after { content: \"\"; position: absolute; inset: -6px 0; }" in css
+
+
+def test_text_fields_ring_only_with_a_fine_pointer():
+    """FR4-16: on touch a tapped text field shows the caret, no ring; mouse and keyboard keep it; buttons keep theirs."""
+    css = (WEB / "styles.css").read_text(encoding="utf-8")
+    assert _css_rule_media(css, ".search-field input:focus-visible") == ["@media (hover: hover) and (pointer: fine) {"]
+    assert _css_rule_media(css, ".bk-amount:has(.amount-input:focus-visible)") == ["@media (hover: hover) and (pointer: fine) {"]
+    assert ".form-row.as-button:focus-visible {" in css
+    assert ".segmented button:focus-visible { outline-offset: -2px; }" in css
+
+
+def test_one_sentence_end_after_a_short_date():
+    """PH-08: sentence() lives in lib/format.js; the generated sentences that end in a date use it (never „Dez..")."""
+    fmt = (WEB / "lib" / "format.js").read_text(encoding="utf-8")
+    assert "export function sentence(text)" in fmt
+    charts = (WEB / "lib" / "charts.js").read_text(encoding="utf-8")
+    assert "export { sentence };" in charts and "export function sentence" not in charts
+    jahr = (WEB / "pages" / "jahr.js").read_text(encoding="utf-8")
+    assert 'range.endsWith(".")' not in jahr and "${sentence(range)}" in jahr and "${sentence(`Rein und raus pro ${words.one}, ${range}`)}" in jahr
+    for page in ("konto", "vermoegen"):
+        text = (WEB / "pages" / f"{page}.js").read_text(encoding="utf-8")
+        assert re.search(r"ariaLabel: sentence\(`", text), page
+        assert ", ${compare}.`" not in text, page
+
+
+def test_rein_und_raus_one_name_one_word_pair():
+    """FR4-03: the Ausgaben row and the page it opens are both „Rein und raus"; Rein/Raus name the totals; Hilfe explains it."""
+    analyse = (WEB / "pages" / "analyse.js").read_text(encoding="utf-8")
+    row = analyse[analyse.index("function yearRow(c)"):]
+    row = row[:row.index("\n}\n")]
+    assert 'title: "Rein und raus"' in row and "meta: `Die letzten 12 ${c.words.many}`" in row
+    assert 'tile("Rein", eurWhole(income), incomeDelta)' in analyse and "Eingenommen minus ausgegeben" not in analyse
+    jahr = (WEB / "pages" / "jahr.js").read_text(encoding="utf-8")
+    assert '{ text: "Rein minus raus" }' in jahr and "Eingenommen" not in jahr
+    found = [f"{rel(p)}:{n}" for p in web_files(".js") for n, line in code_lines(p) if "Eingenommen" in line]
+    assert all(f.startswith("kassensturz/web/pages/analyse.js:") for f in found), found
+    assert len(found) == 3, found  # the income categories: hero verb, table head, sentence
+    mehr = (WEB / "pages" / "mehr.js").read_text(encoding="utf-8")
+    bilanz = mehr.index('["Bilanz", ')
+    assert mehr.index('["Rein und raus", "Was in einem Gehaltsmonat auf deine Konten kam und was rausging. Geld zwischen deinen eigenen Konten zählt nicht."]') > bilanz
+
+
+def test_year_chart_axis_running_and_whole_bilanz():
+    """PH-03/PH-04/FR4-04/PH-07/FR4-07 in the sources: the € axis beside the scroller, the edge fade and swipe hint, the
+    40 % axis band, the lighter running period, Bilanz = whole Rein − whole Raus, and the area from the 0 € line."""
+    charts = (WEB / "lib" / "charts.js").read_text(encoding="utf-8")
+    for cap in ("Math.min(64,", "Math.min(70,", "Math.min(76,"):
+        assert cap not in charts, cap
+    assert charts.count("Math.min(Math.round(width * 0.4), ") == 3
+    assert 'class="running" fill-opacity="0.45"' in charts and '${d.running ? ", läuft noch" : ""}' in charts
+    assert 'if (d.running) rows.push({ name: "läuft noch", muted: true });' in charts
+    assert "const areaY = lo < 0 && hi > 0 ? Math.min(baseY, Math.max(top, y(0))) : baseY;" in charts
+    jahr = (WEB / "pages" / "jahr.js").read_text(encoding="utf-8")
+    assert 'data-an-year-axis aria-hidden="true"' in jahr and 'axis: view.querySelector("[data-an-year-axis]")' in jahr
+    assert "running: Boolean(t.running)" in jahr and '"wische für frühere, tippe einen\\u00a0an"' in jahr
+    assert 'scroller.classList.toggle("has-more", scroller.scrollLeft > 1)' in jahr
+    assert "wholeCents(income) - wholeCents(expenses) + wholeCents(left - income + expenses)" in jahr
+    assert "eurWhole(t.left)" not in jahr and "eurWhole(totals.left)" not in jahr
+    css = (WEB / "pages" / "analyse.css").read_text(encoding="utf-8")
+    assert ".an-page .chart-scroll.wide > .chart { min-width: calc(12 * 44px); }" in css
+    assert "mask-image: linear-gradient(to right, transparent 0, #000 28px)" in css
+
+
+# -- review round 4, web part B ------------------------------------------------------------------------------
+
+
+def test_review_round4_web_b_in_chromium(live_server):
+    """Review round 4, web part B: year ranges (FR4-02), „Letzte Buchungen" (FR4-05), long text values (FR4-06), a plain
+    cash withdrawal (FR4-09), the Bargeld sheet (RN4-04), the scoped Bilanz (RN4-02), not found at one height (FR4-11),
+    a past Rückblick (FR4-12), the Finanzguru way (FR4-13), „Details" (FR4-14), short sheet titles (FR4-15), Rhythmus
+    with undo (FR4-17), depot positions (FR4-18), Apple-Pay metas (FR4-19), the desktop card (FR4-21), large text
+    (PH-02, PH-10, PH-11), menus in the safe area (PH-05), the dimmed button (PH-09) and short pages (PH-13)."""
+    report = _run_browser(ROUND4_B_TEST, live_server, timeout=420)
+    failed = {name: value for name, value in report["checks"].items() if value is not True}
+    assert report["errors"] == []
+    assert failed == {}
+    assert report["csp"] == []
+    expected = {
+        "period_label_names_both_years", "konto_says_letzte_buchungen", "form_text_value_ends_in_ellipsis",
+        "withdrawal_sheet_names_the_cash_book", "cash_sheet_waits_for_the_bank", "finanzguru_button_leads_to_the_import",
+        "scoped_bilanz_never_davon", "not_found_one_height", "review_past_month_has_none", "security_details_disclosure",
+        "short_sheet_titles_centred_feet", "rhythm_undo_and_mismatch_line", "depot_reads_name_value_details",
+        "wallet_meta_time_only_today", "dimmed_button_is_aria_disabled", "short_page_compact_title",
+        "large_text_no_sideways_scroll", "setting_value_room_at_138", "stacked_head_keeps_a_gap", "menu_inside_the_safe_area",
+        "desktop_card_left_aligned",
+    }
+    assert expected <= set(report["checks"]), expected - set(report["checks"])
+
+
+def test_round4_web_b_texts():
+    """Round 4, web part B in the sources: „Buchungen" on the account page, the cash-account words in the sheet and the
+    glossary, the Finanzguru how-to, the depot's spoken order and the dimmed button's aria-disabled."""
+    konto = (WEB / "pages" / "konto.js").read_text(encoding="utf-8")
+    assert "Umsätze ansehen" not in konto and "Letzte Umsätze" not in konto and "Noch keine Umsätze" not in konto
+    assert 'title: "Ältere Umsätze importieren"' in konto  # the bank's own word stays where it names the bank's file
+    assert '<span class="sr-only">, Wert ${eur(p.value_cents)}</span>' in konto and '<span class="end" aria-hidden="true">' in konto
+    middle = "Zähl darum Geld aus einer Abhebung, die noch nicht unter Buchungen steht,"
+    assert middle in (WEB / "pages" / "verbindungen.js").read_text(encoding="utf-8")
+    mehr = (WEB / "pages" / "mehr.js").read_text(encoding="utf-8")
+    assert middle in mehr and '${head("Finanzguru")}' in mehr and ">Weiter zum Import</a>" in (WEB / "pages" / "verbindungen.js").read_text(encoding="utf-8")
+    assert '.ms-details-btn::after' not in (WEB / "pages" / "mehr.css").read_text(encoding="utf-8")
+    dom = (WEB / "lib" / "dom.js").read_text(encoding="utf-8")
+    assert 'else button.setAttribute("aria-disabled", "true");' in dom and "safeAreaInsets()" in dom
+    assert '.is-incomplete[aria-disabled="true"]:not(:disabled):not(.loading) { pointer-events: auto; }' in (WEB / "styles.css").read_text(encoding="utf-8")

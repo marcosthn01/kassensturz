@@ -418,7 +418,8 @@ const digits = (text) => String(text || "").replace(/[^\d−-]/g, "").replace("�
     await page.click("#view [data-goal-new].kt-new");
     await page.waitForSelector(".overlay .sheet input[name=name]");
     await page.waitForTimeout(400);
-    await page.click(".overlay .sheet .sheet-trail button");
+    // PH-09: the dimmed button says aria-disabled (Playwright then calls it „not enabled"), but a tap still reaches it
+    await page.click(".overlay .sheet .sheet-trail button", { force: true });
     await page.waitForTimeout(300);
     const invalid = await page.evaluate(() => ({ name: document.activeElement?.name || document.activeElement?.tagName, invalid: document.activeElement?.getAttribute("aria-invalid") }));
     check("failed_submit_focuses_the_first_invalid_field", invalid.name === "name" && invalid.invalid === "true", invalid);
@@ -646,25 +647,21 @@ const digits = (text) => String(text || "").replace(/[^\d−-]/g, "").replace("�
     });
     check("skeleton_is_a_status_with_text", skeletons.every((s) => s.role === "status" && s.label === null && s.spoken === "Wird geladen"), skeletons);
 
-    // ------------------------------------------------------------------ round 2, W20: the depot gain line wraps after „·"
-    // „↑ +1.338,06 € seit Kauf ·" / „+15,6 %": the dot ends the first part, the second line starts with the percent
+    // ------------------------------------------------------------------ round 2, W20 / round 4, FR4-18: the depot gain line
+    // „↑ +1.338,06 € (+15,6 %) seit Kauf": the amount and the percent never break inside; at large text the line
+    // breaks only between the groups
     await go(page, `#/konten/${depot?.id}`, ".kt-position");
     const gainLines = () => page.evaluate(async () => {
       await new Promise((resolve) => setTimeout(resolve, 300));
       return [...document.querySelectorAll("#view .kt-position .kt-gain > span")].map((line) => {
-        const pct = line.querySelector(".nowrap");
-        const node = [...line.childNodes].find((n) => n.nodeType === 3 && n.textContent.includes("seit Kauf"));
-        if (!pct || !node) return { missing: line.textContent };
-        const at = (index) => {
-          const range = document.createRange();
-          range.setStart(node, index);
-          range.setEnd(node, index + 1);
-          return range.getClientRects()[0]?.top ?? NaN;
+        const groups = [...line.querySelectorAll(".nowrap")];
+        if (groups.length < 1) return { missing: line.textContent };
+        const tops = groups.map((g) => [...g.getClientRects()].map((r) => Math.round(r.top)));
+        return {
+          text: line.textContent.replace(/\s+/g, " ").trim(),
+          whole: tops.every((t) => new Set(t).size === 1),
+          wrapped: new Set(tops.flat()).size > 1 || (line.getClientRects().length > 0 && line.getBoundingClientRect().height > 1.5 * parseFloat(getComputedStyle(line).lineHeight || "20")),
         };
-        const kauf = at(node.textContent.indexOf("Kauf"));
-        const dot = at(node.textContent.indexOf("·"));
-        const pctTop = pct.getClientRects()[0]?.top ?? NaN;
-        return { text: node.textContent, pct: pct.textContent, dotWithKauf: Math.abs(dot - kauf) < 2, wrapped: pctTop > dot + 2 };
       });
     }).then(norm);
     const gainDefault = await gainLines();
@@ -675,8 +672,8 @@ const digits = (text) => String(text || "").replace(/[^\d−-]/g, "").replace("�
     await page.evaluate(() => {
       document.documentElement.style.fontSize = "";
     });
-    const gainOk = (lines) => lines.length > 0 && lines.every((l) => !l.missing && /seit Kauf · $/.test(l.text) && /^[+−-]?\d/.test(l.pct) && l.dotWithKauf);
-    check("depot_gain_dot_ends_the_first_line", gainOk(gainDefault) && gainOk(gainLarge) && gainLarge.some((l) => l.wrapped), { gainDefault, gainLarge });
+    const gainOk = (lines) => lines.length > 0 && lines.every((l) => !l.missing && l.whole && /^[+−-]\S+ € \([+−-]?\d[^)]*%\) seit Kauf$/.test(l.text));
+    check("depot_gain_breaks_only_between_groups", gainOk(gainDefault) && gainOk(gainLarge) && gainLarge.some((l) => l.wrapped), { gainDefault, gainLarge });
 
     // ------------------------------------------------------------------ round 2, W13b: large text on Sicherheit
     // „Abmelden" lines up under its text in a row without a lead icon; a Mac command gets its own line, „Kopieren" under it

@@ -365,7 +365,10 @@ existed stay Bargeld expenses. Without a cash account nothing changes. The page 
 and the + sheet. In the booking lists and the detail such a withdrawal carries `cash_book: true` with
 `transfer_account_id`/`transfer_account_name` of the cash account (§2.4); `GET /api/transactions?kind=transfer` lists
 it, `kind=expense` does not, and it is not in the list's `sum` (§3.4). A withdrawal from before the cash account's
-first day has `cash_book: false` and stays under `kind=expense`.
+first day has `cash_book: false` and stays under `kind=expense`. So a cash purchase **on the cash account dated before
+its first day** is refused (it would count twice: the withdrawal that paid it is still a Bargeld expense):
+`POST /api/transactions` answers 400 „Dein Bargeld-Konto gibt es erst seit dem {1. Dez. 2026}. Was du davor bar bezahlt
+hast, zählt schon über die Abhebung.“ (RN4-03). Bookings on other manual accounts are not affected.
 
 ### 2.8 Budget status
 
@@ -382,7 +385,7 @@ first day has `cash_book: false` and stays under `kind=expense`.
 | `spent` | int | In this period, **≥ 0**: only money that has gone, i.e. bookings dated up to `min(today, period end)` (the cut of the Ausgaben analysis, QA-04); refunds lower it, but never below 0 (D01) |
 | `refunded` | int | `max(0, −raw spending)`: when the refunds of the period are larger than its spending, the rest (cents ≥ 0), e.g. a Shopping budget with only a 59,95 € refund: `spent` 0, `refunded` 5995, `left` = `available`. 0 otherwise |
 | `left` | int | `available − spent` |
-| `projected` | int | `spent` + the usual spending outside contracts per day (last 90 days, bookings of a contract left out) × days left + the contract payments of the category still expected in the period + the **future-dated bookings** of the category in the period (e.g. vorgemerkte direct debits with a later date; they are in `projected` only, never in `spent`, QA-04) |
+| `projected` | int | `spent` + the usual spending outside contracts per day (last 90 days before the period, bookings of a contract and one-off big purchases – the „Größere Ausgabe“ rule, as for the pace – left out) × days left + the contract payments of the category still expected in the period + the **future-dated bookings** of the category in the period (e.g. vorgemerkte direct debits with a later date; they are in `projected` only, never in `spent`, QA-04) |
 | `per_day` | int | What may still be spent per remaining day: `max(0, available − spent − expected) / remaining days`, where `expected` = the contract payments of the category still expected in the period and its future-dated bookings (as in `projected`), so the room per day leaves space for them (ST-16; 0 for a past period or when nothing is left). A future-dated booking of a contract's merchant within ±20 % stands for that expected payment (it is counted once) |
 | `ratio` | number | `spent / available` |
 | `state` | `ok`\|`warn`\|`over` | `over` when `spent > available`; else `warn` when `ratio ≥ 0.8` („fast aufgebraucht") or when the projection is clearly over („wird knapp": `projected > available × 1.10` and `projected − available ≥ 20 €`, and in the first 7 days of a period only when more than half of `available` is already spent); else `ok` |
@@ -917,7 +920,8 @@ Manual booking. Body `{account_id: int, amount: amount text, date?: date (defaul
 → `{id}`. The note is stored with the booking in the same request (the „Notiz" of the new-booking sheet; no second
 `PATCH` needed). A manual account's balance moves with it. Errors 400 `"Bitte ein Konto wählen."`, `"Bitte Betrag und
 Datum angeben."`, `"Bitte einen Text angeben."` (a `note` that is not a string), `"Die Notiz darf höchstens 500 Zeichen
-lang sein."`; nothing is stored then.
+lang sein."`, on the cash account (§2.7) with a date before its first day „Dein Bargeld-Konto gibt es erst seit dem
+{1. Dez. 2026}. Was du davor bar bezahlt hast, zählt schon über die Abhebung.“ (RN4-03); nothing is stored then.
 
 #### `DELETE /api/transactions/{id}`
 Only manual, Apple Pay and CSV bookings. → `{ok: true}`. 400 for bank bookings
@@ -968,8 +972,10 @@ string, icon: string}]}` — every merchant with spending in the period's counte
 `total` positive cents (refunds lower it; merchants whose total is ≤ 0 are left out), `count` = number of bookings,
 sorted by `total` (highest first, then by name). `name` is the cleaned merchant name („Unbekannt" when there is none,
 then `key` is `null`); `key` is the `merchant_key` for `#/buchungen?merchant=`. `group_key`/`icon` = the main category of
-its largest spending. Top-level `total` = Σ `items[].total` (equals the period's `expenses` when no merchant nets to
-≤ 0). Errors as `GET /api/analysis/period`.
+its largest spending. **Cash withdrawals** (category „Bargeldabhebung“) are not a merchant and are left out of the
+ranking (and of the period's `merchants`); such a booking's own `merchant` is „Geldautomat“ (`merchant_key`
+`geldautomat`), never the bank (FR4-08). Top-level `total` = Σ `items[].total` (equals the period's `expenses` when no
+merchant nets to ≤ 0 and there was no withdrawal). Errors as `GET /api/analysis/period`.
 
 #### `GET /api/analysis/trend?by=period`
 Query: `by=period`, `months` (1–36, default 12; the number of periods), `end_offset` (≤ 0, default 0), `accounts`.
@@ -1445,6 +1451,27 @@ names) is skipped, and a later bank sync skips the Finanzguru ones, so nothing c
 again adds nothing. Finanzguru bookings can be deleted like CSV bookings. A chosen Zielkonto (`account_id`) is only
 allowed when the file holds exactly one Referenzkonto; otherwise **400** „Diese Finanzguru-Datei enthält mehrere
 Konten. Wähl „Automatisch erkennen“, dann landet jede Buchung in ihrem Konto.“
+**Finanzguru account key (SEC4-01).** A Referenzkonto with an IBAN is found and created by its IBAN
+(`external_id` `csv:{IBAN}`). Without an IBAN only a **credit card** (type `credit`) is keyed by the last four digits of
+its reference (`csv:card:{last4}`); a Girokonto/Tagesgeld without IBAN (e.g. „Depot 123-457311“) is keyed by its name
+(`csv:finanzguru:{letters and digits of „Name Referenzkonto“, ≤ 40}`), so a card and a Tagesgeld whose references end in
+the same four digits become two accounts. Accounts made by earlier imports keep their keys. Before anything is stored
+every part's destination is resolved; when two parts of one file would land in the same account (the same existing
+account or the same new key), the file is refused with **400** „Zwei Konten in dieser Datei lassen sich nicht
+auseinanderhalten. Exportiere sie in Finanzguru einzeln und importiere sie nacheinander.“ So `accounts` never lists an
+id twice. **At most 20 accounts per file (SEC4-04):** a Finanzguru file with more than 20 Referenzkonten that have
+bookings answers **400** „Diese Datei enthält mehr als 20 Konten. Exportiere in Finanzguru nur deine eigenen Konten.“
+and creates nothing.
+**A file of another account is refused (SEC4-02).** With an `account_id`: when the file names its own IBAN (any
+format: the DKB preamble, Finanzguru's Referenzkonto, …) and the chosen account has a different IBAN — or the chosen
+account has none but another real account (`demo` 0) has exactly the file's IBAN — the answer is **400** „Diese Datei
+gehört zu einem anderen Konto ({IBAN masked, e.g. DE…3000}). Wähl „Automatisch erkennen“ oder das passende Konto.“
+(never the full IBAN); nothing is stored. A chosen account without IBAN whose IBAN no other account has takes the file
+as before (bookings and the dated balance).
+**Implausible balance (SEC4-03).** A balance in a file (any format, also Finanzguru's „Kontostand“) above 10 Mio €
+(either sign) is ignored like an empty cell — the account then takes no balance from the file — and `warnings` says
+once „Ein Kontostand in der Datei ist unplausibel und wurde nicht übernommen.“ **All or nothing:** the parts of one
+file are stored in one database transaction; when any part fails, no account and no booking of the file remains.
 
 #### Export: **not available in the app**
 There is no export over the network (security-model §3.13): `/api/export/…` answers 404. The full CSV export is

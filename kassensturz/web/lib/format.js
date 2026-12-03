@@ -190,10 +190,18 @@ export function dayHead(iso) {
   return base;
 }
 
-/** "27. Nov. – 23. Dez." */
+/** "27. Nov. – 23. Dez."; across a turn of the year both ends with their year: "24. Dez. 2025 – 23. Dez. 2026" (FR4-02). */
 export function periodLabel(start, end) {
   if (!validDate(start) || !validDate(end)) return "";
-  return `${dateShortDE(start)} – ${dateShortDE(end)}`;
+  if (start.slice(0, 4) === end.slice(0, 4)) return `${dateShortDE(start)} – ${dateShortDE(end)}`;
+  const withYear = (iso) => dayMonthYear.format(parseISO(iso)).replace(/ /g, NBSP);
+  return `${withYear(start)} – ${withYear(end)}`;
+}
+
+/** One sentence end (PH-08): „bis 23. Dez." stays „bis 23. Dez.", „bis heute" becomes „bis heute." – never „Dez..". */
+export function sentence(text) {
+  const t = String(text ?? "").trim();
+  return t ? `${t.replace(/[.\s]+$/, "")}.` : "";
 }
 
 /** "Heute", "Gestern", "Morgen", "Montag, 30. November" (compat) */

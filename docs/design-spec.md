@@ -233,6 +233,8 @@ Redirects use `history.replaceState` (no extra history entry) and keep the query
 | `#/rueckblick/:month` | `#/ausgaben/rueckblick/:month` |
 
 Unknown routes show the empty state „Seite nicht gefunden" with the button „Zur Übersicht".
+A detail page whose object is gone („Konto/Sparziel/Vertrag/Kategorie nicht gefunden", FR4-11) shows only the back
+bar (the title stays for screen readers, `.not-found`) and the centred empty state, at the same height on all four.
 
 ### 2.5 Navigation behaviour (iOS-like)
 
@@ -950,6 +952,9 @@ Each component has a JS helper in a shared file (owner: foundation). Pages SHOUL
   - `:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }`. The radius follows the element.
   - Rows inside groups use `outline-offset: -3px`.
   - `:focus:not(:focus-visible) { outline: none; }`.
+  - Fields you type into (text inputs, textareas, the amounts, the search field) draw their ring only under
+    `@media (hover: hover) and (pointer: fine)`; on touch the caret alone shows where you type (FR4-16). Buttons,
+    switches, pickers, rows, links and segmented controls keep their ring everywhere.
 - **Press.**
   - Rows: background `--fill-pressed`, transition `--dur-press`.
   - Buttons, tiles, Wallet strips: `transform: scale(var(--press-scale))`.
@@ -1342,9 +1347,10 @@ a.item:active, button.item:active { background: var(--fill-pressed); }
 - Preset chips (single choice): a container with `role="radiogroup"`; each `.chip[role="radio"][aria-checked="true"]` gets the active style plus a 14 px check before the label. In a sheet or detail group, preset chips wrap (`flex-wrap: wrap`) instead of scrolling.
 
 **Segmented control.**
-- `.segmented`: `position: relative; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; height: 36px; padding: 2px; margin: 4px 0; border-radius: var(--r-pill); background: var(--fill);`
-- The extra margin makes the touch area 44 px.
-- `.segmented button`: `position: relative; z-index: 1; border: 0; background: none; border-radius: var(--r-pill); font: var(--t-subhead); font-weight: 500; color: var(--ink); white-space: nowrap;`
+- `.segmented`: `position: relative; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; height: auto; min-height: 36px; padding: 2px; margin: 4px 0; border-radius: var(--r-pill); background: var(--fill);` – the track grows with Dynamic Type (PH-12); the thumb follows (top/bottom 2 px).
+- The extra margin makes the touch area 44 px: `.segmented button::after { inset: -6px 0 }` on a button that never clips (`overflow: visible`, PH-01).
+- `.segmented button`: `position: relative; z-index: 1; min-height: 32px; padding: 4px 12px; border: 0; background: none; border-radius: var(--r-pill); font: var(--t-subhead); font-weight: 500; color: var(--ink); white-space: nowrap; overflow: visible;`
+  - The label sits in `<span class="seg-label">` (`display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0`), so only the text ends in „…", never the hit area.
   - `[aria-selected="true"] { font-weight: 600; }`
 - `.seg-thumb`: `position: absolute; top: 2px; bottom: 2px; left: 2px; width: calc((100% - 4px) / var(--n)); border-radius: var(--r-pill); background: var(--seg-thumb); box-shadow: var(--shadow-raised); transform: translateX(calc(var(--i) * 100%)); transition: transform 300ms var(--ease-spring);`
 - At most 3 segments. Counts go inside the label („Ausgaben 14"). At most one segmented control per screen.
@@ -2127,7 +2133,10 @@ y  59 ┌───────────────────────�
   5. `.btn.plain` „Erst mit Beispieldaten ansehen" → `POST /api/demo/load`, then refresh.
 
   On the test instance only the demo button shows.
-- **Error:** a notice card „Die Übersicht konnte nicht geladen werden." + `.btn` „Erneut versuchen".
+- **Error:** the shared error card (`errorCard()` in lib/dom.js, FR4-10) „Die Übersicht konnte nicht geladen werden." +
+  `.btn` „Erneut versuchen". Every page uses the same card: a white card, the red `exclamation-circle` and the title
+  (one sentence), the reason (the server's German text, else „Bitte versuch es gleich noch einmal.") and
+  „Erneut versuchen" (`data-retry`).
 - **Stale data** (last sync > 48 h ago, real data): the trust line reads „Stand: vor 3 Tagen · Aktualisieren". No other alarm.
 
 **First-time explanation.**
@@ -2385,7 +2394,7 @@ Foot: primary „{n} Buchungen anzeigen". `n` updates live from `GET /api/transa
       │ ↓ 12 % weniger als üblich             │ delta (good-text)
       │ Üblich = Schnitt der letzten 6 Gehalts│ explain
       │ monate bis zum gleichen Tag.          │
-      │ [Eingenommen 3.049 € · wie üblich][Übrig 1.058 € · davon 450 € gespart] tiles
+      │ [Rein 3.049 € · wie üblich][Bilanz 1.058 € · davon 450 € gespart] tiles
       │ Nach Kategorien                1.991 €│
       │┌[⌂] Wohnen                 1.650,00 €┐│ ranked row: bar 6 px --data-ink
       ││    ███████████████████████████      ││
@@ -2434,8 +2443,11 @@ Foot: primary „{n} Buchungen anzeigen". `n` updates live from `GET /api/transa
   - In calendar mode, „Gehaltsmonate" reads „Monate".
 
 **Tiles** (`.tiles`, 2 tiles on the page):
-- „Eingenommen": `eurWhole(income)`; delta vs typical income („wie üblich" / „{pct} mehr als üblich" good / „{pct} weniger als üblich" in `--warning-text`, not red).
-- „Übrig": `eurWhole(income − expenses)`; delta „davon {eurWhole(saved)} gespart" (`--ink-2`) when `saved > 0`.
+- „Rein" (the pair Rein / Raus names the totals everywhere, FR4-03; the hero sentence „Ausgegeben seit …" and the
+  category tables' „Ausgegeben" column stay): `eurWhole(income)`; delta vs typical income („wie üblich" / „{pct} mehr als üblich" good / „{pct} weniger als üblich" in `--warning-text`, not red).
+- „Übrig": `eurWhole(income − expenses)`; delta „davon {eurWhole(saved)} gespart" (`--ink-2`) when `saved > 0` and it
+  fits into the Bilanz, else „{saved} auf Rücklagen". A scoped view (RN4-02) always says „{saved} auf Rücklagen": its
+  Bilanz has the savings transfer already subtracted.
   - Negative: the value shows „−210 €" and the delta „mehr ausgegeben als eingenommen" (`--critical-text`, arrow up).
 
 **Section „Nach Kategorien"** (`section-count` = `eurWhole(expenses)`).
@@ -2487,8 +2499,8 @@ Foot: primary „{n} Buchungen anzeigen". `n` updates live from `GET /api/transa
 - Scoped views (one account, „Privat", the joint account): Bilanz = income + `transfers_in` − `transfers_out` − expenses;
   the tile „Eigene Konten" (signed net, meta „rein X · raus Y" / „von dir" / „an deine anderen Konten") only when one of
   the two is above 0 (ST-04).
-- Under the Verlauf: one row „Letzte 12 Gehaltsmonate" (icon tile `chart`, meta „Was rein- und rausging, Monat für
-  Monat.") → `#/ausgaben/jahr?accounts=…` (SW-05).
+- Under the Verlauf: one row „Rein und raus" (icon tile `chart`, meta „Die letzten 12 Gehaltsmonate"), the same name as
+  the page it opens (FR4-03) → `#/ausgaben/jahr?accounts=…` (SW-05). The Bilanz tile explains itself „Rein minus raus".
 
 #### 5.6.1 Rein und raus `#/ausgaben/jahr` (owner: ausgaben, `pages/jahr.js`, SW-05)
 
@@ -2501,12 +2513,17 @@ period words). No new endpoint.
 1. Back „‹ Ausgaben" (with the scope). Large title „Rein und raus". Subtitle „Die letzten 12 Gehaltsmonate" (calendar
    mode „Monate"), plus the scope sentence („Nur private Konten").
 2. Tiles (`.tiles.three`, 2 + 1 on the phone): „Rein", „Raus", „Bilanz" – the sums of the 12 periods (scoped: the Bilanz
-   with the own-accounts money, ST-04). Under them a footnote with the range and, while the newest period runs,
-   „Der laufende Gehaltsmonat zählt mit dem, was bisher gebucht ist."
+   with the own-accounts money, ST-04), explained „Rein minus raus". Every shown Bilanz (tile, table, tooltip) is whole
+   Rein − whole Raus (+ the whole own-accounts part), so each row reads Rein − Raus = Bilanz to the euro (PH-07). Under
+   them a footnote with the range and, while the newest period runs, „Der laufende Gehaltsmonat zählt mit dem, was
+   bisher gebucht ist."
 3. Card „Rein und raus pro Gehaltsmonat": legend (Rein `--money-in`, Raus `--data-ink`), grouped columns (one pair per
    period, tooltip with Rein, Raus and „Bilanz …"), a tap opens that period on Ausgaben. On the phone the 12 pairs need
-   12 × 44 px: the chart scrolls inside its card (newest at the right edge), never the page. „Als Tabelle" (Gehaltsmonat |
-   Rein | Raus | Bilanz) inside the card.
+   12 × 44 px: the chart scrolls inside its card (newest at the right edge), never the page. The € axis stands beside
+   the scroller and never scrolls away; while earlier periods lie to the left, the left edge fades out (28 px mask) and
+   the subtitle reads „12 Gehaltsmonate · wische für frühere, tippe einen an" (else „… · tippe einen an") (PH-03). The
+   running period's pair is drawn at 45 % opacity and says „läuft noch" in its tooltip and name (FR4-04). „Als Tabelle"
+   (Gehaltsmonat | Rein | Raus | Bilanz) inside the card.
 
 **Empty.** Fewer than 2 periods: „Noch zu wenig Verlauf".
 
@@ -2567,7 +2584,8 @@ period words). No new endpoint.
 
 **No charts on this screen** (dataviz form heuristic: stat tiles and lists).
 
-**Empty.** „Für {Monatsname} gibt es noch keine Daten."
+**Empty.** „Noch kein Rückblick" / „Für {Monatsname} gibt es noch keine Daten." for the running or a future month; a
+month before the current one (FR4-12): „Kein Rückblick" / „Für {Monatsname} hat Kassensturz keine Buchungen."
 
 ### 5.9 Budgets `#/ausgaben/budgets` (owner: budgets)
 
@@ -2735,7 +2753,10 @@ Every row → `#/vertraege/{id}` (price rows with `?focus=preis`).
    - „Konto" (value)
    - „Rhythmus": with `interval_auto` in the payload (a detected contract, SW-04) a menu row (chevron-down) with
      „Automatisch erkannt ({interval_auto})" first, then the intervals → `PATCH {user_interval}` (`null` = detected);
-     the page is drawn again (per-month amount, „Demnächst"). Without the field: plain value.
+     the page is drawn again (per-month amount, „Demnächst"), with the toast „Gespeichert." and „Rückgängig" (FR4-17).
+     An own rhythm that does not fit the last 3 payments (median gap more than 35 % away from the rhythm's days) gets
+     one line under the row: „Deine letzten Zahlungen kamen etwa alle {N} Tage – „Noch frei“ rechnet jetzt
+     {rhythm}." Without the field: plain value.
    - „Betrag": with `amount_auto`, a row › → sheet „Betrag" (amount field with „€", „Sichern"; footer „Mit diesem
      Betrag pro Zahlung rechnet Kassensturz ab jetzt …") → `PATCH {user_amount_cents}`; while a corrected amount is
      set the plain button „Automatisch erkannt ({eur(amount_auto)})" resets it (`null`).
@@ -2919,9 +2940,10 @@ line), `GET /api/transactions?account={id}&limit=5` (the last bookings), for a d
 5. **Chart card** „Kontostand" (a depot: „Depotwert"), sub „letzte 90 Tage" (a younger account: „seit {date}"):
    `lineChart` height 140, right axis, end marker, x labels „4. Sept." … „heute"; „Als Tabelle" (Tag | Kontostand).
    Left out when the endpoint is missing, answers 404 or has fewer than 2 points.
-6. **Section „Letzte Umsätze"** with the link „Alle" → `#/buchungen?account={id}`: the 5 newest bookings as
-   `txRow` (date in the meta; a tap opens the booking sheet). No bookings: one quiet row „Noch keine Umsätze auf
-   diesem Konto." (a depot shows nothing). The list cannot be loaded: the row „Umsätze ansehen" › instead.
+6. **Section „Letzte Buchungen"** with the link „Alle" (spoken „Alle Buchungen dieses Kontos") → `#/buchungen?account={id}`:
+   the 5 newest bookings as `txRow` (date in the meta; a tap opens the booking sheet). No bookings: one quiet row „Noch
+   keine Buchungen auf diesem Konto." (a depot shows nothing). The list cannot be loaded: the row „Buchungen ansehen" ›
+   instead. The app says „Buchungen" everywhere; „Umsätze" only where it names the bank's own menu or file (FR4-05).
 7. **Section „Einstellungen für dieses Konto"** (`h2`), in this order:
    - **Connected accounts:** group-head „Verbindung". Row: monogram, title connection name, meta „Aktualisiert
      {agoShort}" (or the status tag), end `.btn.small` „Aktualisieren" → `POST /api/connections/{cid}/sync` +
@@ -2965,7 +2987,7 @@ line), `GET /api/transactions?account={id}&limit=5` (the last bookings), for a d
    - „Bis wann": „Juni 2027" or „Ohne Datum"
    - „Ziel": „2.000 €"
 4. **Buttons:**
-   - manual goals: `.btn.block` secondary „Gesparten Betrag eintragen" → sheet with a segmented control „Dazu | Neuer
+   - manual goals: `.btn.block` secondary „Gesparten Betrag eintragen" → sheet „Gespart" (FR4-15: one line between Abbrechen and Sichern, like the contract's „Betrag") with a segmented control „Dazu | Neuer
      Stand" (SW-11). „Dazu" (default): an empty amount field with „€"; saves the current amount plus the entry, the
      line under it „Danach: 1.340 €". „Neuer Stand": the field prefilled with today's amount. The sentence under the
      field follows the choice. `PATCH {saved_cents}`.
@@ -3065,10 +3087,11 @@ line), `GET /api/transactions?account={id}&limit=5` (the last bookings), for a d
   - „Bargeld", meta „ein Konto, das du selbst führst" → manual account sheet: „Name" (default „Bargeld"), `amountInput` „Kontostand", trail „Sichern"
   - „Aus Finanzguru umziehen" (icon tile `file`), meta „Deine Buchungen aus der Finanzguru-App" → step „Aus Finanzguru
     umziehen" (SW-01, lead decision 3): three numbered steps – export the bookings as a CSV file in the Finanzguru
-    app (no Finanzguru menu path is named: it may change), keep the file in „Dateien", then „Datei wählen" and
-    „CSV-Datei wählen" with the Zielkonto on „Automatisch erkennen" – the footer „Jedes Konto aus Finanzguru landet
+    app (no Finanzguru menu path is named: it may change), keep the file in „Dateien", then „Weiter zum Import",
+    there „CSV-Datei wählen" with the Zielkonto on „Automatisch erkennen" – the footer „Jedes Konto aus Finanzguru landet
     in seinem eigenen Konto. Buchungen, die deine DKB-Verbindung schon hat, überspringt Kassensturz." and the
-    primary „Datei wählen" → `#/einstellungen/import`.
+    primary „Weiter zum Import" → `#/einstellungen/import` (FR4-13: it opens no file picker itself, so it does not
+    say „Datei wählen"). The sheet „So bekommst du die CSV-Datei" has a „Finanzguru" block with the same words.
 - Rows are monogram rows with no chevron (they move to the next step).
 - **Test instance:** every bank row is disabled (opacity .4) with meta „In der Testversion aus". A notice card sits at the top: „In der Testversion sind Bankverbindungen aus. Installiere Kassensturz auf deinem eigenen Rechner oder Server, um echte Konten zu verbinden."
 
@@ -3224,7 +3247,8 @@ test copy „… nur in dieser Testversion." (W45).
      „Betriebsart" check says it already), then the groups „Muss behoben werden" and „Zum Ansehen", then the
      disclosure „Alles andere ist in Ordnung" / „Alle Prüfungen". Each check row: `detail` (plain German), „Lösung:"
      `fix` (one sentence, no commands or file names), the `command` in the Mac command block, and one line with
-     „So geht das am Mac" and „Details" (the technical `details`, hidden until tapped). A tip (contract `tip`, OWN-14:
+     „So geht das am Mac" and „Details ⌄" (the technical `details`, hidden until tapped; the disclosure's chevron-down
+     4 px after the word, turned when open, FR4-14). A tip (contract `tip`, OWN-14:
      ok, nothing broken, e.g. no update check for 60 days, no Time Machine) has the blue „i" dot instead of ✓, „Tipp:"
      instead of „Lösung:" before its `fix` and its `command` block; it stays among the ok rows (first in the list, the
      disclosure meta adds „· 1 Tipp") and never counts as „zum Ansehen". Footer „Kassensturz prüft das

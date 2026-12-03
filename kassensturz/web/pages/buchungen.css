@@ -80,11 +80,6 @@
 .bk-foot:empty { display: none; }
 .bk-end { margin: 20px 0 0; text-align: center; font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--ink-2); }
 
-/* ---------- load error ---------- */
-.bk-error { margin-top: 12px; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
-.bk-error-title { display: flex; align-items: flex-start; gap: 8px; margin: 0; font: var(--t-headline); letter-spacing: var(--ls-headline); }
-.bk-error-title svg { flex: none; margin-top: 1px; color: var(--critical); }
-.bk-error-text { margin: 0; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); }
 
 /* ---------- no bookings at all ---------- */
 .bk-empty-page { margin-top: 16px; }

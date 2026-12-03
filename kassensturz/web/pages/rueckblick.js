@@ -6,9 +6,9 @@
 // html``), never part of a sentence. Read-only: every row only opens another page of the app.
 
 import { api, ApiError, qs } from "../lib/api.js";
-import { avatar, busy, emptyState, group, hero, html, mount, on, pageHeader, row, section, skeleton, tag } from "../lib/dom.js";
-import { dateShortDE, eur, eurWhole, pct, periodLabel } from "../lib/format.js";
-import { amountVsTypical, compareDelta, errorCard, idOk, isCents, list, MONTH_RE, monthName, periodWords, tile, wholeNumber } from "./analyse.js";
+import { avatar, busy, emptyState, errorCard, group, hero, html, mount, on, pageHeader, row, section, skeleton, tag } from "../lib/dom.js";
+import { dateShortDE, eur, eurWhole, pct, periodLabel, todayISO } from "../lib/format.js";
+import { amountVsTypical, compareDelta, idOk, isCents, list, MONTH_RE, monthName, periodWords, tile, wholeNumber } from "./analyse.js";
 import { accounts } from "../lib/shared.js";
 
 export const css = "analyse";
@@ -155,8 +155,14 @@ function budgetsSection(d) {
   });
 }
 
-function emptyBlock(text) {
-  return html`<div class="an-empty">${emptyState({ icon: "calendar", title: "Noch kein Rückblick", text, action: { label: "Zu den Ausgaben", href: "#/ausgaben" } })}</div>`;
+function emptyBlock(text, title = "Noch kein Rückblick") {
+  return html`<div class="an-empty">${emptyState({ icon: "calendar", title, text, action: { label: "Zu den Ausgaben", href: "#/ausgaben" } })}</div>`;
+}
+
+/** FR4-12: a month without data – a past one has none („Kein Rückblick"), the running or a future one not yet. */
+export function noDataBlock(month, name) {
+  if (String(month) < todayISO().slice(0, 7)) return emptyBlock(`Für ${name} hat Kassensturz keine Buchungen.`, "Kein Rückblick");
+  return emptyBlock(`Für ${name} gibt es noch keine Daten.`);
 }
 
 export async function render(view, route, app) {
@@ -174,14 +180,14 @@ export async function render(view, route, app) {
     // Without any account there is nothing to look back on (and no need to ask the server).
     visible = list(await accounts()).filter((a) => a && !a.hidden);
     if (!visible.length) {
-      mount(view, html`${pageHeader({ title: `Dein ${fallbackName}`, back: BACK })}${emptyBlock(`Für ${fallbackName} gibt es noch keine Daten.`)}`);
+      mount(view, html`${pageHeader({ title: `Dein ${fallbackName}`, back: BACK })}${noDataBlock(month, fallbackName)}`);
       return null;
     }
     d = await api.get(`/api/review${qs({ month })}`);
   } catch (error) {
     if (error?.cancelled) return null;
     if (error instanceof ApiError && (error.status === 404 || error.status === 400)) {
-      mount(view, html`${pageHeader({ title: `Dein ${fallbackName}`, back: BACK })}${emptyBlock(`Für ${fallbackName} gibt es noch keine Daten.`)}`);
+      mount(view, html`${pageHeader({ title: `Dein ${fallbackName}`, back: BACK })}${noDataBlock(month, fallbackName)}`);
       return null;
     }
     mount(view, html`${pageHeader({ title: `Dein ${fallbackName}`, back: BACK })}${errorCard("Der Rückblick konnte nicht geladen werden.", error)}`);
@@ -191,7 +197,7 @@ export async function render(view, route, app) {
   d = d && typeof d === "object" ? d : {};
   const period = d.period && /^\d{4}-\d{2}-\d{2}$/.test(d.period.start || "") && /^\d{4}-\d{2}-\d{2}$/.test(d.period.end || "") ? d.period : null;
   if (!period) {
-    mount(view, html`${pageHeader({ title: `Dein ${fallbackName}`, back: BACK })}${emptyBlock(`Für ${fallbackName} gibt es noch keine Daten.`)}`);
+    mount(view, html`${pageHeader({ title: `Dein ${fallbackName}`, back: BACK })}${noDataBlock(month, fallbackName)}`);
     return null;
   }
   d.period = period;

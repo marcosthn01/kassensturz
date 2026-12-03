@@ -342,7 +342,7 @@ const closeSheets = async (page) => {
     }).then(norm);
     check("categories_table_inside_the_card", ausgaben.tableInCard, ausgaben);
     check("budget_summary_one_row", (start.sum === null || start.sum === ausgaben.sum) && /^Alle \d+ Budgets$|^Dein Budget$/.test(ausgaben.sum || "") && /^zusammen (noch [\d.]+ € übrig|[\d.]+ € drüber)$/.test(ausgaben.sumMeta || ""), { start: start.sum, ausgaben });
-    check("year_row_on_ausgaben", /^Letzte 12 Gehaltsmonate/.test(ausgaben.year), ausgaben.year);
+    check("year_row_on_ausgaben", /^Rein und raus Die letzten 12 Gehaltsmonate/.test(ausgaben.year), ausgaben.year);
     await open(page, "#/ausgaben?accounts=private&p=-1", ".an-tiles");
     const scoped = await page.evaluate(() => [...document.querySelectorAll("#view .an-tiles .tile")].map((t) => t.innerText.replace(/\s+/g, " ").trim())).then(norm);
     const period = await api(page, "GET", "/api/analysis/period?offset=-1&accounts=private");
@@ -362,6 +362,34 @@ const closeSheets = async (page) => {
       };
     });
     check("year_overview_twelve_pairs", year.columns === 12 && year.tiles.join("|") === "Rein|Raus|Bilanz" && year.table && year.page <= 390 && year.inner && year.title === "Rein und raus", year);
+    // Round 4 (PH-03, FR4-04, PH-07): the € axis beside the scroller, the fade and „wische für frühere", the running
+    // period lighter and named, and every table row Rein − Raus = Bilanz to the euro.
+    await page.waitForFunction(() => document.querySelector("#view [data-chart-scroll]")?.classList.contains("has-more"), null, { timeout: 4000 }).catch(() => {});
+    await page.click("#view .an-year-card .table-toggle summary");
+    await page.waitForSelector("#view .an-year-card tbody tr", { timeout: 4000 }).catch(() => {});
+    const year4 = await page.evaluate(() => {
+      const view = document.getElementById("view");
+      const scroller = view.querySelector("[data-chart-scroll]");
+      const axis = view.querySelector("[data-an-year-axis]");
+      const num = (t) => Number(String(t).replace(/[^\d−-]/g, "").replace("−", "-"));
+      const rows = [...view.querySelectorAll(".an-year-card tbody tr")].map((tr) => [...tr.children].map((td) => td.textContent.trim()));
+      const hits = [...view.querySelectorAll("[data-an-year] .hit")].map((h) => h.getAttribute("aria-label") || "");
+      const before = scroller.scrollLeft;
+      scroller.scrollLeft = 0;
+      const axisLeft = axis?.getBoundingClientRect().left;
+      scroller.scrollLeft = before;
+      return {
+        axisTicks: axis ? axis.querySelectorAll(".tick-label").length : 0, inChart: view.querySelectorAll("[data-an-year] .tick-label:not(.x)").length,
+        axisOutside: Boolean(axis && !scroller.contains(axis)), axisStays: axis ? Math.abs(axisLeft - axis.getBoundingClientRect().left) < 1 : false,
+        fade: scroller.classList.contains("has-more"), sub: view.querySelector("[data-an-year-sub]")?.textContent || "",
+        running: rows.some((r) => /läuft noch/.test(r[0])), lighter: view.querySelectorAll("[data-an-year] path.running").length,
+        lastHit: hits[hits.length - 1] || "", rows: rows.length, bad: rows.filter((r) => num(r[1]) - num(r[2]) !== num(r[3])),
+      };
+    });
+    check("year_axis_beside_the_scroller", year4.axisTicks >= 2 && year4.inChart === 0 && year4.axisOutside && year4.axisStays && year4.fade
+      && /^12 \S+ · wische für frühere, tippe einen\san$/.test(year4.sub), year4);
+    check("year_running_period_lighter", !year4.running || (year4.lighter === 2 && /, läuft noch$/.test(year4.lastHit) && !/\(läuft noch\)/.test(year4.lastHit)), year4);
+    check("year_table_adds_up", year4.rows === 12 && year4.bad.length === 0, year4);
     const catId = await page.evaluate(async () => {
       const r = await (await fetch("/api/analysis/period", { credentials: "same-origin" })).json();
       return (r.groups || []).find((g) => Number.isInteger(g.id) && g.total > 0)?.id;

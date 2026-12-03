@@ -981,10 +981,11 @@ function openAssistant(ctx, { bankKey = null } = {}) {
       ${steps([
         html`Exportiere in der <strong>Finanzguru</strong>-App deine Buchungen als <strong>CSV-Datei</strong>.`,
         html`Sichere die Datei in <strong>Dateien</strong>, zum Beispiel unter „Auf meinem iPhone“.`,
-        html`Tippe unten auf „Datei wählen“, dann auf „CSV-Datei wählen“ und wähle die Datei aus. Das Zielkonto bleibt auf „Automatisch erkennen“.`,
+        // FR4-13: the button only leads to the import page; the file picker is there
+        html`Tippe unten auf „Weiter zum Import“, dort auf „CSV-Datei wählen“, und lass das Zielkonto auf „Automatisch erkennen“.`,
       ])}
       <p class="section-foot">Jedes Konto aus Finanzguru landet in seinem eigenen Konto. Buchungen, die deine DKB-Verbindung schon hat, überspringt Kassensturz.</p>
-      <a class="btn primary block vb-import vb-finanzguru" href="#/einstellungen/import">${icon("upload", { size: 17 })}Datei wählen</a>`);
+      <a class="btn primary block vb-import vb-finanzguru" href="#/einstellungen/import">Weiter zum Import</a>`);
     top();
   }
 
@@ -1037,7 +1038,7 @@ function openCashSheet(ctx, assistant) {
     <div class="vb-amount"><p class="vb-amount-label" id="vb-cash-label">Kontostand</p>${amountInput("balance", null, { label: "Kontostand" })}</div>
     <p class="field-error vb-field-error" data-error hidden></p>
     <p class="section-foot">Ein Konto, das du selbst führst – zum Beispiel dein Portemonnaie. Den Stand änderst du später im Konto.</p>
-    <p class="section-foot">Mit einem Bargeld-Konto zählen Abhebungen nicht mehr als Ausgabe – sie füllen dein Bargeld auf. Trag deine Bargeld-Ausgaben hier ein.</p>`, {
+    <p class="section-foot">Mit einem Bargeld-Konto zählen Abhebungen nicht mehr als Ausgabe – sie füllen dein Bargeld auf, sobald deine Bank sie bucht. Zähl darum Geld aus einer Abhebung, die noch nicht unter Buchungen steht, hier nicht mit. Trag deine Bargeld-Ausgaben hier ein.</p>`, {
     detent: "auto",
     lead: { label: "Abbrechen", action: (sheetApi) => sheetApi.close() },
     trail: { label: "Sichern", strong: true, action: () => save() },
@@ -1083,12 +1084,14 @@ function openCashSheet(ctx, assistant) {
 
 const HOOK_PATH = /^\/api\/hooks\/wallet\/[A-Za-z0-9_-]{16,128}$/;
 
-function eventWhen(ts) {
+/** „heute, 14:32" for today's payments; older ones only the day („vor 2 Tagen"), so the meta never ends in „…" (FR4-19). */
+export function eventWhen(ts) {
   const text = String(ts || "");
   const day = text.slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return "";
-  const time = /^\d{2}:\d{2}$/.test(text.slice(11, 16)) ? text.slice(11, 16).replace(/^0/, "") : "";
-  return time ? `${relDay(day)}, ${time}` : relDay(day);
+  const when = relDay(day);
+  const time = when === "heute" && /^\d{2}:\d{2}$/.test(text.slice(11, 16)) ? text.slice(11, 16).replace(/^0/, "") : "";
+  return time ? `${when}, ${time}` : when;
 }
 
 function eventRow(e) {

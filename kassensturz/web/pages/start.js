@@ -13,7 +13,7 @@
 import { api } from "../lib/api.js";
 import { lineChart, meter, sentence } from "../lib/charts.js";
 import {
-  avatar, busy, CHEVRON, dateTile, demoAllowed, disclosure, emptyState, focusTitle, group, groupHead, hero, html, icon, iconTile, mount, on, pageHeader, row,
+  avatar, busy, CHEVRON, dateTile, demoAllowed, disclosure, emptyState, errorCard, focusTitle, group, groupHead, hero, html, icon, iconTile, mount, on, pageHeader, row,
   section, setHeroExplain, sheet, showError, skeleton, tag, toast,
 } from "../lib/dom.js";
 import { ACCOUNT_TYPES, agoShort, dateShortDE, eur, eurWhole, isoDate, monthLabel, timeHM, todayISO, weekdayShort } from "../lib/format.js";
@@ -21,7 +21,7 @@ import { showHomeScreenHelp } from "../lib/onboarding.js";
 import { enablePush, IOS_ALLOW_STEPS, isIOS, PUSH_HELP, PUSH_REENABLE_TEXT, pushNeedsReenable, pushStatus } from "../lib/push.js";
 import { attentionRows, budgetSummaryRow, budgetWords, needsAttention } from "../lib/shared.js";
 import { collapse, hintRow, validHint, wireHints } from "./hinweise.js";
-import { dayWord, errorNotice, heroStatus, lateSentence, nearDay, openCalcSheet, periodText, salaryIndexOf, salaryLate } from "./prognose.js";
+import { dayWord, heroStatus, lateSentence, nearDay, openCalcSheet, periodText, salaryIndexOf, salaryLate } from "./prognose.js";
 
 export const css = "start";
 export const shell = 2;
@@ -483,7 +483,7 @@ export async function render(view, _route, app) {
     data = await api.get("/api/overview");
   } catch (error) {
     if (error?.cancelled) return null;
-    mount(view, html`${pageHeader({ title: "Übersicht" })}${errorNotice("Die Übersicht konnte nicht geladen werden.", error)}`);
+    mount(view, html`${pageHeader({ title: "Übersicht" })}${errorCard("Die Übersicht konnte nicht geladen werden.", error)}`);
     on(view, "click", "[data-retry]", () => app.refresh());
     return null;
   }
@@ -503,7 +503,7 @@ export async function render(view, _route, app) {
   const top = html`${securityBanners(data.security?.red)}${attentionRows(attention)}${data.has_data && f ? pushNotice() : ""}`;
 
   if (!data.has_data || !f) {
-    mount(view, html`${header}${top}${data.has_data ? errorNotice("Die Übersicht konnte nicht geladen werden.") : noData(data, { demo: demoAllowed(app.state) })}`);
+    mount(view, html`${header}${top}${data.has_data ? errorCard("Die Übersicht konnte nicht geladen werden.") : noData(data, { demo: demoAllowed(app.state) })}`);
     on(view, "click", "[data-retry]", () => app.refresh());
     on(view, "click", "[data-demo]", (_e, button) => busy(button, async () => {
       try {

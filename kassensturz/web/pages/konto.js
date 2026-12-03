@@ -1,6 +1,6 @@
 // Konto `#/konten/:id` (design-spec §5.11.1): one account. Bookings and balance first, settings below
 // (lead decision 4, SW-06): the wallet card is the hero; below it „Vorgemerkt", the depot positions, a
-// 90-day balance line, „Letzte Umsätze" (5 rows and „Alle"), then „Einstellungen für dieses Konto": the
+// 90-day balance line, „Letzte Buchungen" (5 rows and „Alle"), then „Einstellungen für dieses Konto": the
 // connection or the manual balance, what the account counts for, the Kontowecker (§7.6), name / hide
 // and delete. A depot reads „Depotwert" and offers no Alltagskonten or Gemeinschaftskonto switch (SW-17).
 //
@@ -17,11 +17,11 @@ import { lineChart, tableView } from "../lib/charts.js";
 import { followJob } from "../lib/jobs.js";
 import { attentionMeta, openTransaction, txRow } from "../lib/shared.js";
 import {
-  $, actionSheet, amountInput, busy, chips, emptyState, group, groupHead, hold, html, icon, iconTile, monogram, mount, on, pageHeader, row,
+  $, actionSheet, amountInput, busy, chips, emptyState, errorCard, group, groupHead, hold, html, icon, iconTile, monogram, mount, on, pageHeader, row,
   section, segmented, sheet, showError, skeleton, switchRow, tag, toast,
 } from "../lib/dom.js";
-import { agoShort, dateShortDE, eur, eurParts, eurSpoken, eurWhole, maskIban, parseEuro, pct, timeHM, todayISO } from "../lib/format.js";
-import { accountColor, accountGlyph, accountState, errorCard, euroField, formatEuroInput, idOk, isCents, list, localDay, typeLabel } from "./vermoegen.js";
+import { agoShort, dateShortDE, eur, eurParts, eurSpoken, eurWhole, maskIban, parseEuro, pct, sentence, timeHM, todayISO } from "../lib/format.js";
+import { accountColor, accountGlyph, accountState, euroField, formatEuroInput, idOk, isCents, list, localDay, typeLabel } from "./vermoegen.js";
 
 export const css = "vermoegen";
 export const shell = 2;
@@ -100,16 +100,20 @@ function positionsSection(a, positions) {
     const qty = isCents(p.quantity) ? quantityFormat.format(p.quantity) : "–";
     const tone = gain > 0 ? "up" : gain < 0 ? "down" : "";
     const arrow = gain ? icon(gain > 0 ? "arrow-up" : "arrow-down", { size: 13 }) : "";
-    // „↑ +1.338,06 € seit Kauf · +15,6 %" (W30): the gain says what it is measured against; the percent
-    // never breaks away from its sign, and the arrow sits on the first line (W20). The „·" is glued to
-    // the end of the first part, so a wrap leaves it there and line 2 starts with the percent (W20, round 2).
-    const gainText = gain !== null ? html`${eur(gain, { sign: true })} seit Kauf${gainPct !== null ? html`&nbsp;· <span class="nowrap">${signedPct(gainPct)}</span>` : ""}` : "";
+    // „↑ +1.338,06 € (+15,6 %) seit Kauf" (W30, FR4-18): the gain says what it is measured against; the amount
+    // and the percent never break inside, nor „seit Kauf": a narrow line breaks only between the groups; the arrow
+    // sits on line 1 (W20).
+    const gainText = gain !== null
+      ? html`<span class="nowrap">${eur(gain, { sign: true })}</span>${gainPct !== null ? html` <span class="nowrap">(${signedPct(gainPct)})</span>` : ""} seit&nbsp;Kauf`
+      : "";
+    const name = p.name || p.isin || "Position";
+    // FR4-18 (PH-06): VoiceOver reads the name and its value together, „Details" names its position.
     return html`<div class="item no-lead kt-position">
-      <span class="body"><span class="title">${p.name || p.isin || "Position"}</span>
+      <span class="body"><span class="title">${name}<span class="sr-only">, Wert ${eur(p.value_cents)}</span></span>
         <span class="meta">${qty} Stück${price !== null ? ` × ${eur(price)}` : ""}</span>
         ${gainText ? html`<span class="meta kt-gain ${tone}">${arrow}<span>${gainText}</span></span>` : ""}
-        ${p.isin && p.name ? html`<details class="kt-isin"><summary>Details</summary><span class="kt-isin-text">ISIN ${p.isin}</span></details>` : ""}</span>
-      <span class="end"><span class="amount">${eur(p.value_cents)}</span></span>
+        ${p.isin && p.name ? html`<details class="kt-isin"><summary>Details<span class="sr-only"> zu ${p.name}</span></summary><span class="kt-isin-text">ISIN ${p.isin}</span></details>` : ""}</span>
+      <span class="end" aria-hidden="true"><span class="amount">${eur(p.value_cents)}</span></span>
     </div>`;
   });
   const stamp = items.map((p) => p.updated_at).filter(Boolean).sort().pop();
@@ -428,30 +432,30 @@ function drawChart(view, a, points) {
     markers: [{ index: points.length - 1 }],
     format: (v) => eur(v),
     xLabel: (p) => (p.x === todayISO() ? "heute" : AXIS_DAY.format(new Date(`${p.x}T12:00:00`))),
-    ariaLabel: `${valueWord(a)} ${last.date === todayISO() ? "heute" : `am ${pointDay(last.date)}`} ${eurWhole(last.balance)}, ${compare}.`,
+    ariaLabel: sentence(`${valueWord(a)} ${last.date === todayISO() ? "heute" : `am ${pointDay(last.date)}`} ${eurWhole(last.balance)}, ${compare}`),
   });
 }
 
-// ---------------------------------------------------------------------------- Letzte Umsätze (SW-06)
+// ---------------------------------------------------------------------------- Letzte Buchungen (SW-06, FR4-05)
 
 function recentSection(a, id, answer) {
   // Without the list (an error) the way to the bookings stays: one row, as before.
   if (!answer) {
-    return html`<div class="kt-block">${group([row({ lead: iconTile("list"), title: "Umsätze ansehen", href: `#/buchungen?account=${id}`, kind: "setting" })])}</div>`;
+    return html`<div class="kt-block">${group([row({ lead: iconTile("list"), title: "Buchungen ansehen", href: `#/buchungen?account=${id}`, kind: "setting" })])}</div>`;
   }
   const items = list(answer.items).filter((tx) => tx && idOk(tx.id) && isCents(tx.amount_cents)).slice(0, 5);
   // A depot without bookings has its positions above: no empty section for it.
   if (!items.length && a.type === "depot") return "";
   if (!items.length) {
     return section({
-      title: "Letzte Umsätze",
+      title: "Letzte Buchungen",
       cls: "kt-recent",
-      body: group([html`<div class="item no-lead kt-quiet"><span class="body"><span class="meta wrap">Noch keine Umsätze auf diesem Konto.</span></span></div>`]),
+      body: group([html`<div class="item no-lead kt-quiet"><span class="body"><span class="meta wrap">Noch keine Buchungen auf diesem Konto.</span></span></div>`]),
     });
   }
   return section({
-    title: "Letzte Umsätze",
-    link: { label: "Alle", href: `#/buchungen?account=${id}`, aria: "Alle Umsätze dieses Kontos" },
+    title: "Letzte Buchungen",
+    link: { label: "Alle", href: `#/buchungen?account=${id}`, aria: "Alle Buchungen dieses Kontos" },
     cls: "kt-recent",
     body: html`<div class="group kt-recent-list">${items.map((tx) => txRow(tx, { showDate: true }))}</div>`,
   });
@@ -496,7 +500,7 @@ function settingsSection(a, id, connection) {
 // ---------------------------------------------------------------------------- render
 
 function notFound(view, back) {
-  mount(view, html`${pageHeader({ title: "Konto", back })}<div class="kt-empty">${emptyState({
+  mount(view, html`${pageHeader({ title: "Konto", back })}<div class="kt-empty not-found">${emptyState({
     icon: "wallet",
     title: "Konto nicht gefunden",
     text: "Vielleicht wurde es gelöscht. Alle deine Konten findest du unter Konten.",

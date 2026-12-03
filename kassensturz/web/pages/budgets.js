@@ -13,10 +13,10 @@
 // Query: `edit=<category_id>` opens the sheet for that category (it creates the budget when none
 // exists), `new=1` starts the new flow. Both are removed from the address once the sheet is open.
 
-import { api, ApiError } from "../lib/api.js";
+import { api } from "../lib/api.js";
 import { meter, meterPair } from "../lib/charts.js";
 import {
-  $, actionSheet, amountInput, avatar, busy, demoAllowed, emptyState, fitAmounts, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section,
+  $, actionSheet, amountInput, avatar, busy, demoAllowed, emptyState, errorCard, fitAmounts, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section,
   sheet, showError, skeleton, submitState, switchRow, tag, toast,
 } from "../lib/dom.js";
 import { eur, eurWhole, parseEuro, pct, periodLabel } from "../lib/format.js";
@@ -228,15 +228,6 @@ function noDataBlock(test) {
     text: "Sobald Buchungen da sind, legst du hier Grenzen pro Kategorie fest – und Kassensturz warnt dich, bevor es knapp wird.",
     action: test ? { label: "Beispieldaten laden", action: "bu-demo", primary: true } : { label: "Konto verbinden", href: "#/konten/verbinden", primary: true },
   })}</div>`;
-}
-
-function errorCard(error) {
-  const text = error instanceof ApiError && error.message ? error.message : "Bitte versuch es gleich noch einmal.";
-  return html`<div class="card bu-error" role="alert">
-    <p class="bu-error-title">Die Budgets konnten nicht geladen werden.</p>
-    <p class="bu-error-text">${text}</p>
-    <button type="button" class="btn small" data-action="bu-retry">${icon("refresh", { size: 16 })}Erneut versuchen</button>
-  </div>`;
 }
 
 // ---------------------------------------------------------------------------- motion (§7.9: the row moves, height over --dur-base)
@@ -643,8 +634,8 @@ export async function render(view, route, app) {
     state = await fetchState();
   } catch (error) {
     if (error?.cancelled) return null;
-    mount(view, html`${pageHeader({ title: "Budgets", back })}${errorCard(error)}`);
-    on(view, "click", "[data-action=bu-retry]", () => app.refresh());
+    mount(view, html`${pageHeader({ title: "Budgets", back })}${errorCard("Die Budgets konnten nicht geladen werden.", error)}`);
+    on(view, "click", "[data-retry]", () => app.refresh());
     return null;
   }
   if (!live()) return null;

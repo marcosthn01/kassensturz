@@ -13,9 +13,9 @@
 import { api } from "../lib/api.js";
 import { lineChart, meter, tableView } from "../lib/charts.js";
 import {
-  avatar, busy, emptyState, GLYPH, group, groupHead, hero, html, icon, iconTile, mount, on, pageHeader, row, section, sheet, showError, skeleton, tag, toast,
+  avatar, busy, emptyState, errorCard, GLYPH, group, groupHead, hero, html, icon, iconTile, mount, on, pageHeader, row, section, sheet, showError, skeleton, tag, toast,
 } from "../lib/dom.js";
-import { ACCOUNT_TYPES, agoShort, dateShortDE, eur, eurWhole, isoDate, monthShortDE, parseEuro, relDay, todayISO } from "../lib/format.js";
+import { ACCOUNT_TYPES, agoShort, dateShortDE, eur, eurWhole, isoDate, monthShortDE, parseEuro, relDay, sentence, todayISO } from "../lib/format.js";
 import { attentionRows, needsAttention } from "../lib/shared.js";
 import { goalRow, openGoalSheet } from "./ziele.js";
 
@@ -90,16 +90,6 @@ export function monthsText(value) {
   const n = Number(value) > 0 ? Number(value) : 0;
   const text = n.toLocaleString("de-DE", { maximumFractionDigits: 1 });
   return `${text} ${n === 1 ? "Monat" : "Monate"}`;
-}
-
-/** Error card with „Erneut versuchen" (data-retry). */
-export function errorCard(title, error) {
-  const text = typeof error?.message === "string" && error.status !== undefined && error.message ? error.message : "Bitte versuch es gleich noch einmal.";
-  return html`<div class="card kt-error" role="alert">
-    <p class="kt-error-title">${title}</p>
-    <p class="kt-error-text">${text}</p>
-    <button type="button" class="btn small" data-retry>${icon("refresh", { size: 16 })}Erneut versuchen</button>
-  </div>`;
 }
 
 // ---------------------------------------------------------------------------- hero and chart
@@ -206,7 +196,7 @@ function drawChart(view, points) {
     markers: [{ index: points.length - 1 }],
     format: (v) => eurWhole(v),
     xLabel: axisLabel,
-    ariaLabel: `Vermögen ${last.date === todayISO() ? "heute" : pointTitle(last)} ${eurWhole(last.value)}, ${compare}.`,
+    ariaLabel: sentence(`Vermögen ${last.date === todayISO() ? "heute" : pointTitle(last)} ${eurWhole(last.value)}, ${compare}`),
   });
 }
 

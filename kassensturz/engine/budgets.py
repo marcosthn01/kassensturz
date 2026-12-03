@@ -8,7 +8,7 @@ from typing import Optional
 
 from ..db import Database
 from . import recurring
-from .analysis import Classifier, first_booking, load_transactions, summarize
+from .analysis import Classifier, UnusualSpending, first_booking, load_transactions, summarize
 from .forecast import Period, comparable_periods, current_period, period_list, periods_before
 from .text import to_date
 
@@ -137,9 +137,15 @@ def budget_status(db: Database, today: Optional[date] = None, period: Optional[P
     txs = _in(everything, period.start, cut)
     future = _in(everything, cut + timedelta(days=1), period.end) if cut < period.end else []
     # The usual spending outside contracts (a contract's payments are counted by their dates instead).
+    # The 90 days before the period on purpose: `spent` already holds the running period (no day counted twice).
     history = [tx for tx in _in(everything, history_start, period.start - timedelta(days=1)) if not tx["contract_id"]]
     by_period = {p.start: _in(everything, p.start, p.end) for p in previous}
     days_left = max(0, (period.end - min(today, period.end)).days)
+    if days_left and history:
+        # One-off big purchases are no usual spending (RN4-01): the „Größere Ausgabe“ rule, as for the pace.
+        unusual = UnusualSpending(db, today, classifier)
+        history = [tx for tx in history if not (tx["amount_cents"] < 0 and classifier.kind(tx) == "expense"
+                                                and unusual.check(tx) is not None)]
     contracts_left = _contracts_left(db, period, today) if days_left else []
     future, contracts_left = _future_left(classifier, future, contracts_left)
     elapsed = period.days_elapsed(today)

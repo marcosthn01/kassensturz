@@ -7,9 +7,8 @@
 // `url` is used only when it is an in-app route (`#/…`); anything else opens nothing.
 
 import { api } from "../lib/api.js";
-import { emptyState, GLYPH, group, groupHead, html, icon, iconTile, mount, on, pageHeader, row, section, sheet, showError, skeleton, toast } from "../lib/dom.js";
+import { emptyState, errorCard, GLYPH, group, groupHead, html, icon, iconTile, mount, on, pageHeader, row, section, sheet, showError, skeleton, toast } from "../lib/dom.js";
 import { parseISO, todayISO } from "../lib/format.js";
-import { errorNotice } from "./prognose.js";
 
 export const css = "start";
 export const shell = 2;
@@ -161,7 +160,7 @@ export async function render(view, route, app) {
     items = await api.get("/api/insights");
   } catch (error) {
     if (error?.cancelled) return null;
-    mount(view, html`${pageHeader({ title: "Hinweise", back })}${errorNotice("Die Hinweise konnten nicht geladen werden.", error)}`);
+    mount(view, html`${pageHeader({ title: "Hinweise", back })}${errorCard("Die Hinweise konnten nicht geladen werden.", error)}`);
     on(view, "click", "[data-retry]", () => app.refresh());
     return null;
   }

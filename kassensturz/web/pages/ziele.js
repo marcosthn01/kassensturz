@@ -9,12 +9,12 @@
 import { api } from "../lib/api.js";
 import { meter } from "../lib/charts.js";
 import {
-  $, actionSheet, amountInput, avatar, busy, CHEVRON, chips, emptyState, group, hero, html, icon, mount, on, pageHeader, raw, row, segmented,
+  $, actionSheet, amountInput, avatar, busy, CHEVRON, chips, emptyState, errorCard, group, hero, html, icon, mount, on, pageHeader, raw, row, segmented,
   sheet, showError, skeleton, submitState, switchRow, tag, toast,
 } from "../lib/dom.js";
 import { currentMonth, eurWhole, monthLabel, MONTHS, parseEuro, pct, shiftMonth } from "../lib/format.js";
 import { accounts as loadAccounts, pickAccount } from "../lib/shared.js";
-import { errorCard, euroField, formatEuroInput, idOk, isCents, list, render as renderKonten } from "./vermoegen.js";
+import { euroField, formatEuroInput, idOk, isCents, list, render as renderKonten } from "./vermoegen.js";
 
 export const css = "vermoegen";
 export const shell = 2;
@@ -352,7 +352,10 @@ function openSavedSheet(goal, { onSaved }) {
     set: { label: "Schon gespart", text: `Trag ein, was du für „${name}“ insgesamt schon zurückgelegt hast.`, error: "Bitte einen Betrag eingeben, z. B. 250." },
   };
   let mode = "add";
-  const s = sheet("Gesparten Betrag eintragen", html`<form class="kt-amount-form" data-kt-saved novalidate>
+  // FR4-15: a sheet title that fits on one line between „Abbrechen" and „Sichern" at 390 px („Gespartes eintragen"
+  // still wraps there); it names the value it changes, like the card's „Gespart" and the contract's „Betrag".
+  // The page button keeps its long label.
+  const s = sheet("Gespart", html`<form class="kt-amount-form" data-kt-saved novalidate>
       <div class="kt-seg">${segmented({ fit: true, name: `kt-saved-mode-${uid}`, label: "Wie eintragen", value: mode, options: [{ value: "add", label: "Dazu" }, { value: "set", label: "Neuer Stand" }] })}</div>
       <div class="kt-amount kt-amount-unit">${amountInput("saved", null, { label: TEXTS.add.label, placeholder: "0,00" })}<span class="kt-unit" aria-hidden="true">€</span></div>
       <p class="field-error kt-center" id="kt-saved-err-${uid}" data-err hidden>${icon("exclamation-circle", { size: 13 })}<span data-err-text>${TEXTS.add.error}</span></p>
@@ -540,7 +543,7 @@ async function renderDetail(view, route, app) {
   }
   const goal = list(goals).find((g) => g && idOk(g.id) && Number(g.id) === id && isCents(g.target) && g.target > 0);
   if (!goal) {
-    mount(view, html`${pageHeader({ title: "Sparziel", back })}<div class="kt-empty">${emptyState({
+    mount(view, html`${pageHeader({ title: "Sparziel", back })}<div class="kt-empty not-found">${emptyState({
       icon: "target",
       title: "Sparziel nicht gefunden",
       text: "Vielleicht hast du es gelöscht. Deine Sparziele findest du unter Konten.",

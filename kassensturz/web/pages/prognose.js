@@ -9,7 +9,7 @@
 import { api } from "../lib/api.js";
 import { lineChart, sentence, tableView } from "../lib/charts.js";
 import {
-  dateTile, emptyState, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section, segmented, sheet, skeleton,
+  dateTile, emptyState, errorCard, group, hero, html, iconTile, mount, on, pageHeader, row, section, segmented, sheet, skeleton,
 } from "../lib/dom.js";
 import { dateShortDE, eur, eurWhole, MONTHS, relDay, todayISO, weekdayShort } from "../lib/format.js";
 
@@ -299,13 +299,6 @@ function drawChart(host, f, words, days) {
   mount(table, tableView(["Datum", "Stand", "Buchungen an dem Tag"], rows, [1]));
 }
 
-/** Notice card for a failed load: fixed title, the German reason from lib/api.js, „Erneut versuchen" (data-retry). */
-export function errorNotice(text, error) {
-  const reason = typeof error?.message === "string" && error.status !== undefined ? error.message : "";
-  return html`<div class="callout alert st-error" role="alert">${icon("exclamation-circle")}<div>
-    <div class="title">${text}</div>${reason ? html`<div class="text">${reason}</div>` : ""}<div class="st-error-actions"><button type="button" class="btn small" data-retry>Erneut versuchen</button></div></div></div>`;
-}
-
 export async function render(view, route, app) {
   mount(view, skeleton("hero"));
   view.classList.add("st-prognose");
@@ -315,7 +308,7 @@ export async function render(view, route, app) {
     data = await api.get("/api/overview");
   } catch (error) {
     if (error?.cancelled) return null;
-    mount(view, html`${pageHeader({ title: "Prognose", back })}${errorNotice("Die Prognose konnte nicht geladen werden.", error)}`);
+    mount(view, html`${pageHeader({ title: "Prognose", back })}${errorCard("Die Prognose konnte nicht geladen werden.", error)}`);
     on(view, "click", "[data-retry]", () => app.refresh());
     return null;
   }

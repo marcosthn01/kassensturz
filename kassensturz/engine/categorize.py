@@ -25,12 +25,16 @@ _INCOME_LATE = [
     (r"erstattung|rueckerstattung|rueckzahlung|\brefund\b|storno|retoure|rueckueberweisung|\bguthaben\b|finanzamt|gutschrift aus", "erstattung"),
     (r"honorar|rechnung nr|rechnungsnr|provision|nebenjob|minijob|aushilfe|trinkgeld|kleinanzeigen|vinted|verkauf", "nebeneinkunft"),
 ]
+# A cash withdrawal: its category „Bargeldabhebung“ and its merchant „Geldautomat“ (never the bank, FR4-08).
+_WITHDRAWAL = r"bargeldauszahlung|geldautomat|\batm\b|barauszahlung|auszahlung ga\b|cash withdrawal|\bbargeld\b|\bga nr"
+_WITHDRAWAL_TEXT = re.compile(_WITHDRAWAL)
+WITHDRAWAL_MERCHANT = Merchant("Geldautomat", "geldautomat", "abhebung", None)
 _EXPENSE = [
     (r"kreditkartenabrechnung|visa-?abrechnung|kartenabrechnung|ausgleich kreditkarte|kreditkarten-?ausgleich", "kreditkartenabrechnung"),
     (r"\b(miete|kaltmiete|warmmiete|mietzahlung|wohnungsmiete|untermiete|garagenmiete|stellplatzmiete|miete\+nk)\b", "miete"),
     (r"nebenkosten|betriebskosten|hausgeld|heizkosten|nk-?abrechnung|muellabfuhr|abwasser", "nebenkosten"),
     (r"rundfunk", "rundfunk"),
-    (r"bargeldauszahlung|geldautomat|\batm\b|barauszahlung|auszahlung ga\b|cash withdrawal|\bbargeld\b|\bga nr", "abhebung"),
+    (_WITHDRAWAL, "abhebung"),
     (r"kontofuehrung|kontogebuehr|entgeltabschluss|abschluss per|kartenentgelt|jahresentgelt|auslandseinsatz|fremdwaehrungs|sollzins|ueberziehungszins|dispozins|kartenpreis|depotgebuehr|\bentgelt\b", "bankgebuehren"),
     (r"darlehen|kreditrate|\btilgung\b|ratenkredit|leasingrate", "kredit"),
     (r"einkommensteuer|kfz-?steuer|umsatzsteuer|steuernummer|steuer-?nr|vorauszahlung est", "steuern"),
@@ -163,6 +167,12 @@ def normalize_and_categorize(db: Database, *, only_new: bool = False) -> int:
             merchant = override_merchant(tx["merchant_override"])
         else:
             merchant = normalize_merchant(tx["counterparty"] or "", tx["purpose"] or "")
+            text = match_text(tx)
+            if tx["amount_cents"] < 0 and _WITHDRAWAL_TEXT.search(text) \
+                    and guess_category(tx["amount_cents"], merchant, text) == "abhebung":
+                # Cash from a machine: the bank that paid it out is the account, not a merchant (FR4-08). Only when
+                # the booking is a withdrawal by its text (a supermarket's cash-back keeps its brand).
+                merchant = WITHDRAWAL_MERCHANT
         # A merchant name is shown in many places: an IBAN in a text it came from never appears there in full.
         merchant = Merchant(strip_bidi(mask_ibans_in_text(merchant.name)), merchant.key, merchant.category, merchant.via)
         tx["merchant_key"] = merchant.key

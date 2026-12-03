@@ -17,7 +17,7 @@
 
 import { api, qs } from "../lib/api.js";
 import {
-  $, actionSheet, amountInput, avatar, busy, CHEVRON, chips, dateField, emptyState, fitMetas, html, icon, iconTile, mount, on, pageHeader,
+  $, actionSheet, amountInput, avatar, busy, CHEVRON, chips, dateField, emptyState, errorCard, fitMetas, html, icon, iconTile, mount, on, pageHeader,
   raw, searchField, segmented, sheet, showError, skeleton, submitState, toast,
 } from "../lib/dom.js";
 import { centsToInput, dateShortDE, eur, isoDate, parseEuro, parseISO, periodLabel, todayISO } from "../lib/format.js";
@@ -138,15 +138,6 @@ function calendarMonth(offset) {
   return { start: isoDate(new Date(now.getFullYear(), now.getMonth() + offset, 1)), end: isoDate(new Date(now.getFullYear(), now.getMonth() + offset + 1, 0)) };
 }
 
-/** The page's own error card with „Erneut versuchen" (data-bk-retry). Only our own German texts reach the screen. */
-function errorCard(error) {
-  return html`<div class="card bk-error" role="alert">
-    <p class="bk-error-title">${icon("exclamation-circle", { size: 20 })}<span>Buchungen konnten nicht geladen werden</span></p>
-    <p class="bk-error-text">${error?.message || "Unerwarteter Fehler. Versuch es gleich noch einmal."}</p>
-    <button type="button" class="btn small" data-bk-retry>Erneut versuchen</button>
-  </div>`;
-}
-
 // ---------------------------------------------------------------------------- page
 
 export async function render(view, route, app) {
@@ -185,8 +176,8 @@ export async function render(view, route, app) {
   } catch (error) {
     // QA-03: the accounts or categories did not load – the page keeps its own header and „Erneut versuchen".
     if (error?.cancelled) return null;
-    mount(view, html`${pageHeader({ title: "Buchungen", subtitle: SUBTITLE_EXPLAIN })}${errorCard(error)}`);
-    const off = on(view, "click", "[data-bk-retry]", (_event, button) => busy(button, () => app.refresh()));
+    mount(view, html`${pageHeader({ title: "Buchungen", subtitle: SUBTITLE_EXPLAIN })}${errorCard("Die Buchungen konnten nicht geladen werden.", error)}`);
+    const off = on(view, "click", "[data-retry]", (_event, button) => busy(button, () => app.refresh()));
     return () => off();
   }
 
@@ -339,7 +330,7 @@ export async function render(view, route, app) {
 
 
   function renderStatus() {
-    if (results.querySelector(".bk-error")) {
+    if (results.querySelector(".load-error")) {
       mount(status, "");
       return;
     }
@@ -453,7 +444,7 @@ export async function render(view, route, app) {
 
   function renderError(error) {
     results.classList.remove("is-stale");
-    mount(results, errorCard(error));
+    mount(results, errorCard("Die Buchungen konnten nicht geladen werden.", error));
     mount(status, "");
     mount(foot, "");
   }
@@ -867,7 +858,7 @@ export async function render(view, route, app) {
     update();
   }));
 
-  offs.push(on(view, "click", "[data-bk-retry]", () => load({ keep: true })));
+  offs.push(on(view, "click", "[data-retry]", () => load({ keep: true })));
   offs.push(on(view, "click", "[data-bk-more]", (_event, button) => loadMore(button)));
   offs.push(on(view, "click", "[data-tx]", (_event, row) => {
     const txId = Number(row.dataset.tx);

@@ -1,13 +1,11 @@
 /* Übersicht, Prognose and Hinweise (design-spec §5.2–§5.4).
    Tokens only, no hex colours, no px font sizes: this file only places the shared components. */
 
-/* ---------------- top of the Übersicht: security banner, error card ---------------- */
+/* ---------------- top of the Übersicht: security banner (the error card is errorCard() in lib/dom.js) ---------------- */
 .st-banners { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; }
 .st-banner .text + .text { margin-top: 4px; }
 .st-banner .st-fix { color: var(--ink); }
 .st-banner a.st-banner-link { margin-top: 10px; background: var(--surface); }
-.st-error { margin-top: 20px; }
-.st-error-actions { margin-top: 10px; }
 
 /* ---------------- two columns at >= 1000 px (§2.7: 7fr 5fr, gap 24) ---------------- */
 @media (min-width: 1000px) {

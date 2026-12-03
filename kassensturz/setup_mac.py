@@ -86,6 +86,10 @@ UPDATE_VERDICT_LOOK = ("Die Prüfung hat nichts Verbotenes gefunden; sieh dir di
 RESIDUAL_RISK = ("Kam es unerwartet, tippe nein: Ein Update kann auch vorbereiten, wer dein GitHub-Konto übernommen "
                  "hat. Aktiv wird es nur mit deinem ja.")
 CHANGES_NAME = "CHANGES.txt"
+# The update author's own text is framed as foreign and shown before the scan's report and verdict (SEC4-05): every
+# line behind „  │ “, so nothing in it can pose as the tool's own verdict.
+CHANGES_LEAD = "Text des Update-Autors zu {target} (nicht geprüft):"
+CHANGES_FRAME = "  │"
 CHANGES_LINES = 15
 CHANGES_WIDTH = 120
 CHANGES_MAX_BYTES = 16 * 1024
@@ -2548,18 +2552,20 @@ def run_update(ctx: Context, *, version: Optional[str] = None) -> int:
         report = update_scan.scan(stage, paths.program, target, current)
         update_scan.add_installed_guard_rails(report, paths.program, stage)
         ui.say("")
+        # The author's notes first, framed as foreign text; the report, the verdict and the question stay the last
+        # lines, so the notes can never stand between the report and the verdict (SEC4-05). A refused update: no notes.
+        notes = [] if report.refused else changes_preview(stage)
+        if notes:
+            ui.say(CHANGES_LEAD.format(target=target))
+            for line in notes:
+                ui.say(f"{CHANGES_FRAME} {line}" if line else CHANGES_FRAME)
+            ui.say("")
         ui.say(report.summary(verdict=False))
         if report.refused:
             shutil.rmtree(stage, ignore_errors=True)
             ui.say("Das Update ist abgelehnt. Deine installierte Version bleibt unverändert.")
             ui.say("Wenn du dieses Update nicht selbst veranlasst hast: prüfe dein GitHub-Konto.")
             return 2
-        notes = changes_preview(stage)
-        if notes:
-            ui.say(f"Neu in {target}:")
-            for line in notes:
-                ui.say(f"  {line}")
-            ui.say("")
         ui.say(UPDATE_VERDICT_LOOK if report.needs_attention else UPDATE_VERDICT)
         ui.say(RESIDUAL_RISK)
         if not ui.typed(f"Tippe ja, um {target} zu installieren (alles andere bricht ab): ", "ja"):

@@ -121,7 +121,8 @@ def test_a_lock_ends_a_fresh_step_up(api):
 
 
 def test_a_new_booking_takes_its_note(api):
-    account = api.post("/api/accounts", json={"name": "Bargeld", "type": "cash"}, headers=H).json()["id"]
+    # A manual account that is no cash book (the test's frozen today lies before the account's real creation day).
+    account = api.post("/api/accounts", json={"name": "Haushaltskasse", "type": "other"}, headers=H).json()["id"]
     created = api.post("/api/transactions", json={"account_id": account, "amount": "12,50", "direction": "out",
                                                   "note": "Geschenk für Lena"}, headers=H)
     assert created.status_code == 200

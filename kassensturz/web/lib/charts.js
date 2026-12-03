@@ -5,7 +5,7 @@
 // Labels and values in tooltips are written with textContent (they can come from bank data).
 
 import { esc, html, icon, raw } from "./dom.js";
-import { dateShortDE, eur, eurAxis, eurWhole, parseISO, todayISO, weekdayShort } from "./format.js";
+import { dateShortDE, eur, eurAxis, eurWhole, parseISO, sentence, todayISO, weekdayShort } from "./format.js";
 
 const SERIES = ["var(--series-1)", "var(--series-2)", "var(--series-3)", "var(--series-4)", "var(--series-5)", "var(--series-6)", "var(--series-7)", "var(--series-8)"];
 const CATEGORY_KEYS = ["wohnen", "lebensmittel", "essen", "mobilitaet", "shopping", "freizeit", "reisen", "versicherungen"];
@@ -194,11 +194,8 @@ function roundedBottom(x, y, w, h, r) {
 // carry the words, so every label is aria-hidden (W15).
 const textEl = (cls, x, y, anchor, text, extra = "") => `<text class="${cls}" x="${fmt(x)}" y="${fmt(y)}" text-anchor="${anchor}" aria-hidden="true"${extra}>${esc(text)}</text>`;
 
-/** „am 2. Jan." + „." → „am 2. Jan." (never „Jan.."): one sentence end. */
-export function sentence(text) {
-  const t = String(text ?? "").trim();
-  return t ? `${t.replace(/[.\s]+$/, "")}.` : "";
-}
+/** compat: „am 2. Jan." + „." → „am 2. Jan." (never „Jan.."): one sentence end, now in format.js (PH-08). */
+export { sentence };
 
 /** Estimated box of a caption at (x, y) (baseline), about 12 px high. */
 function textBox(x, y, text, anchor, bold = false) {
@@ -297,7 +294,7 @@ export function lineChart(element, options = {}) {
       hi = Math.max(...ticksY);
     }
     const tickText = axisFormat(ticksY);
-    const band = compact ? 0 : Math.min(76, Math.max(44, Math.max(...ticksY.map((t) => captionWidth(tickText(t)))) + 10));
+    const band = compact ? 0 : Math.min(Math.round(width * 0.4), Math.max(44, Math.max(...ticksY.map((t) => captionWidth(tickText(t)))) + 10));
     const xBand = compact ? 0 : 22;
     const top = compact ? 6 : 10;
     const plotW = width - band - (compact ? 0 : 6);
@@ -316,7 +313,9 @@ export function lineChart(element, options = {}) {
     }
     const line = points.map((p, i) => `${i ? "L" : "M"}${fmt(x(i))},${fmt(y(p.y))}`).join("");
     const baseY = top + plotH;
-    if (!compact) svg += `<path class="area" d="${line}L${fmt(x(points.length - 1))},${fmt(baseY)}L${fmt(x(0))},${fmt(baseY)}Z" fill="${color}"/>`;
+    // The fill hangs from the 0 € line when the domain crosses zero (FR4-07), else from the plot's bottom.
+    const areaY = lo < 0 && hi > 0 ? Math.min(baseY, Math.max(top, y(0))) : baseY;
+    if (!compact) svg += `<path class="area" d="${line}L${fmt(x(points.length - 1))},${fmt(areaY)}L${fmt(x(0))},${fmt(areaY)}Z" fill="${color}"/>`;
     /** The line's y at plot x (linear between points). */
     const lineY = (px) => {
       if (points.length === 1) return y(points[0].y);
@@ -398,8 +397,20 @@ export function lineChart(element, options = {}) {
         const left = anchor === "start" ? lx : anchor === "end" ? lx - w : lx - w / 2;
         return { anchor, text, lx, left, right: left + w };
       });
-      const kept = labels.length === 3 && (labels[1].left < labels[0].right + 8 || labels[1].right > labels[2].left - 8)
+      let kept = labels.length === 3 && (labels[1].left < labels[0].right + 8 || labels[1].right > labels[2].left - 8)
         ? [labels[0], labels[2]] : labels;
+      // At large text the last date („heute") would run into the lowest € label: leave the date out then (PH-04).
+      // Both boxes are estimated with captionWidth and the caption's size (12 px at the default text size).
+      const size = rootFontPx() * 0.706;
+      const capBox = (bx, by, text, anchor) => {
+        const w = captionWidth(text);
+        const left = anchor === "start" ? bx : anchor === "end" ? bx - w : bx - w / 2;
+        return { left, right: left + w, top: by - size * 0.8, bottom: by + size * 0.25 };
+      };
+      const lowest = Math.min(...ticksY);
+      const lowBox = capBox(width, y(lowest) + 4, tickText(lowest), "end");
+      const lastLabel = kept[kept.length - 1];
+      if (kept.length > 1 && overlaps(capBox(lastLabel.lx, height - 6, lastLabel.text, lastLabel.anchor), lowBox)) kept = kept.slice(0, -1);
       for (const l of kept) svg += textEl("tick-label x", l.lx, height - 6, l.anchor, l.text);
     }
     svg += `<line class="crosshair" x1="0" x2="0" y1="${fmt(top)}" y2="${fmt(baseY)}" visibility="hidden"/>`;
@@ -578,7 +589,7 @@ export function columnChart(element, options = {}) {
     const topValue = maxValue > 0 ? niceCeil(maxValue) : minValue < 0 ? 0 : 10000;
     const bottomValue = minValue < 0 ? -niceCeil(-minValue) : 0;
     const tickText = axisFormat([bottomValue, topValue]);
-    const band = Math.min(64, Math.max(40, captionWidth(tickText(topValue)) + 8));
+    const band = Math.min(Math.round(width * 0.4), Math.max(40, captionWidth(tickText(topValue)) + 8));
     const labelBand = 22;
     const top = 20;
     const plotW = width - band;
@@ -672,8 +683,13 @@ export function columnChart(element, options = {}) {
   observe(element, draw);
 }
 
-/** compat: grouped columns for 2+ series (e.g. Einnahmen / Ausgaben), with a 2 px gap and legend. */
-function groupedColumns(element, { data = [], series = [], height = 200, selected = null, onSelect = null, format = eur }) {
+/**
+ * compat: grouped columns for 2+ series (e.g. Einnahmen / Ausgaben), with a 2 px gap and legend.
+ * axis (an element, PH-03): the € tick labels go into it as their own small SVG of the band's width, so they stay
+ * in sight while the columns scroll; the chart's grid lines then run across its full width. A data item with
+ * `running` (FR4-04) draws lighter and says „läuft noch" in its tooltip and name.
+ */
+function groupedColumns(element, { data = [], series = [], height = 200, selected = null, onSelect = null, format = eur, axis = null }) {
   element.classList.add("chart", "column-chart");
   element.setAttribute("role", "group");
   const draw = () => {
@@ -685,18 +701,26 @@ function groupedColumns(element, { data = [], series = [], height = 200, selecte
     const lo = Math.min(...ticksY);
     const hi = Math.max(...ticksY);
     const tickText = axisFormat(ticksY);
-    const band = Math.min(70, Math.max(40, Math.max(...ticksY.map((t) => captionWidth(tickText(t)))) + 8));
+    // A 200 % caption gets its room (PH-04): the band grows up to 40 % of the width.
+    const band = Math.min(Math.round(width * 0.4), Math.max(40, Math.max(...ticksY.map((t) => captionWidth(tickText(t)))) + 8));
     const top = 10;
-    const plotW = width - band;
+    const outside = axis instanceof Element;
+    const plotW = outside ? width : width - band;
     const plotH = height - top - 22;
     const y = (v) => top + plotH - ((v - lo) / (hi - lo || 1)) * plotH;
     const slot = plotW / Math.max(1, data.length);
     const barW = Math.max(3, Math.min(24, (slot * 0.7 - 2 * (series.length - 1)) / series.length));
     const groupW = barW * series.length + 2 * (series.length - 1);
     let svg = "";
+    let axisSvg = "";
     for (const t of ticksY) {
       svg += `<line class="${t === 0 ? "axis-line" : "grid-line"}" x1="0" x2="${fmt(plotW)}" y1="${fmt(y(t))}" y2="${fmt(y(t))}"/>`;
-      svg += textEl("tick-label", width, y(t) + 4, "end", tickText(t));
+      if (outside) axisSvg += textEl("tick-label", band - 2, y(t) + 4, "end", tickText(t));
+      else svg += textEl("tick-label", width, y(t) + 4, "end", tickText(t));
+    }
+    if (outside) {
+      axis.style.width = `${band}px`;
+      axis.innerHTML = `<svg class="chart-axis" viewBox="0 0 ${fmt(band)} ${height}" width="${fmt(band)}" height="${height}" aria-hidden="true" focusable="false">${axisSvg}</svg>`;
     }
     const labelStep = Math.ceil(data.length / Math.max(1, Math.floor(plotW / 44)));
     data.forEach((d, i) => {
@@ -708,10 +732,10 @@ function groupedColumns(element, { data = [], series = [], height = 200, selecte
         const base = y(0);
         const h = Math.abs(y(value) - base);
         const path = value >= 0 ? roundedTop(bx, base - h, barW, h, 4) : roundedBottom(bx, base, barW, h, 4);
-        if (path) svg += `<path d="${path}" fill="${safeColor(s.color)}"/>`;
+        if (path) svg += `<path${d.running ? ' class="running" fill-opacity="0.45"' : ""} d="${path}" fill="${safeColor(s.color)}"/>`;
       });
       if ((data.length - 1 - i) % labelStep === 0) svg += textEl(`tick-label x ${selected === i ? "sel" : ""}`, slot * i + slot / 2, height - 6, "middle", d.label);
-      svg += `<rect class="hit${onSelect ? " pick" : ""}" data-i="${i}" x="${fmt(slot * i)}" y="0" width="${fmt(slot)}" height="${height}" tabindex="0" role="${onSelect ? "button" : "img"}" aria-label="${esc(`${d.title || d.label}: ${series.map((s) => `${s.name} ${format(Number(d.values?.[s.key]) || 0)}`).join(", ")}`)}"/>`;
+      svg += `<rect class="hit${onSelect ? " pick" : ""}" data-i="${i}" x="${fmt(slot * i)}" y="0" width="${fmt(slot)}" height="${height}" tabindex="0" role="${onSelect ? "button" : "img"}" aria-label="${esc(`${d.title || d.label}: ${series.map((s) => `${s.name} ${format(Number(d.values?.[s.key]) || 0)}`).join(", ")}${d.running ? ", läuft noch" : ""}`)}"/>`;
     });
     element.innerHTML = `<svg viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" preserveAspectRatio="none">${svg}</svg>`;
     const tip = tooltip(element);
@@ -723,6 +747,7 @@ function groupedColumns(element, { data = [], series = [], height = 200, selecte
         const scale = svgEl.getBoundingClientRect().width / width || 1;
         const rows = series.map((s) => ({ name: s.name, value: format(Number(d.values?.[s.key]) || 0), key: s.color }));
         if (d.extra) rows.push({ name: d.extra, muted: true });
+        if (d.running) rows.push({ name: "läuft noch", muted: true });
         tip.show({ label: d.title || d.label, rows }, (slot * i + slot / 2) * scale, top * scale + 20);
       };
       hit.addEventListener("pointerenter", show);

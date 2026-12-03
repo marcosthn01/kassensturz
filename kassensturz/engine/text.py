@@ -248,7 +248,9 @@ ACCOUNT_NAME_MAX = 60
 def account_label(name: Optional[str], limit: int = ACCOUNT_NAME_MAX) -> str:
     """An account name as it may be stored and shown (security-model §3.23): every IBAN masked, no direction
     marks, one line, at most `limit` characters, a longer name cut at a word boundary with „…“."""
-    text = squash(strip_bidi(mask_ibans_in_text("".join(ch if ch.isprintable() else " " for ch in str(name or "")))))
+    # Squash first, then mask: an IBAN split by invisible characters is whole again before it is masked (SEC4-06).
+    text = squash(strip_bidi("".join(ch if ch.isprintable() else " " for ch in str(name or ""))))
+    text = squash(mask_ibans_in_text(text))
     if len(text) <= limit:
         return text
     cut = text[: limit - 1]

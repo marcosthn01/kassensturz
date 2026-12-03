@@ -148,8 +148,11 @@
 .ms-check .cmd-text { font: var(--t-footnote); font-family: var(--font-mono); letter-spacing: 0; }
 .ms-check-links { display: flex; flex-wrap: wrap; align-items: center; gap: 0 16px; margin: 2px 0 -4px -8px; }
 .ms-check-links .btn.plain { min-height: 44px; margin: 0; font: var(--t-subhead); letter-spacing: var(--ls-subhead); }
-.ms-details-btn::after { content: "›"; margin-left: 6px; display: inline-block; transition: transform 0.2s; }
-.ms-details-btn[aria-expanded="true"]::after { transform: rotate(90deg); }
+/* FR4-14: „Details" opens in place – the disclosure's chevron-down, 4 px after the word, turned when open */
+.ms-check-links .btn.plain.ms-details-btn { gap: 4px; }
+.ms-details-chev { flex: none; transition: transform var(--dur-base) var(--ease-spring); }
+.ms-details-btn[aria-expanded="true"] .ms-details-chev { transform: rotate(180deg); }
+@media (prefers-reduced-motion: reduce) { .ms-details-chev { transition: none; } }
 .ms-details-text {
   display: block; margin: 0 0 8px; font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--ink-2);
   overflow-wrap: anywhere; hyphens: manual;

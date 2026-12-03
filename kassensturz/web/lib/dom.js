@@ -8,7 +8,7 @@
 // Feather Contributors (Cole Bemis) 2013-2022. Full text: lib/LICENSE-lucide.txt.
 // Nothing is loaded from anywhere else: no CDN, no icon font, no SF Symbols.
 
-import { dateShortDE, eur, eurParts, eurSpoken, weekdayShort } from "./format.js";
+import { dateShortDE, eur, eurParts, eurSpoken, sentence, weekdayShort } from "./format.js";
 
 const ESCAPES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 
@@ -565,8 +565,8 @@ export function segmented({ name, options = [], value, label = "", fit = false, 
   const style = fit ? `--n: ${options.length}; --i: ${index}; --chars: ${chars}` : `--n: ${options.length}; --i: ${index}`;
   const tabs = Boolean(panel);
   const item = (o, i) => (tabs
-    ? html`<button type="button" role="tab" aria-selected="${i === index ? "true" : "false"}" aria-controls="${panel}" tabindex="${i === index ? 0 : -1}" data-value="${o.value}">${o.label}</button>`
-    : html`<button type="button" role="radio" aria-checked="${i === index ? "true" : "false"}" tabindex="${i === index ? 0 : -1}" data-value="${o.value}">${o.label}</button>`);
+    ? html`<button type="button" role="tab" aria-selected="${i === index ? "true" : "false"}" aria-controls="${panel}" tabindex="${i === index ? 0 : -1}" data-value="${o.value}"><span class="seg-label">${o.label}</span></button>`
+    : html`<button type="button" role="radio" aria-checked="${i === index ? "true" : "false"}" tabindex="${i === index ? 0 : -1}" data-value="${o.value}"><span class="seg-label">${o.label}</span></button>`);
   return html`<div class="segmented${fit ? " fit" : ""}" role="${tabs ? "tablist" : "radiogroup"}" aria-label="${label}" data-seg="${name}" style="${style}">
     <span class="seg-thumb" aria-hidden="true"></span>
     ${options.map(item)}
@@ -782,6 +782,22 @@ installBehaviour();
 
 let openMenu = null;
 
+/**
+ * The safe-area insets (notch, home indicator) in px, read with a hidden probe once per viewport size (PH-05).
+ */
+let safeInsets = null;
+export function safeAreaInsets() {
+  const key = `${window.innerWidth}x${window.innerHeight}`;
+  if (safeInsets?.key === key) return safeInsets;
+  const probe = document.createElement("div");
+  probe.style.cssText = "position:fixed;top:0;left:0;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)";
+  document.body.append(probe);
+  const style = getComputedStyle(probe);
+  safeInsets = { key, top: parseFloat(style.paddingTop) || 0, bottom: parseFloat(style.paddingBottom) || 0 };
+  probe.remove();
+  return safeInsets;
+}
+
 /** Close an open popover menu (resolves it with undefined). */
 export function closeMenus() {
   openMenu?.(undefined);
@@ -811,13 +827,31 @@ export function menu(anchorEl, items = [], { label = "" } = {}) {
     const vw = document.documentElement.clientWidth;
     const vh = window.innerHeight;
     let left = Math.min(Math.max(16, box.left), vw - width - 16);
+    // PH-05: inside the safe areas (8 px from the notch and the home indicator); below the anchor, else above it;
+    // when it fits on neither side, on the side with more room, as high as that room (the popover scrolls) –
+    // never over its own anchor.
+    const safe = safeAreaInsets();
+    const minTop = safe.top + 8;
+    const maxBottom = vh - safe.bottom - 8;
+    const below = maxBottom - (box.bottom + 6);
+    const above = box.top - 6 - minTop;
     let top = box.bottom + 6;
     let originY = "top";
-    if (top + height > vh - 16 && box.top - height - 6 > 16) {
-      top = box.top - height - 6;
+    let shown = height;
+    if (height <= below) top = box.bottom + 6;
+    else if (height <= above) {
+      top = box.top - 6 - height;
       originY = "bottom";
+    } else if (Math.max(below, above) >= 88) {
+      shown = Math.floor(Math.max(below, above));
+      pop.style.maxHeight = `${shown}px`;
+      if (below >= above) top = box.bottom + 6;
+      else {
+        top = box.top - 6 - shown;
+        originY = "bottom";
+      }
     }
-    top = Math.max(16, Math.min(top, vh - height - 16));
+    top = Math.max(minTop, Math.min(top, maxBottom - shown));
     left = Math.max(16, left);
     pop.style.left = `${left}px`;
     pop.style.top = `${top}px`;
@@ -1358,6 +1392,9 @@ export function submitState(button, { busy: saving = false, ready = true } = {})
   if (!button) return;
   button.disabled = Boolean(saving);
   button.classList.toggle("is-incomplete", !ready);
+  // PH-09: VoiceOver hears the dimmed state too; aria-disabled keeps the button focusable and tappable
+  if (ready) button.removeAttribute("aria-disabled");
+  else button.setAttribute("aria-disabled", "true");
 }
 
 /**
@@ -1403,6 +1440,7 @@ export async function busy(button, action) {
   button.setAttribute("aria-busy", "true");
   button.classList.add("loading");
   const hadAria = button.getAttribute("aria-disabled");
+  const wasIncomplete = button.classList.contains("is-incomplete");
   button.setAttribute("aria-disabled", "true");
   button.addEventListener("click", swallowClick, true);
   try {
@@ -1415,7 +1453,11 @@ export async function busy(button, action) {
     button.removeAttribute("aria-busy");
     button.classList.remove("loading");
     button.removeEventListener("click", swallowClick, true);
-    if (hadAria === null) button.removeAttribute("aria-disabled");
+    // A dimmed „Sichern" (submitState, PH-09) owns its aria-disabled: it follows the form's state of now.
+    if (wasIncomplete || button.classList.contains("is-incomplete")) {
+      if (button.classList.contains("is-incomplete")) button.setAttribute("aria-disabled", "true");
+      else button.removeAttribute("aria-disabled");
+    } else if (hadAria === null) button.removeAttribute("aria-disabled");
     else button.setAttribute("aria-disabled", hadAria);
     button.style.minWidth = lockWidth;
     busyDepth = Math.max(0, busyDepth - 1);
@@ -1635,6 +1677,21 @@ export function focusTitle(root) {
 }
 
 // ---------------------------------------------------------------------------- empty, skeleton
+
+/**
+ * The one card for a page that could not load (FR4-10): a red icon and the title (one sentence, always ending in
+ * „."), the reason (the German text of an ApiError with a status, else „Bitte versuch es gleich noch einmal.") and
+ * „Erneut versuchen" (data-retry: each page listens to [data-retry]). Only our own German texts reach the screen.
+ */
+export function errorCard(title, error) {
+  const reason = error && error.status !== undefined && typeof error.message === "string" && error.message.trim()
+    ? error.message : "Bitte versuch es gleich noch einmal.";
+  return html`<div class="card load-error" role="alert">
+    <p class="load-error-title">${icon("exclamation-circle", { size: 20 })}<span>${sentence(title)}</span></p>
+    <p class="load-error-text">${reason}</p>
+    <button type="button" class="btn small" data-retry>${icon("refresh", { size: 16 })}Erneut versuchen</button>
+  </div>`;
+}
 
 /**
  * Empty state (§4.17): emptyState({icon, title, text, action, level}); action is markup or

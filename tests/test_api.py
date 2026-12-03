@@ -82,7 +82,8 @@ def test_csv_export_neutralises_formulas(client):
     from kassensturz import export
 
     client.post("/api/auth/setup", json={"password": "lang-genug-1"}, headers=H)
-    account = client.post("/api/accounts", json={"name": "Bargeld", "type": "cash"}, headers=H).json()["id"]
+    # A manual account that is no cash book: a cash book takes no booking from before its first day (RN4-03).
+    account = client.post("/api/accounts", json={"name": "Haushaltskasse", "type": "other"}, headers=H).json()["id"]
     client.post("/api/transactions", json={"account_id": account, "amount": "1,00", "date": "2026-11-01",
                                            "counterparty": '=HYPERLINK("https://evil.example")'}, headers=H)
     # No export over the network any more (security-model §3.13); only `kassensturz export` in the Terminal.

@@ -30,6 +30,8 @@ NOT_AMOUNTS = ("In der Spalte für den Betrag stehen keine Beträge. Bitte die O
                "wählen, nicht eine in Excel oder Numbers gespeicherte.")
 MAX_FIELD = 2000
 MAX_AMOUNT_CENTS = 10_000_000 * 100  # 10 Mio €: no booking of a private account; a misread column
+# A balance above MAX_AMOUNT_CENTS is ignored like an empty cell (SEC4-03, api-contract §3.15).
+IMPLAUSIBLE_BALANCE = "Ein Kontostand in der Datei ist unplausibel und wurde nicht übernommen."
 IBAN_PATTERN = re.compile(r"\b([A-Z]{2}\d{2}(?:\s?[A-Z0-9]){10,30})\b")
 
 
@@ -797,7 +799,8 @@ def _finanzguru(rows: list[list[str]], start: int) -> list[ParsedFile]:
             iban = reference if re.fullmatch(r"[A-Z]{2}\d{2}[A-Z0-9]{10,30}", reference) else None
             part = parts[reference] = ParsedFile("finanzguru", FINANZGURU_LABEL, account_type=kind, iban=iban,
                                                  name=name or None, bank=_finanzguru_bank(name))
-            if iban is None:
+            if iban is None and kind == "credit":
+                # Only a card is keyed by its last four digits; a Girokonto/Tagesgeld without IBAN by its name (SEC4-01).
                 part.card_last4 = _last4(reference)
         transfer = fold(_cell(row, col["analyse-umbuchung"])) == "ja"
         counter_iban = normalize_iban(_cell(row, col["iban beguenstigter/auftraggeber"]))
@@ -814,6 +817,11 @@ def _finanzguru(rows: list[list[str]], start: int) -> list[ParsedFile]:
             "status": "booked",
         })
         balance = parse_amount(_cell(row, col["kontostand"])) if _cell(row, col["kontostand"]) else None
+        if balance is not None and abs(balance) > MAX_AMOUNT_CENTS:
+            # An absurd Kontostand counts like an empty cell (SEC4-03).
+            balance = None
+            if IMPLAUSIBLE_BALANCE not in part.warnings:
+                part.warnings.append(IMPLAUSIBLE_BALANCE)
         # The newest row of the account that has a Kontostand (the first one of that day in the file's order).
         if balance is not None and (reference not in newest or day > newest[reference][0]):
             newest[reference] = (day, balance)
@@ -851,6 +859,11 @@ def _finish(parsed: ParsedFile, lost: int) -> ParsedFile:
         parsed.name = "Kreditkarte"
     if parsed.card and not parsed.card_last4:
         parsed.card_last4 = _last4(parsed.card)
+    if parsed.balance_cents is not None and abs(parsed.balance_cents) > MAX_AMOUNT_CENTS:
+        # A misread or absurd balance never reaches an account (SEC4-03).
+        parsed.balance_cents, parsed.balance_date = None, None
+        if IMPLAUSIBLE_BALANCE not in parsed.warnings:
+            parsed.warnings.append(IMPLAUSIBLE_BALANCE)
     for tx in parsed.transactions:
         tx["counterparty"] = squash(tx.get("counterparty"))
         tx["purpose"] = squash(tx.get("purpose"))

@@ -514,26 +514,51 @@ function errorView(view, route, error) {
  * The ‹ back bar of a detail page gets the bar material as soon as anything scrolls under it (iOS,
  * W09): `.is-scrolled` while scrollY > 0. One passive listener for the whole app.
  */
+let headerCheck = null;
+
 function markScrolled() {
   const navbar = document.querySelector("#view [data-navbar]");
   navbar?.classList.toggle("is-scrolled", window.scrollY > 0);
+  headerCheck?.();
 }
 
 /** Compact nav bar: stuck once the title sentinel scrolls under it (§4.4). */
 function wireHeader(view) {
   headerObserver?.disconnect();
   headerObserver = null;
+  if (view.id === "view") headerCheck = null;
   const navbar = view.querySelector("[data-navbar]");
   view.classList.toggle("detail", Boolean(navbar?.classList.contains("detail")));
   if (view.id === "view") markScrolled();
   const sentinel = view.querySelector(".title-sentinel");
   if (!navbar || !sentinel || !("IntersectionObserver" in window)) return;
   const height = Math.round(navbar.getBoundingClientRect().height) || 44;
+  // PH-13: a short page cannot scroll its sentinel under the bar – it is stuck as well once half of the large
+  // title lies under the bar, or the page is scrolled to its end with the title's top under the bar (no ghost
+  // title behind the material, the compact title appears).
+  const large = view.id === "view" ? view.querySelector(".large-title") : null;
+  let passed = false;
+  const check = () => {
+    if (!navbar.isConnected) return;
+    let stuck = passed;
+    if (!stuck && large?.isConnected && window.scrollY > 0) {
+      const bar = navbar.getBoundingClientRect().bottom;
+      const title = large.getBoundingClientRect();
+      const under = Math.min(title.bottom, bar) - title.top;
+      const atEnd = window.scrollY >= document.documentElement.scrollHeight - window.innerHeight - 1;
+      stuck = title.height > 0 && (under >= title.height / 2 || (atEnd && title.top < bar));
+    }
+    navbar.classList.toggle("is-stuck", stuck);
+  };
   headerObserver = new IntersectionObserver(
-    ([entry]) => navbar.classList.toggle("is-stuck", !entry.isIntersecting && entry.boundingClientRect.top < height),
+    ([entry]) => {
+      passed = !entry.isIntersecting && entry.boundingClientRect.top < height;
+      check();
+    },
     { rootMargin: `-${height}px 0px 0px 0px`, threshold: [0, 1] },
   );
   headerObserver.observe(sentinel);
+  if (large) headerCheck = check;
 }
 
 /** Legacy pages (no pageHeader yet) still get the gear, or „Fertig" in the settings modal. */
@@ -885,7 +910,8 @@ async function maybeWelcome() {
 // full-screen „Mac nicht erreichbar". It taps the page's own „Erneut versuchen" (a script click is no activity
 // of the owner, so it never keeps the session awake), and never while a sheet is open.
 const NOTICE_RETRY_MS = 30000;
-const RETRY_BUTTONS = "[data-retry], [data-shell-retry], [data-bk-retry], [data-action=bu-retry], [data-action=vt-retry]";
+// Every page's load error is errorCard() from lib/dom.js (FR4-10): one [data-retry] everywhere.
+const RETRY_BUTTONS = "[data-retry], [data-shell-retry]";
 
 function retryOfflineNotice() {
   if (mode !== "shell" || document.visibilityState === "hidden") return;
