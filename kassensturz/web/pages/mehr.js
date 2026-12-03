@@ -493,7 +493,9 @@ async function renderKategorien(view, route, app) {
     const sub = $(".subtitle", view);
     if (sub) sub.textContent = subtitle();
     const ruleTab = $('[data-seg="ms-kr"] > button[data-value="regeln"]', view);
-    if (ruleTab) ruleTab.textContent = rules.length ? `Regeln ${count(rules.length)}` : "Regeln";
+    // PH-01: the label span stays (it carries the ellipsis at large text)
+    const ruleLabel = ruleTab?.querySelector(".seg-label") || ruleTab;
+    if (ruleLabel) ruleLabel.textContent = rules.length ? `Regeln ${count(rules.length)}` : "Regeln";
   };
   paint();
 

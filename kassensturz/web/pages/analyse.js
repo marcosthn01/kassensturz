@@ -16,7 +16,7 @@ import {
   avatar, busy, CHEVRON, demoAllowed, disclosure, emptyState, errorCard, fitAmounts, group, hero, html, icon, iconTile, mount, on, pageHeader, row, section, segmented, sheet,
   showError, skeleton, tag, toast,
 } from "../lib/dom.js";
-import { dateShortDE, eur, eurWhole, isoDate, MONTHS, pct, pctWords, periodLabel, timeHM, todayISO } from "../lib/format.js";
+import { dateShortDE, eur, eurWhole, isoDate, MONTHS, pct, pctWords, periodLabel, rangeEnds, timeHM, todayISO } from "../lib/format.js";
 import { accountMenu, accounts, budgetSummaryRow, budgetTotal, budgetWords, categories, openTransaction, txRow } from "../lib/shared.js";
 
 export const css = "analyse";
@@ -268,7 +268,7 @@ function reviewRow(c) {
 function overviewHero(c) {
   const r = c.r;
   const n = Number(r.history_periods) || 0;
-  const label = r.running ? `Ausgegeben seit ${dateShortDE(r.start)}` : `Ausgegeben vom ${dateShortDE(r.start)} bis ${dateShortDE(r.end)}`;
+  const label = r.running ? `Ausgegeben seit ${dateShortDE(r.start)}` : `Ausgegeben vom ${rangeEnds(r.start, r.end).join(" bis ")}`;
   let explain;
   if (n < 2) explain = `Für einen Vergleich fehlt noch Verlauf – nach dem ersten vollen ${c.words.one} geht es los.`;
   // Running period (api-contract §3.5): flexible spending is compared „bis zum gleichen Tag", contract
@@ -293,6 +293,17 @@ function overviewHero(c) {
  * (api-contract §3.5, ST-04): plus what came in from them (`transfers_in`), minus what went out to them
  * (`transfers_out`) – so the joint account does not look like a loss, nor the private accounts like a gain.
  */
+/** Cents rounded to whole euros (PH-07, V4-web-04: also the Bilanz tile of „Ausgaben“, so a Gehaltsmonat reads the same on both pages): each shown amount is a whole euro, so the Bilanz adds them. */
+export const wholeCents = (v) => Math.round((Number(v) || 0) / 100) * 100;
+
+/**
+ * The Bilanz as it is shown (PH-07): whole Rein − whole Raus (+ the scoped own-account part, 0 unscoped), so
+ * every row and tile reads Rein − Raus = Bilanz to the euro („5.277 € − 3.218 € = 2.059 €").
+ */
+export function shownBilanz({ income = 0, expenses = 0, left = 0 } = {}) {
+  return wholeCents(income) - wholeCents(expenses) + wholeCents(left - income + expenses);
+}
+
 export function bilanzOf(r, scoped) {
   const income = isCents(r.income) ? r.income : 0;
   const expenses = isCents(r.expenses) ? r.expenses : 0;
@@ -322,7 +333,8 @@ function overviewTiles(c) {
   const income = isCents(r.income) ? r.income : 0;
   const scoped = Boolean(c.scope);
   const own = ownAccountsTile(r, scoped);
-  const left = bilanzOf(r, scoped);
+  // V4-web-04: the Bilanz as „Rein und raus" shows it (whole Rein − whole Raus …), the same euro on both pages.
+  const left = shownBilanz({ income, expenses: isCents(r.expenses) ? r.expenses : 0, left: bilanzOf(r, scoped) });
   const saved = isCents(r.saved) ? r.saved : 0;
   let leftDelta = null;
   if (left < 0) leftDelta = { dir: "up", good: false, alert: true, text: "mehr ausgegeben als eingenommen" };
@@ -898,7 +910,7 @@ async function renderOverview(view, route, app) {
 function categoryHero(c) {
   const { data, cat, period, words } = c;
   const verb = c.income ? "Eingenommen" : "Ausgegeben";
-  const label = period.running ? `${verb} seit ${dateShortDE(period.start)}` : `${verb} vom ${dateShortDE(period.start)} bis ${dateShortDE(period.end)}`;
+  const label = period.running ? `${verb} seit ${dateShortDE(period.start)}` : `${verb} vom ${rangeEnds(period.start, period.end).join(" bis ")}`;
   const typical = isCents(data.typical) ? data.typical : null;
   const total = isCents(data.current_total) ? data.current_total : 0;
   let explain;

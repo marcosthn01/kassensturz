@@ -388,6 +388,36 @@ const closeSheets = async (page) => {
     });
     check("year_axis_beside_the_scroller", year4.axisTicks >= 2 && year4.inChart === 0 && year4.axisOutside && year4.axisStays && year4.fade
       && /^12 \S+ · wische für frühere, tippe einen\san$/.test(year4.sub), year4);
+    // Round 4 fix 2 (PH-03): a real touch swipe that starts on the chart scrolls it (touch-action pan-x pan-y).
+    const swipeChart = async (scope) => {
+      await page.locator(`${scope} [data-chart-scroll]`).first().scrollIntoViewIfNeeded();
+      await page.waitForTimeout(200);
+      const box = await page.locator(`${scope} [data-chart-scroll]`).first().boundingBox();
+      const state = () => page.evaluate((sel) => {
+        const sc = document.querySelector(`${sel} [data-chart-scroll]`);
+        const ax = document.querySelector("[data-an-year-axis]")?.getBoundingClientRect();
+        return { left: Math.round(sc.scrollLeft), more: sc.classList.contains("has-more"), axis: ax ? Math.round(ax.left) : null };
+      }, scope);
+      const before = await state();
+      const cdp = await context.newCDPSession(page);
+      const y = Math.round(box.y + Math.min(90, box.height / 2));
+      for (let k = 0; k < 3; k++) {
+        let x = Math.round(box.x + 30);
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+        for (let i = 0; i < 12; i++) {
+          x += 18;
+          await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y }] });
+          await page.waitForTimeout(16);
+        }
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await page.waitForTimeout(500);
+      }
+      await cdp.detach().catch(() => {});
+      return { before, after: await state(), hash: await page.evaluate(() => location.hash) };
+    };
+    const swiped = await swipeChart(".an-year-card");
+    check("year_chart_touch_swipe", swiped.before.left > 0 && swiped.after.left === 0 && !swiped.after.more && swiped.after.axis === swiped.before.axis
+      && /^#\/ausgaben\/jahr/.test(swiped.hash), swiped);
     check("year_running_period_lighter", !year4.running || (year4.lighter === 2 && /, läuft noch$/.test(year4.lastHit) && !/\(läuft noch\)/.test(year4.lastHit)), year4);
     check("year_table_adds_up", year4.rows === 12 && year4.bad.length === 0, year4);
     const catId = await page.evaluate(async () => {

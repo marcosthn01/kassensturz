@@ -14,7 +14,7 @@ import { columnChart, legend, tableView } from "../lib/charts.js";
 import { busy, emptyState, errorCard, fitAmounts, html, mount, on, pageHeader, skeleton } from "../lib/dom.js";
 import { eurWhole, periodLabel, sentence } from "../lib/format.js";
 import { accounts } from "../lib/shared.js";
-import { bilanzOf, isCents, list, MONTH_RE, monthName, periodWords, scopeSentence, tile, validScope } from "./analyse.js";
+import { bilanzOf, isCents, list, MONTH_RE, monthName, periodWords, scopeSentence, shownBilanz, tile, validScope, wholeCents } from "./analyse.js";
 
 export const css = "analyse";
 export const shell = 2;
@@ -31,17 +31,6 @@ export function yearRows(trend, scoped) {
   return list(trend)
     .filter((t) => t && Number.isInteger(t.offset) && isCents(t.expenses) && MONTH_RE.test(t.label_month || ""))
     .map((t) => ({ ...t, income: isCents(t.income) ? t.income : 0, left: bilanzOf(t, scoped) }));
-}
-
-/** Cents rounded to whole euros (PH-07): each shown amount is a whole euro, so the Bilanz adds them. */
-export const wholeCents = (v) => Math.round((Number(v) || 0) / 100) * 100;
-
-/**
- * The Bilanz as it is shown (PH-07): whole Rein − whole Raus (+ the scoped own-account part, 0 unscoped), so
- * every row and tile reads Rein − Raus = Bilanz to the euro („5.277 € − 3.218 € = 2.059 €").
- */
-export function shownBilanz({ income = 0, expenses = 0, left = 0 } = {}) {
-  return wholeCents(income) - wholeCents(expenses) + wholeCents(left - income + expenses);
 }
 
 /** Totals of the periods shown: {income, expenses, left}. */
@@ -79,7 +68,7 @@ export async function render(view, route, app) {
     ]);
   } catch (error) {
     if (error?.cancelled) return null;
-    mount(view, html`${pageHeader({ title, back: back(wanted) })}${errorCard("Der Überblick konnte nicht geladen werden.", error)}`);
+    mount(view, html`${pageHeader({ title, back: back(wanted) })}${errorCard("„Rein und raus“ konnte nicht geladen werden.", error)}`);
     on(view, "click", "[data-retry]", (_e, button) => busy(button, () => app.refresh()));
     return null;
   }
@@ -102,23 +91,27 @@ export async function render(view, route, app) {
   const last = rows[rows.length - 1];
   const running = rows.some((t) => t.running);
   const range = periodLabel(first.start, last.end);
+  // V4-web-03: a scoped year names the money to and from the owner's other accounts, so every row and the
+  // tiles read Rein − Raus + Eigene Konten = Bilanz (unscoped the part is 0 and stays hidden).
+  const own = (t) => eurWhole(wholeCents(t.left - t.income + t.expenses));
   const table = tableView(
-    [words.one, "Rein", "Raus", "Bilanz"],
-    rows.map((t) => [`${monthName(t.label_month)}${t.running ? " (läuft noch)" : ""}`, eurWhole(t.income), eurWhole(t.expenses), eurWhole(shownBilanz(t))]),
-    [1, 2, 3],
+    scoped ? [words.one, "Rein", "Raus", "Eigene Konten", "Bilanz"] : [words.one, "Rein", "Raus", "Bilanz"],
+    rows.map((t) => [`${monthName(t.label_month)}${t.running ? " (läuft noch)" : ""}`, eurWhole(t.income), eurWhole(t.expenses), ...(scoped ? [own(t)] : []), eurWhole(shownBilanz(t))]),
+    scoped ? [1, 2, 3, 4] : [1, 2, 3],
   );
   const totalLeft = shownBilanz(totals);
   const leftDelta = totalLeft < 0
     ? { dir: "up", good: false, alert: true, text: "mehr ausgegeben als eingenommen" }
-    : { text: "Rein minus raus" };
+    : { text: scoped ? "Rein minus raus, mit eigenen Konten" : "Rein minus raus" };
   const most = rows.filter((t) => !t.running).reduce((a, b) => (!a || b.expenses > a.expenses ? b : a), null);
   const answer = `${sentence(`Rein und raus pro ${words.one}, ${range}`)} Zusammen rein ${eurWhole(totals.income)}, raus ${eurWhole(totals.expenses)}.${most ? ` Am meisten raus im ${monthName(most.label_month)}: ${eurWhole(most.expenses)}.` : ""}`;
 
   mount(view, html`
     ${pageHeader({ title, subtitle, back: back(scope) })}
-    <div class="tiles three an-review-tiles an-year-tiles">
+    <div class="tiles ${scoped ? "an-year-scoped" : "three"} an-review-tiles an-year-tiles">
       ${tile(`Rein`, eurWhole(totals.income), null)}
       ${tile(`Raus`, eurWhole(totals.expenses), null)}
+      ${scoped ? tile("Eigene Konten", own(totals), { text: "an und von deinen anderen Konten" }) : ""}
       ${tile("Bilanz", eurWhole(totalLeft), leftDelta)}
     </div>
     <p class="section-foot an-year-note">${sentence(range)}${running ? ` Der laufende ${words.one} zählt mit dem, was bisher gebucht ist.` : ""}</p>
@@ -136,7 +129,7 @@ export async function render(view, route, app) {
       label: t.label_short || monthName(t.label_month, { year: false }).slice(0, 3),
       title: `${words.one} ${monthName(t.label_month)} · ${periodLabel(t.start, t.end)}`,
       values: { income: t.income, expenses: t.expenses },
-      extra: `Bilanz ${eurWhole(shownBilanz(t))}`,
+      extra: `Bilanz ${eurWhole(shownBilanz(t))}${scoped ? ` · eigene Konten ${own(t)}` : ""}`,
       running: Boolean(t.running),
     })),
     height: 200,

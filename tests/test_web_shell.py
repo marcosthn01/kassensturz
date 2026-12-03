@@ -812,7 +812,7 @@ def test_rein_und_raus_one_name_one_word_pair():
     assert 'title: "Rein und raus"' in row and "meta: `Die letzten 12 ${c.words.many}`" in row
     assert 'tile("Rein", eurWhole(income), incomeDelta)' in analyse and "Eingenommen minus ausgegeben" not in analyse
     jahr = (WEB / "pages" / "jahr.js").read_text(encoding="utf-8")
-    assert '{ text: "Rein minus raus" }' in jahr and "Eingenommen" not in jahr
+    assert '{ text: scoped ? "Rein minus raus, mit eigenen Konten" : "Rein minus raus" }' in jahr and "Eingenommen" not in jahr
     found = [f"{rel(p)}:{n}" for p in web_files(".js") for n, line in code_lines(p) if "Eingenommen" in line]
     assert all(f.startswith("kassensturz/web/pages/analyse.js:") for f in found), found
     assert len(found) == 3, found  # the income categories: hero verb, table head, sentence
@@ -835,7 +835,7 @@ def test_year_chart_axis_running_and_whole_bilanz():
     assert 'data-an-year-axis aria-hidden="true"' in jahr and 'axis: view.querySelector("[data-an-year-axis]")' in jahr
     assert "running: Boolean(t.running)" in jahr and '"wische für frühere, tippe einen\\u00a0an"' in jahr
     assert 'scroller.classList.toggle("has-more", scroller.scrollLeft > 1)' in jahr
-    assert "wholeCents(income) - wholeCents(expenses) + wholeCents(left - income + expenses)" in jahr
+    assert "wholeCents(income) - wholeCents(expenses) + wholeCents(left - income + expenses)" in (WEB / "pages" / "analyse.js").read_text(encoding="utf-8")
     assert "eurWhole(t.left)" not in jahr and "eurWhole(totals.left)" not in jahr
     css = (WEB / "pages" / "analyse.css").read_text(encoding="utf-8")
     assert ".an-page .chart-scroll.wide > .chart { min-width: calc(12 * 44px); }" in css
@@ -883,3 +883,34 @@ def test_round4_web_b_texts():
     dom = (WEB / "lib" / "dom.js").read_text(encoding="utf-8")
     assert 'else button.setAttribute("aria-disabled", "true");' in dom and "safeAreaInsets()" in dom
     assert '.is-incomplete[aria-disabled="true"]:not(:disabled):not(.loading) { pointer-events: auto; }' in (WEB / "styles.css").read_text(encoding="utf-8")
+
+
+def test_round4_fix2_web_sources():
+    """F2-web: swipe, title room, axis width first, hyphenation at large text only, focus ring, bar buttons."""
+    analyse_css = (WEB / "pages" / "analyse.css").read_text(encoding="utf-8")
+    assert ".an-page .chart-scroll > .chart { touch-action: pan-x pan-y; }" in analyse_css
+    app = (WEB / "app.js").read_text(encoding="utf-8")
+    assert "headerCheck" not in app and 'navbar.classList.toggle("is-stuck", !entry.isIntersecting && entry.boundingClientRect.top < height)' in app
+    assert 'view.style.setProperty("--title-room", `${need - max}px`)' in app and "fitSettingRows(document.body)" in app
+    styles = (WEB / "styles.css").read_text(encoding="utf-8")
+    assert '#view::after { content: ""; display: block; height: var(--title-room, 0px); }' in styles
+    assert ".sheet-head .sheet-lead .btn, .sheet-head .sheet-trail .btn { font-size: min(1rem, 22px); }" in styles
+    assert ":root.large-text .ws-name { hyphens: auto; -webkit-hyphens: auto; }" in styles
+    assert "\n.ws-name { hyphens: auto" not in styles and ".item.setting.stack-value > .value { order: 5;" in styles
+    vertraege = (WEB / "pages" / "vertraege.css").read_text(encoding="utf-8")
+    assert ".vt-price-text { overflow-wrap: break-word; }" in vertraege and ":root.large-text .vt-price-text { hyphens: auto;" in vertraege
+    vermoegen = (WEB / "pages" / "vermoegen.css").read_text(encoding="utf-8")
+    assert ":root.large-text .kt-page .kt-bucket-head > :first-child { hyphens: auto;" in vermoegen
+    ring = vermoegen.index(".kt-sheet .kt-amount:has(.amount-input:focus-visible)")
+    assert "@media (hover: hover) and (pointer: fine) {" in vermoegen[ring - 80:ring]
+    charts = (WEB / "lib" / "charts.js").read_text(encoding="utf-8")
+    first_axis = charts.index("if (outside) axis.style.width = ")
+    assert first_axis < charts.index("const width = Math.max(240, element.clientWidth || 320);", first_axis)
+    jahr = (WEB / "pages" / "jahr.js").read_text(encoding="utf-8")
+    assert 'errorCard("„Rein und raus“ konnte nicht geladen werden.", error)' in jahr and "Der Überblick konnte" not in jahr
+    assert 'tile("Eigene Konten", own(totals), { text: "an und von deinen anderen Konten" })' in jahr
+    analyse = (WEB / "pages" / "analyse.js").read_text(encoding="utf-8")
+    assert "const left = shownBilanz({ income, expenses: isCents(r.expenses) ? r.expenses : 0, left: bilanzOf(r, scoped) });" in analyse
+    assert analyse.count("rangeEnds(") == 2 and "bis ${dateShortDE(" not in analyse
+    mehr = (WEB / "pages" / "mehr.js").read_text(encoding="utf-8")
+    assert 'ruleTab?.querySelector(".seg-label") || ruleTab' in mehr and "ruleTab.textContent =" not in mehr

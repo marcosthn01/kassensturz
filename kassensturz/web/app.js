@@ -26,7 +26,7 @@ import {
   api, ApiError, endEpoch, idleSince, lastContact, latestBuild, lockSession, logout, onApi, OFFLINE_TEXT, setPasswordPrompt, setSessionActive,
 } from "./lib/api.js";
 import {
-  $, busy, closeAllSheets, closeMenus, emptyState, ensureToastHost, fitAmounts, fitMetas, focusKey, html, icon, LOGO, mount, normalizeHeadings, noteNavigation,
+  $, busy, closeAllSheets, closeMenus, emptyState, ensureToastHost, fitAmounts, fitMetas, fitSettingRows, focusKey, html, icon, LOGO, mount, normalizeHeadings, noteNavigation,
   pageHeader, refocus, sheet, shellState, showError, toast,
 } from "./lib/dom.js";
 import { setToday, timeHM } from "./lib/format.js";
@@ -514,51 +514,50 @@ function errorView(view, route, error) {
  * The ‹ back bar of a detail page gets the bar material as soon as anything scrolls under it (iOS,
  * W09): `.is-scrolled` while scrollY > 0. One passive listener for the whole app.
  */
-let headerCheck = null;
-
 function markScrolled() {
   const navbar = document.querySelector("#view [data-navbar]");
   navbar?.classList.toggle("is-scrolled", window.scrollY > 0);
-  headerCheck?.();
 }
+
+let roomObserver = null;
 
 /** Compact nav bar: stuck once the title sentinel scrolls under it (§4.4). */
 function wireHeader(view) {
   headerObserver?.disconnect();
   headerObserver = null;
-  if (view.id === "view") headerCheck = null;
   const navbar = view.querySelector("[data-navbar]");
   view.classList.toggle("detail", Boolean(navbar?.classList.contains("detail")));
-  if (view.id === "view") markScrolled();
+  if (view.id === "view") {
+    markScrolled();
+    roomObserver?.disconnect();
+    roomObserver = null;
+    view.style.removeProperty("--title-room");
+  }
   const sentinel = view.querySelector(".title-sentinel");
   if (!navbar || !sentinel || !("IntersectionObserver" in window)) return;
   const height = Math.round(navbar.getBoundingClientRect().height) || 44;
-  // PH-13: a short page cannot scroll its sentinel under the bar – it is stuck as well once half of the large
-  // title lies under the bar, or the page is scrolled to its end with the title's top under the bar (no ghost
-  // title behind the material, the compact title appears).
-  const large = view.id === "view" ? view.querySelector(".large-title") : null;
-  let passed = false;
-  const check = () => {
-    if (!navbar.isConnected) return;
-    let stuck = passed;
-    if (!stuck && large?.isConnected && window.scrollY > 0) {
-      const bar = navbar.getBoundingClientRect().bottom;
-      const title = large.getBoundingClientRect();
-      const under = Math.min(title.bottom, bar) - title.top;
-      const atEnd = window.scrollY >= document.documentElement.scrollHeight - window.innerHeight - 1;
-      stuck = title.height > 0 && (under >= title.height / 2 || (atEnd && title.top < bar));
-    }
-    navbar.classList.toggle("is-stuck", stuck);
-  };
   headerObserver = new IntersectionObserver(
-    ([entry]) => {
-      passed = !entry.isIntersecting && entry.boundingClientRect.top < height;
-      check();
-    },
+    ([entry]) => navbar.classList.toggle("is-stuck", !entry.isIntersecting && entry.boundingClientRect.top < height),
     { rootMargin: `-${height}px 0px 0px 0px`, threshold: [0, 1] },
   );
   headerObserver.observe(sentinel);
-  if (large) headerCheck = check;
+  if (view.id !== "view") return;
+  // PH-13: a short page scrolls its large title away like a long one – it gets just enough room at its end
+  // (#view::after) for the sentinel to pass under the bar; a page that does not scroll at all gets none.
+  const room = () => {
+    if (!sentinel.isConnected) return;
+    const before = window.scrollY;
+    view.style.removeProperty("--title-room");
+    const max = document.documentElement.scrollHeight - window.innerHeight;
+    const need = Math.ceil(sentinel.getBoundingClientRect().top + window.scrollY - height) + 1;
+    if (max > 0 && max < need) view.style.setProperty("--title-room", `${need - max}px`);
+    if (window.scrollY !== before) window.scrollTo(window.scrollX, before);
+  };
+  room();
+  if ("ResizeObserver" in window) {
+    roomObserver = new ResizeObserver(room);
+    roomObserver.observe(view);
+  }
 }
 
 /** Legacy pages (no pageHeader yet) still get the gear, or „Fertig" in the settings modal. */
@@ -657,6 +656,7 @@ async function renderRoute({ keepScroll = false, refresh = false, focus = null }
       announced = true;
       syncTitle(view);
       fitMetas(view);
+      fitSettingRows(view);
       fitAmounts(view);
       normalizeHeadings(view);
       if (refresh) refocus(view, focusAgain);
@@ -1702,7 +1702,10 @@ function watchTextSize() {
   probe.setAttribute("aria-hidden", "true");
   probe.style.cssText = "position:absolute;visibility:hidden;pointer-events:none;width:1rem;height:0;overflow:hidden;left:0;top:0";
   document.body.append(probe);
-  const update = () => document.documentElement.classList.toggle("large-text", probe.getBoundingClientRect().width >= 26.5);
+  const update = () => {
+    document.documentElement.classList.toggle("large-text", probe.getBoundingClientRect().width >= 26.5);
+    fitSettingRows(document.body);  // PH-10: a new text size decides anew which values go under their title
+  };
   update();
   if ("ResizeObserver" in window) new ResizeObserver(update).observe(probe);
   else window.addEventListener("resize", update);

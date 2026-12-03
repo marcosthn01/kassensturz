@@ -1233,6 +1233,7 @@ export function sheet(title, content, options = {}) {
 
   enableDrag(api, element, dismissible, requestClose);
   fitSheetHead(element);
+  fitSettingRows(element);
   normalizeHeadings(element);
 
   // Focus: the field marked autofocus, the first field on desktop, else the dialog itself
@@ -1277,6 +1278,57 @@ function fitSheetHead(element) {
   };
   check();
   if ("ResizeObserver" in window) new ResizeObserver(check).observe(head);
+}
+
+const fittedGroups = new WeakSet();
+
+/**
+ * PH-10 (fix 2): a settings value goes under its title (`stack-value`, iOS value cells) when the title's longest
+ * word and the whole value do not fit side by side, or the value would need more than 60 % of the row: a title
+ * is never broken inside a word and a value never ends in „…". Measured with the canvas (the computed fonts),
+ * rechecked when a group changes its width.
+ */
+export function fitSettingRows(root) {
+  if (!root?.querySelectorAll) return;
+  const items = [...root.querySelectorAll(".item.setting")].filter((item) => item.querySelector(":scope > .value"));
+  if (!items.length) return;
+  measureCanvas ||= document.createElement("canvas");
+  const ctx = measureCanvas.getContext("2d");
+  if (!ctx) return;
+  const textWidth = (el, text) => {
+    const style = getComputedStyle(el);
+    ctx.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+    return ctx.measureText(text).width + (parseFloat(style.letterSpacing) || 0) * text.length;
+  };
+  const check = (item) => {
+    if (!item.isConnected || !item.clientWidth) return;
+    const value = item.querySelector(":scope > .value");
+    const title = item.querySelector(":scope > .body .title");
+    if (!value || !title) return item.classList.remove("stack-value");
+    const style = getComputedStyle(item);
+    const room = item.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+    const words = (title.textContent || "").split(/\s+/).filter(Boolean);
+    const longest = Math.max(0, ...words.map((word) => textWidth(title, word)));
+    const text = (value.textContent || "").replace(/\s+/g, " ").trim();
+    let wanted = text ? textWidth(value, text) : 0;
+    for (const el of value.querySelectorAll("svg, img")) wanted += el.getBoundingClientRect().width + 6;
+    const shown = [...item.children].filter((el) => getComputedStyle(el).display !== "none");
+    const others = shown.filter((el) => el !== value && !el.classList.contains("body")).reduce((sum, el) => sum + el.getBoundingClientRect().width, 0);
+    const gaps = (parseFloat(style.columnGap) || 0) * Math.max(0, shown.length - 1);
+    item.classList.toggle("stack-value", longest + wanted + others + gaps + 4 > room || wanted > room * 0.6);
+  };
+  items.forEach(check);
+  if (!("ResizeObserver" in window)) return;
+  for (const group of new Set(items.map((item) => item.parentElement).filter(Boolean))) {
+    if (fittedGroups.has(group)) continue;
+    fittedGroups.add(group);
+    let width = group.clientWidth;
+    new ResizeObserver(() => {
+      if (!group.isConnected || Math.abs(group.clientWidth - width) < 1) return;
+      width = group.clientWidth;
+      group.querySelectorAll(":scope > .item.setting").forEach(check);
+    }).observe(group);
+  }
 }
 
 /** [P1] drag the grabber or head: down to close, up to grow (phones only). */

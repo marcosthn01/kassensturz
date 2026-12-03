@@ -693,7 +693,6 @@ function groupedColumns(element, { data = [], series = [], height = 200, selecte
   element.classList.add("chart", "column-chart");
   element.setAttribute("role", "group");
   const draw = () => {
-    const width = Math.max(240, element.clientWidth || 320);
     const all = data.flatMap((d) => series.map((s) => Number(d.values?.[s.key]) || 0));
     const max = Math.max(0, ...all);
     const min = Math.min(0, ...all);
@@ -701,10 +700,15 @@ function groupedColumns(element, { data = [], series = [], height = 200, selecte
     const lo = Math.min(...ticksY);
     const hi = Math.max(...ticksY);
     const tickText = axisFormat(ticksY);
-    // A 200 % caption gets its room (PH-04): the band grows up to 40 % of the width.
-    const band = Math.min(Math.round(width * 0.4), Math.max(40, Math.max(...ticksY.map((t) => captionWidth(tickText(t)))) + 8));
-    const top = 10;
+    const need = Math.max(40, Math.max(...ticksY.map((t) => captionWidth(tickText(t)))) + 8);
     const outside = axis instanceof Element;
+    // V4-web-01: the axis gets its width BEFORE the chart's width is read, so the chart is drawn at its final width
+    // (else the svg is scaled down and the € labels no longer sit on their grid lines).
+    if (outside) axis.style.width = `${Math.min(Math.round((axis.parentElement?.clientWidth || element.clientWidth || 320) * 0.4), need)}px`;
+    const width = Math.max(240, element.clientWidth || 320);
+    // A 200 % caption gets its room (PH-04): the band grows up to 40 % of the width.
+    const band = outside ? parseFloat(axis.style.width) : Math.min(Math.round(width * 0.4), need);
+    const top = 10;
     const plotW = outside ? width : width - band;
     const plotH = height - top - 22;
     const y = (v) => top + plotH - ((v - lo) / (hi - lo || 1)) * plotH;
@@ -719,7 +723,6 @@ function groupedColumns(element, { data = [], series = [], height = 200, selecte
       else svg += textEl("tick-label", width, y(t) + 4, "end", tickText(t));
     }
     if (outside) {
-      axis.style.width = `${band}px`;
       axis.innerHTML = `<svg class="chart-axis" viewBox="0 0 ${fmt(band)} ${height}" width="${fmt(band)}" height="${height}" aria-hidden="true" focusable="false">${axisSvg}</svg>`;
     }
     const labelStep = Math.ceil(data.length / Math.max(1, Math.floor(plotW / 44)));

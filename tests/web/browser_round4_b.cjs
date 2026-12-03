@@ -364,13 +364,33 @@ async function closeSheet(page) {
     await open(page, "#/ausgaben/jahr", ".large-title");
     await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
     await page.waitForTimeout(500);
-    const short = await page.evaluate(() => ({ max: document.documentElement.scrollHeight - innerHeight, stuck: document.querySelector("#view [data-navbar]").classList.contains("is-stuck") }));
+    // Round 4 fix 2: the short page scrolls its large title and subtitle entirely under the bar (#view::after room).
+    const short = await page.evaluate(() => {
+      const bar = document.querySelector("#view [data-navbar]");
+      const sub = document.querySelector("#view .subtitle");
+      return {
+        max: document.documentElement.scrollHeight - innerHeight, stuck: bar.classList.contains("is-stuck"), bar: Math.round(bar.getBoundingClientRect().bottom),
+        title: Math.round(document.querySelector("#view .large-title").getBoundingClientRect().bottom), sub: sub ? Math.round(sub.getBoundingClientRect().bottom) : null,
+      };
+    });
+    const stuckAt = async (hash, ys) => {
+      await open(page, hash, ".large-title");
+      const out = [];
+      for (const y of ys) {
+        await page.evaluate((v) => window.scrollTo(0, v), y);
+        await page.waitForTimeout(250);
+        out.push(await page.evaluate(() => document.querySelector("#view [data-navbar]").classList.contains("is-stuck")));
+      }
+      return out;
+    };
+    const early = { buchungen: await stuckAt("#/buchungen", [4, 16]), ausgaben: await stuckAt("#/ausgaben", [4, 16]), start: await stuckAt("#/start", [4, 16]), budgets: await stuckAt("#/ausgaben/budgets", [30, 60]) };
     await open(page, "#/buchungen", ".large-title");
     const longTop = await page.evaluate(() => document.querySelector("#view [data-navbar]").classList.contains("is-stuck"));
     await page.evaluate(() => window.scrollTo(0, 1500));
     await page.waitForTimeout(500);
     const longDown = await page.evaluate(() => document.querySelector("#view [data-navbar]").classList.contains("is-stuck"));
-    check("short_page_compact_title", (short.max <= 0 || short.stuck) && !longTop && longDown, { short, longTop, longDown });
+    check("short_page_compact_title", short.max > 0 && short.stuck && short.title <= short.bar && (short.sub === null || short.sub <= short.bar) && !longTop && longDown
+      && Object.values(early).every((list) => list.every((v) => v === false)), { short, early, longTop, longDown });
 
     // ------------------------------------------------------------------ PH-02, PH-10, PH-11: large text
     const wide = {};
@@ -445,6 +465,84 @@ async function closeSheet(page) {
     const limit = safe ? 844 - 34 - 8 : 844 - 8;
     check("menu_inside_the_safe_area", menus.length === 2 && menus.every((m) => m.bottom <= limit && m.top >= (safe ? 47 + 8 : 8) && !m.covers), { menus, limit, safe });
 
+    // ------------------------------------------------------------------ Round 4 fix 2 (F2-web)
+    // V4-web-03: the scoped year reads Rein − Raus + Eigene Konten = Bilanz in every row and in the tiles.
+    await open(page, "#/ausgaben/jahr?accounts=1", ".an-year-card");
+    await page.click("#view .an-year-card .table-toggle summary");
+    await page.waitForSelector("#view .an-year-card tbody tr", { timeout: 4000 }).catch(() => {});
+    const scopedYear = await page.evaluate(() => {
+      const num = (t) => Number(String(t).replace(/[^\d−-]/g, "").replace("−", "-"));
+      const head = [...document.querySelectorAll("#view .an-year-card thead th")].map((th) => th.textContent.trim());
+      const rows = [...document.querySelectorAll("#view .an-year-card tbody tr")].map((tr) => [...tr.children].map((td) => td.textContent.trim()));
+      const tiles = Object.fromEntries([...document.querySelectorAll("#view .an-year-tiles .tile")].map((t) => [t.querySelector(".label").textContent.trim(), num(t.querySelector(".value").textContent)]));
+      return { head, rows: rows.length, bad: rows.filter((r) => num(r[1]) - num(r[2]) + num(r[3]) !== num(r[4])), tiles };
+    }).then(norm);
+    check("scoped_year_adds_up", scopedYear.head.slice(1).join("|") === "Rein|Raus|Eigene Konten|Bilanz" && scopedYear.rows === 12 && scopedYear.bad.length === 0
+      && scopedYear.tiles.Rein - scopedYear.tiles.Raus + scopedYear.tiles["Eigene Konten"] === scopedYear.tiles.Bilanz, scopedYear);
+    // V4-web-04: the Bilanz tile of a Gehaltsmonat equals its row on „Rein und raus".
+    await open(page, "#/ausgaben/jahr", ".an-year-card");
+    await page.click("#view .an-year-card .table-toggle summary");
+    await page.waitForSelector("#view .an-year-card tbody tr", { timeout: 4000 }).catch(() => {});
+    const yearBilanz = await page.evaluate(() => [...document.querySelectorAll("#view .an-year-card tbody tr")].map((tr) => tr.lastElementChild.textContent.trim())).then(norm);
+    const tileBilanz = [];
+    for (const p of [0, -2, -11]) {
+      await open(page, `#/ausgaben?p=${p}`, ".an-tiles");
+      tileBilanz.push(await page.evaluate(() => [...document.querySelectorAll("#view .an-tiles .tile")].find((t) => t.querySelector(".label")?.textContent.trim() === "Bilanz")?.querySelector(".value").textContent.trim()).then(norm));
+    }
+    check("bilanz_same_on_both_pages", yearBilanz.length === 12 && tileBilanz[0] === yearBilanz[11] && tileBilanz[1] === yearBilanz[9] && tileBilanz[2] === yearBilanz[0], { yearBilanz, tileBilanz });
+    // V4-web-05: a hero across the year end names both years.
+    const hero = await page.evaluate(() => document.querySelector("#view")?.innerText.match(/Ausgegeben vom [^\n]+/)?.[0] || "").then(norm);
+    check("hero_range_names_both_years", !/ \d{4} bis /.test(hero) || /bis \d+\. \S+ \d{4}/.test(hero), hero);
+    // PH-01: the rule segment keeps its label span after paint().
+    await open(page, "#/einstellungen/kategorien", "[data-seg=ms-kr]");
+    const segLabels = await page.evaluate(() => [...document.querySelectorAll('[data-seg="ms-kr"] > button')].map((b) => Boolean(b.querySelector(":scope > .seg-label"))));
+    check("rule_segment_keeps_label", segLabels.length === 2 && segLabels.every(Boolean), segLabels);
+    // PH-10: at 130 % a value that does not fit beside the title's longest word goes under it; no word broken
+    // inside, no value cut; at 100 % nothing stacks.
+    const rowsAt = async (hash) => page.evaluate(() => [...document.querySelectorAll("#view .item.setting")].filter((i) => i.querySelector(":scope > .value")).map((item) => {
+      const title = item.querySelector(".title");
+      const value = item.querySelector(":scope > .value");
+      const range = document.createRange();
+      const broken = (title.textContent.match(/[^\s-]+/g) || []).some((word) => {
+        const at = title.textContent.indexOf(word);
+        range.setStart(title.firstChild, at);
+        range.setEnd(title.firstChild, at + word.length);
+        return range.getClientRects().length > 1;
+      });
+      return { title: title.textContent.trim(), stacked: item.classList.contains("stack-value"), broken, cut: value.scrollWidth > value.clientWidth + 1 };
+    }));
+    const settingRows = {};
+    for (const hash of ["#/einstellungen", "#/einstellungen/import", "#/konten/ziel/1"]) {
+      await open(page, hash, ".item.setting");
+      const small = await rowsAt();
+      await setFont(page, "130%");
+      await page.waitForTimeout(400);
+      const large = await rowsAt();
+      await setFont(page, "");
+      await page.waitForTimeout(200);
+      settingRows[hash] = { small: small.filter((r) => r.stacked || r.broken || r.cut), large: large.filter((r) => r.broken || r.cut), stacked: large.filter((r) => r.stacked).map((r) => r.title) };
+    }
+    check("setting_titles_never_split", Object.values(settingRows).every((r) => r.small.length === 0 && r.large.length === 0) && settingRows["#/einstellungen/import"].stacked.includes("Zielkonto"), settingRows);
+    // PH-11: the sheet bar buttons keep their text inside at 212.5 %.
+    await open(page, "#/buchungen", "[data-tx]");
+    await setFont(page, "212.5%");
+    await page.waitForTimeout(300);
+    let barButtons = null;
+    {
+      await page.click("#view .title-actions button, #view .title-actions a");
+      await page.waitForSelector(".overlay .sheet .sheet-head", { timeout: 5000 }).catch(() => {});
+      await page.waitForTimeout(500);
+      barButtons = await page.evaluate(() => [...[...document.querySelectorAll(".overlay .sheet")].pop().querySelectorAll(".sheet-head .sheet-lead .btn, .sheet-head .sheet-trail .btn")].map((b) => {
+        const range = document.createRange();
+        range.selectNodeContents(b);
+        const r = range.getBoundingClientRect();  // the text itself, not the button's padding
+        return { text: b.textContent.trim(), fits: b.scrollWidth <= b.clientWidth + 1, left: Math.round(r.left), right: Math.round(r.right), size: getComputedStyle(b).fontSize };
+      }));
+      await closeSheet(page);
+    }
+    await setFont(page, "");
+    check("sheet_bar_buttons_fit_at_212", barButtons !== null && (barButtons.length === 2 && barButtons.every((b) => b.fits && b.left >= 16 && b.right <= 374 && b.size === "22px")), barButtons);
+
     // ------------------------------------------------------------------ FR4-21: the desktop card starts at the column's edge
     const desk = await browser.newContext({ viewport: { width: 1280, height: 900 }, storageState: await context.storageState() });
     await desk.addInitScript(INIT);
@@ -457,6 +555,16 @@ async function closeSheet(page) {
       card: Math.round(document.querySelector("#view .wallet-card").getBoundingClientRect().left),
       below: [...document.querySelectorAll("#view .kt-recent .group, #view .kt-settings .group, #view .kt-balance-chart")].map((e) => Math.round(e.getBoundingClientRect().left)),
     }));
+    // V4-web-01: wider than its 528 px minimum, the year chart is drawn at its final width (no scaled svg).
+    await deskPage.goto(`${base}/#/ausgaben/jahr`);
+    await deskPage.waitForSelector("#view [data-an-year] svg", { timeout: 15000 });
+    await deskPage.waitForTimeout(600);
+    const deskYear = await deskPage.evaluate(() => {
+      const svg = document.querySelector("#view [data-an-year] svg");
+      const r = svg.getBoundingClientRect();
+      return { height: Math.round(r.height), width: Math.round(r.width), viewBox: svg.viewBox.baseVal.width };
+    });
+    check("desktop_year_chart_not_scaled", deskYear.height === 200 && Math.abs(deskYear.width - deskYear.viewBox) <= 1, deskYear);
     csp.push(...(await deskPage.evaluate(() => window.__csp || []).catch(() => [])));
     await desk.close();
     check("desktop_card_left_aligned", card.below.length > 0 && card.below.every((l) => Math.abs(l - card.card) <= 1), card);

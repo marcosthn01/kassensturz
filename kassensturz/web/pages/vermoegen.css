@@ -25,7 +25,8 @@
 .kt-page .kt-bucket-head:first-child { margin-top: 24px; }
 /* PH-02: at 200 % text the sum goes under its title instead of pushing the page sideways */
 .kt-page .kt-bucket-head { flex-wrap: wrap; row-gap: 2px; }
-.kt-page .kt-bucket-head > :first-child { min-width: 0; overflow-wrap: break-word; hyphens: auto; -webkit-hyphens: auto; }
+.kt-page .kt-bucket-head > :first-child { min-width: 0; overflow-wrap: break-word; }
+:root.large-text .kt-page .kt-bucket-head > :first-child { hyphens: auto; -webkit-hyphens: auto; }  /* PH-02: only at large text */
 .kt-page .wallet { padding: 0; }
 .kt-page .ws-sub-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .kt-page .ws-sub .warn-glyph { color: var(--warning); }
@@ -200,7 +201,10 @@
 .kt-sheet .kt-amount-unit { display: flex; align-items: center; justify-content: center; gap: 4px; }
 .kt-sheet .kt-amount-unit .amount-input { width: 5ch; min-width: 2ch; max-width: calc(100% - 3rem); padding: 0; text-align: right; }
 .kt-sheet .kt-amount-unit .kt-unit { flex: none; font: var(--t-title1); letter-spacing: var(--ls-title1); color: var(--ink-2); }
-.kt-sheet .kt-amount:has(.amount-input:focus-visible) { outline: 3px solid var(--focus); outline-offset: -3px; border-radius: var(--r-md); }
+/* FR4-16: the ring only for the keyboard on a fine pointer (a tap on the phone draws none), like styles.css */
+@media (hover: hover) and (pointer: fine) {
+  .kt-sheet .kt-amount:has(.amount-input:focus-visible) { outline: 3px solid var(--focus); outline-offset: -3px; border-radius: var(--r-md); }
+}
 .kt-saved-sheet .kt-live { min-height: 1.333em; margin: 8px 16px 0; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink-2); }
 
 /* Konto (SW-06): the 90-day line and „Letzte Buchungen" sit right under the card; the settings below them */

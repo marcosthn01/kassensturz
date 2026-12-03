@@ -823,6 +823,11 @@ a.item:active, button.item:active, label.item:active { background: var(--fill-pr
    and only a longer value still ends in „…" */
 .item.setting > .value { flex-shrink: 0; max-width: 60%; }
 .item.setting:has(> .value) > .body { min-width: 0; flex-shrink: 1; }  /* shrink weight 1: the body alone gives way */
+/* PH-10 (fix 2): the body never shrinks below the title's longest word: when that word and the whole value do not
+   fit side by side (or the value needs more than 60 %), lib/dom.js fitSettingRows() puts the value under the title */
+.item.setting.stack-value { flex-wrap: wrap; row-gap: 0; }
+.item.setting.stack-value > .value { order: 5; flex: 1 0 100%; max-width: none; padding-left: 41px; text-align: left; justify-content: flex-start; white-space: normal; overflow-wrap: break-word; }
+.item.setting.stack-value.no-lead > .value { padding-left: 0; }
 /* When the row is narrow for its text size (about 150 % text and more on a phone), a settings value moves
    under its title instead of ending in „…" (W13); a value laid out as a flex box (a picker with its chevron)
    starts there too. */
@@ -1229,6 +1234,8 @@ table.data tr:last-child td { border-bottom: 0; }
   clip: rect(0 0 0 0); white-space: nowrap; border: 0;
 }
 #view > .not-found > .empty { padding-top: 48px; }
+/* PH-13: a short page gets just enough room at its end to scroll its large title under the bar (app.js wireHeader) */
+#view::after { content: ""; display: block; height: var(--title-room, 0px); }
 .empty-icon, .empty > svg.icon { width: 64px; height: 64px; border-radius: 50%; background: var(--fill); color: var(--ink-2); display: grid; place-items: center; flex: none; margin-bottom: 4px; }
 .empty > svg.icon { padding: 18px; }
 .empty-icon svg { width: 28px; height: 28px; }
@@ -1310,6 +1317,8 @@ table.data tr:last-child td { border-bottom: 0; }
 .sheet-head.stacked > .sheet-lead { grid-area: lead; }
 .sheet-head.stacked > .sheet-trail { grid-area: trail; }
 .sheet-head.stacked > .sheet-title { grid-area: title; }
+/* PH-11: bar-button text is capped like iOS caps navigation bar buttons (1rem below 137.5 %, so 100 % and 130 % stay) */
+.sheet-head .sheet-lead .btn, .sheet-head .sheet-trail .btn { font-size: min(1rem, 22px); }
 .sheet-head {
   flex: none; display: grid; grid-template-columns: minmax(max-content, 1fr) minmax(0, max-content) minmax(max-content, 1fr);
   align-items: center; gap: 8px; min-height: 56px; padding: 0 16px; touch-action: none;
@@ -1539,7 +1548,8 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; }
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3;  /* 3: at 130 % text */
 }
 /* PH-02: a long word in the name breaks with a hyphen at 200 % text instead of widening the page */
-.ws-name { hyphens: auto; -webkit-hyphens: auto; overflow-wrap: break-word; }
+.ws-name { overflow-wrap: break-word; }
+:root.large-text .ws-name { hyphens: auto; -webkit-hyphens: auto; }  /* PH-02: hyphenate only at large text (WebKit hyphenates greedily) */
 .ws-balance { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; flex: none; }
 .ws-sub { font: var(--t-footnote); letter-spacing: var(--ls-footnote); color: var(--acct-ink-2); display: flex; align-items: center; gap: 4px; min-width: 0; }
 .ws-sub svg { width: 13px; height: 13px; flex: none; }

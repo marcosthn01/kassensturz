@@ -96,8 +96,10 @@ export async function render(view, route, app) {
   below zero or over budget (`hero` delta / stat tile `.delta.alert`).
 - **No „…" on primary labels** (W08): tab labels shrink (to 10 px) and wrap, sheet titles wrap between words,
   settings row titles and category names wrap. Only the intended list-row truncation ends in „…": a row's
-  single-line meta, the name in booking, contract and coming-payment rows, a settings row's value and the
-  booking sheet's value rows; an account name may take two lines in a list (`.acct-row`, the wallet card) and one
+  single-line meta, the name in booking, contract and coming-payment rows and the booking sheet's value rows.
+  A settings row's value never ends in „…" and never squeezes its title inside a word: when the title's longest
+  word and the whole value do not fit side by side, `fitSettingRows()` (lib/dom.js) gives the row `stack-value`
+  and the value goes under the title, as in iOS value cells (PH-10); an account name may take two lines in a list (`.acct-row`, the wallet card) and one
   line in a contract's meta (`.vt-meta-acct`) before „…" (QA-17). The gate (`tools/gate.js`) checks this at 100 %
   and 130 % text.
 - **Copy slips** (round 3, D05, D17; tests in `tests/test_web_shell.py`): German double quotes „…“ everywhere, never

@@ -62,7 +62,8 @@
 .vt-price-text { margin: 6px 0 0; font: var(--t-subhead); letter-spacing: var(--ls-subhead); color: var(--ink); }
 .vt-price-text + .vt-price-text { color: var(--ink-2); }
 /* PH-02: long German words break with a hyphen at 200 % text instead of widening the page */
-.vt-price-text { hyphens: auto; -webkit-hyphens: auto; overflow-wrap: break-word; }
+.vt-price-text { overflow-wrap: break-word; }
+:root.large-text .vt-price-text { hyphens: auto; -webkit-hyphens: auto; }  /* PH-02: only at large text */
 /* the plain „Wegen der Preiserhöhung kündigen" (W14): text button, the page has one Kündigungsschreiben button */
 .btn.plain.vt-price-btn { margin: 6px 0 -6px -8px; min-height: 44px; max-width: calc(100% + 8px); white-space: normal; text-align: left; }
 .vt-price-next { margin-top: 14px; }

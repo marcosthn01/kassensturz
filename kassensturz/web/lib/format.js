@@ -198,6 +198,13 @@ export function periodLabel(start, end) {
   return `${withYear(start)} – ${withYear(end)}`;
 }
 
+/** V4-web-05: both ends of a range for a sentence („vom … bis …"); across a year both carry their year, like periodLabel. */
+export function rangeEnds(start, end) {
+  if (!validDate(start) || !validDate(end) || start.slice(0, 4) === end.slice(0, 4)) return [dateShortDE(start), dateShortDE(end)];
+  const withYear = (iso) => dayMonthYear.format(parseISO(iso)).replace(/ /g, NBSP);
+  return [withYear(start), withYear(end)];
+}
+
 /** One sentence end (PH-08): „bis 23. Dez." stays „bis 23. Dez.", „bis heute" becomes „bis heute." – never „Dez..". */
 export function sentence(text) {
   const t = String(text ?? "").trim();

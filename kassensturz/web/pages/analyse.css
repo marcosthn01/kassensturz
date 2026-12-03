@@ -104,6 +104,8 @@
 .an-page .chart-scroll { overflow-x: auto; overscroll-behavior-x: contain; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
 .an-page .chart-scroll::-webkit-scrollbar { display: none; }
 .an-page .chart-scroll.wide > .chart { min-width: calc(12 * 44px); }
+/* PH-03: a swipe that starts on the chart scrolls the scroller (styles.css gives every .chart pan-y only) */
+.an-page .chart-scroll > .chart { touch-action: pan-x pan-y; }
 /* PH-03: the € axis stands beside the scroller (never scrolls away); a fade at the left edge says „there is more" */
 .an-page .an-year-plot { display: flex; align-items: stretch; }
 .an-page .an-year-plot .chart-scroll { flex: 1 1 auto; min-width: 0; }
@@ -131,6 +133,8 @@
 @media (max-width: 429.98px) {
   .an-page .an-review-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .an-page .an-review-tiles > .tile:last-child { grid-column: 1 / -1; }
+  /* V4-web-03: the scoped year has four tiles, 2 + 2 (Rein, Raus / Eigene Konten, Bilanz) */
+  .an-page .an-review-tiles.an-year-scoped > .tile:last-child { grid-column: auto; }
 }
 .an-page .an-review-foot { margin-top: 8px; }
 .an-page .an-review-all { margin-top: var(--section-gap); }
