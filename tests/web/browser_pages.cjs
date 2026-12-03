@@ -130,7 +130,8 @@ const api = (page, method, path, body) => page.evaluate(async ({ method, path, b
         junk: [shared.staleText("gestern", now), shared.staleText(null, now), shared.staleText("2026-13-45T99:99:00Z", now)],
         metaFallback: shared.attentionMeta({ last_sync_at: null, error: "Einmal am Mac einrichten." }, now),
         metaStale: shared.attentionMeta({ last_sync_at: iso(at(2026, 12, 1)), error: "Fehler" }, now),
-        totalServer: shared.budgetTotal({ total: { available: 1000, spent: 400, left: 600, count: 1 }, items: [{ available: 9, spent: 9, nested_in: null }] }),
+        // D01: a server that clamps (items carry `refunded`) gives the total as is; without `refunded` the rows count
+        totalServer: shared.budgetTotal({ total: { available: 1000, spent: 400, left: 600, count: 1 }, items: [{ available: 9, spent: 9, nested_in: null, refunded: 0 }] }),
         totalFallback: shared.budgetTotal({ total: { available: "x" }, items: [
           { available: 24000, spent: 9000, left: 15000, nested_in: null },
           { available: 6000, spent: 3000, left: 3000, nested_in: 10 },
@@ -229,6 +230,7 @@ const api = (page, method, path, body) => page.evaluate(async ({ method, path, b
       explain: document.querySelector("#view .hero-explain")?.textContent.trim(),
       firstRow: document.querySelector("#view .an-rank .meta")?.textContent.trim(),
       budgets: document.querySelector("#view .an-budget-sum .title")?.textContent.trim(),
+      budgetsMeta: document.querySelector("#view .an-budget-sum .meta")?.textContent.trim(),
     })));
     check("ausgaben_hero_only_fixed_costs", ausgaben.delta === "mehr als üblich – nur durch feste Kosten", JSON.stringify(ausgaben));
     check("ausgaben_row_only_fixed_costs", /1\.650 € mehr durch feste Kosten$/.test(ausgaben.firstRow || ""), JSON.stringify(ausgaben));
@@ -236,7 +238,8 @@ const api = (page, method, path, body) => page.evaluate(async ({ method, path, b
     // one nested), the sum stays the server's total.
     // W18: one plain sentence instead of „Üblich = Schnitt …".
     check("ausgaben_explain_running", /^Üblich heißt: so viel wie im Schnitt der letzten 6 (Gehaltsmonate|Monate) bis zum gleichen Tag\.$/.test(ausgaben.explain || ""), JSON.stringify(ausgaben));
-    check("ausgaben_budgets_total_from_server", ausgaben.budgets === "Noch 123 € in 4 Budgets", JSON.stringify(ausgaben));
+    // D08: the one summary row of the Übersicht – „Alle 4 Budgets · zusammen noch 123 € übrig" (the server's total)
+    check("ausgaben_budgets_total_from_server", ausgaben.budgets === "Alle 4 Budgets" && ausgaben.budgetsMeta === "zusammen noch 123 € übrig", JSON.stringify(ausgaben));
     mode = "flexible";
     await go(page, "#/buchungen", ".tx-row, .empty-state");
     await go(page, "#/ausgaben", ".hero-delta");
@@ -303,6 +306,11 @@ const api = (page, method, path, body) => page.evaluate(async ({ method, path, b
     await page.fill(".bk-sheet input[name=amount]", "12,50");
     await page.fill(".bk-sheet input[name=counterparty]", "Wochenmarkt I3");
     await page.fill(".bk-sheet input[name=note]", "Notiz aus dem Test");
+    // SW-02: no bank account is preselected any more – the test chooses one, as the owner would.
+    await page.click('.bk-sheet [data-bk-pick="account"]');
+    await page.waitForSelector(".sheet .pick-list [data-pick]");
+    await page.locator(".sheet .pick-list [data-pick]").first().click();
+    await page.waitForFunction(() => !/Bitte wählen/.test(document.querySelector(".bk-sheet [data-bk-account]")?.textContent || ""), null, { timeout: 5000 }).catch(() => {});
     const saved = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/transactions" && r.request().method() === "POST");
     await page.click(".bk-sheet [data-sheet-trail]");
     const created = await (await saved).json().catch(() => null);
@@ -372,7 +380,10 @@ const api = (page, method, path, body) => page.evaluate(async ({ method, path, b
       neutral: [...document.querySelectorAll("#view .ms-check")].filter((r) => r.querySelector(".ms-dot-neutral")).map((r) => r.querySelector(".title")?.textContent.trim()),
     })));
     real.note = macSheet.note;
-    check("sicherheit_neutral_check_dash", real.neutral.length >= 1 && real.neutral.every((t) => /Yahoo/.test(t)), JSON.stringify(real));
+    // Not-applicable rows are „–“ (OWN-16): Yahoo receipts, and without a bank connection Bankfreigabe,
+    // Enable-Banking-Application and, without a list, Umstiegs-Liste.
+    check("sicherheit_neutral_check_dash", real.neutral.some((t) => /Yahoo/.test(t))
+      && real.neutral.every((t) => /Yahoo|Bankfreigabe|Enable-Banking-Application|Umstiegs-Liste/.test(t)), JSON.stringify(real));
     check("sicherheit_devices_note", real.note === "Freigegebene Geräte gibt es nur in der Installation auf deinem Mac.", JSON.stringify(real));
     const seen = await daysAgo(page, 1);
     const offStatus = await rewrite(page, "/api/security/status", (d) => {
