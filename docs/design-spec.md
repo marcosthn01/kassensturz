@@ -295,7 +295,7 @@ Unknown routes show the empty state „Seite nicht gefunden" with the button „
 - Brand row: logo 28 px plus „Kassensturz" (17/700).
 - The five tab rows: 44 px high, 20 px icon plus 17/400 label, radius 10. The active row gets a `--tint-soft` background, `--tint` text and the filled icon.
 - A flexible spacer, then the row „Einstellungen".
-- At the bottom: the Darstellung segmented control [Automatisch | Hell | Dunkel] and the trust line „Stand: 9:12 · Aktualisieren".
+- At the bottom: only the trust line, left-aligned with the link texts (24 px): „Beispieldaten · nichts wird abgerufen" with sample data, else „Aktualisieren" (D21). „Darstellung" lives in Einstellungen.
 
 **Main area.**
 - Padding: 24 px top, 32 px sides, 48 px bottom.
@@ -1034,9 +1034,9 @@ Each component has a JS helper in a shared file (owner: foundation). Pages SHOUL
   - 44 px, `padding: 0 12px; border-radius: var(--r-sm); gap: 12px;` icon 20, `font: var(--t-body);` colour `--ink`.
   - Active: `background: var(--tint-soft); color: var(--tint);` with the filled icon.
   - Hover: `background: var(--fill)`.
-- `.side-foot` (`margin-top: auto`) holds the menu row „Darstellung  Automatisch ⌄" (value `--ink-2`, chevron-down; the
-  shared `menu()` offers Automatisch / Hell / Dunkel – no 3-segment control that shrinks to 11 px, W48) and the trust
-  line (§4.25). „Beispieldaten" stands only here on the desktop, not again at the end of the Übersicht.
+- `.side-foot` (`margin-top: auto`) holds only the trust line (§4.25), left-aligned at 24 px like the link texts (D21;
+  the menu row „Darstellung" is in Einstellungen only). With sample data it reads „Beispieldaten · nichts wird abgerufen";
+  „Beispieldaten" stands only here on the desktop, not again at the end of the Übersicht.
 
 ### 4.4 Title bar, compact nav bar, back button, adaptive subtitle
 
@@ -1181,7 +1181,8 @@ All of this is produced by `pageHeader(opts)` (§4.29), which returns the follow
 
 - `.section { margin-top: var(--section-gap); }`
 - `.section-head`:
-  - `display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 0 4px var(--section-head-gap);`
+  - `display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 0 0 var(--section-head-gap);`
+    (D15: the title starts exactly where the card below starts, 16 px from the screen edge on the phone)
   - `h2 { margin: 0; font: var(--t-title3); font-weight: 700; letter-spacing: var(--ls-title3); }`
 - `.section-link`: `font: var(--t-body); color: var(--tint); min-height: 44px; display: inline-flex; align-items: center; margin: -12px 0;`
 - `.section-count`: `font: var(--t-subhead); color: var(--ink-2);` for example „1 von 3".
@@ -2149,13 +2150,17 @@ y  59 ┌───────────────────────�
   | „Erwartete Einnahmen bis {salary date}" | `+income_in` | always |
   | „Noch fällige Verträge und Sparraten" | `−fixed_out` | always |
   | „Puffer" | `−buffer` | `buffer > 0` |
-  | „Rücklage für Jahresverträge" | `−reserve` | `reserve > 0` |
+  | „Rücklage für Jahresverträge (angespart)" (without `reserve_held` from an older server: „Rücklage für Jahresverträge") | `−reserve` (what has built up, ST-05) | `reserve > 0` |
   | „Noch frei" | `free` | always; `--t-headline`, with a 1 px `--separator-strong` rule above |
-  | „Übliche Ausgaben bis zum Gehalt (etwa {eurWhole(pace)} pro Tag)" | `−usual_rest` | `usual_rest` given (W16) |
+  | „Übliche Ausgaben bis zum Gehalt (etwa {eurWhole(pace)} pro Tag)", with a second footnote line „Ohne einmalige große Ausgaben ({eurWhole(pace_excluded.amount)})" when that amount > 0 (ST-10) | `−usual_rest` | `usual_rest` given (W16) |
   | „Voraussichtlich übrig am {period.end}" | `free − usual_rest` | `usual_rest` given; `--t-headline` like „Noch frei" |
 
 - Sentence under the group (`pace > 0`): „Bis zum Gehalt rechnet Kassensturz mit Ausgaben so wie bisher: etwa {eurWhole(pace)} pro Tag.
   Dann bleiben am {period.end} etwa {eurWhole(free − usual_rest)}." (W16; „Bis Monatsende …" in calendar mode)
+- **Prognose page (round 3).** The hero status shows only the status words („Reicht bis zum Gehalt"), never „du kannst
+  etwa … pro Tag ausgeben": the hero is what is likely left, not „Noch frei" (SW-10). The section „Bis zum Gehalt
+  fällig" counts its rows („7 Zahlungen", D22). The chart's „Tiefster Stand" is the lowest point of the drawn line once
+  the range goes beyond the period (else `period_lowest`), and the first day below 0 € gets the marker „Unter 0 €" (QA-07).
 - Footer: „Puffer und Rücklage stellst du unter Einstellungen › Berechnung ein. Welche Konten mitzählen, unter Einstellungen › Konten."
 - Foot: plain „Prognose ansehen" → `#/start/prognose`. The sheet opens with detent `auto`, so the foot sits right under
   the content (no empty band).
@@ -2341,12 +2346,21 @@ Foot: primary „{n} Buchungen anzeigen". `n` updates live from `GET /api/transa
 
 #### 5.5.3 New booking sheet
 
-- Title „Buchung von Hand eintragen", lead „Abbrechen", trail „Sichern" (disabled until amount and account are valid).
+- Title „Neue Buchung" (D14, one line; the lead line says what it is for), lead „Abbrechen", trail „Hinzufügen" (D06: every
+  create sheet says „Hinzufügen", edit sheets „Sichern"), dimmed (`is-incomplete`) from the first frame until amount,
+  account and date are valid.
 - Body:
+  - without a Bargeld-Konto (a visible manual account of type `cash`): one row at the top, „Für Bargeld legst du am besten
+    ein Bargeld-Konto an." with the button „Bargeld-Konto anlegen" (`POST /api/accounts {name: "Bargeld", type: "cash"}`),
+    which then becomes the chosen account (SW-02)
+  - lead: „Für Bargeld und Ausgaben, die keine Bank meldet. Kassensturz überweist nichts."
   - segmented [Ausgabe | Einnahme]
   - `amountInput`
-  - `.form-group`: „Händler" (text), „Kategorie" (picker), „Konto" (picker via `pickAccount`; default: the first manual cash account, else the first giro), „Datum" (date, today), „Notiz"
-  - footer: „Für Bargeld oder Zahlungen, die keine Bank meldet."
+  - `.form-group`: „Händler" (text), „Kategorie" (picker), „Konto" (picker via `pickAccount`; preselected only the account
+    the list is filtered by, or the Bargeld-Konto – never an account the bank or a CSV import reports, SW-02), „Datum"
+    (date, the Mac's today; `min`/`max` = today − 10 years … today + 1 year, QA-14), „Notiz"
+  - with an account that is not a Bargeld-Konto: footnote „Zählt zusätzlich zu den Buchungen deiner Bank."
+- Rows dated after the Mac's today read „geplant · …" with the clock glyph (QA-14).
 - Calls `POST /api/transactions`.
 
 ### 5.6 Ausgaben `#/ausgaben` (owner: ausgaben)
@@ -2462,6 +2476,37 @@ Foot: primary „{n} Buchungen anzeigen". `n` updates live from `GET /api/transa
 
 **Desktop.** Two columns at ≥ 1200 px. The Verlauf has 12 periods at ≥ 1000 px.
 
+**Round 3.**
+- „Nach Kategorien": „Als Tabelle" sits inside the card, under the last row (D18).
+- Budgets row 1 is the shared summary row of the Übersicht (`budgetSummaryRow`, D08): no lead, title „Alle {n} Budgets",
+  meta „zusammen noch {eurWhole(left)} übrig" (or „zusammen {…} drüber"), end tag „im Plan" / „{k} wird knapp" /
+  „{k} überschritten". The sum equals the rows (D01).
+- Scoped views (one account, „Privat", the joint account): Bilanz = income + `transfers_in` − `transfers_out` − expenses;
+  the tile „Eigene Konten" (signed net, meta „rein X · raus Y" / „von dir" / „an deine anderen Konten") only when one of
+  the two is above 0 (ST-04).
+- Under the Verlauf: one row „Letzte 12 Gehaltsmonate" (icon tile `chart`, meta „Was rein- und rausging, Monat für
+  Monat.") → `#/ausgaben/jahr?accounts=…` (SW-05).
+
+#### 5.6.1 Rein und raus `#/ausgaben/jahr` (owner: ausgaben, `pages/jahr.js`, SW-05)
+
+**Question.** „Wie lief das letzte Jahr?"
+
+**Data.** `GET /api/analysis/trend?by=period&months=12&accounts=…` and `GET /api/analysis/period?accounts=…` (only for the
+period words). No new endpoint.
+
+**Layout.**
+1. Back „‹ Ausgaben" (with the scope). Large title „Rein und raus". Subtitle „Die letzten 12 Gehaltsmonate" (calendar
+   mode „Monate"), plus the scope sentence („Nur private Konten").
+2. Tiles (`.tiles.three`, 2 + 1 on the phone): „Rein", „Raus", „Bilanz" – the sums of the 12 periods (scoped: the Bilanz
+   with the own-accounts money, ST-04). Under them a footnote with the range and, while the newest period runs,
+   „Der laufende Gehaltsmonat zählt mit dem, was bisher gebucht ist."
+3. Card „Rein und raus pro Gehaltsmonat": legend (Rein `--money-in`, Raus `--data-ink`), grouped columns (one pair per
+   period, tooltip with Rein, Raus and „Bilanz …"), a tap opens that period on Ausgaben. On the phone the 12 pairs need
+   12 × 44 px: the chart scrolls inside its card (newest at the right edge), never the page. „Als Tabelle" (Gehaltsmonat |
+   Rein | Raus | Bilanz) inside the card.
+
+**Empty.** Fewer than 2 periods: „Noch zu wenig Verlauf".
+
 ### 5.7 Kategorie `#/ausgaben/kategorie/:id` (owner: ausgaben)
 
 **Data.** `GET /api/analysis/category/{id}?by=period&months={6|12}&offset={p}&accounts=…`
@@ -2476,7 +2521,10 @@ Foot: primary „{n} Buchungen anzeigen". `n` updates live from `GET /api/transa
 3. **Budget.**
    - With a budget: a one-row group: dense meter with tick + text „noch {eur} übrig · {spent} von {available} €" + tag → `#/ausgaben/budgets?edit={id}`.
    - Without: `.btn` (secondary) „Budget festlegen" → `#/ausgaben/budgets?edit={id}`.
-4. **Section „Verlauf":** emphasis columns of this category per period (selected = current `p`), Ø line, table.
+4. **Section „Verlauf":** emphasis columns of this category per period (selected = current `p`), Ø line, table. A
+   segmented control „6 Gehaltsmonate | 12 Gehaltsmonate" picks the span (query `n`, default: what fits, 6 on the
+   phone, 12 on the desktop); 12 on the phone scroll inside the card. Under the chart „In {n} Gehaltsmonaten: {eurWhole(sum)}"
+   (SW-05).
 5. **Section „Unterkategorien"** (only if more than 1): `.no-lead` ranked rows (name, amount, rank bar) → `#/buchungen?category={sub}&start&end`.
 6. **Section „Häufigste Händler"** (≤ 5) → `#/buchungen?merchant=…`.
 7. **Section „Letzte Buchungen"** (≤ 5 `txRow`), then the row „Alle Buchungen in {name}" › → `#/buchungen?category={id}&start&end`.
@@ -2498,15 +2546,19 @@ Foot: primary „{n} Buchungen anzeigen". `n` updates live from `GET /api/transa
      - „mehr als in {k} der letzten {n} Monate" (good, up), or
      - „{Betrag} weniger als üblich" (down, `--warning-text`, never red), or
      - „wie üblich"
-   - explain: „Rein minus raus. Davon hast du {eurWhole(saved)} auf Rücklagen gelegt." The second sentence appears only when `saved > 0`.
-3. **Tiles** (`.tiles.three`):
+   - explain, one plain sentence (SW-19): when more was put aside than the Bilanz (`saved > left ≥ 0`) „Du hast {left} mehr
+     eingenommen als ausgegeben und {saved} zurückgelegt – {saved − left} davon kamen aus deinem Kontostand.", else
+     „Rein minus raus."
+3. **Tiles** (`.tiles.three`; below 430 px 2 + 1: Rein and Raus side by side, Gespart across, QA-05):
    - „Rein": value, delta vs typical
    - „Raus": value, delta vs typical (less = good)
-   - „Gespart": value, delta „{rate} % gespart"
+   - „Gespart": value, delta „{rate} % gespart", and „inkl. Gemeinschaftskonto" under it while a shared account counts (ST-22)
+   - Under the tiles, one footnote per `income_moved` entry (ST-08): „{name}: diesmal zwei Zahlungen ({dates}) – darum mehr
+     als üblich." / „{name}: diesmal keine Zahlung in diesem Gehaltsmonat."
 4. **Section „Größte Kategorien":** top 3 rows: avatar, name, amount, meta „wie üblich" / „{eur} mehr als üblich" / „{eur} weniger als üblich".
 5. **Section „Neu und teurer"** (hidden when empty): rows → `#/vertraege/{id}`:
    - new contract: tag neutral „neu", meta „{eur} {interval}"
-   - price increase: tag warning „teurer", meta „+{eur} im Monat · seit {date}"
+   - price increase: tag warning „teurer", meta „{eur} teurer im Monat · seit {date}" (D10: words, no „+")
 6. **Section „Budgets"** (hidden when none): one row per budget: avatar, name, tag good „eingehalten" or critical „überschritten", meta „{spent} von {available} €" / „{eur} drüber".
 7. `.btn.block` (secondary) „Alle Ausgaben im {Monatsname}" → `#/ausgaben?month=YYYY-MM`.
 
@@ -2723,14 +2775,18 @@ Every row → `#/vertraege/{id}` (price rows with `?focus=preis`).
 2. Text (`--t-subhead` `--ink-2`, centred): „Diese Verträge kommen nicht jeden Monat. Leg dafür jeden Monat {eurWhole} zur Seite, dann trifft dich keine Jahresrechnung unvorbereitet."
 3. `.group`: one row per `reserve.items` entry (avatar, name, meta „{eurWhole(amount)} im {Monat der nächsten Zahlung} · {interval}", end „{eur(monthly_share)}" with cents over „im Monat" (D05: never „/ Monat"; the header stays in whole euros), chevron → contract; closes the sheet).
 4. `switchRow` „Rücklage von „Noch frei“ abziehen" – the same label as in Einstellungen › Berechnung (D17) – (`PATCH settings {reserve_in_free}`), help „Dann zieht Kassensturz jeden Gehaltsmonat {eurWhole} von „Noch frei“ ab."
+5. ST-05 (with `forecast.reserve_held` from GET /api/overview): under the amount „Zurzeit angespart: {eurWhole(reserve_held)}",
+   and the switch help reads „Kassensturz hält für jeden Jahresvertrag zurück, was sich seit der letzten Zahlung
+   angesammelt hat. Im Monat der Zahlung wird es frei."
 
 #### 5.10.4 New contract sheet
 
-- Title „Vertrag hinzufügen", lead „Abbrechen", trail „Sichern".
+- Title „Vertrag hinzufügen", lead „Abbrechen", trail „Hinzufügen" (D06), dimmed from the first frame until amount, name
+  and date are there.
 - Body:
   - segmented [Ausgabe | Einnahme]
   - `amountInput`
-  - rows: „Name", „Rhythmus" (menu of `INTERVALS`), „Nächste Zahlung" (date), „Kategorie" (picker), „Konto" (picker)
+  - rows: „Name", „Rhythmus" (the native picker of `INTERVALS`, shown with the 13 px chevron-down of the menu rows, D22), „Nächste Zahlung" (date), „Kategorie" (picker), „Konto" (picker)
   - footer: „Für Verträge, die Kassensturz nicht selbst erkennt, z. B. weil du sie bar bezahlst."
 
 ### 5.11 Konten `#/konten` (owner: konten)
@@ -3260,13 +3316,16 @@ Onboarding is one welcome sheet, plus things that stay on screen: the demo pill,
    - a `.tag.neutral` „Beispiel" in the top-right corner
    - This is the real component, not an image, so the user recognises it later.
 4. One sentence in `--t-body` `--ink-2`: „Kassensturz liest deine Konten, zieht Miete, Abos und Sparraten ab und zeigt dir, was bis zum Gehalt wirklich frei ist."
-5. Three icon rows. Each has a 28 px glyph in `--tint`, a title in `--t-headline` and text in `--t-subhead` `--ink-2`; 12 px gap between rows:
+5. Three icon rows. Each has a 28 px glyph in `--ink-2` (D22: the only tint on the sheet is its button), a title in `--t-headline` and text in `--t-subhead` `--ink-2`; 12 px gap between rows:
    - `doc` „Verträge im Blick" – „Abos und feste Kosten erkennt Kassensturz von selbst – und hilft beim Kündigen."
    - `bell` „Rechtzeitig Bescheid" – „Gehalt da, Preiserhöhung, Kündigungsfrist: direkt aufs Handy."
-   - `lock` „Nur lesen, nur für dich" – „Kassensturz kann kein Geld bewegen. Deine Daten bleiben auf deinem Server."
+   - `lock` „Nur lesen, nur für dich" – „Kassensturz kann kein Geld bewegen. Deine Daten bleiben auf deinem Mac." („in dieser Testversion" on a test copy)
 6. **Foot:**
    - primary „Konto verbinden"
    - plain „Erst mit Beispieldaten ansehen" when there is no data, or „Weiter mit Beispieldaten" when demo data is already loaded
+   - **OWN-01 (lead decision 2):** where GET /api/onboarding says `demo_allowed: false` (the owner's Mac) the second
+     button is a plain „Später" (marks the sheet seen, stays on the page) and no screen offers sample data (also not
+     the Übersicht's empty state). Without the field (an older server) only a test copy offers them.
 
 **Choices.**
 - **„Konto verbinden"** → *(if `isIOSSafariNotInstalled()`: the home-screen step, §6.2)* → set the flags → `#/konten/verbinden`.
