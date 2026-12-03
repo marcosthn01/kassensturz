@@ -994,8 +994,8 @@ function addBooking({ accountList, findCategory, preset, kind, onSaved }) {
     return html`<span>${account ? account.name : "Bitte wählen"}</span>${CHEVRON}`;
   };
   const cashRow = () => (visible.some(isCash) ? "" : html`<div class="group bk-cash" data-bk-cash>
-      <div class="item">${iconTile("banknote")}<span class="body"><span class="title">Für Bargeld legst du am besten ein Bargeld-Konto an.</span></span>
-        <button type="button" class="btn small" data-bk-cash-new>Bargeld-Konto anlegen</button></div>
+      <div class="item">${iconTile("banknote")}<span class="body"><span class="title">Für Bargeld legst du am besten ein Bargeld-Konto an.</span>
+        <span class="bk-cash-action"><button type="button" class="btn small" data-bk-cash-new>Bargeld-Konto anlegen</button></span></span></div>
     </div>`);
 
   // D14: a short title (the line under it says what it is for); D06: a create sheet says „Hinzufügen".

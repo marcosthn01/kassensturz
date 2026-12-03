@@ -135,7 +135,9 @@
 .bk-add .form-group { margin-top: 12px; }
 /* SW-02: no Bargeld-Konto yet – one short row at the top of the + sheet */
 .bk-cash { margin: 0 0 12px; }
-.bk-cash .item { align-items: center; }
-.bk-cash .item .title { white-space: normal; }
+.bk-cash .item { align-items: flex-start; padding-top: 12px; padding-bottom: 12px; }
+.bk-cash .item > .icon-tile { margin-top: 1px; }
+.bk-cash .item .title { white-space: normal; font: var(--t-body); letter-spacing: var(--ls-body); }
+.bk-cash .bk-cash-action { display: block; margin-top: 8px; }
 .bk-bank-note { margin-top: 8px; }
 .bk-add .form-row input[type="date"] { -webkit-appearance: none; appearance: none; min-width: 0; }

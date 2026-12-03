@@ -79,8 +79,10 @@ button.section-link { border: 0; background: none; padding: 0; cursor: pointer; 
 .st-accounts .disclosure-inner > .item { padding-left: 57px; }
 .st-accounts .disclosure-body .disclosure-inner > .item::before { left: 57px; }
 .st-accounts .disclosure-inner > .item .title { font: var(--t-body); letter-spacing: var(--ls-body); }
-/* D08: „Alltagskonten" and the Sparziel row share one title weight (headline 600) */
-.st-accounts > .item.disclosure .title { font: var(--t-headline); letter-spacing: var(--ls-headline); }
+/* D08: „Alltagskonten" and the Sparziel row share one title weight (headline 600); the chevron moves 6 px closer
+   to the total, so the semibold title keeps its room at 130 % text (a long word may hyphenate, never „…") */
+.st-accounts > .item.disclosure .title { font: var(--t-headline); letter-spacing: var(--ls-headline); white-space: normal; hyphens: auto; -webkit-hyphens: auto; }
+.st-accounts > .item.disclosure > .chev { margin-left: -6px; }
 
 /* ---------------- no accounts at all (§5.2 states) ---------------- */
 .st-empty .empty { padding-top: 48px; }
